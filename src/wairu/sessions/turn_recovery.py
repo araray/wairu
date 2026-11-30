@@ -19,6 +19,7 @@ from wairu.sessions.required_check import (
 )
 from wairu.sessions.shell_recovery import resolvable_shell_effect
 from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.tool_outcomes import rejected_proposal_notice
 from wairu.sessions.turn_cancellation import cancellation_requested_in
 from wairu.sessions.turn_pausing import pause_receipt_in
 
@@ -162,6 +163,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     if check := required_check_report(turn, pending=turn.closed is None):
         snapshot["required_check"] = check
     snapshot.update(turn.checkpoint_status_fields())
+    if turn.closed and (stop := turn.closed.get("tool_stop")):
+        snapshot["tool_stop"] = stop
     if turn.check_finish is not None:
         snapshot["check_finish"] = turn.check_finish
     if (route := recorded_turn_route(turn)) and ("provider" in route or "pool" in route):
@@ -356,6 +359,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     lines = [f"Turn {ident} · review through #{at}", describe_recovery_phase(snapshot)]
     if check := snapshot.get("required_check"):
         lines.append(f"Required shell check · {required_check_summary(check)}")
+    if notice := rejected_proposal_notice(snapshot):
+        lines.append(notice)
     if route := snapshot.get("recorded_route"):
         label, value = recorded_route_row(route)
         lines.append(f"{label} · {value}")

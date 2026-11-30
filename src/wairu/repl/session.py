@@ -2454,7 +2454,7 @@ class REPLSession:
                     continue
                 finally:
                     receipts.sealing_reply = False
-                for notice in recorded_reply_notices(receipts.closed):
+                for notice in recorded_reply_notices({**receipts.closed, **receipts.checkpoint_status_fields()}):
                     self._recorded_notice(notice)
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
                     self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
@@ -2562,7 +2562,7 @@ class REPLSession:
                 if receipts.closed is not None:
                     if recorder:
                         recorder.receipt("turn.replayed", receipts.tail)
-                    for notice in recorded_reply_notices(receipts.closed):
+                    for notice in recorded_reply_notices({**receipts.closed, **receipts.checkpoint_status_fields()}):
                         self._recorded_notice(notice)
                     response = self._recorded_display_answer(receipts.closed)
                     if receipts.steering_steps:

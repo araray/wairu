@@ -296,6 +296,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         print_cmd.HOST_TOOL_VALIDATION_POLICY = (
             EXCLUSIVE_TOOL_REPAIR_POLICY if reject_case == "exclusive-v4" else FLAT_TOOL_REPAIR_POLICY
         )
+    if reject_case == "limits-legacy" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
     host_proposal = workspace / "host-proposal"
     host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
     if host_rejection_case == "legacy" and crash:
@@ -645,6 +650,37 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "name": "read_file_lines", "arguments": '{"path":"answer.py"}',
                 }},
             ]}}
+        if reject_case and reject_case.startswith("limits-"):
+            if feedback:
+                [result] = feedback
+                assert json.loads(result.content)["results"][0]["lines"] == ["1|value = 1"]
+                return {"message": {"role": "assistant", "content": "Read the corrected range."}}
+            request = context[-1].content
+            repair = request.startswith("Your last native tool proposal was rejected")
+            assert all(not message.tool_calls for message in context)
+            assert all("private-range-marker" not in message.content for message in context)
+            if repair:
+                append_line("range-repair-prompt", request)
+                if reject_case == "limits-legacy":
+                    assert "Call 1 did not match the tool's argument schema." in request
+                    assert "read_file_ranges" not in request
+                elif reject_case == "limits-offset":
+                    assert "`ranges[0].offset` must be at least 1." in request
+                    assert "`ranges[0].after` must be at most 24." in request
+                else:
+                    assert "Call 1 used `read_file_ranges`" in request
+                    assert "`ranges[0].max_chars` must be at most 4096." in request
+            limits = {"offset": 0, "after": 40} if reject_case == "limits-offset" else {"max_chars": 6000}
+            if repair and reject_case == "limits-again":
+                limits = {"offset": 0, "after": 40}
+            elif repair:
+                limits = {"offset": 1, "limit": 1}
+            args = {"ranges": [{"path": "answer.py" if repair and reject_case != "limits-again" else "private-range-marker",
+                                **limits}]}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "range", "type": "function",
+                "function": {"name": "read_file_ranges", "arguments": json.dumps(args)},
+            }]}}
         if reject_case is not None:
             if feedback:
                 assert [row.tool_call_id for row in feedback] == ["fixed"]
@@ -1193,7 +1229,9 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     if (workspace / "legacy-edit-batch").exists():
         allowed += ",edit_file"
     source_advice = workspace / "source-read-advice"
-    if (workspace / "batch-read").exists() or (source_advice.exists() and source_advice.read_text().startswith("cat-")):
+    proposal_repair = workspace / "proposal-repair"
+    if ((workspace / "batch-read").exists() or (source_advice.exists() and source_advice.read_text().startswith("cat-"))
+            or (proposal_repair.exists() and proposal_repair.read_text().startswith("limits-"))):
         allowed += ",read_file_ranges"
     if (workspace / "source-read-advice").exists():
         allowed += ",read_file_lines"
@@ -1730,6 +1768,53 @@ def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(worksp
     else:
         assert code == 0 and result["response"] == "Read the corrected target.", (result, stderr)
         assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+
+@pytest.mark.parametrize("case", ["limits-max", "limits-offset", "limits-again", "limits-legacy"])
+def test_range_schema_rejection_reads_exact_limits_after_saved_reply_recovery(workspace, case):
+    from base64 import b64decode
+
+    from llmcore import LLMCore
+
+    from wairu.host.service import HostService
+
+    if not getattr(LLMCore, "supports_tool_proposal_schema_limits", False):
+        pytest.skip("requires saved schema-limit diagnoses")
+    (workspace / "proposal-repair").write_text(case)
+    config = workspace / "fixture.toml"
+    config.write_text(config.read_text().replace("[wairu.plugins.files]\n", "[wairu.plugins.files]\nbatch_reads=true\n"))
+    turn = interrupted(workspace, "response-saved/0")
+    assert not turn.steps and not (workspace / "handlers").exists()
+    code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    turn.load()
+    issues = [row["tool_rejection"] for row in turn.steps.values() if "tool_rejection" in row]
+    base = {"code": "argument_schema", "call": 1}
+    offset = [{"path": ["ranges", 0, "after"], "rule": "maximum", "bound": 24},
+              {"path": ["ranges", 0, "offset"], "rule": "minimum", "bound": 1}]
+    maximum = [{"path": ["ranges", 0, "max_chars"], "rule": "maximum", "bound": 4096}]
+    expected = base if case == "limits-legacy" else {
+        **base, "tool": "read_file_ranges", "violations": offset if case == "limits-offset" else maximum,
+    }
+    assert issues[0] == {"reason": "rejected", "repair": True, "issue": expected}
+    assert turn.steps[0]["calls"] == []
+    assert "private-range-marker" not in json.dumps(turn.steps)
+    assert (workspace / "range-repair-prompt").read_text().count("Your last native tool proposal") == 1
+    service = HostService(turn.journal, turn.workspace, read_only=True)
+    scope = {"turn_id": turn.id, "attempt": turn.reconciled_attempts[0]["attempt_sequence"], "include_issues": True}
+    legacy = json.loads(b64decode(service.call("turn.tools", scope)["data"]))["tool_execution"]
+    detailed = service.call("turn.tools", {**scope, "include_schema_limits": True})
+    assert legacy["issue"] == base
+    assert json.loads(b64decode(detailed["data"]))["tool_execution"]["issue"] == expected
+    if case == "limits-again":
+        assert code == 7 and result["tool_stop"] == "invalid_tool_proposal", (result, error)
+        assert issues[1] == {"reason": "rejected", "repair": False,
+                             "issue": {**base, "tool": "read_file_ranges", "violations": offset}}
+        assert not (workspace / "handlers").exists()
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+    else:
+        assert code == 0 and result["response"] == "Read the corrected range.", (result, error)
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file_ranges"]
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 

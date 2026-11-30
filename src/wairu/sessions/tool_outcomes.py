@@ -29,8 +29,11 @@ FLAT_TOOL_REPAIR_POLICY = 3
 # Version 4 includes the active exclusive tools in the correction request.
 EXCLUSIVE_TOOL_REPAIR_POLICY = 4
 # Version 5 records the bounded tool diagnosis and includes it in the correction.
-HOST_TOOL_VALIDATION_POLICY = 5
-EXCLUSIVE_TOOL_REPAIR_POLICIES = (EXCLUSIVE_TOOL_REPAIR_POLICY, HOST_TOOL_VALIDATION_POLICY)
+DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY = 5
+# Version 6 can also show the offending fields and their declared limits.
+HOST_TOOL_VALIDATION_POLICY = 6
+TOOL_DIAGNOSIS_POLICIES = (DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
+EXCLUSIVE_TOOL_REPAIR_POLICIES = (EXCLUSIVE_TOOL_REPAIR_POLICY, *TOOL_DIAGNOSIS_POLICIES)
 FLAT_TOOL_REPAIR_POLICIES = (FLAT_TOOL_REPAIR_POLICY, *EXCLUSIVE_TOOL_REPAIR_POLICIES)
 HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_TOOL_VALIDATION_POLICY,
                                  *FLAT_TOOL_REPAIR_POLICIES)
@@ -118,12 +121,25 @@ TOOL_ERROR_CODES = frozenset({
 
 
 def valid_tool_proposal_issue(issue: object) -> bool:
+    if isinstance(issue, dict) and issue.keys() == {"code", "call", "tool", "violations"}:
+        try:
+            from llmcore.context.tool_feedback import valid_tool_proposal_issue as valid_sdk_issue
+        except ImportError:
+            return False
+        return valid_sdk_issue(issue)
     return (isinstance(issue, dict) and issue.keys() == {"code", "call"}
             and type(issue["code"]) is str and issue["code"] in _TOOL_PROPOSAL_ISSUES
             and type(issue["call"]) is int and 1 <= issue["call"] <= 128)
 
 
 def format_tool_proposal_issue(issue: dict) -> str:
+    if violations := issue.get("violations"):
+        details = []
+        for row in violations:
+            path = "".join(f"[{part}]" if type(part) is int else f".{part}" for part in row["path"])[1:]
+            limit = "at least" if row["rule"] == "minimum" else "at most"
+            details.append(f"`{path}` must be {limit} {row['bound']}.")
+        return f"Call {issue['call']} used `{issue['tool']}` with invalid arguments. " + " ".join(details)
     return f"Call {issue['call']} {_TOOL_PROPOSAL_ISSUES[issue['code']]}."
 
 
@@ -177,6 +193,23 @@ def recorded_reply_notices(result: dict):
         yield OUTPUT_LIMIT_NOTICE
     if check := result.get("required_check"):
         yield f"Required shell check {required_check_summary(check)}."
+    if notice := rejected_proposal_notice(result):
+        yield notice
+
+
+def rejected_proposal_notice(result: dict) -> str | None:
+    if result.get("tool_stop") != TOOL_REJECTED:
+        return None
+    checkpoints = result.get("checkpoints") or [result.get("check_checkpoint") or {}]
+    failures = (
+        report for checkpoint in checkpoints if (report := checkpoint.get("result"))
+        and report["status"] in ("failed", "inconsistent", "denied", "timed_out", "unconfirmed")
+    )
+    latest = max(failures, key=lambda report: report["step"], default=None)
+    notice = "Tool loop stopped after an invalid native proposal."
+    if latest is not None:
+        notice += f" Last early verification at step {latest['step']} {required_check_summary(latest)}."
+    return notice
 
 
 def output_limited_answer(step: dict) -> bool:

@@ -49,7 +49,7 @@ from contextlib import aclosing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
-from itertools import groupby
+from itertools import chain, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Optional
 
@@ -206,6 +206,7 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
+    TOOL_DIAGNOSIS_POLICIES,
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
     TOOL_LIMIT_SYNTHESIS_POLICY,
@@ -1193,10 +1194,35 @@ def _normalize_schema_properties(
     return properties, list(dict.fromkeys(required))
 
 
-def validate_tool_arguments(arguments: dict[str, Any], schema: dict[str, Any], *, label: str) -> None:
+class _ArgumentSchemaError(ValueError):
+    def __init__(self, message, violations):
+        super().__init__(message)
+        self.violations = violations
+
+
+def _argument_limit_details(errors):
+    from llmcore.context.tool_feedback import MAX_TOOL_SCHEMA_VIOLATIONS
+
+    violations = []
+    for error in errors:
+        rule, bound = error.validator, error.validator_value
+        if rule not in ("minimum", "maximum") or type(bound) is not int:
+            continue
+        path = list(error.absolute_path)
+        schema_path = []
+        for segment in path:
+            schema_path.extend(("items",) if type(segment) is int else ("properties", segment))
+        if list(error.absolute_schema_path) == [*schema_path, rule]:
+            violations.append({"path": path, "rule": rule, "bound": bound})
+    return sorted(violations, key=lambda item: (json.dumps(item["path"]), item["rule"]))[:MAX_TOOL_SCHEMA_VIOLATIONS]
+
+
+def validate_tool_arguments(
+    arguments: dict[str, Any], schema: dict[str, Any], *, label: str, schema_limits: bool = False,
+) -> None:
     """Validate JSON arguments without network lookups or echoing argument values."""
     from jsonschema import Draft202012Validator
-    from jsonschema.exceptions import SchemaError, ValidationError
+    from jsonschema.exceptions import SchemaError
     from jsonschema.validators import validator_for
     from referencing import Registry
     from referencing.exceptions import Unresolvable
@@ -1205,10 +1231,14 @@ def validate_tool_arguments(arguments: dict[str, Any], schema: dict[str, Any], *
         cls = validator_for(schema, default=Draft202012Validator)
         # A schema reference cannot trigger a network request.
         cls.check_schema(schema)
-        cls(schema, registry=Registry()).validate(arguments)
+        errors = cls(schema, registry=Registry()).iter_errors(arguments)
+        if error := next(errors, None):
+            message = f"{label} violates its argument schema ({error.validator})"
+            violations = _argument_limit_details(chain((error,), errors)) if schema_limits else []
+            raise _ArgumentSchemaError(message, violations)
         json.dumps(arguments, allow_nan=False)
-    except ValidationError as exc:
-        raise ValueError(f"{label} violates its argument schema ({exc.validator})") from None
+    except _ArgumentSchemaError:
+        raise
     except (SchemaError, Unresolvable, RecursionError, TypeError, ValueError):
         raise ValueError(f"{label} has an invalid schema or non-JSON arguments") from None
 
@@ -1228,7 +1258,9 @@ def _validate_exclusive_group(calls, exclusive):
                 )
 
 
-def _validate_coding_group(calls: list[dict[str, Any]], catalog: dict[str, Any]) -> None:
+def _validate_coding_group(
+    calls: list[dict[str, Any]], catalog: dict[str, Any], *, schema_limits: bool = False,
+) -> None:
     """Validate every invocation against the advertised schema before permitting effects."""
     for position, call in enumerate(calls, 1):
         schema = catalog.get(call["name"])
@@ -1237,9 +1269,14 @@ def _validate_coding_group(calls: list[dict[str, Any]], catalog: dict[str, Any])
                 f"call {position} requested a tool outside the advertised catalog", "unadvertised_tool", position,
             )
         try:
-            validate_tool_arguments(call["arguments"], schema, label=f"call {position}")
+            validate_tool_arguments(call["arguments"], schema, label=f"call {position}", schema_limits=schema_limits)
         except ValueError as exc:
-            raise _ToolProposalError(str(exc), "argument_schema", position) from exc
+            error = _ToolProposalError(str(exc), "argument_schema", position)
+            if isinstance(exc, _ArgumentSchemaError) and exc.violations:
+                detail = {**error.issue, "tool": call["name"], "violations": exc.violations}
+                if valid_tool_proposal_issue(detail):
+                    error.issue = detail
+            raise error from exc
 
 
 def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1249,16 +1286,26 @@ def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _valid_retained_proposal(calls, *, catalog, exclusive, typed=False):
+def _valid_retained_proposal(calls, *, catalog, exclusive, typed=False, schema_limits=False):
     try:
         group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
         _validate_exclusive_group(group, exclusive)
-        _validate_coding_group(group, catalog)
+        _validate_coding_group(group, catalog, schema_limits=schema_limits)
     except _ToolProposalError as exc:
         if typed and valid_tool_proposal_issue(exc.issue):
             from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
 
-            return ToolProposalIssue(ToolProposalIssueCode(exc.issue["code"]), exc.issue["call"])
+            code, call = ToolProposalIssueCode(exc.issue["code"]), exc.issue["call"]
+            if violations := exc.issue.get("violations"):
+                from llmcore.context.tool_feedback import (
+                    ToolProposalSchemaIssue,
+                    ToolSchemaViolation,
+                )
+
+                return ToolProposalSchemaIssue(code, call, exc.issue["tool"], tuple(
+                    ToolSchemaViolation(tuple(item["path"]), item["rule"], item["bound"]) for item in violations
+                ))
+            return ToolProposalIssue(code, call)
         return False
     except ValueError:
         return False
@@ -3167,8 +3214,10 @@ class ToolDispatcher:
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
         )
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
-        diagnose_proposals = host_validation_policy == HOST_TOOL_VALIDATION_POLICY
+        diagnose_proposals = host_validation_policy in TOOL_DIAGNOSIS_POLICIES
         sdk_proposal_issues = diagnose_proposals and getattr(self._llmcore, "supports_tool_proposal_issues", False) is True
+        schema_limits = (host_validation_policy == HOST_TOOL_VALIDATION_POLICY
+                         and getattr(self._llmcore, "supports_tool_proposal_schema_limits", False) is True)
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
         repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
                                 and not self.supports_native_tool_feedback())
@@ -3219,7 +3268,7 @@ class ToolDispatcher:
             if host_validation_policy:
                 runtime["host_tool_validation"] = host_validation_policy
             if repair_tools:
-                runtime["tool_proposal_repair"] = 1
+                runtime["tool_proposal_repair"] = 2 if schema_limits else 1
             if output_redraft:
                 runtime["output_limit_redraft"] = OUTPUT_LIMIT_REDRAFT_POLICY
             if self._retains_tool_requests():
@@ -3477,7 +3526,7 @@ class ToolDispatcher:
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
-                        exclusive=exclusive, typed=sdk_proposal_issues,
+                        exclusive=exclusive, typed=sdk_proposal_issues, schema_limits=schema_limits,
                     )
                 try:
                     if self._worker_spend is not None:
@@ -3612,9 +3661,8 @@ class ToolDispatcher:
                         request_id = await self._native_request_id(tool_calls, raw_response)
                     _validate_exclusive_group(tool_calls, exclusive)
                     if strict and tool_calls:
-                        _validate_coding_group(
-                            tool_calls, {t.name: t.parameters for t in llmcore_tools or []}
-                        )
+                        _validate_coding_group(tool_calls, {t.name: t.parameters for t in llmcore_tools or []},
+                                               schema_limits=schema_limits)
                 except ValueError as exc:
                     if cached:
                         raise UnsettledTurn(
@@ -3629,6 +3677,8 @@ class ToolDispatcher:
                         tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": repair}
                         if diagnose_proposals and isinstance(exc, _ToolProposalError) and valid_tool_proposal_issue(exc.issue):
                             tool_rejection["issue"] = exc.issue
+                            if "violations" in exc.issue:
+                                response_text += " " + format_tool_proposal_issue(exc.issue)
                     if self._recorder:
                         self._recorder.round_rejected(issue=(tool_rejection or {}).get("issue"))
             candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": finish_reason,

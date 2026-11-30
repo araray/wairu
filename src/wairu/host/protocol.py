@@ -16,6 +16,7 @@ MAX_VIEW_BYTES = 8 * 1024 * 1024
 VIEW_CHUNK = 128 * 1024
 TURN_TOOLS_TRANSPORT = "turn.tools.transport"
 TURN_TOOL_PROPOSAL_ISSUES = "turn.tool_proposal_issues"
+TURN_TOOL_PROPOSAL_SCHEMA_LIMITS = "turn.tool_proposal_schema_limits"
 TURN_RECEIPT_TIMING = "turn.receipt_timing"
 TURN_PROVIDER_PHASES = "turn.provider_phases"
 TURN_CONTEXT_CHANGE = "turn.context_change"

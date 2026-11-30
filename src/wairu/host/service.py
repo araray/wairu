@@ -19,6 +19,7 @@ from wairu.host.protocol import (
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
     TURN_TOOL_PROPOSAL_ISSUES,
+    TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
     VIEW_CHUNK,
     HostError,
     require_fields,
@@ -111,7 +112,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
-         TURN_PROVIDER_PHASES, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
+         TURN_PROVIDER_PHASES, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES, TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -248,16 +249,21 @@ class HostService:
                 require_fields(params, ("turn_id",))
                 return self._load(params["turn_id"])
             case "turn.tools" | "turn.tools.transport":
-                require_fields(params, ("turn_id",), ("attempt", "include_timing", "include_phases", "include_issues"))
+                require_fields(params, ("turn_id",),
+                               ("attempt", "include_timing", "include_phases", "include_issues", "include_schema_limits"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 attempt = _number(params["attempt"], "attempt", 1) if "attempt" in params else None
                 include_timing = _boolean(params.get("include_timing", False), "include_timing")
                 include_phases = _boolean(params.get("include_phases", False), "include_phases")
                 include_issues = _boolean(params.get("include_issues", False), "include_issues")
+                include_schema_limits = _boolean(params.get("include_schema_limits", False), "include_schema_limits")
                 self._scope("coding", turn)
                 view = read_tool_inventory(self.journal, self.workspace, turn, attempt, include_timing=include_timing)
-                if not include_issues and (execution := view.get("tool_execution")):
-                    execution.pop("issue", None)
+                if (execution := view.get("tool_execution")) and (issue := execution.get("issue")):
+                    if not include_issues:
+                        execution.pop("issue")
+                    elif not include_schema_limits and "violations" in issue:
+                        execution["issue"] = {key: issue[key] for key in ("code", "call")}
                 if outcome := view.get("provider_outcome"):
                     for route in outcome["routes"]:
                         if method == "turn.tools":
