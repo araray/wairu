@@ -8,6 +8,7 @@ from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
+from wairu.sessions.source_read_advice import SOURCE_READ_SUGGESTED
 
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 ARTIFACT_TOOL_FAILURE_POLICY = 2
@@ -112,7 +113,7 @@ OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is i
 TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
-    "outcome_unknown", DIRECTORY_BUSY,
+    "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED,
 })
 
 

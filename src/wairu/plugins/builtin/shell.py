@@ -88,6 +88,8 @@ class ShellPlugin(WairuPlugin):
     async def initialize(self) -> None:
         """Read configuration and set up constraints."""
         self._llmcore = None
+        if type(self.config.get("native_read_advice", False)) is not bool:
+            raise ValueError("[wairu.plugins.shell] native_read_advice must be a boolean")
         self.timeout: int = int(self.config.get("timeout", _DEFAULT_TIMEOUT))
         self.max_output: int = int(self.config.get("max_output", _DEFAULT_MAX_OUTPUT))
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))

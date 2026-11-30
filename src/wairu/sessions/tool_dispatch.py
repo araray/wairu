@@ -182,6 +182,7 @@ from wairu.sessions.swarm_routes import (
     MemberRoute, RouteEvidenceError, read_member_route, verify_worker_efforts, worker_replay_config,
 )
 from wairu.sessions.swarm_scheduling import MemberSchedule
+from wairu.sessions.source_read_advice import SOURCE_READ_ADVICE_VERSION, SOURCE_READ_SUGGESTED, source_read_calls
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
     ShellOutputSpill,
@@ -974,6 +975,11 @@ def _is_builtin_whole_file_reader(tool) -> bool:
     return (type(owner) is ShellPlugin and getattr(handler, "__func__", None) is ShellPlugin.read_file
             and getattr(owner, "worker_checkout", None) is None and tool.execution_target != "remote"
             and not tool.requires_approval)
+
+
+def _shell_advises_native_reads(tool, source) -> bool:
+    return (source is None and getattr(tool, "name", None) == "run_command" and _is_builtin_shell(tool)
+            and tool.handler.__self__.config.get("native_read_advice") is True)
 
 
 def _is_builtin_file_reader(tool) -> bool:
@@ -3146,6 +3152,10 @@ class ToolDispatcher:
                 "exclusive": sorted(exclusive),
                 "tools": _runtime_tool_contract(advertised),
             }
+            if self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding" and (
+                _shell_advises_native_reads(*self._resolve_tool("run_command", tool_entries))
+            ):
+                runtime["native_read_advice"] = SOURCE_READ_ADVICE_VERSION
             if route_options:
                 runtime["manual_route"] = route_options
             if deferred:
@@ -4869,6 +4879,38 @@ class ToolDispatcher:
             return preview.error
         return edit_rejection_feedback(preview, arguments["path"])
 
+    def _advise_native_reads(self, call, definition, source, entries, receipts, step, advertised):
+        if (not self.coding_loop or receipts is None or not receipts.step_scoped
+                or receipts.stream_category != "coding" or advertised is None
+                or not _shell_advises_native_reads(definition, source)):
+            return None
+        command = call["arguments"].get("command")
+        key = receipts.call_key(step, call["id"])
+        if (command == receipts.opened.get("required_check") or key in receipts.requests
+                or key in receipts.approvals or key in receipts.effects):
+            return None
+        available = {
+            name for name in ("read_file_lines", "read_file_ranges", "grep")
+            if name in advertised and self._is_tool_allowed(name)
+            and self._local_read_eligible(*self._resolve_tool(name, entries), receipts=receipts)
+        }
+        calls = source_read_calls(command, available)
+        if calls is None:
+            return None
+        for number, proposal in receipts.steps.items():
+            for earlier in proposal["calls"]:
+                if earlier["name"] != "run_command" or earlier["arguments"].get("command") != command:
+                    continue
+                saved = receipts.results.get(receipts.call_key(number, earlier["id"]), {}).get("result", {})
+                if tool_error_summary(saved).get("error_code") == SOURCE_READ_SUGGESTED:
+                    return None
+        return tool_failure(
+            SOURCE_READ_SUGGESTED,
+            "The shell request has no execution result. Inspect the source with these native calls.\n"
+            + json.dumps(calls, ensure_ascii=False)
+            + "\nIf you need the original shell command, propose it again for ordinary approval.",
+        )
+
     def _job_wait_eligible(self, definition, source, receipts):
         if (
             definition is None or definition.name not in JOB_WAIT_TOOLS or source is not None
@@ -5734,6 +5776,13 @@ class ToolDispatcher:
                     "tool_name": call["name"], "call_id": call["id"], **tool_failure("denied", KEYWORD_ONLY_REQUIRED),
                 })
                 continue
+            if advice := self._advise_native_reads(call, tool_def, tool_source, tool_entries, receipts, step, advertised_names):
+                if recorder:
+                    recorder.tool_event("call.blocked", ref)
+                await self._emit_tool_activity(call["name"], {"error_code": SOURCE_READ_SUGGESTED}, "error")
+                round_results.append({"tool_name": call["name"], "call_id": call["id"], **advice})
+                continue
+
             approved_arguments_sha256 = None
             expected_post = None
             preview = None
@@ -6215,7 +6264,6 @@ class ToolDispatcher:
                     }
                 )
                 continue
-
             if approved_arguments_sha256 and contract_digest(call["arguments"]) != approved_arguments_sha256:
                 if recorder:
                     recorder.tool_event("call.blocked", ref)

@@ -3869,6 +3869,24 @@ environment you supply.
 `run_command` starts with closed stdin. For a command that needs terminal
 input, use a PTY job or an interactive shell.
 
+#### Prefer native tools for source inspection
+
+In a recorded Lite profile, enable source-read advice to present native
+alternatives for common file inspections before requesting shell approval.
+
+```toml
+[wairu.plugins.shell]
+native_read_advice = true
+```
+
+Wairu recognizes bounded `sed -n` line ranges and simple `grep` searches
+over a named path, including supported context flags and a plain `head`
+limit. It returns the arguments for the native readers available in the
+current request. The proposed shell call has no execution receipt. If the
+model repeats that command, Wairu applies its ordinary approval policy.
+Required verifiers and shell commands outside the supported subset go
+straight to their existing execution path.
+
 #### Run a shell command from chat
 
 Type `!git status --short` or `/shell git status --short` in local Wairu.

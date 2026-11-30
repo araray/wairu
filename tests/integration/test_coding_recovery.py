@@ -149,6 +149,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     from wairu.sessions import tool_dispatch
 
+    source_advice_fixture = workspace / "source-read-advice"
+    source_advice = source_advice_fixture.read_text() if source_advice_fixture.exists() else None
     batch_fixture = workspace / "batch-read"
     batch_read = batch_fixture.read_text() if batch_fixture.exists() else None
     if crash and batch_read == "historical":
@@ -418,6 +420,22 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if source_advice is not None:
+            command = "sed -n '1p' answer.py"
+            name, args = "run_command", {"command": command}
+            if len(feedback) == 1 and source_advice != "verifier":
+                assert "[native_read_suggested]" in feedback[0].content and '"offset": 1' in feedback[0].content
+                if source_advice == "follow":
+                    name, args = "read_file_lines", {"path": "answer.py", "limit": 1}
+            elif feedback:
+                expected = "1|value = 1" if source_advice == "follow" else "Exit code: 0"
+                assert expected in feedback[-1].content
+                return {"message": {"role": "assistant", "content": "Inspected the source."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"inspect-{len(feedback)}", "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args),
+                },
+            }]}}
         if batch_read is not None:
             schema = next(tool.parameters["properties"]["ranges"] for tool in tools if tool.name == "read_file_ranges")
             assert schema["maxItems"] == 4 and schema["items"]["additionalProperties"] is False
@@ -1073,6 +1091,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",edit_file"
     if (workspace / "batch-read").exists():
         allowed += ",read_file_ranges"
+    if (workspace / "source-read-advice").exists():
+        allowed += ",read_file_lines"
     if any((workspace / name).exists() for name in ("repeat-failure", "repeat-read", "proposal-repair", "host-proposal", "handler-failure")):
         allowed += ",read_file_lines"
     response = CliRunner().invoke(
@@ -1145,6 +1165,35 @@ def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
     turn.load()
     assert turn.closed is None
     return turn
+
+
+@pytest.mark.parametrize("mode", ["follow", "repeat", "verifier"])
+def test_native_source_advice_keeps_shell_review_and_verifier_scope(workspace, mode):
+    (workspace / "source-read-advice").write_text(mode)
+    config = workspace / "fixture.toml"
+    config.write_text(config.read_text().replace("[wairu.plugins.shell]\n", "[wairu.plugins.shell]\nnative_read_advice=true\n"))
+    if mode == "follow":
+        turn = interrupted(workspace, "tool.result")
+        key = turn.call_key(0, "inspect-0")
+        assert turn.results[key]["result"]["error_code"] == "native_read_suggested"
+        assert not turn.effects and not turn.approvals
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    else:
+        flags = ["--require-check", "sed -n '1p' answer.py"] if mode == "verifier" else ["--record-turn"]
+        code, result, stderr = run_host(workspace, [*flags, "-p", PROMPT])
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+    assert code == 0 and result["response"] == "Inspected the source.", (result, stderr)
+    turn.load()
+    assert len(turn.effects) == 1
+    if mode == "follow":
+        assert not turn.approvals
+        assert next(iter(turn.effects.values()))["proof"] == {"local_read": True}
+    else:
+        assert len(turn.approvals) == 1 and list(turn.approvals.values())[0]["approved"]
+        assert "shell_completion" in next(row for row in turn.results.values() if row["executed"])
+    if mode == "verifier":
+        assert result["required_check"]["status"] == "passed"
 
 
 @pytest.mark.parametrize("mode", ["anchor", "historical"])
