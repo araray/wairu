@@ -135,6 +135,39 @@ def review_history(journal, jobs, before=None, limit=20, *, with_saved_transcrip
     return {"records": [dict(row) for row in rows[:limit]], "next_before": next_before}
 
 
+def workspace_writer_history(journal, workspace, before, limit, *, worker_prefix=""):
+    """Read operator writer results available from the workspace roster."""
+    try:
+        with journal.transaction() as db:
+            rows = db.execute("""
+                SELECT receipt.rowid AS sequence, batch.id AS batch_id, receipt.seq AS receipt,
+                       json_extract(receipt.body,'$.ordinal') AS member
+                FROM streams AS batch
+                JOIN events AS opening ON opening.stream=batch.id AND opening.seq=1 AND opening.kind='batch.opened'
+                JOIN events AS receipt ON receipt.stream=batch.id AND receipt.kind='member.result'
+                WHERE batch.workspace=:workspace AND batch.category='swarm' AND batch.parent=:parent
+                  AND json_extract(opening.body,'$.operator_submission.version')=4
+                  AND json_type(receipt.body,'$.ordinal')='integer'
+                  AND json_extract(receipt.body,'$.ordinal') BETWEEN 1 AND json_array_length(opening.body,'$.items')
+                  AND json_type(opening.body, '$.member_worktrees[' ||
+                      (json_extract(receipt.body,'$.ordinal') - 1) || ']')='object'
+                  AND json_type(receipt.body,'$.result.transcript')='object'
+                  AND coalesce(json_extract(receipt.body,'$.result.cancelled'),0)=0
+                  AND (:before IS NULL OR receipt.rowid < :before)
+                  AND (:worker_prefix='' OR instr(coalesce(
+                      json_extract(opening.body, '$.continuations[' ||
+                          (json_extract(receipt.body,'$.ordinal') - 1) || '].agent_id'),
+                      batch.id || '/' || json_extract(receipt.body,'$.ordinal')
+                  ), :worker_prefix)=1)
+                ORDER BY receipt.rowid DESC LIMIT :limit
+            """, {"workspace": workspace, "parent": operator_parent(workspace),
+                  "before": before, "limit": limit + 1, "worker_prefix": worker_prefix}).fetchall()
+    except (FileNotFoundError, UninitializedJournal):
+        rows = []
+    return {"records": [dict(row) for row in rows[:limit]],
+            "next_before": rows[limit - 1]["sequence"] if len(rows) > limit else None}
+
+
 def review_result_command(row):
     command = f"/swarm result {row['batch_id']} {row['member']} --generation {row['generation']}"
     return f"{command} --receipt {row['receipt']}" if "receipt" in row else command

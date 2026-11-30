@@ -8064,6 +8064,17 @@ before Wairu can mark it complete and offer to commit it.
 
 #### Repair several writers and start fresh reviewers together
 
+In AVUI, open `/swarm launch --draft` and press `F4` for saved workers.
+Highlight a writer and press `F5` to choose a failed check. Preview the
+diagnostics, write its follow-up, and press `Enter` to add the writer and
+check to the roster. `F4` in the preview toggles the detached recheck for
+a committed failure. A sealed failed draft requires a recheck.
+
+Repeat for other writers. The list shows their selected checks and recheck
+settings. Press `Enter` on a staged writer to edit its instruction or
+`Delete` to remove it. Press `Esc` to return to the draft, where you can add
+fresh assignments and press `Enter` to launch the combined roster.
+
 Use `wairu swarm run --manifest repair.json` or `/swarm launch --manifest
 repair.json`. Replace the placeholders with stable `agent_id` values and
 failed check `run` IDs from the corresponding writer worktrees.

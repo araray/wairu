@@ -571,10 +571,12 @@ main()
         assert (checkout / "source.txt").read_text() == "verified\n" and (origin / "source.txt").read_text() == "original\n"
 
 
-def test_mixed_manifest_routes_failed_checks_to_their_own_writers_after_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("surface", ["manifest", "guided"])
+def test_mixed_swarm_routes_failed_checks_to_their_own_writers(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
+    from wairu.sessions.swarm_follow_up import saved_reviewer_page
 
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -639,6 +641,9 @@ def test_mixed_manifest_routes_failed_checks_to_their_own_writers_after_restart(
             stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
                          '\n[wairu.subagents]\nmax_iterations_per_child=1\n')
         cli = Path(sys.executable).with_name("wairu")
+        jobs = ProcessJobs(SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal"), origin, "owner")
+        terminal = [str(cli), *flags[:2], "run", "--engine", "lite", "--session", "owner",
+                    "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL]
 
         def run(*args, status=0, cut=False):
             command = ["-B", "-c", HOST] if cut else []
@@ -648,6 +653,53 @@ def test_mixed_manifest_routes_failed_checks_to_their_own_writers_after_restart(
             )
             assert code == status and not expired and not script.failures, (output, error, script.failures)
             return json.loads(output) if output else error.decode()
+
+        def wait_for_job(job):
+            deadline = time.monotonic() + 45
+            while (state := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            assert state["state"] == "exited" and state["returncode"] == 0 and not script.failures, state
+            return run("swarm", "status", job["swarm_batch"])
+
+        def guided_launch(selections, log):
+            page = saved_reviewer_page(jobs, workspace_writers=True)
+            available = [row.pin["agent_id"] for row in page["reviewers"]]
+            old_jobs = {row["id"] for row in jobs.list()}
+            calls = len(script.requests)
+            with Peer(terminal, env, origin, 55, tmp_path / log) as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/swarm launch --draft\r")
+                peer.terminal(b"Launch review swarm")
+                peer.send(b"Review the base independently\x1bOS")  # F4 saved workers
+                peer.terminal(b"Saved reviewers")
+                cursor, staged = 0, []
+                for worker, name, must_recheck, instruction in selections:
+                    rows = list(dict.fromkeys((*staged, *available)))
+                    index = rows.index(worker)
+                    if index != cursor:
+                        peer.send((b"\x1b[B" if index > cursor else b"\x1b[A") * abs(index - cursor))
+                    peer.send(b"\x1b[15~")  # F5 failed checks
+                    peer.terminal(b"Failed check for the settled draft" if must_recheck
+                                  else b"Failed checks for the committed")
+                    peer.send(b"\r")
+                    peer.terminal(f"Repair {name}".encode())
+                    peer.terminal(f"{name} diagnostic".encode())
+                    peer.terminal(b"Recheck required" if must_recheck else b"Recheck off")
+                    if not must_recheck:
+                        peer.send(b"\x1bOS")
+                        peer.terminal(b"Runs selected check after edits")
+                    peer.send(instruction.encode() + b"\r")
+                    peer.terminal(f"{name} + recheck".encode())
+                    staged.append(worker)
+                    cursor = len(staged) - 1
+                assert len(script.requests) == calls and {row["id"] for row in jobs.list()} == old_jobs
+                peer.send(b"\x1b")
+                peer.terminal(f"Continuing {len(staged)} saved".encode())
+                peer.send(b"\r")
+                peer.terminal(b"Background swarm")
+                [job] = [row for row in jobs.list() if row["id"] not in old_jobs]
+            return wait_for_job(job)
 
         writers = {}
         for name in ("alpha", "beta"):
@@ -689,10 +741,17 @@ def test_mixed_manifest_routes_failed_checks_to_their_own_writers_after_restart(
         assert len(script.requests) == 6 and len(run("swarm", "list")) == 2
         manifest["resume_verifications"][beta]["run"] = script.selected["Repair", "beta"]
         plan.write_text(json.dumps(manifest))
-        run(*launch, cut=True, status=-signal.SIGKILL)
-        assert len(script.requests) == 6
-        [batch] = [row["id"] for row in run("swarm", "list") if row["id"] not in {alpha.split("/")[0], beta.split("/")[0]}]
-        report = run("swarm", "resume", batch, "--generation", "1", status=1)
+        if surface == "manifest":
+            run(*launch, cut=True, status=-signal.SIGKILL)
+            assert len(script.requests) == 6
+            [batch] = [row["id"] for row in run("swarm", "list") if row["id"] not in {
+                alpha.split("/")[0], beta.split("/")[0],
+            }]
+            report = run("swarm", "resume", batch, "--generation", "1", status=1)
+        else:
+            report = guided_launch([(alpha, "alpha", False, "Repair alpha"), (beta, "beta", False, "Repair beta")],
+                                   "guided-repairs.log")
+            batch = report["batch_id"]
         first, second, fresh = report["members"]
         for name, member in (("alpha", first), ("beta", second)):
             worker, assignment, head = writers[name]
@@ -711,30 +770,26 @@ def test_mixed_manifest_routes_failed_checks_to_their_own_writers_after_restart(
         receipt = run("swarm", "receipt", batch, edit["turn_id"], str(edit["sequence"]), "--json", "--output")
         assert json.loads(receipt["output"]["text"])["draft_check"]["stdout"] == "beta diagnostic\n"
         assert "member_verifications" not in run("swarm", "timeline", batch, "--member", "3")["batch_events"][0]
-        calls = len(script.requests)
-        assert run(*launch)["submission_reused"] and len(script.requests) == calls
-        manifest["resume_verifications"][beta].pop("recheck")
-        plan.write_text(json.dumps(manifest))
-        assert "other verifier selections" in run(*launch, status=2)
+        if surface == "manifest":
+            calls = len(script.requests)
+            assert run(*launch)["submission_reused"] and len(script.requests) == calls
+            manifest["resume_verifications"][beta].pop("recheck")
+            plan.write_text(json.dumps(manifest))
+            assert "other verifier selections" in run(*launch, status=2)
 
         script.selected["Finish", "beta"] = seal["run"]
         manifest["resume_agent_ids"] = {beta: "Finish beta"}
         manifest["resume_verifications"] = {beta: {"run": seal["run"], "recheck": True}}
         plan.write_text(json.dumps(manifest))
-        jobs = ProcessJobs(SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal"), origin, "owner")
-        terminal = [str(cli), *flags[:2], "run", "--engine", "lite", "--session", "owner",
-                    "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL]
-        with Peer(terminal, env, origin, 60, tmp_path / "mixed-repair.log") as peer:
-            peer.terminal(b"Enter sends")
-            peer.send(f"/swarm launch --manifest {plan}\r".encode())
-            peer.terminal(b"Background swarm")
-            [job] = jobs.list()
-        deadline = time.monotonic() + 30
-        while (state := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
-        assert state["state"] == "exited" and state["returncode"] == 0 and not script.failures, state
-        recovered = run("swarm", "status", job["swarm_batch"])
+        if surface == "manifest":
+            with Peer(terminal, env, origin, 60, tmp_path / "mixed-repair.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/swarm launch --manifest {plan}\r".encode())
+                peer.terminal(b"Background swarm")
+                [job] = jobs.list()
+            recovered = wait_for_job(job)
+        else:
+            recovered = guided_launch([(beta, "beta", True, "Finish beta")], "guided-draft-repair.log")
         writer, reviewer = recovered["members"]
         assert writer["agent_id"] == beta and writer["source_id"] == second["id"]
         assert writer["draft_failure_feedback"] == seal and writer["state"] == reviewer["state"] == "completed"

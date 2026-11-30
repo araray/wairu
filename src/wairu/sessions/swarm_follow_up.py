@@ -6,6 +6,7 @@ import json
 import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from wairu.sessions.swarm_continuations import member_ref, source_pin, stable_worker_head
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
@@ -20,6 +21,9 @@ from wairu.sessions.swarm_submissions import (
     validate_submission,
 )
 
+if TYPE_CHECKING:
+    from wairu.sessions.swarm_view import WorkerResultRef
+
 
 @dataclass(frozen=True)
 class SavedReviewer:
@@ -27,6 +31,8 @@ class SavedReviewer:
     item: str
     summary: str
     route: str
+    writer_result: WorkerResultRef | None = None
+    needs_verification: bool = False
 
 
 def can_follow_review(row, *, allow_failed_draft=False):
@@ -39,19 +45,28 @@ def can_follow_review(row, *, allow_failed_draft=False):
             and all(message["state"] in ("delivered", "withdrawn") for message in row.get("messages", ())))
 
 
-def saved_reviewer(member) -> SavedReviewer:
+def saved_reviewer(member, *, writer_result=None) -> SavedReviewer:
     result = member["result"]
     pin = source_pin(member["agent_id"], member["id"], member.get("generation", 1), result["transcript"])
     route = (member.get("requested_route") or {}).get("grant", "")
-    return SavedReviewer(pin, member["item"], result.get("summary", ""), route)
+    return SavedReviewer(pin, member["item"], result.get("summary", ""), route, writer_result,
+                         needs_verification=bool(result.get("failed_draft")))
 
 
-def saved_reviewer_page(jobs, *, before=None, limit=20, worker_prefix=""):
+def saved_reviewer_page(jobs, *, before=None, limit=20, worker_prefix="", workspace_writers=False):
     """Find this conversation's current reusable heads among one page of saved results."""
-    from wairu.sessions.swarm_job_notices import review_history
+    from wairu.sessions.swarm_job_notices import review_history, workspace_writer_history
+    from wairu.sessions.swarm_view import worker_result_ref
 
     journal, workspace = jobs.session_journal, jobs.workspace
     page = review_history(journal, jobs, before, limit, with_saved_transcript=True, worker_prefix=worker_prefix)
+    if workspace_writers:
+        writers = workspace_writer_history(journal, workspace, before, limit, worker_prefix=worker_prefix)
+        rows = {row["sequence"]: row for row in (*page["records"], *writers["records"])}
+        sequences = sorted(rows, reverse=True)
+        more = len(sequences) > limit or page["next_before"] is not None or writers["next_before"] is not None
+        page = {"records": [rows[seq] for seq in sequences[:limit]],
+                "next_before": sequences[limit - 1] if more else None}
     reviewers, rosters = [], {}
     for row in page["records"]:
         batch = row["batch_id"]
@@ -65,9 +80,10 @@ def saved_reviewer_page(jobs, *, before=None, limit=20, worker_prefix=""):
         if row["member"] > len(members):
             continue
         member = members[row["member"] - 1]
-        if member.get("result_sequence") != row["receipt"] or not can_follow_review(member):
+        if member.get("result_sequence") != row["receipt"] or not can_follow_review(member, allow_failed_draft=workspace_writers):
             continue
-        reviewers.append(saved_reviewer(member))
+        ref = worker_result_ref(batch, row["member"], member) if member.get("worktree") else None
+        reviewers.append(saved_reviewer(member, writer_result=ref))
     return {"reviewers": reviewers, "next_before": page["next_before"]}
 
 

@@ -25,6 +25,7 @@ from wairu.sessions.swarm_follow_up import (
     follow_reader_grants,
     follow_review_index,
     saved_reviewer_page,
+    writer_failure_choices,
 )
 from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_submissions import (
@@ -123,7 +124,8 @@ def _conversation_route(session) -> str | None:
 
 
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
-                       reviewed_preset=None, member_workers=None, member_worktrees=None, expected_destinations=None):
+                       reviewed_preset=None, member_workers=None, member_worktrees=None, expected_destinations=None,
+                       reviewed_checks=None):
     template = flags.template
     if template is not None:
         check_inline_template(template, tasks)
@@ -136,6 +138,11 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["code_index"] = flags.code_index
     if continued:
         args["resume_agent_ids"] = continued
+    if reviewed_checks:
+        args["resume_verifications"] = {
+            worker: {"run": check.seal.get("failure", check.seal)["run"], "recheck": check.recheck}
+            for worker, check in reviewed_checks.items()
+        }
     if flags.compare_models:
         if any(value is not None for value in (member_models, member_roles, reviewed_preset, member_workers, member_worktrees)):
             raise ValueError("Choose direct model routes and one shared role for a comparison.")
@@ -348,6 +355,13 @@ def review_launch_arguments(arguments):
     return shlex.join(["--changes", base, "--together", *flags])
 
 
+@dataclass(frozen=True)
+class ReviewedCheck:
+    seal: dict
+    evidence: dict
+    recheck: bool
+
+
 class OperatorSwarmLaunch:
     """Bind the launch options while the operator writes or submits assignments."""
 
@@ -366,6 +380,7 @@ class OperatorSwarmLaunch:
         if len(self.continued) != len(self.flags.continue_worker):
             raise ValueError("Choose each saved reviewer once")
         self.reviewed_sources = None
+        self.reviewed_checks: dict[str, ReviewedCheck] = {}
         self.inherited_code_index = None
         self.change_assignments = {}
         self.reused = None
@@ -476,7 +491,18 @@ class OperatorSwarmLaunch:
         return budget, [(route, format_usd(ceiling)) for route, ceiling in offers]
 
     def saved_reviewers(self, *, before=None):
-        return saved_reviewer_page(ProcessJobs(default_journal(), self.workspace, self.owner), before=before)
+        jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
+        return saved_reviewer_page(jobs, before=before, workspace_writers=True)
+
+    def failed_checks(self, reviewer):
+        if reviewer.writer_result is None:
+            raise ValueError("Choose a saved writer to review failed checks.")
+        current, choices = writer_failure_choices(default_journal(), str(self.workspace), reviewer.writer_result)
+        if current.pin != reviewer.pin:
+            raise ValueError("The writer advanced. Reopen saved workers to review its current result.")
+        if not choices:
+            raise ValueError("No failed checks for this writer's current commit.")
+        return choices
 
     def available_worktrees(self):
         """Find checkout grants a fresh writer can take in this repository."""
@@ -538,15 +564,21 @@ class OperatorSwarmLaunch:
             if current != reviewed:
                 raise ValueError("The selected worktree changed. Restore it or choose another with F4.")
 
-    def select_reviewer(self, reviewer, instruction):
+    def select_reviewer(self, reviewer, instruction, *, check=None):
         worker = reviewer.pin["agent_id"]
         continued = {**self.continued, worker: instruction}
         pins = {pin["agent_id"]: pin for pin in self.reviewed_sources or ()}
         pins[worker] = reviewer.pin
+        checks = self.reviewed_checks.copy()
+        if check is None:
+            checks.pop(worker, None)
+        else:
+            checks[worker] = check
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
-        args = _inline_submission(self.flags, self.default_route, (), continued)
-        budget, submission, index = self._bind_follow_up(jobs, args, expected_pins=list(pins.values()))
+        args = _inline_submission(self.flags, self.default_route, (), continued, reviewed_checks=checks)
+        budget, submission, index = self._bind_follow_up(jobs, args, expected_pins=list(pins.values()), expected_checks=checks)
         self.continued, self.reviewed_sources, self.budget = continued, submission.source_pins, budget
+        self.reviewed_checks = checks
         self.inherited_code_index = index
 
     def submit_verified_follow_up(self, reviewer, pin, instruction, *, recheck=False):
@@ -560,16 +592,24 @@ class OperatorSwarmLaunch:
 
     def remove_reviewer(self, worker):
         self.continued.pop(worker)
+        self.reviewed_checks.pop(worker, None)
         self.reviewed_sources = [pin for pin in self.reviewed_sources if pin["agent_id"] != worker] or None
         if not self.continued:
             self.budget = self._fresh_budget
             self.inherited_code_index = None
 
-    def _bind_follow_up(self, jobs, args, *, expected_pins=None):
+    def _bind_follow_up(self, jobs, args, *, expected_pins=None, expected_checks=None):
         budget, submission = bind_operator_follow(
             jobs.session_journal, jobs.workspace, args, self.request, budget=self.flags.budget,
             expected_pins=self.reviewed_sources if expected_pins is None else expected_pins,
         )
+        checks = self.reviewed_checks if expected_checks is None else expected_checks
+        if checks:
+            for position, worker in enumerate(args["resume_agent_ids"], 1):
+                if review := checks.get(worker):
+                    bound = (submission.member_verifications or {}).get(str(position), {})
+                    if review.seal != (bound.get("draft_failure") or bound.get("verification")):
+                        raise ValueError("The selected verification changed. Reopen the writer's failed checks.")
         follow_reader_grants(jobs.session_journal, jobs.workspace, submission)
         index = follow_review_index(jobs.session_journal, jobs.workspace, submission, args.get("code_index"))
         return budget, submission, index
@@ -610,7 +650,7 @@ class OperatorSwarmLaunch:
                 self.flags, self.default_route, tasks, self.continued,
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
                 reviewed_preset=self.reviewed_preset, member_worktrees=member_worktrees,
-                expected_destinations=expected_destinations,
+                expected_destinations=expected_destinations, reviewed_checks=self.reviewed_checks,
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):
