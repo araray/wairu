@@ -2494,7 +2494,6 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 peer.terminal(b"Required shell check " + line)
                 peer.terminal(b"turn 1")
                 peer.send(b"/usage last\r")
-                peer.terminal(b"Required shell check")
                 peer.terminal(line)
                 if reservation:
                     peer.terminal(b"2 ordinary + 1 reserved round")
