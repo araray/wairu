@@ -2350,7 +2350,7 @@ async def test_classic_retains_draft_until_a_supported_effort_is_selected(tmp_pa
     assert [call.kwargs.get("default") for call in prompt.await_args_list] == [None, draft, draft, None]
     assert all("Choose reasoning effort" in call.args[0] and "2. low" in call.args[0]
                for call in effort_prompt.await_args_list)
-    session.process_input.assert_awaited_once_with(draft)
+    session.process_input.assert_awaited_once_with(draft, operator_shell=True)
     assert session.reasoning_effort == "low"
 
 
