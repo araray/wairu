@@ -18,6 +18,7 @@ _CONTEXT_OUTCOMES = {
     "model.context_retry_stopped",
 }
 _CONTEXT_MARKS = _CONTEXT_OUTCOMES | {"model.context_retry_prepared", "model.retry_scheduled"}
+_CHECK_MARKS = {"check.checkpoint", "check.reminder"}
 _TOOL_MARKS = {
     "tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled",
     "tool.hook.started", "tool.hook.settled",
@@ -223,6 +224,7 @@ def _provider_activity(trace, marks, retention):
 
 def report_activity(frames, trace=None, starts=(), *, retention=None):
     requests, tool_calls, context_events = {}, [], []
+    check_marks = {}
     tool_stalls = {}
     current_calls = {}
     for frame in frames:
@@ -230,6 +232,8 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         turn = frame.get("worker_turn_id", frame.get("turn_id"))
         if kind.startswith("context.") or kind in _CONTEXT_MARKS:
             context_events.append(frame)
+        if kind in _CHECK_MARKS:
+            check_marks.setdefault((turn, frame["at"]), frame)
         if kind == "model.started":
             requests[turn, frame["at"]] = {"start": frame, "provider_attempts": [], "tool_calls": []}
             if stall := tool_stalls.get((turn, frame.get("tool_stall_at"))):
@@ -308,9 +312,51 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         "unlinked_provider_attempts": unlinked,
         "context_events": context_events,
         "tool_stalls": list(tool_stalls.values()),
+        "verification_steps": _verification_steps(check_marks, requests, tool_calls),
         "tool_calls": tool_calls,
         "live_tool_outcomes": dict(tool_outcomes),
     }
+
+
+def _verification_steps(marks, requests, tool_calls):
+    if not marks:
+        return []
+    report = []
+    by_step = defaultdict(list)
+    for (turn, sequence), request in requests.items():
+        by_step[turn, request["start"]["step"]].append((sequence, request))
+    for (turn, sequence), mark in marks.items():
+        step = mark["step"]
+        attempts = [(at, request) for at, request in by_step[turn, step] if at > sequence]
+        row = {"kind": mark["type"], "step": step, "sequence": sequence,
+               "request_sequences": [at for at, _ in attempts], "calls": []}
+        if turn is not None:
+            row["turn_id"] = turn
+        for _, request in attempts:
+            for index in request["tool_calls"]:
+                call = tool_calls[index - 1]
+                proposal = next(event for event in call["events"] if event["type"].endswith("tool.proposed"))
+                if proposal.get("name") != "run_command":
+                    continue
+                outcome = {"proposal_sequence": proposal["at"], "outcome": call["outcome"]}
+                for event in call["events"]:
+                    kind = event["type"].removeprefix("swarm.")
+                    if kind == "tool.approval_requested":
+                        outcome["approval_request_sequence"] = event["at"]
+                    elif kind == "tool.approval":
+                        outcome.update(approval_sequence=event["at"], approved=event["approved"])
+                        if "approval_wait_us" in event:
+                            outcome["approval_wait_us"] = event["approval_wait_us"]
+                    elif kind == "tool.started":
+                        outcome["effect_sequence"] = event["at"]
+                    elif kind == "tool.settled":
+                        outcome["result_sequence"] = event["at"]
+                        outcome.update({
+                            key: event[key] for key in ("exit_code", "timed_out", "executed") if key in event
+                        })
+                row["calls"].append(outcome)
+        report.append(row)
+    return report
 
 
 def _tool_hook_activity(events):
@@ -353,7 +399,9 @@ def _recorded_trial_activity(db, journal, workspace, turn_id, through):
         for frame in projector.consume(row)
     )
     report = report_activity(frames)
-    return {**{key: report[key] for key in ("model_requests", "context_events", "tool_calls", "tool_stalls")},
+    return {**{key: report[key] for key in (
+        "model_requests", "context_events", "tool_calls", "tool_stalls", "verification_steps",
+    )},
             "tool_outcomes": report["live_tool_outcomes"]}
 
 
@@ -547,7 +595,8 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "turn_id", "through_seq", "phase", "closed", "recorded_route", "serving_routes", "model_requests",
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
-        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check") if field in usage},
+        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint") if field in usage},
+        **({"verification_steps": activity["verification_steps"]} if activity["verification_steps"] else {}),
         "tools": usage["tool_activity"]["by_tool"], "local_reads": usage["tool_activity"]["local_reads"],
         **({"saved_text_recovery": recovery} if (recovery := usage["tool_activity"].get("saved_text_recovery")) else {}),
         "slowest_tool_effect": slowest_tool,
@@ -676,7 +725,7 @@ def report_trial(run, workspace, *, summary=False):
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
                     "wall_timing", "request_transitions", "first_stream_text_timing", "provider_latency", "tool_activity",
                     "output_truncated", "tool_stop", "steps",
-                    "shell_feedback_offload", "max_output_tokens", "task_list")
+                    "shell_feedback_offload", "max_output_tokens", "task_list", "required_check", "check_checkpoint")
     return {
         "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],
         "usage": {field: usage[field] for field in usage_fields if field in usage},

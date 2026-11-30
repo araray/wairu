@@ -2440,6 +2440,27 @@ def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, c
     assert (result["required_check"]["step"], result["required_check"]["status"]) == (4, "passed")
     checks = "value = 3\n" if decline else "value = 2\nvalue = 3\n"
     assert (workspace / "checks").read_text() == checks
+    from benchmarks.chess_observations import report_trial
+
+    trial = workspace / "trial-evidence"
+    trial.mkdir()
+    (trial / "home").symlink_to(workspace, target_is_directory=True)
+    summary = report_trial(trial, workspace, summary=True)
+    assert summary["check_checkpoint"] == turn.check_checkpoint_status()
+    early, final = summary["verification_steps"]
+    assert (early["kind"], early["step"], early["sequence"]) == ("check.checkpoint", 2, turn.check_checkpoint["sequence"])
+    assert len(early["request_sequences"]) == 1 and early["request_sequences"][0] > early["sequence"]
+    if decline:
+        assert not early["calls"]
+    else:
+        [failed] = early["calls"]
+        assert failed["exit_code"] == 7 and failed["outcome"] == "failed"
+        assert failed["effect_sequence"] < failed["result_sequence"]
+    assert (final["kind"], final["step"]) == ("check.reminder", 4)
+    [passed] = final["calls"]
+    assert passed["exit_code"] == 0 and passed["outcome"] == "succeeded"
+    assert passed["result_sequence"] == result["required_check"]["result_sequence"]
+    assert command not in json.dumps(summary["verification_steps"])
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "checks").read_text() == checks
 
