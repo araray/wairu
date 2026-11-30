@@ -584,6 +584,7 @@ def print_command(
                 trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
                 trace_context=trace_context or trace_draft, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
                 agent_turn=effective_engine != "lite",
+                darwin_timeline=effective_engine == "darwin",
                 **({"draft_context": draft_context} if draft_context is not None else {}),
             )
         with receipts.coordinate() if receipts else nullcontext():

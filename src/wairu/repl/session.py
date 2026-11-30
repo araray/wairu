@@ -2150,7 +2150,7 @@ class REPLSession:
             path = (directory / f"darwin-{uuid.uuid4().hex}.jsonl").absolute()
             launch = mode == "launch"
             recorder = TraceRecorder(
-                path, agent_turn=True, provider_attempts=True,
+                path, agent_turn=True, provider_attempts=True, darwin_timeline=True,
                 trace_context=self._trace_context if launch else mode == "context",
                 trace_http=self._trace_http if launch else mode in ("http", "context"),
                 trace_http_bodies=self._trace_http_bodies if launch else None,

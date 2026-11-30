@@ -747,14 +747,18 @@ async def stream_cognitive_updates(
 
     iterations = getattr(agent_state, "iterations", ())
     last_iteration = iterations[-1] if iterations else None
+    trace = usage.trace if usage is not None else None
     async with aclosing(cycle.run_streaming(**kwargs)) as updates:
         while True:
+            mark = trace.mark_darwin_iteration() if trace is not None else None
             with usage.track() if usage is not None else nullcontext():
                 try:
                     update = await anext(updates)
                 except StopAsyncIteration:
                     return
             normalized = normalize_streaming_update(update)
+            if mark is not None:
+                trace.darwin_update(mark, normalized)
             iterations = getattr(agent_state, "iterations", ())
             if iterations and (iteration := iterations[-1]) is not last_iteration:
                 last_iteration = iteration

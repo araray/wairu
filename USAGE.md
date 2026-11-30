@@ -6705,6 +6705,14 @@ to page through that turn. A request interrupted before Wairu observes its
 result can remain absent from this view. `/usage session` reads saved Darwin
 token and cost totals.
 
+With Darwin tracing enabled, `/trace latest` opens **Darwin iterations** in
+AVUI. A headless capture opened with `wairu trace show FILE --tree` includes
+the same timeline. Each update shows reported progress, the measured time
+until the update, and the model-call and tool-call numbers observed during
+that interval. The terminal update shows Darwin's stop reason when available.
+Activity from an interrupted interval stays visible in the trace.
+Shareable trace exports carry the bounded iteration timeline.
+
 Recorded turn usage also counts local tool outcomes by tool name and shows
 the turn's journal span. Request, approval, and effect timings show coverage,
 summed durations, and the longest measured interval. The wall-time breakdown

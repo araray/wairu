@@ -77,6 +77,7 @@ from wairu.sessions.trace_tool_calls import (
     validate_hook_observation,
 )
 from wairu.sessions.trace_feedback import adapter_feedback_matches, validate_feedback_basis
+from wairu.sessions.trace_darwin import DARWIN_UPDATE, DarwinTimeline, format_darwin_timeline, update_fields
 from wairu.sessions.headless_prompt import validate_prepared_system
 from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
 
@@ -218,6 +219,7 @@ class TraceRecorder:
         trace_http_bodies: int | None = None,
         body_workspace: Path | str | None = None,
         agent_turn: bool = False,
+        darwin_timeline: bool = False,
         draft_context=None,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
@@ -225,6 +227,8 @@ class TraceRecorder:
             raise ValueError("Choose one trace boundary")
         if workflow_model is not None and (turn or council_id is not None or not provider_attempts):
             raise ValueError("Workflow model captures require their own provider trace")
+        if darwin_timeline and (not agent_turn or not provider_attempts or turn or council_id is not None or workflow_model):
+            raise ValueError("Darwin iteration capture requires its own agent trace")
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
         self.workflow_model = _workflow_model_scope(workflow_model) if workflow_model is not None else None
         self._turn = turn
@@ -249,6 +253,7 @@ class TraceRecorder:
         if draft_context is not None and (not turn or not trace_context or worker is not None):
             raise ValueError("Tracked drafts require a foreground coding trace with context")
         self._draft_context = draft_context
+        self._darwin_timeline = darwin_timeline
         self._context_key = (draft_context.key if draft_context is not None
                              else secrets.token_bytes(32) if trace_context else None)
         self._http_key = secrets.token_bytes(32) if trace_http else None
@@ -289,6 +294,7 @@ class TraceRecorder:
             **({"council": self.council_id} if self.council_id else {}),
             **({"worker": worker} if worker else {}),
             **({"workflow_model": self.workflow_model} if self.workflow_model else {}),
+            **({"darwin_timeline": 1} if darwin_timeline else {}),
             **({"context_comparison": True} if trace_context else {}),
             **({"draft_context_tracked": True} if draft_context is not None else {}),
             **({"http_bodies": retention} if retention else {}),
@@ -434,6 +440,15 @@ class TraceRecorder:
     def capture_ancestry(self, receipts) -> dict | None:
         key = self._context_key
         return record_ancestry(receipts, key) if self._turn is not None and key is not None else None
+
+    def mark_darwin_iteration(self):
+        if self._darwin_timeline:
+            return self._seq, time.monotonic_ns()
+        return None
+
+    def darwin_update(self, mark, update):
+        sequence, started = mark
+        self._event(DARWIN_UPDATE, **update_fields(update, sequence, time.monotonic_ns() - started))
 
     @contextmanager
     def attempt(self, schemas: int, feedback: int, staged: int, *, darwin_phase: str | None = None):
@@ -797,6 +812,7 @@ class TraceProjection:
         self.exit_code = None
         self.run_id = self.turn_id = self.council_id = None
         self.worker = self.workflow_model = None
+        self.darwin_timeline = None
         self.outcomes: Counter = Counter()
         self.participants: dict[tuple[int, int, int], dict] = {}
         self.provider_projection = ProviderProjection(include_context=include_context)
@@ -863,6 +879,12 @@ class TraceProjection:
             self.workflow_model = _workflow_model_scope(row["workflow_model"])
         elif row.get("boundary") == "workflow_model":
             raise ValueError("Missing workflow model trace binding")
+        if "darwin_timeline" in row:
+            if (type(row["darwin_timeline"]) is not int or row["darwin_timeline"] != 1
+                    or row.get("boundary") != "agent_turn" or self.turn_id or self.council_id or self.workflow_model
+                    or self.schema not in _ATTEMPT_SCHEMAS):
+                raise ValueError("Invalid Darwin iteration trace boundary")
+            self.darwin_timeline = DarwinTimeline()
         if "draft_context_tracked" in row:
             if (row["draft_context_tracked"] is not True or not self.turn_id
                     or not self.context_comparison or self.worker is not None):
@@ -898,6 +920,8 @@ class TraceProjection:
             allowed_kinds = allowed_kinds | _PROVIDER_KINDS
         if self.schema == _HTTP_SCHEMA:
             allowed_kinds = allowed_kinds | {HTTP_KIND}
+        if self.darwin_timeline is not None:
+            allowed_kinds = allowed_kinds | {DARWIN_UPDATE}
         if (
             type(number) is not int
             or number <= self.seq
@@ -1046,6 +1070,8 @@ class TraceProjection:
                     raise ValueError("Invalid council pause cursor")
                 item["late_at"] = row["late_at"]
         self.gaps += number - self.seq - 1
+        if self.darwin_timeline is not None:
+            self.darwin_timeline.accept(row, number)
         call = observed_call(row)
         if "hook" in row:
             if call is None:
@@ -1081,6 +1107,7 @@ class TraceProjection:
             **({"turn_id": self.turn_id} if self.turn_id else {}),
             **({"worker": self.worker.copy()} if self.worker else {}),
             **({"workflow_model": self.workflow_model.copy()} if self.workflow_model else {}),
+            **({"darwin_timeline": self.darwin_timeline.snapshot()} if self.darwin_timeline is not None else {}),
             **(
                 {
                     "council_id": self.council_id,
@@ -1187,6 +1214,8 @@ def format_trace(summary: dict) -> str:
             lines.append("Reopened the saved answer.")
         if summary["counts"].get("turn.suspended"):
             lines.append("Turn suspended. Inspect the recorded turn for details.")
+    if timeline := summary.get("darwin_timeline"):
+        lines.append(format_darwin_timeline(timeline))
     instructions = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("instruction_bindings", ())}
     pressure = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("pressure_bindings", ())}
     retries = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("context_retry_bindings", ())}

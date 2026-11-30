@@ -24,6 +24,7 @@ from wairu.sessions.trace_council_inputs import (
     inspect_council_inputs,
     inspect_local_council_inputs,
 )
+from wairu.sessions.trace_darwin import format_darwin_timeline
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_find import format_trace_query
 from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged, open_capture
@@ -211,7 +212,7 @@ class TraceBrowser(Stack):
         self.follow_state = follow_state
         self.path, self.checkpoint = path, checkpoint
         self.notes = self.notes_return = None
-        position = (attempt or 1) - 1
+        position = self.row_positions[list(self.attempt_indices)[attempt - 1]] if attempt else 0
         self.matched_exchanges = {self.row_keys[position]: tuple(matching_exchanges)} if matching_exchanges else {}
         self.page_start = position // _PAGE_SIZE * _PAGE_SIZE
         self.base: str | None = None
@@ -239,7 +240,7 @@ class TraceBrowser(Stack):
         if attempt is None:
             self._initial_detail()
         else:
-            self.selection.move_cursor(position - self.page_start)
+            self.selection.move_cursor(position - self.page_start + bool(self.page_start))
             self.activate(self.row_keys[position])
 
     def _load_report(self, report):
@@ -252,11 +253,15 @@ class TraceBrowser(Stack):
         }
         self.effects = {f"effect:{link['journal_seq']}": link for link in report.get("effect_links", ())}
         self.tool_calls = {} if self.portable else {f"call:{item['call']}": item for item in report.get("tool_calls", ())}
-        self.row_keys = [*self.attempt_indices, *self.effects, *self.tool_calls]
+        overview = ["darwin"] if "darwin_timeline" in report else []
+        self.row_keys = [*overview, *self.attempt_indices, *self.effects, *self.tool_calls]
         self.row_positions = {key: index for index, key in enumerate(self.row_keys)}
 
     def _initial_detail(self):
-        if self.attempts:
+        if "darwin_timeline" in self.report:
+            self.detail_overview = "darwin"
+            self._show_overview()
+        elif self.attempts:
             self.detail_attempt = (next(iter(self.attempt_indices)), None)
             self._show_attempt()
         elif self.effects:
@@ -438,7 +443,9 @@ class TraceBrowser(Stack):
             rows.append({"id": "previous", "label": "Previous entries"})
         end = min(self.page_start + _PAGE_SIZE, len(self.row_keys))
         for key in self.row_keys[self.page_start:end]:
-            if key in self.attempt_indices:
+            if key == "darwin":
+                label = "Darwin iterations"
+            elif key in self.attempt_indices:
                 index = self.attempt_indices[key]
                 label = f"{self._route(index)} · {self.attempts[index]['outcome']}"
             elif key in self.effects:
@@ -538,7 +545,9 @@ class TraceBrowser(Stack):
             self._instructions()
 
     def _show_overview(self, *, reset_scroll=True):
-        if self.detail_overview == "context":
+        if self.detail_overview == "darwin":
+            text = format_darwin_timeline(self.report["darwin_timeline"])
+        elif self.detail_overview == "context":
             context = context_progression(self.report, last=_CONTEXT_WINDOW)
             context["attempts"].reverse()
             text = format_context_progression(context, capture_state=self.follow_state)
@@ -626,6 +635,10 @@ class TraceBrowser(Stack):
         elif key in ("next", "previous"):
             self.page_start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate(reset=True)
+        elif key == "darwin":
+            self.detail_overview = "darwin"
+            self.detail_tool = self.detail_attempt = None
+            self._show_overview()
         elif key in self.attempt_indices:
             self.detail_overview = None
             self.detail_tool = None

@@ -531,6 +531,12 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     assert call["tool"] == "write_file"
     assert call["last_observation"] == ("effect.succeeded" if valid else "call.blocked")
     assert (call["invocation_ns"] is not None) is valid
+    timeline = trace["darwin_timeline"]
+    [iteration] = [row for row in timeline["updates"] if row["calls"]]
+    assert iteration["calls"] == [call["call"]] and iteration["attempts"]
+    opening = next(row for row in trace["provider_attempts"] if row["attempt"] in iteration["attempts"])
+    assert opening["darwin_phase"] in {"plan", "think", "think.activity"}
+    assert timeline["updates"][-1]["terminal"] and timeline["unassigned_activity"] == 0
     assert "private fixture value" not in capture.read_text()
 
 
@@ -714,6 +720,11 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
                 peer.terminal(b"Darwin", b"desk:gpt-4.1-mini", b"completed")
                 peer.send(b"/trace http latest\r")
                 peer.terminal(b"HTTP exchanges", b"HTTP 200")
+                peer.send(b"/trace latest\r")
+                peer.terminal(b"Darwin iterations")
+                peer.terminal(b"observed updates")
+                peer.send(b"\x1b")
+                peer.terminal(reply.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             count = len(script.requests)
@@ -739,6 +750,11 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
     assert report["closed"] and report["exit_code"] == 0 and report["missing_events"] == 0
     assert not script.failures and script.requests
     assert len(report["provider_attempts"]) == len(script.requests)
+    timeline = report["darwin_timeline"]
+    assert timeline["updates"][-1]["terminal"] and timeline["unassigned_activity"] == 0
+    assert set(number for row in timeline["updates"] for number in row["attempts"]) == {
+        row["attempt"] for row in report["provider_attempts"]
+    }
     for attempt, request in zip(report["provider_attempts"], script.requests, strict=True):
         assert attempt["context"]["messages"]["total"] == len(request["body"]["messages"])
         assert attempt["context_manifest"]["messages"]["blocks"]

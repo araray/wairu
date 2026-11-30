@@ -30,6 +30,7 @@ from wairu.sessions.trace import (
     inspect_trace,
 )
 from wairu.sessions.trace_http import END_STATES, HTTP_KIND, MAX_EXCHANGES, PHASES
+from wairu.sessions.trace_darwin import DARWIN_UPDATE, UPDATE_FIELDS, DarwinTimeline, format_darwin_timeline
 from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _OUTCOMES, _PHASE_ORDER
 
 SHAREABLE_SCHEMA = "wairu.trace.shareable.v1"
@@ -61,6 +62,8 @@ def _member(value, options):
 
 
 def _event_keys(kind):
+    if kind == DARWIN_UPDATE:
+        return UPDATE_FIELDS
     if kind == "provider.observation":
         return ("provider_attempt", "phase")
     if kind == "provider.unavailable":
@@ -155,7 +158,7 @@ def _project(source):
         })
     payload = {
         "source_schema": summary["schema"],
-        "kind": "council" if "council_id" in summary else "lite",
+        "kind": "council" if "council_id" in summary else "darwin" if "darwin_timeline" in summary else "lite",
         "closed": summary["closed"],
         "capture": {
             "missing_file_events": summary["missing_events"],
@@ -194,7 +197,7 @@ def _validate_payload(payload):
     _exact(payload, ("source_schema", "kind", "closed", "capture", "attempts", "events"))
     source, kind = payload["source_schema"], payload["kind"]
     _valid(_member(source, (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, *_ATTEMPT_SCHEMAS)))
-    _valid(_member(kind, ("lite", "council")) and type(payload["closed"]) is bool)
+    _valid(_member(kind, ("lite", "council", "darwin")) and type(payload["closed"]) is bool)
     _valid(source in _ATTEMPT_SCHEMAS or (kind == "council") == (source == _COUNCIL_SCHEMA))
     capture, attempts, events = (payload[key] for key in ("capture", "attempts", "events"))
     _exact(capture, ("missing_file_events", "missing_provider_observations", "provider_unavailable_calls"))
@@ -212,6 +215,11 @@ def _validate_payload(payload):
                and capture["provider_unavailable_calls"] is None)
     if source == _HTTP_SCHEMA:
         allowed |= {HTTP_KIND}
+    darwin = None
+    if kind == "darwin":
+        _valid(observed_provider)
+        allowed |= {DARWIN_UPDATE}
+        darwin = DarwinTimeline()
     seq, unavailable = 0, 0
     phases = {}
     for index, event in enumerate(events):
@@ -222,6 +230,8 @@ def _validate_payload(payload):
         _valid((name == "run.closed") == (payload["closed"] and index == len(events) - 1))
         seq = number
         _valid(event.keys() <= {"kind", "sequence", *_event_keys(name)})
+        if darwin is not None:
+            darwin.accept(event, number)
         if name == "provider.observation":
             attempt, phase = event.get("provider_attempt"), event.get("phase")
             _valid(_number(attempt, 1) and attempt <= len(attempts)
@@ -237,9 +247,9 @@ def _validate_payload(payload):
             unavailable += 1
         elif name == HTTP_KIND:
             _validate_transport_marker(event, len(attempts))
-        else:
+        elif name != DARWIN_UPDATE:
             for key in event.keys() - {"kind", "sequence", "status"}:
-                _valid(_number(event[key], 0 if key == "attempt" and kind == "lite" else 1))
+                _valid(_number(event[key], 0 if key == "attempt" and kind != "council" else 1))
             _valid("status" not in event or _member(event["status"], _COUNCIL_STATUSES))
     _valid(seq - len(events) == capture["missing_file_events"] and len(phases) == len(attempts))
     _valid(not observed_provider or unavailable == capture["provider_unavailable_calls"])
@@ -250,6 +260,7 @@ def _validate_payload(payload):
         old_route, old_host = requests.get(request, (0, host))
         _valid((request in requests or request == len(requests) + 1) and route > old_route and old_host == host)
         requests[request] = (route, host)
+    return darwin.snapshot() if darwin is not None else None
 
 
 def _validate_transport_marker(event, attempt_count):
@@ -323,9 +334,9 @@ def _read_shareable(stream, extent=None):
     if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("Shareable trace checksum mismatch")
     payload = _load(data)
-    _validate_payload(payload)
+    darwin = _validate_payload(payload)
     _valid((header["schema"] == SHAREABLE_HTTP_SCHEMA) == (payload["source_schema"] == _HTTP_SCHEMA))
-    return {**header, **payload}
+    return {**header, **payload, **({"darwin_timeline": darwin} if darwin is not None else {})}
 
 
 def read_trace_report(
@@ -347,6 +358,8 @@ def format_trace_report(report: dict) -> str:
     state = "closed" if report["closed"] else "open or interrupted"
     capture = report["capture"]
     lines = [f"Shareable trace · {report['kind']} · {state} · {capture['missing_file_events']} missing file events"]
+    if timeline := report.get("darwin_timeline"):
+        lines.append(format_darwin_timeline(timeline))
     provider_loss = capture["missing_provider_observations"]
     if provider_loss is None:
         lines.append("Provider observation unavailable in source trace")

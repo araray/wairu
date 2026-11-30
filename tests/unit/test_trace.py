@@ -13,6 +13,43 @@ from wairu.sessions.trace_http import http_fields, validate_http_fields
 from wairu.sessions.trace_provider import ProviderProjection
 
 
+def test_darwin_iteration_correlates_only_activity_in_its_observed_span(tmp_path):
+    from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
+
+    path = tmp_path / "darwin.jsonl"
+    capture = TraceRecorder(path, agent_turn=True, provider_attempts=True, darwin_timeline=True)
+    mark = capture.mark_darwin_iteration()
+    with capture.attempt(1, 0, 0, darwin_phase="think"):
+        pass
+    call = capture.propose("private-tool-name")
+    capture.tool_event("call.blocked", call)
+    capture.darwin_update(mark, {"darwin_iteration": 1, "max_iterations": 4, "progress": 0.33,
+                                 "status": "in_progress", "phase": "reflect", "is_final": False,
+                                 "message": "private prompt summary"})
+    with capture.attempt(2, 1, 0, darwin_phase="reflect"):
+        pass
+    capture.close(130)
+
+    report = inspect_trace(path)
+    timeline = report["darwin_timeline"]
+    [row] = timeline["updates"]
+    assert row["after_sequence"] == 1 and row["sequence"] == 6
+    assert row["attempts"] == [1] and row["calls"] == [call]
+    assert row["progress_percent"] == 33 and timeline["unassigned_activity"] == 1
+    assert "private" not in path.read_text()
+    shareable = tmp_path / "shareable.jsonl"
+    export_shareable_trace(path, shareable)
+    portable = read_trace_report(shareable)
+    assert portable["kind"] == "darwin" and portable["darwin_timeline"] == timeline
+
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[5]["phase"] = "leaked action text"
+    invalid = tmp_path / "invalid.jsonl"
+    invalid.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="Invalid Darwin iteration observation"):
+        inspect_trace(invalid)
+
+
 def test_live_and_saved_http_observations_enforce_the_same_field_allowlist():
     observation = {
         "request_id": "a" * 32, "attempt_id": "b" * 32, "sequence": 1, "dropped_before": 0,
