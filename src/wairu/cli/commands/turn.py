@@ -458,6 +458,7 @@ def decide(
     decision: str,
     session: str | None = typer.Option(None, "--session", help="Parent session for an interactive turn."),
     at: int = typer.Option(..., "--at", min=1, help="Current through_seq from turn show."),
+    reason: str | None = typer.Option(None, "--reason", help="One line of feedback to send with a denial."),
 ) -> None:
     """Decide one pending recorded approval without starting a model or tool."""
     if decision not in {"allow", "deny"}:
@@ -467,9 +468,11 @@ def decide(
         if session is None:
             from wairu.sessions.coding_receipts import decide_headless_approval
 
-            result = decide_headless_approval(journal, workspace, UUID(turn_id).hex, request_id, at, decision == "allow")
+            result = decide_headless_approval(journal, workspace, UUID(turn_id).hex, request_id, at, decision == "allow",
+                                             denial_reason=reason)
         else:
-            result = decide_interactive_approval(journal, workspace, turn_id, session, request_id, at, decision == "allow")
+            result = decide_interactive_approval(journal, workspace, turn_id, session, request_id, at, decision == "allow",
+                                                 denial_reason=reason)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result, ensure_ascii=True))

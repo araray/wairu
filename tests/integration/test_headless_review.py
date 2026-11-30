@@ -20,7 +20,7 @@ from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 
-@pytest.mark.parametrize("case", ["paused-shell", "denied-edit", "stale-edit"])
+@pytest.mark.parametrize("case", ["paused-shell", "denied-edit", "stale-edit", "denial-restart"])
 def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monkeypatch, case):
     pytest.importorskip("openrouter")
     entry = Path(sys.executable).with_name("wairu")
@@ -31,6 +31,7 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
     marker, target = workspace / "ran", workspace / "quote.py"
+    reason = "Add a depth base case before running the recursive probe." if case == "denial-restart" else None
     (workspace / "verify_review.py").write_text(
         "from pathlib import Path\nwith Path('ran').open('a') as out:\n    out.write('once\\n')\nprint('reviewed shell')\n"
     )
@@ -39,7 +40,7 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
         outcome = "reviewed shell"
     else:
         tool, arguments = replacement.tool_steps("wairu")[1]
-        outcome = "operator denied" if case == "denied-edit" else "reviewed file changed"
+        outcome = "operator denied" if case in {"denied-edit", "denial-restart"} else "reviewed file changed"
 
     class Script:
         def __init__(self):
@@ -49,6 +50,11 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
             if len(self.requests) == 1:
                 return "exact-review", tool, arguments
             if len(self.requests) == 2:
+                if reason:
+                    [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
+                    assert feedback["tool_call_id"] == "exact-review"
+                    assert feedback["content"].count(reason) == 1
+                    assert "Revise the proposal or choose another approach." in feedback["content"]
                 if outcome.casefold() not in json.dumps(body["messages"]).casefold():
                     raise ValueError("The continuation lacked the actual review outcome")
                 return "Review completed."
@@ -101,14 +107,19 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
                     cli("turn", "decide", identifier, request_id, "allow", "--at", str(cursor), error="Stale approval cursor")
                     review = cli("turn", "approval", identifier, request_id)
                     cursor = review["through_seq"]
-                elif case == "stale-edit":
+                elif case in {"stale-edit", "denial-restart"}:
                     owner.kill()
                     owner.communicate(timeout=10)
                 if case != "paused-shell":
                     assert replacement.NEW in review["diff"] and review["file"]["before"] != review["file"]["after"]
 
-                choice = "deny" if case == "denied-edit" else "allow"
+                choice = "deny" if case in {"denied-edit", "denial-restart"} else "allow"
                 decision = ("turn", "decide", identifier, request_id, choice, "--at", str(cursor))
+                if reason:
+                    cli(*decision, "--reason", "first\nsecond", error="Use one printable line")
+                    cli(*decision[:4], "allow", *decision[5:], "--reason", reason,
+                        error="A reason can only accompany an operator denial")
+                    decision += ("--reason", reason)
                 companion_result = None
                 if case == "paused-shell":
                     async def decide_from_companion():
@@ -138,6 +149,16 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
                     frames = cli(*opts, "--resume-turn", identifier, jsonl=True)
                 assert cli(*decision) == allowed
                 assert frames[-1]["result"]["response"] == "Review completed."
+                if reason:
+                    assert allowed["denial_reason"] == reason
+                    cli(*decision[:-1], "A second reason", error="already has a different decision")
+                    events = list(journal.replay(str(workspace), "coding", identifier))
+                    [result] = [row["body"] for row in events if row["kind"] == "tool.result"]
+                    assert not result["executed"] and result["pending"] is None
+                    assert result["result"]["denial_reason"] == reason
+                    assert not any(row["kind"] == "effect.started" for row in events)
+                    watch = cli("turn", "watch", identifier, "--once", "--json", jsonl=True)
+                    assert reason not in json.dumps(watch)
             finally:
                 if owner.poll() is None:
                     owner.kill()

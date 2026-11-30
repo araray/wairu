@@ -196,11 +196,25 @@ async function reviewApproval(path) {
   if (offer.diff || diff) card.append(element("pre", offer.diff || diff));
   if (!offer.review) return;
   const choices = element("div", undefined, "row approval-actions");
+  let reasonInput;
+  if (offer.denial_reason_supported) {
+    const label = element("label", "Denial reason (optional)");
+    reasonInput = element("input");
+    reasonInput.type = "text";
+    reasonInput.maxLength = 512;
+    label.append(reasonInput);
+    choices.append(label);
+  }
   for (const approved of [true, false]) {
     choices.append(button(approved ? "Approve this proposal" : "Deny this proposal", async () => {
+      const reason = approved ? "" : (reasonInput?.value.trim() || "");
+      if (new TextEncoder().encode(reason).length > 512) {
+        notice("Keep the denial reason to one short line.");
+        return;
+      }
       choices.replaceChildren(element("p", "Recording decision"));
       try {
-        const receipt = await api(path, {...offer.review, approved});
+        const receipt = await api(path, {...offer.review, approved, ...(reason ? {denial_reason: reason} : {})});
         if (generation === state.generation) notice((receipt.approved ?? receipt.state === "approved")
           ? "Approval recorded." : "Denial recorded.");
       } catch (error) {

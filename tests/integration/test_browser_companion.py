@@ -292,6 +292,50 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
                             assert b64decode(job_output["base64"]) == b"companions can read job output"
 
 
+async def test_browser_denial_sends_only_the_reviewed_reason(workspace):
+    if not (shutil.which("google-chrome") or shutil.which("chromium")):
+        pytest.skip("Chrome or Chromium required")
+    reason = "Keep the fixture unchanged for the independent check."
+    (workspace / "deny-patch").touch()
+    (workspace / "denial-reason").write_text(reason)
+    profile = ["run", "--engine", "lite", "--no-tui"]
+    owner, _, output = _start(workspace, [*profile, "--record-turns", "--session", "owner"], initial=True)
+    try:
+        turn = await asyncio.to_thread(_eventually, owner, output, lambda: _pending(workspace))
+    finally:
+        await asyncio.to_thread(_stop, owner, output)
+    [pending] = turn.pending_approval_requests()
+    action = f"api/turns/{turn.id}/approvals/{pending['request_id']}"
+    root = workspace.resolve()
+    with TemporaryDirectory(prefix="ws-deny-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        async with ClientSession() as session, AsyncExitStack() as browser:
+            with local_host(root, root, endpoint) as listener:
+                async with ready_socket(listener, endpoint, root):
+                    pass
+                with browser_bridge(root, endpoint) as viewer, browser_bridge(root, endpoint, "--control") as control:
+                    assert "denial_reason_supported" not in await request(session, viewer, action)
+                    offer = await request(session, control, action)
+                    assert offer["denial_reason_supported"]
+                    evaluate = await open_browser(browser, root, control)
+                    await browser_expect(evaluate, "!!document.querySelector('#approval-list button')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('#approval-list button').click()")
+                    await browser_expect(evaluate, "!!document.querySelector('#approval-detail input')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('#approval-detail input').value = " + json.dumps(reason))
+                    await asyncio.to_thread(evaluate, "[...document.querySelectorAll('#approval-detail button')]"
+                                                       ".find(b => b.textContent.startsWith('Deny')).click()")
+                    await browser_expect(evaluate, "document.querySelector('#notice').innerText.includes('Denial recorded')")
+                    receipt = await request(session, viewer, action)
+                    assert receipt["approved"] is False and reason not in json.dumps(receipt)
+                    assert "Edit was denied." in await asyncio.to_thread(
+                        _complete, root, [*profile, "--resume-turn", turn.id],
+                    )
+    turn.load()
+    key = turn.call_key(1, "patch_file")
+    assert turn.approvals[key]["denial_reason"] == turn.results[key]["result"]["denial_reason"] == reason
+    assert key not in turn.effects and (root / "answer.py").read_text() == "value = 1\n"
+
+
 async def test_browser_keeps_unsettled_text_and_mcp_progress_outside_the_journal(tmp_path):
     turn = uuid4().hex
     journal = SessionJournal(tmp_path / ".local/share/wairu/journal")

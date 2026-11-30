@@ -17,7 +17,7 @@ from wairu.host.artifact_access import ArtifactAccess
 from wairu.host.artifact_document import MARKDOWN_PREVIEW_BYTES, MARKDOWN_TYPE, markdown_document
 from wairu.host.browser_grants import BrowserGrant, BrowserGrants, share_address
 from wairu.host.client import HostConnectionError, attach_host, interaction_arguments
-from wairu.host.protocol import HostError, require_fields
+from wairu.host.protocol import INTERACTION_DENIAL_REASON, HostError, require_fields
 from wairu.sessions.produced_artifacts import PRODUCED_KINDS
 from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
 
@@ -363,7 +363,7 @@ class BrowserCompanion:
         message = json.dumps((grant.id if grant else "local", *coordinates), separators=(",", ":")).encode("ascii")
         return hmac.digest(self.review_key, message, "sha256").hex()
 
-    async def decision_body(self, request, *fields):
+    async def decision_body(self, request, *fields, optional=()):
         if not self.approval_control(request):
             raise HostError("forbidden", "This browser companion is read-only")
         if request.content_type != "application/json":
@@ -371,7 +371,7 @@ class BrowserCompanion:
         body = await request.json()
         if not isinstance(body, dict) or type(body.get("approved")) is not bool:
             raise ValueError("Invalid decision")
-        require_fields(body, ("tag", "approved", *fields))
+        require_fields(body, ("tag", "approved", *fields), optional)
         return body
 
     async def approval(self, request):
@@ -388,10 +388,12 @@ class BrowserCompanion:
             if self.can_decide(request, host):
                 at, digest = record["through_seq"], _digest(record["arguments_sha256"])
                 view["review"] = {"at": at, "digest": digest, "tag": self.review_tag(request, "turn", turn, approval, at, digest)}
+                if INTERACTION_DENIAL_REASON in host.hello["capabilities"]:
+                    view["denial_reason_supported"] = True
             return web.json_response(view)
 
     async def decide(self, request):
-        body = await self.decision_body(request, "at", "digest")
+        body = await self.decision_body(request, "at", "digest", optional=("denial_reason",))
         turn = UUID(request.match_info["turn"]).hex
         approval = _digest(request.match_info["approval"])
         at, digest, tag, approved = body["at"], _digest(body["digest"]), _digest(body["tag"]), body["approved"]
@@ -402,8 +404,9 @@ class BrowserCompanion:
         async with self.attach() as host:
             if not self.can_decide(request, host):
                 return _error(403, "forbidden", "The workspace host is read-only")
+            reason = {"denial_reason": body["denial_reason"]} if "denial_reason" in body else {}
             decision = await host.call("interaction.decide", turn_id=turn, request_id=approval, at=at,
-                                       arguments_sha256=digest, approved=approved)
+                                       arguments_sha256=digest, approved=approved, **reason)
             return web.json_response(decision)
 
     async def workflows(self, request):

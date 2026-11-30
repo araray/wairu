@@ -885,7 +885,7 @@ main()
 """
 
 
-@pytest.mark.parametrize("cut", ["review", "uncommitted", "committed", "opposing"])
+@pytest.mark.parametrize("cut", ["review", "uncommitted", "committed", "opposing", "committed-denial"])
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -894,10 +894,13 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
     monkeypatch.setenv("HOME", str(workspace))
     viewer = workspace / "viewer-home"
     viewer.mkdir()
-    approved = cut != "opposing"
+    reason = "Keep the original value for this check." if cut == "committed-denial" else None
+    approved = cut not in {"opposing", "committed-denial"}
     final = "Verified the edit." if approved else "Edit was denied."
     if not approved:
         (workspace / "deny-patch").touch()
+    if reason:
+        (workspace / "denial-reason").write_text(reason)
     owner, _, output = _start(
         workspace, ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"], initial=True,
     )
@@ -905,10 +908,10 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
         turn = _eventually(owner, output, lambda: _pending(workspace))
         [pending] = turn.status()["pending_approvals"]
         target = {"turn_id": turn.id, "request_id": pending["request_id"]}
-        approve = f"/allow {pending['sequence']}\r".encode()
+        decide = (f"/deny {pending['sequence']} {reason}\r" if reason else f"/allow {pending['sequence']}\r").encode()
         with TemporaryDirectory(prefix="wairu-approval-") as directory:
             endpoint = Path(directory) / "host.sock"
-            server = (sys.executable, "-c", _CUT_APPROVAL_CONNECTION, cut, "host")
+            server = (sys.executable, "-c", _CUT_APPROVAL_CONNECTION, "committed" if reason else cut, "host")
             with local_host(workspace, workspace, endpoint, command=server) as listener:
                 async def inspect():
                     async with ready_socket(listener, endpoint, workspace) as client:
@@ -932,8 +935,8 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
                     run_terminal_case(command, env, [*opening, (b"+value = 2", b"\x11")],
                                       cwd=workspace, dimensions=(24, 80), line_input=False)
                     check_pending()
-                actions = [*opening, (b"+value = 2", approve)]
-                if not approved:
+                actions = [*opening, (b"+value = 2", decide)]
+                if cut == "opposing":
                     async def deny_from_second_client():
                         async with ready_socket(listener, endpoint, workspace) as peer:
                             assert peer.hello["instance_id"] == instance
@@ -946,7 +949,8 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
                         return b""
 
                     actions.append((workspace / "approval-traffic", deny))
-                confirmation = {"review": b"Decision recorded", "opposing": b"Denial confirmed"}
+                confirmation = {"review": b"Decision recorded", "opposing": b"Denial confirmed",
+                                "committed-denial": b"Denial confirmed"}
                 if cut == "committed":
                     actions = [(b"patch_file requires approval", b"\x1br"), (b"+value = 2", b"\x1ba")]
                 actions.append((confirmation.get(cut, b"Approval confirmed"), b"\x11"))
@@ -958,13 +962,17 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
         assert code == 0 and final in text, (text, failure)
     finally:
         _stop(owner, output)
-    compared = {"uncommitted": ["allow", "pending after cut", "allow"], "opposing": ["allow", "deny"]}
+    compared = {"uncommitted": ["allow", "pending after cut", "allow"], "opposing": ["allow", "deny"],
+                "committed-denial": ["deny", "deny"]}
     expected = compared.get(cut, ["allow"])
     assert (workspace / "approval-traffic").read_text().splitlines() == expected
     closed = _turn(workspace)
     key = closed.call_key(1, "patch_file")
     assert closed.approval_sequences[key] == receipt["sequence"] == pending["sequence"] + 1
     assert closed.closed["response"] == final
+    if reason:
+        assert closed.approvals[key]["denial_reason"] == reason
+        assert closed.results[key]["result"]["denial_reason"] == reason
     handlers = (workspace / "handlers").read_text().splitlines()
     assert (workspace / "requests").read_text().splitlines() == ["request"] * (4 if approved else 3)
     if approved:
@@ -2688,6 +2696,29 @@ def _recorded_avui_terminal(workspace, monkeypatch):
         return Peer(command, env, workspace, 40, workspace / log)
 
     return terminal
+
+
+def test_recorded_avui_owner_explains_a_denial(workspace, monkeypatch):
+    reason = "Use a read-only inspection for this task."
+    (workspace / "deny-patch").touch()
+    (workspace / "denial-reason").write_text(reason)
+    (workspace / "denial-recovery").touch()
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    with terminal("deny-reason.log", "--session", "owner", "--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"/deny 1 [reason]")
+        peer.send(f"/deny 1 {reason}\r".encode())
+        peer.terminal(b"Inspected the unmodified source.")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    turn = _turn(workspace)
+    key = turn.call_key(1, "patch_file")
+    assert turn.approvals[key]["denial_reason"] == reason
+    assert turn.results[key]["result"]["denial_reason"] == reason
+    assert key not in turn.effects and (workspace / "answer.py").read_text() == "value = 1\n"
+    assert turn.results[turn.call_key(2, "read-instead")]["executed"] is True
 
 
 def test_terminal_changes_the_limit_for_new_turns(workspace, monkeypatch):

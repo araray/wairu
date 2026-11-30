@@ -338,6 +338,8 @@ def default_tool_results_continuation() -> str:
 #: is hidden from the advertised list, but a model that calls it anyway
 #: (hallucination, replayed history) is stopped here with this typed error.
 TOOL_NOT_ALLOWED_ERROR = "Tool {name!r} is not permitted by the active persona"
+APPROVAL_REQUIRED_ERROR = "Tool execution denied — awaiting user approval"
+OPERATOR_DENIED_ERROR = "The operator denied this tool invocation"
 
 
 def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
@@ -1698,6 +1700,11 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
         return _format_result_value(tool_name, tool_result.get("result"))
     code = tool_error_summary(tool_result).get("error_code") if include_error_code else None
     prefix = f"[{code}] " if code else ""
+    if reason := tool_result.get("denial_reason"):
+        return (
+            f"Error: {prefix}{OPERATOR_DENIED_ERROR}\nOperator reason: {reason}\n"
+            "Revise the proposal or choose another approach."
+        )
     return f"Error: {prefix}{tool_result.get('error') or 'unknown error'}"
 
 
@@ -1790,6 +1797,8 @@ class ApprovalContext:
             The original model arguments still identify the approval.
         pending_offer: Exact review offer supplied by a deferred approval callback.
         approved_arguments_sha256: One-use grant's argument digest, checked after hooks.
+        recorded_review: Whether the callback can return a durable denial reason.
+        denial_reason: Text supplied by the operator with this specific denial.
     """
 
     tool_name: str
@@ -1798,6 +1807,8 @@ class ApprovalContext:
     review_arguments: dict[str, Any] | None = None
     pending_offer: dict[str, Any] | None = None
     approved_arguments_sha256: str | None = None
+    recorded_review: bool = False
+    denial_reason: str | None = None
 
 
 @dataclass
@@ -6130,6 +6141,7 @@ class ToolDispatcher:
                     recorder.tool_event("approval.requested", ref)
                 reviewed = False
                 if receipts and receipts.interactive:
+                    context.recorded_review = True
                     shell_profile = None
                     workspace_edits = (
                         self._workspace_edit_permission is not None
@@ -6145,7 +6157,7 @@ class ToolDispatcher:
                     approved = await receipts.interactive_approval(
                         call, step, preview,
                         lambda: self._request_approval(tool_def, call["arguments"], context),
-                        workspace_edits=workspace_edits, shell_profile=shell_profile,
+                        workspace_edits=workspace_edits, shell_profile=shell_profile, context=context,
                         **review_binding,
                     )
                 elif receipts and receipts.opened.get("headless_review"):
@@ -6188,9 +6200,14 @@ class ToolDispatcher:
                     recorder.tool_event("approval.granted" if approved else "approval.denied", ref, **link)
                 if not approved:
                     await self._emit_tool_activity(call["name"], call["arguments"], "denied")
-                    if reviewed:
+                    denial = receipts.approvals.get(receipts.call_key(step, call["id"]), {}) if receipts else {}
+                    reason = denial.get("denial_reason")
+                    if reviewed or reason is not None:
+                        # The wording stored for failure identity stays stable across noted and unnoted denials.
+                        error = OPERATOR_DENIED_ERROR if reviewed else APPROVAL_REQUIRED_ERROR
                         round_results.append({"tool_name": call["name"], "call_id": call["id"],
-                                              **tool_failure("denied", "The operator denied this tool invocation")})
+                                              **tool_failure("denied", error),
+                                              **({"denial_reason": reason} if reason is not None else {})})
                         continue
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
                         round_results.append({
@@ -6217,7 +6234,7 @@ class ToolDispatcher:
                         {
                             "tool_name": call["name"],
                             "call_id": call["id"],
-                            **tool_failure("denied", "Tool execution denied — awaiting user approval"),
+                            **tool_failure("denied", APPROVAL_REQUIRED_ERROR),
                         }
                     )
                     continue

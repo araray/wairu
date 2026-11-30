@@ -23,7 +23,7 @@ from avui.widgets import (
 
 from wairu.host.client import attach_host, interaction_arguments
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
-from wairu.host.protocol import TRANSCRIPT_WINDOW_LIMIT, HostError
+from wairu.host.protocol import INTERACTION_DENIAL_REASON, TRANSCRIPT_WINDOW_LIMIT, HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
 from wairu.sessions.goal_run_requests import format_goal_run_request, parse_goal_run_control
@@ -533,17 +533,20 @@ class TurnObserver:
                 await self._send_prompt(text)
             elif command == "/review" and not rest and len(self.pending) == 1:
                 await self._review(next(iter(self.pending)))
+            elif command == "/deny" and rest and re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
+                reason = draft.split(maxsplit=2)[2] if len(rest) > 1 else None
+                await self._decide(int(rest[0]), False, reason=reason)
             elif len(rest) == 1 and re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
                 seq = int(rest[0])
                 if command == "/review":
                     await self._review(seq)
-                elif command in ("/allow", "/deny"):
-                    await self._decide(seq, command == "/allow")
+                elif command == "/allow":
+                    await self._decide(seq, True)
                 else:
                     raise ValueError("Enter /review, /allow, or /deny")
             else:
                 coordinate = "position" if self.conversation else "sequence"
-                raise ValueError(f"Use /review [{coordinate}], /allow {coordinate}, /deny {coordinate}, or /quit")
+                raise ValueError(f"Use /review [{coordinate}], /allow {coordinate}, /deny {coordinate} [reason], or /quit")
         except (OSError, ValueError, LifecycleError) as exc:
             self.status.set_text(str(exc))
             done(False, str(exc))
@@ -1378,18 +1381,27 @@ class TurnObserver:
         pin = (seq, turn_id, request_id, record["arguments_sha256"], record["through_seq"])
         return title, text, pin, "interaction.decide" in client.hello["capabilities"]
 
-    async def _decide(self, seq, approved):
+    async def _decide(self, seq, approved, *, reason=None):
         client = self._connected("interaction.decide")
         if self.review is None or self.review[0] != seq:
             raise ValueError(f"Use /review {seq} before deciding")
-        if self.unconfirmed is not None and approved != self.unconfirmed:
+        if reason is not None:
+            from wairu.sessions.tool_outcomes import normalize_denial_reason
+
+            if INTERACTION_DENIAL_REASON not in client.hello["capabilities"]:
+                raise ValueError("The connected host does not support denial reasons")
+            reason = normalize_denial_reason(reason)
+        choice = (approved, reason)
+        if self.unconfirmed is not None and choice != self.unconfirmed:
             raise ValueError("Repeat the same decision to confirm its receipt")
         _, turn_id, request_id, digest, at = self.review
         intent = {"turn_id": turn_id, "request_id": request_id, "arguments_sha256": digest, "at": at, "approved": approved}
+        if reason is not None:
+            intent["denial_reason"] = reason
         try:
             receipt = await client.call("interaction.decide", **intent)
         except OSError as exc:
-            self.unconfirmed = approved
+            self.unconfirmed = choice
             receipt = await self._recover_decision(intent)
             if receipt is None:
                 raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting") from exc
@@ -1413,6 +1425,11 @@ class TurnObserver:
                 if any(receipt.get(field) != value for field, value in target.items()):
                     return None
                 if (
+                    receipt.get("state") == "decided" and "denial_reason" in intent
+                    and INTERACTION_DENIAL_REASON in client.hello["capabilities"]
+                ):
+                    return await client.call("interaction.decide", **intent)
+                if (
                     receipt.get("state") == "pending" and receipt.get("through_seq") == intent["at"]
                     and receipt.get("arguments_sha256") == intent["arguments_sha256"]
                     and "interaction.decide" in client.hello["capabilities"]
@@ -1421,7 +1438,7 @@ class TurnObserver:
         except (OSError, HostError):
             return None
         if (
-            receipt.get("state") == "decided" and type(receipt.get("approved")) is bool
+            "denial_reason" not in intent and receipt.get("state") == "decided" and type(receipt.get("approved")) is bool
             and type(receipt.get("sequence")) is int and type(receipt.get("through_seq")) is int
             and intent["at"] < receipt["sequence"] <= receipt["through_seq"]
         ):

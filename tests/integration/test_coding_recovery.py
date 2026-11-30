@@ -975,6 +975,17 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             paired = context[context.index(last) - 1].tool_calls
             assert paired[0]["id"] == last.tool_call_id
             names = [m.tool_calls[0]["function"]["name"] for m in context if m.tool_calls]
+            if (workspace / "denial-recovery").exists():
+                if names == ["read_file_lines", "patch_file"]:
+                    reason = (workspace / "denial-reason").read_text()
+                    assert last.content.count(reason) == 1 and "Revise the proposal" in last.content
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "read-instead", "type": "function",
+                        "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py","limit":1}'},
+                    }]}}
+                if last.tool_call_id == "read-instead":
+                    assert "1|value = 1" in last.content
+                    return {"message": {"role": "assistant", "content": "Inspected the unmodified source."}}
             if (reserved_recheck and names[-2:] == ["patch_file", "run_command"]
                     and len(names) == (4 if declined_checkpoint else 5)):
                 assert "Exit code: 0" in last.content and not tools
@@ -1013,6 +1024,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     assert '"handoff": "editor_acknowledged"' in last.content
                 if Path("deny-patch").exists():
                     assert "denied" in last.content
+                    if (workspace / "denial-reason").is_file():
+                        assert last.content.count((workspace / "denial-reason").read_text()) == 1
                     return {"message": {"role": "assistant", "content": "Edit was denied."}}
                 assert any(marker in last.content for marker in (
                     "post_image_observed", '"replaced": 1', '"handoff": "editor_acknowledged"',

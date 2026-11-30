@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_find, artifact_range
 from wairu.host.protocol import (
+    INTERACTION_DENIAL_REASON,
     MAX_VIEW_BYTES,
     TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
@@ -133,7 +134,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.peer_authority.candidates",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
-_CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
+_CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", INTERACTION_DENIAL_REASON,
+            "question.answer", "question.form.answer",
             "goal.queue.change",
             "goal.verified.change", "goal.verified.run.submit", "goal.verified.run.withdraw",
             "schedule.change",
@@ -621,7 +623,7 @@ class HostService:
                 require_fields(params, ("turn_id", "request_id"))
                 return self._interaction(params["turn_id"], params["request_id"])
             case "interaction.decide":
-                require_fields(params, ("turn_id", "request_id", "at", "approved", "arguments_sha256"))
+                require_fields(params, ("turn_id", "request_id", "at", "approved", "arguments_sha256"), ("denial_reason",))
                 return self._decide(params)
             case "question.read" | "question.answer" | "question.form.read" | "question.form.answer":
                 write = method.endswith(".answer")
@@ -1537,12 +1539,15 @@ class HostService:
         fingerprint = _digest(params["arguments_sha256"], "arguments_sha256")
         cursor = _number(params["at"], "at", 1)
         approved = _boolean(params["approved"], "approved")
+        reason = params.get("denial_reason")
+        if "denial_reason" in params and not isinstance(reason, str):
+            raise HostError("invalid_params", "Expected text for the denial reason")
         parent = self._scope("coding", turn_id)["parent"]
         decision = decide_interactive_approval if parent else decide_headless_approval
         scope = (self.journal, self.workspace, turn_id, parent) if parent else (self.journal, self.workspace, turn_id)
         result = decision(
             *scope, request_id, cursor, approved,
-            arguments_sha256=fingerprint,
+            arguments_sha256=fingerprint, denial_reason=reason,
         )
         return {field: result[field] for field in ("turn_id", "request_id", "sequence", "approved")}
 

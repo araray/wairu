@@ -9756,6 +9756,18 @@ and choose `allow` or `deny`. The running owner picks up the decision. A
 reopened owner uses the same proposal and checks the current file revision
 before an approved edit.
 
+To explain a denial in recorded Lite, enter `/deny 1 Add a depth limit first`
+in AVUI or fill in **Denial reason** in the browser approval. In an attached
+AVUI terminal, use `/review 1` first. The CLI accepts the same reason
+with `--reason`.
+
+```sh
+wairu turn decide TURN_ID REQUEST_ID deny --at SEQUENCE --reason 'Add a depth limit first'
+```
+
+Wairu sends the optional reason to the selected model with the denied tool's
+result. Use one printable line of up to 512 UTF-8 bytes.
+
 The usual tool policy still applies. Calls covered by `--allowed-tools` or
 the permission mode keep their automatic approval. An explicit deny-all
 policy and `--review-tools` cannot be combined. You can inspect and decide

@@ -143,9 +143,9 @@ from wairu.sessions.tool_outcomes import (
     ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
-    TOOL_SYNTHESIS_EMPTY, WORKER_SYNTHESIS_POLICIES,
+    OPERATOR_DENIAL_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_SYNTHESIS_POLICIES,
     allow_tool_proposal_repair, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
-    max_output_tokens_from_config, mixed_failed_tool_round, output_limited_answer, shell_result_summary, stalled_tool_response,
+    max_output_tokens_from_config, mixed_failed_tool_round, normalize_denial_reason, output_limited_answer, shell_result_summary, stalled_tool_response,
     successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok,
     valid_local_text_result, valid_tool_proposal_issue,
     worker_synthesis_signal,
@@ -1753,7 +1753,15 @@ class CodingReceipts(JournalWriter):
             if self.opened.get("headless_review") and (request or "request_id" in body):
                 if (not request or key in self.approvals or not self._matches_review_decision(request, body, sequence)):
                     raise ValueError("The recorded approval differs from its reviewed proposal")
-            if body.get("source") == SHELL_GRANT_SOURCE or "shell_grant" in body:
+            if "denial_reason" in body or body.get("source") == OPERATOR_DENIAL_SOURCE:
+                if (
+                    body.get("source") != OPERATOR_DENIAL_SOURCE or body.get("approved") is not False
+                    or not request or key in self.approvals or "shell_grant" in body
+                    or not self._matches_review_decision(request, body, sequence)
+                    or normalize_denial_reason(body.get("denial_reason")) != body["denial_reason"]
+                ):
+                    raise ValueError("Invalid recorded operator denial reason")
+            elif body.get("source") == SHELL_GRANT_SOURCE or "shell_grant" in body:
                 if (body.get("source") != SHELL_GRANT_SOURCE or body.get("approved") is not True
                         or not request or not _shell_grant_review(self, request, body.get("shell_grant"))
                         or not self._matches_review_decision(request, body, sequence)
@@ -1977,6 +1985,12 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            reason = self.approvals.get(key, {}).get("denial_reason")
+            if result.get("denial_reason") != reason or (reason is not None and (
+                result.get("error_code") != "denied" or result.get("success") is not False
+                or body.get("executed") is not False or body.get("pending") is not None or key in self.effects
+            )):
+                raise ValueError("Tool feedback differs from the recorded operator denial")
             if "mcp_owner_result" in body or result.get("recovery") == MCP_OWNER_RESULT:
                 validate_mcp_owner_result(self, body, sequence)
             if "shell_owner_result" in body or result.get("recovery") == SHELL_OWNER_RESULT:
@@ -3286,7 +3300,8 @@ class CodingReceipts(JournalWriter):
         return self.approvals[key]["approved"]
 
     async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
-                                   swarm_job=None, swarm_message=None, workspace_edits=False, shell_profile=None) -> bool:
+                                   swarm_job=None, swarm_message=None, workspace_edits=False, shell_profile=None,
+                                   context=None) -> bool:
         request, saved = await self._offer_approval(call, step, preview, index_job=index_job, managed_job=managed_job,
                                                     swarm_job=swarm_job, swarm_message=swarm_message)
         key = self.call_key(step, call["id"])
@@ -3322,6 +3337,7 @@ class CodingReceipts(JournalWriter):
                             decide_interactive_approval, self.journal, self.workspace, self.id,
                             self.parent, request["request_id"], self.tail, task.result(),
                             source=WORKSPACE_EDIT_PERMISSION if permitted else None,
+                            denial_reason=getattr(context, "denial_reason", None),
                         )
                     except JournalConflict:
                         # A second client can commit while the prompt was open.
@@ -3856,7 +3872,7 @@ class RecordedOutputReader:
 
 def decide_interactive_approval(
     journal, workspace, turn_id, parent, request_id, cursor, approved, *, arguments_sha256=None, source=None,
-    shell_grant=None,
+    shell_grant=None, denial_reason=None,
 ):
     turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
     turn.load()
@@ -3864,6 +3880,7 @@ def decide_interactive_approval(
         raise ValueError("This approval belongs to a different interactive session")
     return _decide_recorded_approval(
         turn, request_id, cursor, approved, arguments_sha256=arguments_sha256, source=source, shell_grant=shell_grant,
+        denial_reason=denial_reason,
     )
 
 
@@ -3900,14 +3917,16 @@ def read_headless_approval(journal, workspace, turn_id, request_id=None):
             "arguments": call["arguments"], **({"decision_sequence": turn.approval_sequences[key]} if decision else {})}
 
 
-def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, approved, *, arguments_sha256=None):
+def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, approved, *, arguments_sha256=None,
+                             denial_reason=None):
     if type(cursor) is not int or cursor < 1 or type(approved) is not bool:
         raise ValueError("A tool decision requires a current journal cursor and an allow or deny choice")
     return _decide_recorded_approval(_review_turn(journal, workspace, turn_id), request_id, cursor, approved,
-                                     arguments_sha256=arguments_sha256)
+                                     arguments_sha256=arguments_sha256, denial_reason=denial_reason)
 
 
-def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_sha256=None, source=None, shell_grant=None):
+def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_sha256=None, source=None, shell_grant=None,
+                              denial_reason=None):
     journal, workspace, parent = turn.journal, turn.workspace, turn.parent
     match = next(
         ((key, request) for key, request in turn.requests.items() if request["request_id"] == request_id),
@@ -3925,7 +3944,11 @@ def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_s
         if binding in request:
             body[binding] = request[binding]
     body.update(approved=approved, reviewed_at=cursor)
-    if source == SHELL_GRANT_SOURCE or shell_grant is not None:
+    if denial_reason is not None:
+        if approved is not False or source is not None or shell_grant is not None:
+            raise ValueError("A reason can only accompany an operator denial")
+        body.update(source=OPERATOR_DENIAL_SOURCE, denial_reason=normalize_denial_reason(denial_reason))
+    elif source == SHELL_GRANT_SOURCE or shell_grant is not None:
         if (source != SHELL_GRANT_SOURCE or approved is not True or cursor != request["sequence"]
                 or not _shell_grant_review(turn, request, shell_grant)):
             raise ValueError("Invalid remembered shell approval decision")

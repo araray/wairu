@@ -287,6 +287,17 @@ def tool_failure(code: str, message: str) -> dict:
     return {"success": False, "result": None, "error": message, "error_code": code}
 
 
+OPERATOR_DENIAL_SOURCE = "operator_denial"
+
+
+def normalize_denial_reason(value: object) -> str:
+    if isinstance(value, str):
+        reason = value.strip(" ")
+        if reason and reason.isprintable() and len(reason.encode("utf-8")) <= 512:
+            return reason
+    raise ValueError("Use one printable line of up to 512 UTF-8 bytes for the denial reason")
+
+
 def tool_error_summary(result: dict) -> dict[str, str]:
     """Expose only the classified code, without including private error text."""
     code = result.get("error_code")

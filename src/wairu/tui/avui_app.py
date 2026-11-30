@@ -335,6 +335,7 @@ class WairuAvui:
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
         self.pending: asyncio.Future[bool] | None = None
+        self._approval_context = None
         self.approval_view = None
         self._approval_content = None
         self.pending_question: tuple[dict, asyncio.Future[dict]] | None = None
@@ -535,7 +536,10 @@ class WairuAvui:
         self._settle_stream(TranscriptStatus.COMPLETE)
         self.decision_id += 1
         future = self.pending = asyncio.get_running_loop().create_future()
+        self._approval_context = context
         prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"
+        if getattr(context, "recorded_review", False):
+            prompt += " [reason]"
         self.status.set_text(f"Alt+R review · {prompt}")
         notice = self.notices.waiting(f"Approval waiting · Alt+R review · /allow {self.decision_id} or /deny {self.decision_id}")
         if self.question_inbox:
@@ -555,6 +559,7 @@ class WairuAvui:
             return await future
         finally:
             self.pending = None
+            self._approval_context = None
             self._approval_content = None
             if self.approval_view is not None:
                 self._close_approval_view(self.approval_view)
@@ -934,14 +939,25 @@ class WairuAvui:
                 return
             self.inspection = asyncio.create_task(self._job_command(command.split()[1:]))
         elif command.split()[:1] in (["/allow"], ["/deny"]):
+            operation, *decision = command.split(maxsplit=2)
             if (
                 self.pending is None
                 or self.pending.done()
-                or command not in (f"/allow {self.decision_id}", f"/deny {self.decision_id}")
+                or not decision or decision[0] != str(self.decision_id)
             ):
                 done(False, "No matching pending decision")
                 return
-            self.pending.set_result(command.startswith("/allow "))
+            if len(decision) == 2:
+                from wairu.sessions.tool_outcomes import normalize_denial_reason
+
+                try:
+                    if operation != "/deny" or not getattr(self._approval_context, "recorded_review", False):
+                        raise ValueError("A reason requires a recorded /deny decision")
+                    self._approval_context.denial_reason = normalize_denial_reason(decision[1])
+                except ValueError as exc:
+                    done(False, str(exc))
+                    return
+            self.pending.set_result(operation == "/allow")
         elif command and command.split(maxsplit=1)[0] in FORM_COMMANDS:
             try:
                 if self.pending_question is None or self.pending_question[1].done():
