@@ -33,8 +33,13 @@ DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY = 5
 # Version 6 can also show the offending fields and their declared limits.
 SCHEMA_LIMITS_TOOL_VALIDATION_POLICY = 6
 # Version 7 also records required properties and declared JSON types.
-HOST_TOOL_VALIDATION_POLICY = 7
-TOOL_SCHEMA_POLICIES = (SCHEMA_LIMITS_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
+SCHEMA_FIELDS_TOOL_VALIDATION_POLICY = 7
+# Version 8 bounds repair chains and reopens the allowance after a settled round.
+BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY = 8
+HOST_TOOL_VALIDATION_POLICY = BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY
+TOOL_SCHEMA_FIELD_POLICIES = (SCHEMA_FIELDS_TOOL_VALIDATION_POLICY, BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY)
+TOOL_SCHEMA_POLICIES = (SCHEMA_LIMITS_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_FIELD_POLICIES)
+MAX_TOOL_PROPOSAL_REPAIRS = 3
 TOOL_DIAGNOSIS_POLICIES = (DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_POLICIES)
 TOOL_SCHEMA_BOUND_RULES = ("minimum", "maximum")
 EXCLUSIVE_TOOL_REPAIR_POLICIES = (EXCLUSIVE_TOOL_REPAIR_POLICY, *TOOL_DIAGNOSIS_POLICIES)
@@ -134,6 +139,31 @@ def valid_tool_proposal_issue(issue: object) -> bool:
     return (isinstance(issue, dict) and issue.keys() == {"code", "call"}
             and type(issue["code"]) is str and issue["code"] in _TOOL_PROPOSAL_ISSUES
             and type(issue["call"]) is int and 1 <= issue["call"] <= 128)
+
+
+def allow_tool_proposal_repair(policy: int | None, rejections: dict[int, dict], step: int, current: dict) -> bool:
+    """Fence repair requests using only prior settled rejections and their safe diagnostics."""
+    used = sum(offer["repair"] for number, offer in rejections.items() if number < step)
+    if policy != BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY:
+        return used == 0
+    if used >= MAX_TOOL_PROPOSAL_REPAIRS:
+        return False
+    previous = rejections.get(step - 1)
+    if previous is None:
+        return True
+    if not previous["repair"] or step - 2 in rejections or previous["reason"] != current["reason"]:
+        return False
+    first, second = previous.get("issue"), current.get("issue")
+    if not (valid_tool_proposal_issue(first) and valid_tool_proposal_issue(second)
+            and "violations" in first and "violations" in second
+            and (first["call"], first["tool"]) == (second["call"], second["tool"])):
+        return False
+
+    def fields(issue):
+        # Changing the index of an invalid array item repeats the same field.
+        return {tuple(part if isinstance(part, str) else None for part in item["path"]) for item in issue["violations"]}
+
+    return fields(first).isdisjoint(fields(second))
 
 
 def format_tool_proposal_issue(issue: dict) -> str:

@@ -306,6 +306,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         from wairu.sessions.tool_outcomes import SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
 
         print_cmd.HOST_TOOL_VALIDATION_POLICY = SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
+    if reject_case == "limits-v7" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import SCHEMA_FIELDS_TOOL_VALIDATION_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = SCHEMA_FIELDS_TOOL_VALIDATION_POLICY
     host_proposal = workspace / "host-proposal"
     host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
     if host_rejection_case == "legacy" and crash:
@@ -657,33 +662,39 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             ]}}
         if reject_case and reject_case.startswith("limits-"):
             if feedback:
-                [result] = feedback
-                assert json.loads(result.content)["results"][0]["lines"] == ["1|value = 1"]
-                return {"message": {"role": "assistant", "content": "Read the corrected range."}}
-            request = context[-1].content
+                assert all(json.loads(result.content)["results"][0]["lines"] == ["1|value = 1"] for result in feedback)
+                if reject_case != "limits-separated" or len(feedback) == 2:
+                    return {"message": {"role": "assistant", "content": "Read the corrected range."}}
+            request = context[-1].content or ""
             repair = request.startswith("Your last native tool proposal was rejected")
-            assert all(not message.tool_calls for message in context)
+            second = "`ranges[0].offset` must be at least 1." in request
+            assert all(not message.tool_calls for message in context) or feedback
             assert all("private-range-marker" not in message.content for message in context)
             if repair:
                 append_line("range-repair-prompt", request)
                 if reject_case == "limits-legacy":
                     assert "Call 1 did not match the tool's argument schema." in request
                     assert "read_file_ranges" not in request
-                elif reject_case == "limits-offset":
+                elif reject_case == "limits-offset" or second:
                     assert "`ranges[0].offset` must be at least 1." in request
                     assert "`ranges[0].after` must be at most 24." in request
                 else:
                     assert "Call 1 used `read_file_ranges`" in request
                     assert "`ranges[0].max_chars` must be at most 4096." in request
             limits = {"offset": 0, "after": 40} if reject_case == "limits-offset" else {"max_chars": 6000}
-            if repair and reject_case == "limits-again":
+            changing = {"limits-again", "limits-v7", "limits-third", "limits-budget"}
+            if repair and reject_case in changing and not second:
                 limits = {"offset": 0, "after": 40}
+            elif repair and reject_case == "limits-repeat":
+                limits = {"max_chars": 8000}
+            elif repair and reject_case == "limits-third":
+                limits = {"limit": 0}
             elif repair:
                 limits = {"offset": 1, "limit": 1}
-            args = {"ranges": [{"path": "answer.py" if repair and reject_case != "limits-again" else "private-range-marker",
+            args = {"ranges": [{"path": "answer.py" if limits.get("limit") == 1 else "private-range-marker",
                                 **limits}]}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
-                "id": "range", "type": "function",
+                "id": "next-range" if feedback else "range", "type": "function",
                 "function": {"name": "read_file_ranges", "arguments": json.dumps(args)},
             }]}}
         if reject_case and reject_case.startswith("fields-"):
@@ -852,18 +863,23 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 value = 1 if step == 1 else 3 if step == 5 else 2
                 name, args = "patch_file", {"path": "answer.py", "old_string": f"value = {value}",
                                              "new_string": f"value = {value + 1}"}
-        elif early_case in {"deferred-smoke", "deferred-single", "deferred-limit", "deferred-legacy"}:
+        elif early_case in {"deferred-smoke", "deferred-single", "deferred-limit", "deferred-legacy", "deferred-twice"}:
             request = len((workspace / "requests").read_text().splitlines()) - 1
-            if request in (0, 1):
-                if request == 1:
+            repairs = 2 if early_case == "deferred-twice" else 1
+            if request <= repairs:
+                if request:
                     assert "Your last native tool proposal was rejected" in context[-1].content
+                if request == 1 and repairs == 2:
+                    assert "`path` must have JSON type `string`." in context[-1].content
+                elif request == 2:
+                    assert "`old_string` must have JSON type `string`." in context[-1].content
                 name, args = "patch_file", {
                     "path": 42 if request == 0 else "answer.py",
-                    "old_string": "value = 1", "new_string": "value = 2",
+                    "old_string": 1 if request == 1 and repairs == 2 else "value = 1", "new_string": "value = 2",
                 }
             elif len(tools or ()) == 1 and tools[0].name == "run_command":
                 [command] = tools[0].parameters["properties"]["command"]["enum"]
-                allowed = "smoke.py" if request == 2 else "verify.py"
+                allowed = "smoke.py" if request == repairs + 1 else "verify.py"
                 assert command == f"{shlex.quote(sys.executable)} {allowed}"
                 name, args = "run_command", {"command": command}
             else:
@@ -1871,8 +1887,12 @@ def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case
     assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
 
 
-@pytest.mark.parametrize("case", ["limits-max", "limits-offset", "limits-again", "limits-legacy"])
-def test_range_schema_rejection_reads_exact_limits_after_saved_reply_recovery(workspace, case):
+@pytest.mark.parametrize(("case", "cut"), [
+    ("limits-max", 0), ("limits-offset", 0), ("limits-legacy", 0),
+    ("limits-again", 0), ("limits-again", 1), ("limits-v7", 0),
+    ("limits-repeat", 0), ("limits-third", 0), ("limits-budget", 0), ("limits-separated", 0),
+])
+def test_range_schema_rejection_reads_exact_limits_after_saved_reply_recovery(workspace, case, cut):
     from base64 import b64decode
 
     from llmcore import LLMCore
@@ -1884,8 +1904,9 @@ def test_range_schema_rejection_reads_exact_limits_after_saved_reply_recovery(wo
     (workspace / "proposal-repair").write_text(case)
     config = workspace / "fixture.toml"
     config.write_text(config.read_text().replace("[wairu.plugins.files]\n", "[wairu.plugins.files]\nbatch_reads=true\n"))
-    turn = interrupted(workspace, "response-saved/0")
-    assert not turn.steps and not (workspace / "handlers").exists()
+    options = ("--max-tool-rounds", "2") if case == "limits-budget" else ()
+    turn = interrupted(workspace, f"response-saved/{cut}", launch_options=options)
+    assert list(turn.steps) == list(range(cut)) and not (workspace / "handlers").exists()
     code, result, error = run_host(workspace, ["--resume-turn", turn.id])
     turn.load()
     issues = [row["tool_rejection"] for row in turn.steps.values() if "tool_rejection" in row]
@@ -1899,23 +1920,34 @@ def test_range_schema_rejection_reads_exact_limits_after_saved_reply_recovery(wo
     assert issues[0] == {"reason": "rejected", "repair": True, "issue": expected}
     assert turn.steps[0]["calls"] == []
     assert "private-range-marker" not in json.dumps(turn.steps)
-    assert (workspace / "range-repair-prompt").read_text().count("Your last native tool proposal") == 1
+    two_corrections = case in {"limits-again", "limits-third", "limits-separated"}
+    prompts = (workspace / "range-repair-prompt").read_text()
+    assert prompts.count("Your last native tool proposal") == (2 if two_corrections else 1)
     service = HostService(turn.journal, turn.workspace, read_only=True)
-    scope = {"turn_id": turn.id, "attempt": turn.reconciled_attempts[0]["attempt_sequence"], "include_issues": True}
+    scope = {"turn_id": turn.id, "attempt": turn.reconciled_attempts[cut]["attempt_sequence"], "include_issues": True}
     legacy = json.loads(b64decode(service.call("turn.tools", scope)["data"]))["tool_execution"]
     detailed = service.call("turn.tools", {**scope, "include_schema_limits": True})
     assert legacy["issue"] == base
-    assert json.loads(b64decode(detailed["data"]))["tool_execution"]["issue"] == expected
-    if case == "limits-again":
+    offset_issue = {**base, "tool": "read_file_ranges", "violations": offset}
+    assert json.loads(b64decode(detailed["data"]))["tool_execution"]["issue"] == (offset_issue if cut else expected)
+    if case in {"limits-again", "limits-third", "limits-v7", "limits-budget"}:
+        assert issues[1] == {"reason": "rejected", "repair": two_corrections, "issue": offset_issue}
+    if case == "limits-repeat":
+        assert issues[1] == {"reason": "rejected", "repair": False, "issue": expected}
+    if case == "limits-third":
+        assert issues[2] == {"reason": "rejected", "repair": False, "issue": {
+            **base, "tool": "read_file_ranges", "violations": [{"path": ["ranges", 0, "limit"], "rule": "minimum", "bound": 1}],
+        }}
+    if case in {"limits-v7", "limits-repeat", "limits-third", "limits-budget"}:
         assert code == 7 and result["tool_stop"] == "invalid_tool_proposal", (result, error)
-        assert issues[1] == {"reason": "rejected", "repair": False,
-                             "issue": {**base, "tool": "read_file_ranges", "violations": offset}}
         assert not (workspace / "handlers").exists()
-        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * (3 if case == "limits-third" else 2)
     else:
         assert code == 0 and result["response"] == "Read the corrected range.", (result, error)
-        assert (workspace / "handlers").read_text().splitlines() == ["read_file_ranges"]
-        assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+        reads = 2 if case == "limits-separated" else 1
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file_ranges"] * reads
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * (len(issues) + reads + 1)
+        assert all(row["repair"] for row in issues)
 
 
 @pytest.mark.parametrize("cut", ["before-mixed-stop", "tools.stalled"])
@@ -3215,12 +3247,14 @@ def test_headless_resumes_readiness_checkpoint_at_its_admitted_step(workspace, t
     assert (workspace / "readiness-effects").read_text() == "once\nonce\n"
 
 
-@pytest.mark.parametrize("mode", ["deferred-smoke", "deferred-single", "deferred-limit", "deferred-legacy"])
-def test_due_checkpoint_survives_one_rejected_proposal(workspace, mode):
+@pytest.mark.parametrize("mode", ["deferred-smoke", "deferred-single", "deferred-limit", "deferred-legacy", "deferred-twice"])
+def test_due_checkpoint_survives_rejected_proposals(workspace, mode):
     from llmcore import LLMCore
 
     if not getattr(LLMCore, "supports_tool_proposal_validation", False):
         pytest.skip("requires saved tool rejection feedback")
+    if mode == "deferred-twice" and not getattr(LLMCore, "supports_tool_proposal_schema_fields", False):
+        pytest.skip("requires saved schema-field diagnoses")
     (workspace / "early-check").write_text(mode)
     (workspace / "smoke.py").write_text(
         'from pathlib import Path\n'
@@ -3236,10 +3270,11 @@ def test_due_checkpoint_survives_one_rejected_proposal(workspace, mode):
     config.write_text(standard + f"\n[wairu.protocol]\n{schedule}\nfinish_after_check=true\n")
     options = ["--require-check", f"{python} verify.py", "--reserve-check-round", "--max-tool-rounds",
                "4" if mode == "deferred-limit" else "6"]
-    catch_up = mode in {"deferred-smoke", "deferred-single"}
+    repairs = 2 if mode == "deferred-twice" else 1
+    catch_up = mode in {"deferred-smoke", "deferred-single", "deferred-twice"}
     if catch_up:
         turn = interrupted(workspace, "check-checkpoint", launch_options=options)
-        assert turn.checkpoint_allocations == {1: {"step": 2, "after_rounds": 1}}
+        assert turn.checkpoint_allocations == {1: {"step": repairs + 1, "after_rounds": 1}}
         assert not (workspace / "smoke-ran").exists()
         assert (workspace / "answer.py").read_text() == "value = 2\n"
         config.write_text(standard)
@@ -3251,18 +3286,18 @@ def test_due_checkpoint_survives_one_rejected_proposal(workspace, mode):
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     turn = CodingReceipts(journal, str(workspace), result["turn_id"])
     turn.load()
-    assert turn.steps[0]["tool_rejection"]["repair"] and not turn.steps[0]["calls"]
-    assert turn.steps[1]["calls"][0]["name"] == "patch_file"
+    assert all(turn.steps[step]["tool_rejection"]["repair"] and not turn.steps[step]["calls"] for step in range(repairs))
+    assert turn.steps[repairs]["calls"][0]["name"] == "patch_file"
     status = turn.checkpoint_status_fields()
     checkpoint = status["check_checkpoint"] if mode == "deferred-single" else status["checkpoints"][0]
     assert checkpoint["after_rounds"] == 1
     if catch_up:
-        assert checkpoint["step"] == 2 and checkpoint["result"]["status"] == "passed"
+        assert checkpoint["step"] == repairs + 1 and checkpoint["result"]["status"] == "passed"
         assert (workspace / "smoke-ran").read_text() == "once\n"
         assert result["required_check"]["step"] > checkpoint["step"]
         from wairu.repl.usage_stats import _checkpoint_row
 
-        assert "at step 2, deferred from round 1" in _checkpoint_row(checkpoint)[1]
+        assert f"at step {repairs + 1}, deferred from round 1" in _checkpoint_row(checkpoint)[1]
     else:
         assert checkpoint["result"]["status"] == "missing" and not (workspace / "smoke-ran").exists()
         assert result["required_check"]["step"] == 3

@@ -137,13 +137,13 @@ from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
-    TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_POLICIES,
+    TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
     TOOL_SYNTHESIS_EMPTY, WORKER_SYNTHESIS_POLICIES,
-    compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
+    allow_tool_proposal_repair, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, output_limited_answer, shell_result_summary, stalled_tool_response,
     successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok,
     valid_local_text_result, valid_tool_proposal_issue,
@@ -1627,7 +1627,7 @@ class CodingReceipts(JournalWriter):
             if "tool_rejection" in body:
                 rejected = body["tool_rejection"]
                 step = body["step"]
-                prior = any(step.get("tool_rejection", {}).get("repair") for step in self.steps.values())
+                policy = self.opened.get("host_tool_validation")
                 reservation_blocks_repair = (
                     self.check_round_reserved
                     and type(step) is int and step + 1 >= self.ordinary_tool_round_limit
@@ -1636,29 +1636,32 @@ class CodingReceipts(JournalWriter):
                         or rejected["reason"] not in ("malformed", "rejected", HOST_TOOL_REJECTION)
                         or type(rejected["repair"]) is not bool
                         or type(step) is not int or step != self.inflight
-                        or ((prior or step == self.check_reminder_step or step in self.checkpoints
+                        or ((step == self.check_reminder_step or step in self.checkpoints
                              or reservation_blocks_repair) and rejected["repair"])
                         or body["calls"] or not _valid_digest(body.get("history"))
                         or body.get("tool_round_rejected") is not True):
                     raise ValueError("Invalid rejected tool proposal receipt")
                 if "issue" in rejected:
                     issue = rejected["issue"]
-                    policy = self.opened.get("host_tool_validation")
                     if (
                         policy not in TOOL_DIAGNOSIS_POLICIES or rejected["reason"] == "malformed"
                         or not valid_tool_proposal_issue(issue)
                         or ("violations" in issue and policy not in TOOL_SCHEMA_POLICIES)
-                        or (policy != HOST_TOOL_VALIDATION_POLICY
+                        or (policy not in TOOL_SCHEMA_FIELD_POLICIES
                             and any(row["rule"] not in TOOL_SCHEMA_BOUND_RULES for row in issue.get("violations", ())))
                     ):
                         raise ValueError("Invalid recorded tool proposal diagnosis")
                 if rejected["reason"] == HOST_TOOL_REJECTION:
-                    policy = self.opened.get("host_tool_validation")
                     limit = self.tool_round_limit
                     if not policy or (rejected["repair"] and (
                         policy not in FLAT_TOOL_REPAIR_POLICIES or step + 1 >= limit
                     )):
                         raise ValueError("Invalid host tool rejection receipt")
+                if rejected["repair"]:
+                    prior = {number: row["tool_rejection"] for number, row in self.steps.items()
+                             if "tool_rejection" in row}
+                    if not allow_tool_proposal_repair(policy, prior, step, rejected):
+                        raise ValueError("Recorded tool proposal exceeded its repair allowance")
             if "swarm_service" in body:
                 service = body["swarm_service"]
                 if (not self.opened.get("swarm_scope", {}).get("allow_fork") or not isinstance(service, dict)

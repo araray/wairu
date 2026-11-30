@@ -208,6 +208,7 @@ from wairu.sessions.tool_outcomes import (
     REPEATED_TOOL_FAILURE_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
+    TOOL_SCHEMA_FIELD_POLICIES,
     TOOL_SCHEMA_POLICIES,
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
@@ -218,6 +219,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
+    allow_tool_proposal_repair,
     compact_search_feedback,
     empty_tool_synthesis,
     failed_tool_round,
@@ -3244,7 +3246,7 @@ class ToolDispatcher:
         sdk_proposal_issues = diagnose_proposals and getattr(self._llmcore, "supports_tool_proposal_issues", False) is True
         schema_limits = (host_validation_policy in TOOL_SCHEMA_POLICIES
                          and getattr(self._llmcore, "supports_tool_proposal_schema_limits", False) is True)
-        schema_fields = (schema_limits and host_validation_policy == HOST_TOOL_VALIDATION_POLICY
+        schema_fields = (schema_limits and host_validation_policy in TOOL_SCHEMA_FIELD_POLICIES
                          and getattr(self._llmcore, "supports_tool_proposal_schema_fields", False) is True)
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
         repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
@@ -3423,9 +3425,8 @@ class ToolDispatcher:
         read_context = None
         structured_output = None
         tool_rejection = None
-        repaired_tool_proposal = bool(receipts and any(
-            step.get("tool_rejection", {}).get("repair") for number, step in receipts.steps.items() if number < start
-        ))
+        proposal_rejections = ({number: step["tool_rejection"] for number, step in receipts.steps.items()
+                                if "tool_rejection" in step} if receipts else {})
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if steering_enabled else 0)
         if response_schema:
             round_limit += 1
@@ -3632,14 +3633,16 @@ class ToolDispatcher:
                         metadata = newest.metadata
                 rejection = metadata.get(_TOOL_PROPOSAL_REJECTION)
                 if rejection in ("malformed", "rejected"):
-                    tool_rejection = {"reason": rejection, "repair": (
-                        not verifier_round and not repaired_tool_proposal and _round + 1 < ordinary_round_limit
-                    )}
+                    tool_rejection = {"reason": rejection, "repair": False}
                     response_text = "Tool round rejected before execution."
                     issue = metadata.get(_TOOL_PROPOSAL_ISSUE)
                     if diagnose_proposals and rejection == "rejected" and valid_tool_proposal_issue(issue):
                         tool_rejection["issue"] = issue
                         response_text += " " + format_tool_proposal_issue(issue)
+                    tool_rejection["repair"] = (
+                        not verifier_round and _round + 1 < ordinary_round_limit
+                        and allow_tool_proposal_repair(host_validation_policy, proposal_rejections, _round, tool_rejection)
+                    )
                     if self._recorder:
                         self._recorder.round_rejected(issue=tool_rejection.get("issue"))
                     rejected_round = True
@@ -3701,13 +3704,15 @@ class ToolDispatcher:
                     tool_calls = []
                     rejected_round = True
                     if strict and host_validation_policy:
-                        repair = (not verifier_round and repair_flat_proposal
-                                  and not repaired_tool_proposal and _round + 1 < ordinary_round_limit)
-                        tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": repair}
+                        tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": False}
                         if diagnose_proposals and isinstance(exc, _ToolProposalError) and valid_tool_proposal_issue(exc.issue):
                             tool_rejection["issue"] = exc.issue
                             if "violations" in exc.issue:
                                 response_text += " " + format_tool_proposal_issue(exc.issue)
+                        tool_rejection["repair"] = (
+                            not verifier_round and repair_flat_proposal and _round + 1 < ordinary_round_limit
+                            and allow_tool_proposal_repair(host_validation_policy, proposal_rejections, _round, tool_rejection)
+                        )
                     if self._recorder:
                         self._recorder.round_rejected(issue=(tool_rejection or {}).get("issue"))
             candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": finish_reason,
@@ -3846,6 +3851,8 @@ class ToolDispatcher:
                     if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
                         await self._emit_token(response_text)
             if not tool_calls:
+                if tool_rejection:
+                    proposal_rejections[_round] = tool_rejection
                 recent_reads.clear()
                 if checkpoint_round and not rejected_round and not tool_rejection:
                     llmcore_tools = [tool for tool in ordinary_tools or () if self._is_tool_allowed(tool.name)] or None
@@ -3863,7 +3870,6 @@ class ToolDispatcher:
                     if tool_rejection["repair"]:
                         previous_failure = None
                         previous_mixed_failure = None
-                        repaired_tool_proposal = True
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
                         if host_validation_policy in EXCLUSIVE_TOOL_REPAIR_POLICIES:
                             available_exclusive = sorted(tool.name for tool in llmcore_tools or () if tool.name in exclusive)

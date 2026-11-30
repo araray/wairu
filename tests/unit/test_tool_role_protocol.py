@@ -914,3 +914,28 @@ async def test_protected_feedback_uses_one_buffered_call_even_with_a_token_callb
         assert await request == "verified"
     [call] = sent
     assert call["required_tool_result_ids"] == ("receipt",) and "stream" not in call
+
+
+def test_tool_proposal_repair_allowance_checks_identity_and_normalizes_array_positions():
+    pytest.importorskip("llmcore.context.tool_feedback")
+    from wairu.sessions.tool_outcomes import HOST_TOOL_VALIDATION_POLICY, allow_tool_proposal_repair
+
+    def rejection(field, *, tool="read_file_ranges", position=0, call=1, repair=True):
+        return {"reason": "rejected", "repair": repair, "issue": {
+            "code": "argument_schema", "call": call, "tool": tool,
+            "violations": [{"path": ["ranges", position, field], "rule": "minimum", "bound": 1}],
+        }}
+
+    def allowed(history, step, current):
+        return allow_tool_proposal_repair(HOST_TOOL_VALIDATION_POLICY, history, step, current)
+
+    initial = rejection("offset")
+    assert allowed({0: initial}, 1, rejection("limit"))
+    assert not allowed({0: initial}, 1, rejection("offset", position=1))
+    assert not allowed({0: initial}, 1, rejection("limit", call=2))
+    assert not allowed({0: initial}, 1, rejection("limit", tool="different_tool"))
+    assert not allowed({0: initial}, 1, {"reason": "malformed", "repair": False})
+    assert not allowed({0: initial, 1: rejection("limit")}, 2, rejection("max_chars"))
+    assert allowed({0: initial, 1: rejection("limit")}, 3, initial)
+    assert not allowed({0: initial, 1: rejection("limit"), 3: initial}, 5, initial)
+    assert not allow_tool_proposal_repair(7, {0: initial}, 2, rejection("limit"))
