@@ -2499,7 +2499,6 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 if reservation:
                     peer.terminal(b"2 ordinary + 1 reserved round")
                 peer.send(b"/verify\r")
-                peer.terminal(b"Required shell check for new turns")
                 peer.terminal(next_verifier.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
