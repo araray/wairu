@@ -113,6 +113,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "conversation.history.list", "conversation.history.show", "conversation.history.page",
          "goal.queue.read", "goal.queue.page",
          "goal.verified.read", "goal.verified.history", "goal.verified.page", "goal.verified.run.status",
+         "schedule.list", "schedule.show", "schedule.history", "schedule.notifications", "schedule.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
@@ -133,6 +134,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
 _CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "goal.queue.change",
             "goal.verified.change", "goal.verified.run.submit", "goal.verified.run.withdraw",
+            "schedule.change",
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.stop.members", "swarm.dispatch.set", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
@@ -404,6 +406,12 @@ class HostService:
                                        _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "goal.verified.run.submit" | "goal.verified.run.status" | "goal.verified.run.withdraw":
                 return self._verified_goal_run(method, params)
+            case "schedule.list" | "schedule.show" | "schedule.history" | "schedule.notifications" | "schedule.change":
+                return self._schedule(method, params)
+            case "schedule.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("schedule", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "session.transcript.text" | "conversation.transcript.text":
                 conversation = method == "conversation.transcript.text"
                 identity, index = ("anchor_turn_id", "position") if conversation else ("turn_id", "seq")
@@ -1100,6 +1108,49 @@ class HostService:
             except ValueError as exc:
                 raise HostError("rejected", str(exc)) from exc
         return {"anchor_turn_id": anchor, "request": receipt}
+
+    def _schedule(self, method, params):
+        from wairu.sessions.schedule_access import ScheduleAccess, UnknownSchedule
+        from wairu.sessions.schedule_rules import KINDS
+
+        operation = method.rsplit(".", 1)[-1]
+        selected = ("kind", "schedule_id")
+        fields = {
+            "list": ((), ("kind", "before")), "show": (selected, ()),
+            "history": (selected, ("after", "through")), "notifications": (("schedule_id",), ()),
+            "change": (selected + ("revision", "action", "command_id"), ("timing",)),
+        }
+        require_fields(params, *fields[operation])
+        kind = params.get("kind")
+        if "kind" in params and kind not in KINDS:
+            raise HostError("invalid_params", "Choose worktree or workflow schedules")
+        schedule = _stream_id(params["schedule_id"], "schedule_id") if "schedule_id" in params else None
+        store = ScheduleAccess(self.journal, self.workspace)
+        try:
+            if operation == "list":
+                before = _stream_id(params["before"], "before") if "before" in params else None
+                view = store.list(kind, before=before)
+            elif operation == "show":
+                view = store.show(kind, schedule)
+            elif operation == "history":
+                after = _number(params.get("after", 0), "after", 0)
+                through = _number(params["through"], "through", 0) if "through" in params else None
+                view = store.history(kind, schedule, after=after, through=through)
+            elif operation == "notifications":
+                view = store.notifications(schedule)
+            else:
+                timing = params.get("timing")
+                if "timing" in params and not isinstance(timing, dict):
+                    raise HostError("invalid_params", "Supply a schedule timing object")
+                view = store.change(kind, schedule, _number(params["revision"], "revision", 1), params["action"],
+                                    command_id=_stream_id(params["command_id"], "command_id"), timing=timing)
+        except UnknownSchedule as exc:
+            raise HostError("not_found", str(exc)) from exc
+        except (HostError, JournalConflict, CoordinatorBusy):
+            raise
+        except ValueError as exc:
+            raise HostError("rejected", str(exc)) from exc
+        return self._open_view("schedule", {"workspace": self.workspace, "operation": operation, "view": view})
 
     def _live(self, target, *, conversation):
         with self.journal.transaction() as db:

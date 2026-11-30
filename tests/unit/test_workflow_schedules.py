@@ -1,11 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from tests.unit.test_workflows import plan, step
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.schedule_access import PAGE_SIZE, ScheduleAccess
 from wairu.sessions.schedule_rules import ScheduleRule, scheduled_time
 from wairu.sessions.workflow_notifications import enroll_webhook
 from wairu.sessions.workflow_plan import PATCH, READ
@@ -80,6 +82,30 @@ async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypa
     latest = schedules.workflows.show(replaced_run)
     assert latest["plan"] == replacement and latest["schedule"]["revision"] == 4
     assert schedules.workflows.show(run_id)["plan"] == definition
+
+
+async def test_shared_schedule_pages_keep_catalog_order_and_reviewed_history(schedules):
+    host = await WorkflowTools.load(Path(schedules.workspace), {})
+    definition = plan(host, [step("read", READ, {"path": "source.txt"})])
+    rule = ScheduleRule(anchor_utc=scheduled_time("2050-01-01T00:00:00Z"))
+    ids = {schedules.create(definition, rule, 300)["id"] for _ in range(PAGE_SIZE + 2)}
+    access = ScheduleAccess(schedules.journal, schedules.workspace)
+    first = access.list("workflow")
+    newer = schedules.create(definition, rule, 300)["id"]
+    second = access.list("workflow", before=first["next_before"])
+    assert len(first["schedules"]) == PAGE_SIZE and len(second["schedules"]) == 2
+    assert {row["id"] for row in first["schedules"] + second["schedules"]} == ids
+    assert newer not in ids and second["next_before"] is None
+
+    for revision in range(1, PAGE_SIZE + 2):
+        action = "pause" if revision % 2 else "resume"
+        access.change("workflow", newer, revision, action, command_id=uuid4().hex)
+    history = access.history("workflow", newer)
+    access.change("workflow", newer, PAGE_SIZE + 2, "delete", command_id=uuid4().hex)
+    remainder = access.history("workflow", newer, after=history["next_after"], through=history["through_seq"])
+    assert [row["seq"] for row in history["events"] + remainder["events"]] == list(range(1, PAGE_SIZE + 3))
+    assert remainder["events"][-1]["event"] == "schedule.pause"
+    assert access.show("workflow", newer)["state"] == "deleted"
 
 
 @pytest.mark.parametrize("url", [

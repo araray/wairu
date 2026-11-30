@@ -33,6 +33,7 @@ from rich.table import Table
 from rich.text import Text
 
 from wairu.repl.mcp_commands import MCP_HELP, MCP_OPTIONS
+from wairu.repl.schedule_commands import SCHEDULE_HELP, SCHEDULE_OPTIONS
 from wairu.repl.skill_actions import (
     SKILL_PACK_ACTIONS,
     RecipeError,
@@ -2906,6 +2907,18 @@ class REPLCommandHandler:
 
         try:
             report = await artifact_command_report(*parse_artifact_command(args))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
+        else:
+            console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)
+        return True
+
+    @command("schedule", options=SCHEDULE_OPTIONS, help=SCHEDULE_HELP)
+    async def _cmd_schedule(self, args: str) -> bool:
+        from wairu.repl.schedule_commands import local_schedule_command
+
+        try:
+            report = await local_schedule_command(args)
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
         else:

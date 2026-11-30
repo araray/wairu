@@ -862,6 +862,34 @@ class HostClient:
             raise HostConnectionError("Invalid verified goal run receipt")
         return receipt
 
+    async def schedule_view(self, operation: str, **params) -> dict[str, Any]:
+        """Inspect a schedule or apply an exact, journaled change."""
+        if operation not in {"list", "show", "history", "notifications", "change"}:
+            raise ValueError("Unknown schedule operation")
+        scope = {key: value for key, value in params.items() if value is not None}
+        if "schedule" in scope:
+            scope["schedule_id"] = scope.pop("schedule")
+        result = await self._read_view(f"schedule.{operation}", "schedule.page", **scope)
+        view = result.get("view")
+        if (result.get("workspace") != self.hello["workspace"] or result.get("operation") != operation
+                or not isinstance(view, dict)):
+            raise HostConnectionError("Invalid schedule snapshot")
+        if operation == "list":
+            if not isinstance(view.get("schedules"), list) or "next_before" not in view:
+                raise HostConnectionError("Invalid schedule list")
+        else:
+            selected = view.get("schedule") if operation == "change" else view
+            if not isinstance(selected, dict) or selected.get("id") != UUID(scope["schedule_id"]).hex:
+                raise HostConnectionError("The result refers to a different schedule")
+            if "kind" in scope and selected.get("kind") != scope["kind"]:
+                raise HostConnectionError("The result refers to a different schedule registry")
+            if operation == "change" and (
+                view.get("command_id") != UUID(scope["command_id"]).hex or view.get("action") != scope["action"]
+                or selected.get("revision") != scope["revision"] + 1
+            ):
+                raise HostConnectionError("The schedule change receipt differs from the request")
+        return view
+
     async def cancellation_target(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
         """Read the active turn and exact reviewed sequence for cancellation."""
         key = "anchor_turn_id" if conversation else "turn_id"

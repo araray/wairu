@@ -7,7 +7,8 @@ import time
 import uuid
 from zoneinfo import ZoneInfoNotFoundError
 
-from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.journal import JournalConflict, UninitializedJournal
+from wairu.sessions.schedule_mutations import ScheduleMutation
 from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import ScheduleRule, local_owner_uid
 from wairu.sessions.worktree_handoffs import CATEGORY as HANDOFF_CATEGORY
@@ -40,12 +41,14 @@ class WorktreeSchedules:
         definition = json.loads(payload)
         if definition.get("version") not in (1, 2):
             raise ValueError("Unsupported worktree schedule protocol")
+        definition.pop("control", None)
         return definition
 
-    def _write(self, db, schedule: str, tail: int, kind: str, definition: dict) -> None:
+    def _write(self, db, schedule: str, tail: int, kind: str, definition: dict, *, mutation=None) -> None:
         self.journal.append_in_transaction(
             db, stream=schedule, workspace=self.workspace, parent="local-operator", category=CATEGORY,
-            expected_tail=tail, command=f"{kind}:{tail}", kind=f"schedule.{kind}", body=definition,
+            expected_tail=tail, command=mutation.command if mutation else f"{kind}:{tail}", kind=f"schedule.{kind}",
+            body={**definition, "control": mutation.receipt} if mutation else definition,
         )
 
     def create(self, target: tuple[str, str, str], rule: ScheduleRule, *, now: int | None = None) -> dict:
@@ -95,18 +98,22 @@ class WorktreeSchedules:
 
     def change(
         self, schedule: str, revision: int, action: str, *, rule: ScheduleRule | None = None,
-        target: tuple[str, str, str] | None = None, now: int | None = None,
+        target: tuple[str, str, str] | None = None, now: int | None = None, command_id: str | None = None,
     ) -> dict:
         # Git preflight precedes the SQLite write lock. Execution rechecks these pins.
         candidate = self.worktrees.handoff_inputs(*target) if target is not None else None
+        mutation = ScheduleMutation(command_id, revision, action, rule.record() if rule else None,
+                                    candidate) if command_id else None
         if now is None:
             now = int(time.time())
         with self.journal.transaction(write=True) as db:
             definition, tail = self._read(db, schedule)
             if definition["owner_uid"] != self.owner_uid:
                 raise ValueError("This schedule belongs to a different local operator")
+            if mutation and (saved := mutation.replay(db, schedule)):
+                return self._present(schedule, saved[0], self._definition(saved[1]))
             if definition["revision"] != revision:
-                raise ValueError("Schedule revision changed. Inspect it and retry against the current revision.")
+                raise JournalConflict("Schedule revision changed. Inspect it and retry against the current revision.")
             state = definition["state"]
             if state == "deleted":
                 raise ValueError("This schedule was deleted")
@@ -134,7 +141,7 @@ class WorktreeSchedules:
                 previous = definition["last_due_utc"]
                 floor = max(now, previous + 1) if previous is not None else now
                 definition["next_due_utc"] = ScheduleRule(**definition["rule"]).first(floor)
-            self._write(db, schedule, tail, action, definition)
+            self._write(db, schedule, tail, action, definition, mutation=mutation)
         return self._present(schedule, tail + 1, definition)
 
     def _last_handoff(self, db, job: str | None):

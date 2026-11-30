@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -92,7 +94,7 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
                                "strongest_objection": "Check other callers.", "verification": "Read the named receipt."})
 
     script = Script()
-    with fixture.serve(script) as base_url, tempfile.TemporaryDirectory(prefix="wairu-ipc-", dir="/tmp") as ipc_dir:
+    with fixture.serve(script) as base_url, tempfile.TemporaryDirectory(prefix="wairu-ipc-") as ipc_dir:
         env, _ = fixture.configure("wairu", tmp_path, base_url)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
@@ -265,7 +267,28 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
                           "--head", recurring_head)
             invoke(*retirement, status=2)
             assert checkout.exists()
-            paused = invoke(*schedule_cmd, "pause", created["id"], "--revision", "1")
+            if hasattr(socket, "SO_PEERCRED"):
+                from tests.integration.test_companion_socket import local_host, ready_socket
+
+                async def companion_pause():
+                    # A companion launched from the linked checkout resolves the
+                    # same Git common directory as the daemon in the primary checkout.
+                    endpoint = Path(ipc_dir) / "view.sock"
+                    launcher = str(Path(sys.executable).with_name("wairu"))
+                    with local_host(checkout, tmp_path / "home", endpoint, command=(launcher, "host")) as listener:
+                        async with ready_socket(listener, endpoint, checkout) as observer:
+                            selected = {"kind": "worktree", "schedule": created["id"]}
+                            [listed] = (await observer.schedule_view("list", kind="worktree"))["schedules"]
+                            assert listed == await observer.schedule_view("show", **selected)
+                            assert listed["last_occurrence"]["id"] == occurrence["id"]
+                            assert listed["last_occurrence"]["claimed"] and listed["last_occurrence"]["receipt"] == "handoff.reviewed"
+                            change = await observer.schedule_view("change", **selected, revision=1,
+                                                                  action="pause", command_id=uuid4().hex)
+                            assert change["schedule"]["state"] == "paused"
+                asyncio.run(companion_pause())
+                paused = invoke(*schedule_cmd, "show", created["id"])
+            else:
+                paused = invoke(*schedule_cmd, "pause", created["id"], "--revision", "1")
             assert paused["state"] == "paused"
             history = invoke(*schedule_cmd, "history", created["id"])
             assert [event["kind"] for event in history] == ["schedule.opened", "schedule.delivered", "schedule.pause"]

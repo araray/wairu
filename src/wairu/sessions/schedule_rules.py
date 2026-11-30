@@ -25,6 +25,9 @@ from wairu.sessions.schedule_recurrence import (
 )
 
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+KINDS = ("worktree", "workflow")
+ACTIONS = ("pause", "resume", "edit", "delete")
+TIMING_FIELDS = ("at", "every", "local_time", "timezone", "weekday", "cron", "rrule")
 DEFAULT_APPROVAL_TTL = 24 * 60 * 60
 MAX_APPROVAL_TTL = 7 * DEFAULT_APPROVAL_TTL
 

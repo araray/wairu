@@ -701,6 +701,142 @@ async def test_goal_queue_socket_pages_exact_revisions_and_preserves_read_only_s
                 assert forbidden.value.error["code"] == "forbidden"
 
 
+async def test_schedule_controls_survive_lost_reply_and_preserve_claimed_work(tmp_path, monkeypatch):
+    import time
+
+    from tests.unit.test_workflows import plan, step
+    from wairu.sessions.schedule_rules import ScheduleRule
+    from wairu.sessions.workflow_notifications import enroll_webhook
+    from wairu.sessions.workflow_plan import PATCH
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows, WorkflowTools
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace, home, foreign = (tmp_path / name for name in ("project", "home", "foreign"))
+    workspace.mkdir()
+    foreign.mkdir()
+    note = workspace / "source.txt"
+    note.write_text("pending\n")
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    schedules = WorkflowSchedules(Workflows(journal, workspace))
+    tools = await WorkflowTools.load(workspace, {})
+    definition = plan(tools, [step("edit", PATCH, {"path": "source.txt", "old_string": "pending", "new_string": "done"})])
+    now = int(time.time())
+    timing = ScheduleRule(anchor_utc=now - 1, interval_seconds=600)
+    monkeypatch.setenv("WAIRU_TEST_PRIVATE_WEBHOOK", "http://127.0.0.1:1/private-destination")
+    first = schedules.create(definition, timing, 300, webhook=enroll_webhook("WAIRU_TEST_PRIVATE_WEBHOOK"))
+    second = schedules.create(definition, timing, 300)
+    outside = WorkflowSchedules(Workflows(journal, foreign)).create(definition, timing, 300)
+    schedules.deliver(now)
+    pending = schedules.show(first["id"])["last_run"]
+    claimed_id = schedules.show(second["id"])["last_run"]
+    active = await schedules.workflows.run(claimed_id, tools, worker_cursor=1)
+    assert active["claimed"] and active["state"] == "awaiting_approval"
+    anchor = uuid4().hex
+    journal.append(stream=anchor, workspace=str(workspace), parent="owner", category="coding",
+                   expected_tail=0, command="open", kind="turn.opened", body={"parent_session": "owner"})
+
+    launcher = str(Path(sys.executable).with_name("wairu"))
+    reviewed = {"kind": "workflow", "schedule": first["id"]}
+    command = uuid4().hex
+    pause = {**reviewed, "revision": 1, "action": "pause", "command_id": command}
+    dropped = """
+import json
+import os
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+
+reply = HostConnection.reply
+def drop(self, frame):
+    result = reply(self, frame)
+    if json.loads(frame)['method'] == 'schedule.change' and 'result' in json.loads(result):
+        os._exit(97)
+    return result
+HostConnection.reply = drop
+main()
+"""
+    with TemporaryDirectory(prefix="wairu-sched-") as scratch:
+        endpoint = Path(scratch) / "companion.sock"
+        with local_host(workspace, home, endpoint, "--read-only", command=(launcher, "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                visible = await client.schedule_view("list")
+                assert {row["id"] for row in visible["schedules"]} == {first["id"], second["id"]}
+                before = await client.schedule_view("show", **reviewed)
+                assert before["last_occurrence"]["id"] == pending and not before["last_occurrence"]["claimed"]
+                assert before["notifications"]["enabled"]
+                receipts = await client.schedule_view("notifications", schedule=first["id"])
+                assert receipts["notifications"][0]["state"] == "pending"
+                history = await client.schedule_view("history", **reviewed)
+                shared = json.dumps([before, receipts, history])
+                for private in ("WAIRU_TEST_PRIVATE_WEBHOOK", first["webhook"]["destination"], "private-destination", "old_string", "owner_uid"):
+                    assert private not in shared
+                with pytest.raises(HostError) as denied:
+                    await client.schedule_view("change", **pause)
+                assert denied.value.error["code"] == "forbidden"
+                with pytest.raises(HostError) as missing:
+                    await client.schedule_view("show", kind="workflow", schedule=outside["id"])
+                assert missing.value.error["code"] == "not_found"
+
+        with local_host(workspace, home, endpoint, command=(sys.executable, "-c", dropped, "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                with pytest.raises(HostConnectionError):
+                    await client.schedule_view("change", **pause)
+            assert await asyncio.to_thread(process.wait, 8) == 97
+        assert schedules.workflows.show(pending)["state"] == "cancelled"
+        assert schedules.workflows.show(claimed_id) == active
+
+        with local_host(workspace, home, endpoint, command=(launcher, "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                recovered = await client.schedule_view("change", **pause)
+                assert recovered["command_id"] == command and recovered["schedule"]["revision"] == 2
+                assert recovered["schedule"]["through_seq"] == before["through_seq"] + 1
+                fenced = await client.schedule_view("show", **reviewed)
+                assert fenced["last_occurrence"]["receipt"] == "workflow.cancelled"
+                for change in ({"action": "resume"}, {"command_id": uuid4().hex}):
+                    with pytest.raises(HostError) as conflict:
+                        await client.schedule_view("change", **{**pause, **change})
+                    assert conflict.value.error["code"] == "conflict"
+
+                def drive_terminal():
+                    args = [launcher, "turn", "attach", anchor, "--socket", str(endpoint)]
+                    env = {**os.environ, "HOME": str(home), "TERM": "xterm-256color"}
+                    with Peer(args, env, workspace, 35, tmp_path / "schedule-attach.log") as peer:
+                        peer.terminal(b"Shared host connected")
+                        peer.send(b"/schedule list\r")
+                        peer.terminal(b"Workspace schedules")
+                        peer.send(f"/schedule show workflow {second['id']}\r".encode())
+                        peer.terminal(b"workflow.yielded")
+                        peer.send(f"/schedule pause workflow {second['id']} 1\r".encode())
+                        peer.terminal(b"paused")
+                        peer.send(f"/schedule edit workflow {first['id']} 2 --at 2050-01-01T00:00:00Z\r".encode())
+                        peer.terminal(b"revision 3")
+                        peer.send(f"/schedule resume workflow {first['id']} 3\r".encode())
+                        peer.terminal(b"2050-01-01T00:00:00Z")
+                        peer.send(b"/quit\r")
+                        assert peer.process.wait(timeout=8) == 0
+
+                await asyncio.to_thread(drive_terminal)
+                claimed = await client.schedule_view("show", kind="workflow", schedule=second["id"])
+                assert claimed["state"] == "paused" and claimed["last_occurrence"]["claimed"]
+                assert claimed["last_occurrence"]["through_seq"] == active["through_seq"]
+                retimed = await client.schedule_view("show", **reviewed)
+                assert retimed["revision"] == 4 and retimed["state"] == "active"
+                assert retimed["next_occurrences"] == ["2050-01-01T00:00:00Z"]
+                assert retimed["target"] == before["target"] and retimed["notifications"] == before["notifications"]
+                assert await client.schedule_view("change", **pause) == recovered
+                prefix = await client.schedule_view("history", **reviewed, through=before["through_seq"])
+                assert prefix == history
+
+    await schedules.workflows.decide(claimed_id, active["steps"]["edit"]["approval"], True)
+    ((run, cursor),) = schedules.due(int(time.time()))
+    assert run == claimed_id
+    result = await schedules.workflows.run(run, tools, worker_cursor=cursor)
+    assert result["state"] == "completed" and note.read_text() == "done\n"
+
+
 async def test_attachment_pages_older_history_without_replaying_live_controls(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))

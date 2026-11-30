@@ -244,6 +244,26 @@ class TestREPLCommandHandler:
         assert result is True  # Continue REPL
 
     @pytest.mark.asyncio
+    async def test_schedule_command_uses_the_workspace_registry(self, handler, tmp_path, monkeypatch, capsys):
+        from wairu.sessions.journal import SessionJournal
+        from wairu.sessions.schedule_rules import ScheduleRule
+        from wairu.sessions.workflow_schedules import WorkflowSchedules
+        from wairu.sessions.workflows import Workflows
+
+        monkeypatch.chdir(tmp_path)
+        journal = SessionJournal(tmp_path / "journal")
+        monkeypatch.setattr("wairu.repl.schedule_commands.default_journal", lambda: journal)
+        schedules = WorkflowSchedules(Workflows(journal, tmp_path))
+        enrolled = schedules.create({"sha256": "a" * 64, "ritual": "fixture/owner"}, ScheduleRule(anchor_utc=10), 60)
+        schedule = enrolled["id"]
+        assert await handler.handle("/schedule list workflow")
+        assert "fixture/owner" in capsys.readouterr().out
+        assert await handler.handle(f"/schedule edit workflow {schedule} 1 --at 2050-01-01T00:00:00Z")
+        view = schedules.show(schedule)
+        assert view["revision"] == 2 and view["next_occurrences"] == ["2050-01-01T00:00:00Z"]
+        assert "Command receipt" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
     async def test_quit_command(self, handler):
         """Test /quit command."""
         result = await handler.handle("/quit")

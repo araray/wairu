@@ -76,6 +76,7 @@ class TurnObserver:
         self.goal_view = None
         self.unconfirmed_goal_run = None
         self.goal_run_watch = None
+        self.unconfirmed_schedule_change = None
         self.text_view = None
         self.receipt_available = False
         self.receipt_output = None
@@ -325,6 +326,8 @@ class TurnObserver:
                         hint = hint.replace("Ctrl+Q", "/artifacts · Ctrl+Q")
                     if "job.list" in methods:
                         hint = hint.replace("Ctrl+Q", "/jobs · Ctrl+Q")
+                    if "schedule.list" in methods:
+                        hint = "/schedule · " + hint
                     hint = f"/history · {hint}"
                     self.help.set_text(hint)
                     await self._open_transcript(client)
@@ -476,6 +479,8 @@ class TurnObserver:
                 await self._show_usage()
             elif command == "/goal":
                 await self._goal_command(draft.split(maxsplit=2)[1:])
+            elif command == "/schedule":
+                await self._schedule_command(draft.split(maxsplit=1)[1] if rest else "")
             elif command == "/status" and rest[:1] == ["attempts"]:
                 await self._open_attempts(rest[1:])
             elif command == "/cancel" and not rest:
@@ -548,6 +553,8 @@ class TurnObserver:
                 raise ValueError("Prompt submission unavailable on this host")
             if method.startswith("goal."):
                 raise ValueError("This host does not offer that goal operation")
+            if method.startswith("schedule."):
+                raise ValueError("This host does not offer that schedule operation")
             if method == "turn.cancel":
                 raise ValueError("Cancellation unavailable on this host")
             if method == "turn.pause":
@@ -572,6 +579,25 @@ class TurnObserver:
         report = await self.client.read_conversation_usage(self.turn_id)
         text = format_attached_conversation_usage(report)
         self.model.append_block(TranscriptRole.SYSTEM, text, 0, TranscriptStatus.COMPLETE)
+
+    async def _schedule_command(self, arguments):
+        from wairu.repl.schedule_commands import format_schedule_view, parse_schedule_command
+
+        operation, params = parse_schedule_command(arguments)
+        client = self._connected(f"schedule.{operation}")
+        if operation == "change":
+            if self.unconfirmed_schedule_change is None or self.unconfirmed_schedule_change[0] != params:
+                self.unconfirmed_schedule_change = params, uuid4().hex
+            try:
+                view = await client.schedule_view(operation, **params, command_id=self.unconfirmed_schedule_change[1])
+            except HostError:
+                self.unconfirmed_schedule_change = None
+                raise
+            self.unconfirmed_schedule_change = None
+        else:
+            view = await client.schedule_view(operation, **params)
+        text = format_schedule_view(operation, view, params)
+        self.model.append_block(TranscriptRole.SYSTEM, text, time_ns() // 1_000_000, TranscriptStatus.COMPLETE)
 
     async def upcoming_goals(self, action="list", identifier=None, value=None, *, expected=None):
         if action == "list" or self.goal_view is None:

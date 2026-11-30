@@ -7719,6 +7719,29 @@ enrollment. When an extensive calendar catch-up suspends with
 `recurrence_catchup_limit`, its history retains the previous delivered cursor
 and omission count. Editing the schedule establishes a new future cursor.
 
+#### Inspect and control schedules in the terminal
+
+Use `/schedule` from the owner or an attached terminal. The list includes
+scheduled workflows in the workspace and handoffs in its Git repository.
+The current definition revision and the last occurrence receipt are shown
+by `show`.
+
+```text
+/schedule list workflow
+/schedule show workflow SCHEDULE_ID
+/schedule history workflow SCHEDULE_ID
+/schedule pause workflow SCHEDULE_ID REVISION
+/schedule edit workflow SCHEDULE_ID REVISION --cron '0 9 * * MON-FRI' --timezone America/Sao_Paulo
+/schedule resume workflow SCHEDULE_ID REVISION
+/schedule notifications SCHEDULE_ID
+```
+
+Use `worktree` in place of `workflow` for handoffs. Use the latest revision
+for each change. Pause cancels an unclaimed occurrence. A claimed occurrence
+keeps its existing workflow and approval state. Timing edits preserve the
+enrolled target. Schedule enrollment and replacement targets are available
+through `wairu workflow schedule` and `wairu worktree handoff schedule`.
+
 #### Convene a model council
 
 Use `council.review` to give several model seats the same decision brief.

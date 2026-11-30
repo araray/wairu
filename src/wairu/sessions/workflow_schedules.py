@@ -10,7 +10,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from zoneinfo import ZoneInfoNotFoundError
 
 from wairu.sessions.council_search import SEARCH_CATEGORY
-from wairu.sessions.journal import CoordinatorBusy, UninitializedJournal
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, UninitializedJournal
+from wairu.sessions.schedule_mutations import ScheduleMutation
 from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import MAX_APPROVAL_TTL, ScheduleRule, local_owner_uid
 from wairu.sessions.workflow_notifications import (
@@ -59,9 +60,10 @@ class WorkflowSchedules:
         if definition.get("version") not in (1, 2, _WEBHOOK_PROTOCOL, _APPROVAL_ALERT_PROTOCOL):
             raise ValueError("Unsupported workflow schedule protocol")
         definition.pop("plan", None)
+        definition.pop("control", None)
         return definition
 
-    def _write(self, db, schedule, tail, action, definition, *, plan=None):
+    def _write(self, db, schedule, tail, action, definition, *, plan=None, mutation=None):
         self.journal.append_in_transaction(
             db,
             stream=schedule,
@@ -69,9 +71,10 @@ class WorkflowSchedules:
             parent="local-operator",
             category=CATEGORY,
             expected_tail=tail,
-            command=f"{action}:{tail}",
+            command=mutation.command if mutation else f"{action}:{tail}",
             kind=f"schedule.{action}",
-            body={**definition, **({"plan": plan} if plan is not None else {})},
+            body={**definition, **({"plan": plan} if plan is not None else {}),
+                  **({"control": mutation.receipt} if mutation else {})},
         )
 
     def create(
@@ -164,14 +167,21 @@ class WorkflowSchedules:
         if definition["owner_uid"] != local_owner_uid():
             raise ValueError("This workflow schedule belongs to a different local operator")
         if definition["revision"] != revision:
-            raise ValueError("Workflow schedule revision changed. Inspect it before editing.")
+            raise JournalConflict("Workflow schedule revision changed. Inspect it before editing.")
         if definition["state"] == "deleted":
             raise ValueError("This workflow schedule was deleted")
 
-    def change(self, schedule, revision, action, *, rule=None, plan=None, now=None) -> dict:
+    def change(self, schedule, revision, action, *, rule=None, plan=None, now=None, command_id=None) -> dict:
         now = int(time.time()) if now is None else now
+        mutation = ScheduleMutation(command_id, revision, action, rule.record() if rule else None,
+                                    plan["sha256"] if plan else None) if command_id else None
         with self.journal.transaction(write=True) as db:
             definition, tail = self._read(db, schedule)
+            if mutation:
+                if definition["owner_uid"] != local_owner_uid():
+                    raise ValueError("This workflow schedule belongs to a different local operator")
+                if saved := mutation.replay(db, schedule):
+                    return self._present(schedule, saved[0], self._definition(saved[1]))
             self._require_change(definition, revision)
             state = definition["state"]
             if action == "edit" and rule is not None:
@@ -215,7 +225,7 @@ class WorkflowSchedules:
                 previous = definition["last_due_utc"]
                 floor = max(now, previous + 1) if previous is not None else now
                 definition["next_due_utc"] = ScheduleRule(**definition["rule"]).first(floor)
-            self._write(db, schedule, tail, action, definition, plan=plan)
+            self._write(db, schedule, tail, action, definition, plan=plan, mutation=mutation)
         return self._present(schedule, tail + 1, definition)
 
     def _last_run(self, db, run):
