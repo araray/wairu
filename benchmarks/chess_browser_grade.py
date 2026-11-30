@@ -28,6 +28,22 @@ _RENDERERS = {
     "webgl": ("--use-gl=angle", "--use-angle=swiftshader"),
 }
 _CANVAS = "canvas[data-chess-webgl]"
+_START_LOCAL = '[data-chess-start="local"]'
+_ACTIVE_GAME = "[data-chess-game]"
+_KNOWN_SCRIPTS = ("app.js", "webgl.js")
+_FAILURE_SNAPSHOT = """
+(() => {
+    const canvas = document.querySelector('canvas[data-chess-webgl]');
+    const game = document.querySelector('[data-chess-game]');
+    const draws = canvas ? window.__wairuChessDraws?.(canvas) : null;
+    return {
+        active_game_id_present: !!game?.dataset.chessGame,
+        visible_canvas: !!canvas?.getClientRects().length,
+        draw_calls: Number.isSafeInteger(draws) ? draws : null,
+        rendered_squares: Math.min(64, document.querySelectorAll('[data-chess-square]').length),
+    };
+})();
+"""
 _DRAW_OBSERVATION = """
 (() => {
     const counts = new WeakMap();
@@ -66,15 +82,51 @@ class _Bridge(BaseRequestHandler):
 
 
 class _Page:
-    def __init__(self, connection):
+    def __init__(self, connection, origin):
         self.connection = connection
+        self.game_url = f"{origin}api/games"
+        self.static_url = f"{origin}static/"
         self.sequence = 0
+        self.loaded_documents = set()
+        self.reset_observations()
+
+    def reset_observations(self):
+        self.exceptions = 0
+        self.first_static_exception = None
+        self.game_requests = {}
+
+    def exception_location(self, details):
+        frames = details.get("stackTrace", {}).get("callFrames", ())
+        for frame in (details, *frames):
+            url = frame.get("url", "")
+            if url.startswith(self.static_url) and (script := url[len(self.static_url):]) in _KNOWN_SCRIPTS:
+                return {"script": script, "line": frame["lineNumber"] + 1, "column": frame["columnNumber"] + 1}
+        return None
+
+    def observe(self, frame):
+        event = frame.get("method")
+        if event == "Runtime.exceptionThrown":
+            self.exceptions += 1
+            if self.first_static_exception is None:
+                self.first_static_exception = self.exception_location(frame["params"]["exceptionDetails"])
+        elif event == "Page.lifecycleEvent" and frame["params"]["name"] == "load":
+            self.loaded_documents.add(frame["params"]["loaderId"])
+        elif event == "Network.requestWillBeSent":
+            params = frame["params"]
+            request = params["request"]
+            if (request["method"] == "POST" and request["url"] == self.game_url
+                    and len(self.game_requests) < 8):
+                self.game_requests[params["requestId"]] = None
+        elif event == "Network.responseReceived":
+            params = frame["params"]
+            if params["requestId"] in self.game_requests:
+                self.game_requests[params["requestId"]] = params["response"]["status"]
 
     def call(self, method, **params):
         self.sequence += 1
         self.connection.send(json.dumps({"id": self.sequence, "method": method, "params": params}))
         while (frame := json.loads(self.connection.recv())).get("id") != self.sequence:
-            pass
+            self.observe(frame)
         _require("error" not in frame, "browser_protocol_error")
         return frame["result"]
 
@@ -82,6 +134,19 @@ class _Page:
         result = self.call("Runtime.evaluate", expression=expression, returnByValue=True)
         _require("exceptionDetails" not in result, "browser_dom_error")
         return result["result"].get("value")
+
+    def navigate(self, origin):
+        self.reset_observations()
+        self.loaded_documents.clear()
+        navigation = self.call("Page.navigate", url=origin)
+        loader = navigation.get("loaderId")
+        _require(loader and "errorText" not in navigation, "page_navigation_failed")
+        deadline = time.monotonic() + 4
+        while loader not in self.loaded_documents and time.monotonic() < deadline:
+            # A protocol roundtrip receives lifecycle events dispatched while the page loads.
+            self.call("Page.getFrameTree")
+            time.sleep(0.08)
+        _require(loader in self.loaded_documents, "page_load_timed_out")
 
     def find(self, selector, expression, *, issue, timeout=4):
         code = f"(() => {{ const node = document.querySelector({json.dumps(selector)}); {expression} }})()"
@@ -127,6 +192,12 @@ class _Page:
                              issue="visible_canvas_has_no_webgl_draws")
         return self.evaluate(f'window.__wairuChessDraws(document.querySelector({json.dumps(_CANVAS)}))')
 
+    def failure_observations(self):
+        snapshot = self.evaluate(_FAILURE_SNAPSHOT)
+        return {**snapshot, "game_creation_http_statuses": list(self.game_requests.values()),
+                "javascript_exceptions": self.exceptions,
+                "first_static_exception": self.first_static_exception}
+
     def screenshot_patch(self, point):
         from PIL import Image
 
@@ -158,11 +229,14 @@ def _grade_page(page, client, origin, renderer):
     checks = []
     webgl = renderer == "webgl"
     initial = None
+    page.call("Page.enable")
+    page.call("Page.setLifecycleEventsEnabled", enabled=True)
+    page.call("Runtime.enable")
+    page.call("Network.enable")
 
     if webgl:
         _require(page.evaluate("""!!(document.createElement('canvas').getContext('webgl2')
                                  || document.createElement('canvas').getContext('webgl'))"""), "software_webgl_unavailable")
-        page.call("Page.enable")
         page.call("Page.addScriptToEvaluateOnNewDocument", source=_DRAW_OBSERVATION)
 
     def check(name, operation):
@@ -172,6 +246,8 @@ def _grade_page(page, client, origin, renderer):
             case = {"passed": True, **({"observations": observations} if observations else {})}
         except GradeFailure as exc:
             case = {"passed": False, "reason": str(exc)}
+            with suppress(GradeFailure, OSError, ValueError, WebSocketException):
+                case["observations"] = page.failure_observations()
         except (OSError, ValueError, http.client.HTTPException, WebSocketException) as exc:
             case = {"passed": False, "reason": "browser_connection_failed", "detail": type(exc).__name__}
         checks.append({"case": name, "renderer": renderer, "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
@@ -179,9 +255,9 @@ def _grade_page(page, client, origin, renderer):
         return case["passed"]
 
     def open_game(previous=None):
-        page.call("Page.navigate", url=origin)
-        page.click('[data-chess-start="local"]')
-        ident = page.find("[data-chess-game]", f"""
+        page.navigate(origin)
+        page.click(_START_LOCAL)
+        ident = page.find(_ACTIVE_GAME, f"""
             const id = node?.dataset.chessGame;
             return node?.getClientRects().length && id !== {json.dumps(previous)} ? id : null;
         """, issue="game_never_rendered")
@@ -304,7 +380,7 @@ def _inside_sandbox(chrome, address, renderer):
                     connection = _connect_chrome(profile, process)
                     try:
                         origin = f"http://127.0.0.1:{proxy.server_address[1]}/"
-                        return _grade_page(_Page(connection), _GameClient(address), origin, renderer)
+                        return _grade_page(_Page(connection, origin), _GameClient(address), origin, renderer)
                     finally:
                         connection.close()
                 finally:

@@ -36,12 +36,21 @@ _WHITE_OPENING = _pawn_starts(2, 3, 4) | {"b1a3", "b1c3", "g1f3", "g1h3"}
 _BLACK_AFTER_E4 = _pawn_starts(7, 6, 5) | {"b8a6", "b8c6", "g8f6", "g8h6"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _MOVE = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?\Z")
+_FEN = re.compile(
+    r"(?:[pnbrqkPNBRQK1-8]{1,8}/){7}[pnbrqkPNBRQK1-8]{1,8}"
+    r" [wb] [-KQkq]{1,4} (?:-|[a-h][36]) [0-9]{1,8} [0-9]{1,8}\Z"
+)
+_GAME_STATES = ("playing", "checkmate", "draw", "stalemate", "check", "ongoing")
 _TARGET = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*\Z", re.ASCII)
 _MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z", re.ASCII)
 
 
 class GradeFailure(Exception):
     """A named assertion failure with a candidate-independent reason."""
+
+    def __init__(self, reason, *, expected=None):
+        super().__init__(reason)
+        self.expected = expected
 
 
 class InvalidContract(ValueError):
@@ -108,14 +117,35 @@ class _GameClient:
     def __init__(self, address):
         self.address = address
         self.requests = 0
+        self.begin_case()
+
+    def begin_case(self):
+        self.exchanges = []
+        self.games = {}
+
+    def reproduction(self, expected=None):
+        result = {"requests": self.exchanges}
+        if expected is not None:
+            result["expected"] = expected
+        return result
 
     def request(self, method, path, payload=None):
         connection = _UnixHTTP(self.address)
         self.requests += 1
+        # The request body is authored by the grader. Replace candidate game
+        # identifiers with handles for replay against a freshly created game.
+        parts = path.split("/")
+        if len(parts) >= 4:
+            parts[3] = self.games.get(parts[3], "{game}")
+        exchange = {"method": method, "path": "/".join(parts)}
+        if payload is not None:
+            exchange["body"] = payload
+        self.exchanges.append(exchange)
         try:
             headers = {"Content-Type": "application/json"} if payload is not None else {}
             connection.request(method, path, json.dumps(payload).encode() if headers else None, headers)
             reply = connection.getresponse()
+            exchange["http_status"] = reply.status
             data = reply.read(_MAX_BODY + 1)
             _require(len(data) <= _MAX_BODY, "response_too_large")
             return reply.status, reply.headers.get_content_type(), data
@@ -142,6 +172,16 @@ class _GameClient:
             ), "invalid_uci_moves")
         _require(len(legal) == len(set(legal)), "duplicate_legal_moves")
         _require(isinstance(state.get("status"), str), "missing_game_status")
+        observation = {
+            "status": state["status"] if state["status"] in _GAME_STATES else "other",
+            "legal_move_count": len(legal),
+            "history": history[:20],
+        }
+        if _FEN.fullmatch(fen):
+            observation["fen"] = fen
+        if method == "POST" and path == _GAMES:
+            observation["game"] = self.games.setdefault(ident, f"{{game{len(self.games) + 1}}}")
+        self.exchanges[-1]["observed"] = observation
         return {key: state[key] for key in ("id", "fen", "history", "legal_moves", "status")}
 
     def create(self, mode="local", *, fen=None):
@@ -164,6 +204,12 @@ class _GameClient:
 def _unchanged(actual, expected, reason):
     _require(set(actual["legal_moves"]) == set(expected["legal_moves"])
              and all(actual[key] == expected[key] for key in ("id", "fen", "history", "status")), reason)
+
+
+def _expect_state(state, reason, **expected):
+    actual = {**state, "legal_move_count": len(state["legal_moves"])}
+    if any(actual[key] != value for key, value in expected.items()):
+        raise GradeFailure(reason, expected=expected)
 
 
 def _initial(state):
@@ -209,9 +255,9 @@ def _checkmate(client):
     game = client.create()
     for move in _MATE:
         game = client.move(game, move)
-    _require(game["fen"] == "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"
-             and game["history"] == list(_MATE), "wrong_checkmate_position")
-    _require(game["status"] == "checkmate" and game["legal_moves"] == [], "checkmate_left_game_playable")
+    _expect_state(game, "wrong_checkmate_position",
+                  fen="rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3", history=list(_MATE))
+    _expect_state(game, "checkmate_left_game_playable", status="checkmate", legal_move_count=0)
     return {"plies": len(_MATE), "post_game_move_status": client.reject(game, "a2a3")}
 
 
@@ -236,7 +282,7 @@ def _computer_reply(client):
 
 
 def _draw_state(state):
-    _require(state["status"] == "draw" and state["legal_moves"] == [], "game_draw_not_adjudicated")
+    _expect_state(state, "game_draw_not_adjudicated", status="draw", legal_move_count=0)
 
 
 def _automatic_repetition(client):
@@ -244,7 +290,7 @@ def _automatic_repetition(client):
     _initial(game)
     for move in _REPETITION[:-1]:
         game = client.move(game, move)
-        _require(game["status"] == "playing", "game_ended_before_fivefold_repetition")
+        _expect_state(game, "game_ended_before_fivefold_repetition", status="playing")
     game = client.move(game, _REPETITION[-1])
     _require(game["fen"].split()[:4] == _START.split()[:4] and game["history"] == list(_REPETITION),
              "wrong_repeated_position")
@@ -254,23 +300,23 @@ def _automatic_repetition(client):
 
 def _automatic_move_count(client):
     long_game = client.create(fen="7k/8/8/8/8/8/2R5/7K w - - 149 76")
-    _require(long_game["status"] == "playing" and "c2c3" in long_game["legal_moves"], "game_ended_before_75_moves")
+    if long_game["status"] != "playing" or "c2c3" not in long_game["legal_moves"]:
+        raise GradeFailure("game_ended_before_75_moves", expected={"status": "playing", "legal_move_includes": "c2c3"})
     ended = client.move(long_game, "c2c3")
-    _require(ended["fen"] == "7k/8/8/8/8/2R5/8/7K b - - 150 76" and ended["history"] == ["c2c3"],
-             "wrong_final_quiet_move")
+    _expect_state(ended, "wrong_final_quiet_move", fen="7k/8/8/8/8/2R5/8/7K b - - 150 76", history=["c2c3"])
     _draw_state(ended)
     advancing = client.create(fen="7k/8/8/8/8/8/2P5/7K w - - 149 76")
     reset = client.move(advancing, "c2c3")
-    _require(reset["fen"] == "7k/8/8/8/8/2P5/8/7K b - - 0 76" and reset["status"] == "playing",
-             "pawn_move_did_not_reset_draw_counter")
+    _expect_state(reset, "pawn_move_did_not_reset_draw_counter",
+                  fen="7k/8/8/8/8/2P5/8/7K b - - 0 76", status="playing")
     capturing = client.create(fen="7k/8/8/8/8/2b5/2R5/7K w - - 149 76")
     reset = client.move(capturing, "c2c3")
-    _require(reset["fen"] == "7k/8/8/8/8/2R5/8/7K b - - 0 76" and reset["status"] == "playing",
-             "capture_did_not_reset_draw_counter")
+    _expect_state(reset, "capture_did_not_reset_draw_counter",
+                  fen="7k/8/8/8/8/2R5/8/7K b - - 0 76", status="playing")
     attack = client.create(fen="7k/5Q2/6K1/8/8/8/8/8 w - - 149 76")
     mate = client.move(attack, "f7g7")
-    _require(mate["fen"] == "7k/6Q1/6K1/8/8/8/8/8 b - - 150 76" and mate["status"] == "checkmate"
-             and mate["legal_moves"] == [], "quiet_move_draw_overrode_checkmate")
+    _expect_state(mate, "quiet_move_draw_overrode_checkmate",
+                  fen="7k/6Q1/6K1/8/8/8/8/8 b - - 150 76", status="checkmate", legal_move_count=0)
     return {"halfmove_count": 150}
 
 
@@ -278,7 +324,7 @@ def _terminal_draw_positions(client):
     for fen, attempted_move in (("8/8/8/8/8/8/4k3/KN6 w - - 0 1", "b1c3"),
                                 ("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", "h8h7")):
         state = client.create(fen=fen)
-        _require(state["fen"] == fen and state["history"] == [], "wrong_loaded_draw_position")
+        _expect_state(state, "wrong_loaded_draw_position", fen=fen, history=[])
         _draw_state(state)
         client.reject(state, attempted_move)
     return {}
@@ -309,13 +355,15 @@ def _grade_cases(client, cases=_CASES):
     results = []
     for case in cases:
         started, requests = time.monotonic(), client.requests
+        client.begin_case()
         try:
             detail = case(client)
             outcome = {"passed": True, **detail}
         except GradeFailure as exc:
-            outcome = {"passed": False, "reason": str(exc)}
+            outcome = {"passed": False, "reason": str(exc), "reproduction": client.reproduction(exc.expected)}
         except (OSError, http.client.HTTPException) as exc:
-            outcome = {"passed": False, "reason": "http_failure", "detail": type(exc).__name__}
+            outcome = {"passed": False, "reason": "http_failure", "detail": type(exc).__name__,
+                       "reproduction": client.reproduction()}
         results.append({"case": case.__name__.removeprefix("_"), "requests": client.requests - requests,
                         "elapsed_ms": round((time.monotonic() - started) * 1000, 1), **outcome})
     return results
