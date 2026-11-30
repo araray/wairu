@@ -261,6 +261,8 @@ def turn_usage(
             "steps", "tools", "budget_id", "spending",
         )
         payload = {key: report[key] for key in fields}
+        if stop := report.get("tool_stop"):
+            payload["tool_stop"] = stop
         if limit := report.get("tool_round_limit_reached"):
             payload["tool_round_limit_reached"] = limit
         if limit := report.get("max_output_tokens"):

@@ -65,7 +65,7 @@ from wairu.sessions.required_check import (
     CHECK_REMINDER_VERSIONS,
     CHECKPOINT_TURN_VERSIONS,
     CHECKPOINTS_TURN_VERSIONS,
-    DEFERRED_CHECKPOINT_EVIDENCE_VERSION,
+    DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
@@ -78,6 +78,7 @@ from wairu.sessions.required_check import (
     RESERVED_CHECK_TURN_VERSIONS,
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     SMOKE_CHECK_TURN_VERSIONS,
+    check_follows_rejected_proposal,
     check_reminder_needed,
     matches_verifier_call,
     readiness_result_sequence,
@@ -1189,7 +1190,8 @@ class CodingReceipts(JournalWriter):
                 or self.check_reminder_step is not None or self.inflight is not None or self.closed or self.tool_stall
                 or type(step) is not int or not 1 <= step < self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
                 or not previous or step != previous["step"] + 1 or (after_calls and not reserved_after_calls)
-                or previous.get("tool_round_rejected") or not check_reminder_needed(self)
+                or (previous.get("tool_round_rejected") and not check_follows_rejected_proposal(self, step))
+                or not check_reminder_needed(self)
             ):
                 raise ValueError("Invalid recorded required-check reminder")
             self.check_reminder_step = step
@@ -2225,7 +2227,11 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The required check outcome differs from its shell receipt")
             final_step = self.steps.get(max(self.steps, default=-1), {})
             last = final_step.get("tool_rejection")
-            expected_stop = self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall else TOOL_REJECTED if last else None
+            post_rejection_check = check_follows_rejected_proposal(self, self.check_reminder_step)
+            expected_stop = (
+                self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
+                else TOOL_REJECTED if last or post_rejection_check else None
+            )
             if not expected_stop and empty_tool_synthesis(final_step, self.empty_synthesis_limit):
                 redraft = self.final_redraft
                 if not redraft or redraft[0] > final_step["step"] or body.get("response") != EMPTY_SYNTHESIS_NOTICE:
@@ -2243,8 +2249,11 @@ class CodingReceipts(JournalWriter):
             truncated_tools = self.truncated_tool_stream
             if body.get("truncated_tool_stream") is not (True if truncated_tools else None):
                 raise ValueError("The closed result differs from the recorded tool cutoff")
+            report_output_limit = not expected_stop or (
+                post_rejection_check and last is None and not empty_tool_synthesis(final_step, self.empty_synthesis_limit)
+            )
             truncated = truncated_tools or (
-                self.opened.get("output_limit_redraft") and not expected_stop and final != "stop"
+                self.opened.get("output_limit_redraft") and report_output_limit and final != "stop"
                 and any(map(output_limited_answer, self.steps.values()))
             )
             if body.get("output_truncated") is not (True if truncated else None):
@@ -2450,7 +2459,7 @@ class CodingReceipts(JournalWriter):
             raise ValueError("The structured output has an unfinished tool call")
         if metadata.get("reason") == "moderation_blocked":
             check = AnswerCheck("moderation_blocked")
-        elif previous.get("tool_rejection"):
+        elif previous.get("tool_rejection") or check_follows_rejected_proposal(self, self.check_reminder_step):
             check = AnswerCheck("tool_proposal_rejected")
         elif previous.get("unexpected_response_tool_call"):
             check = AnswerCheck("unexpected_tool_call")
@@ -2969,7 +2978,7 @@ class CodingReceipts(JournalWriter):
             return None
         if step and not self._settled_tool_group(step - 1):
             return None
-        deferred = self.opened.get("required_check_evidence") == DEFERRED_CHECKPOINT_EVIDENCE_VERSION
+        deferred = self.opened.get("required_check_evidence") in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
         if deferred and not valid_check_after_rounds(step, self.tool_round_limit):
             return None
         if (schedule := self.opened.get("checkpoints")) is None:

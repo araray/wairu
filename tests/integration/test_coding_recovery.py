@@ -256,6 +256,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     finish_case = finish.read_text() if finish.exists() else ""
     reminder = workspace / "check-reminder"
     reminder_case = reminder.read_text() if reminder.exists() else None
+    terminal_check = workspace / "check-after-rejection"
+    terminal_check_case = terminal_check.read_text() if terminal_check.exists() else None
     preview_fixture = (workspace / "check-tail-lines").is_file()
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
     file_config = workspace / "file-case"
@@ -840,6 +842,39 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
+        if terminal_check_case is not None:
+            command = f"{shlex.quote(sys.executable)} verify.py"
+            guidance = "The ordinary tool loop stopped after an invalid proposal."
+            name = "patch_file"
+            if not feedback:
+                args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+            elif guidance in context[-1].content:
+                if tools:
+                    [verifier] = tools
+                    assert verifier.name == "run_command"
+                    assert verifier.parameters["properties"]["command"]["enum"] == [command]
+                    name, args = "run_command", {"command": command}
+                    if terminal_check_case == "wrong":
+                        args["command"] += " extra"
+                else:
+                    exit_code = 6 if terminal_check_case == "failed" else 0
+                    assert feedback[-1].tool_call_id == "terminal-run_command"
+                    assert f"Exit code: {exit_code}" in feedback[-1].content
+                    text = '{"finding":"Checked the partial candidate."}' if terminal_check_case == "structured" else (
+                        "Checked the partial candidate."
+                    )
+                    return {"message": {"role": "assistant", "content": text}}
+            elif terminal_check_case == "current" and len(feedback) == 1 and not context[-1].content.startswith(
+                "Your last native tool proposal was rejected"
+            ):
+                name, args = "run_command", {"command": command}
+            else:
+                assert any(tool.name == "patch_file" for tool in tools)
+                args = {"path": 42, "old_string": "value = 2", "new_string": "value = 3"}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"terminal-{name}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }]}}
         if readiness_step is not None:
             step = len(feedback)
             python = shlex.quote(sys.executable)
@@ -2950,6 +2985,63 @@ def test_reserved_headless_tool_round_recovers_the_verifier_once(workspace, cut,
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
+@pytest.mark.parametrize(("case", "cut"), [
+    ("passed", "check-reminder"), ("failed", "check-result"), ("wrong", None),
+    ("structured", None), ("current", None), ("legacy", None),
+])
+def test_terminal_tool_rejection_uses_only_the_reserved_check(workspace, case, cut):
+    from llmcore import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_validation", False):
+        pytest.skip("requires saved tool rejection feedback")
+    (workspace / "check-after-rejection").write_text(case)
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    rounds = 3 if case == "failed" else 6
+    options = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", str(rounds)]
+    if case == "failed":
+        with (workspace / "verify.py").open("a") as script:
+            script.write("raise SystemExit(6)\n")
+    if case == "legacy":
+        (workspace / "legacy-check-read-evidence").touch()
+    if case == "structured":
+        schema = workspace / "schema.json"
+        schema.write_text(json.dumps({
+            "type": "object", "properties": {"finding": {"type": "string"}}, "required": ["finding"],
+        }))
+        options.extend(["--response-schema", str(schema)])
+
+    check_step = 2 if case == "failed" else 3
+    if cut:
+        turn = interrupted(workspace, cut, launch_options=options)
+        assert turn.check_reminder_step == check_step
+        assert turn.steps[check_step - 1]["tool_rejection"]["repair"] is False
+        assert (workspace / "checks").exists() is (cut == "check-result")
+        code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    else:
+        code, result, error = run_host(workspace, [*options, "-p", PROMPT])
+        turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), result["turn_id"])
+    turn.load()
+
+    assert code == (4 if case == "structured" else 7) and result["tool_stop"] == "invalid_tool_proposal", (result, error)
+    if case == "structured":
+        assert result["response_validation"]["reason"] == "tool_proposal_rejected"
+    if case in {"current", "legacy"}:
+        assert turn.check_reminder_step is None
+    else:
+        assert turn.check_reminder_step == check_step
+    expected = {"failed": "failed", "legacy": "missing", "wrong": "missing"}.get(case, "passed")
+    assert result["required_check"]["status"] == expected
+    assert result["required_check"] == turn.status()["required_check"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    handlers = (workspace / "handlers").read_text().splitlines()
+    assert handlers == (["patch_file"] if expected == "missing" else ["patch_file", "run_command"])
+    if expected != "missing":
+        assert result["required_check"]["step"] == (1 if case == "current" else check_step)
+        assert (workspace / "checks").read_text() == "file checked\n"
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert (workspace / "handlers").read_text().splitlines() == handlers
+
+
 @pytest.mark.parametrize("case", ["passed", "resume", "redraft", "failed", "inconsistent", "legacy-conflict"])
 def test_finish_after_check_preserves_the_current_verifier_result(workspace, case):
     from benchmarks.chess_observations import report_trial
@@ -3477,7 +3569,7 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
         assert "check_finish" not in usage
 
 
-@pytest.mark.parametrize(("exit_code", "reservation"), [(0, None), (7, None), (0, "slash"), (7, "cli")])
+@pytest.mark.parametrize(("exit_code", "reservation"), [(0, None), (7, None), (0, "slash"), (7, "cli"), (0, "rejection")])
 def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, monkeypatch, exit_code, reservation):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
@@ -3501,10 +3593,21 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
     before = fixture.snapshot(workspace)
     before_git = fixture.git_state(workspace)
     preview = 8 if reservation else None
+    rejection = reservation == "rejection"
+    slash_reservation = reservation in {"slash", "rejection"}
+    total_rounds = 7 if rejection else 3
+
     class VerifierScript(ApprovalScript):
+        rejected = 0
+
         def answer(self, body):
             if reservation and fixture.TITLE not in json.dumps(body["messages"]):
                 if len(self.checks) == 2:
+                    if rejection and self.rejected < 2:
+                        assert "edit_file" in {tool["function"]["name"] for tool in body["tools"]}
+                        assert ("Your last native tool proposal was rejected" in body["messages"][-1]["content"]) == bool(self.rejected)
+                        self.rejected += 1
+                        return f"invalid-{self.rejected}", "edit_file", {**self.steps[1][1], "path": 42}
                     [tool] = body.get("tools") or []
                     function = tool["function"]
                     assert function["name"] == "run_command"
@@ -3513,6 +3616,8 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                         "properties": {"command": {"type": "string", "enum": [verifier]},
                                        "output_tail_lines": {"type": "integer", "enum": [preview]}},
                     }
+                    if rejection:
+                        assert "The ordinary tool loop stopped after an invalid proposal." in body["messages"][-1]["content"]
                 elif len(self.checks) == 3:
                     assert not body.get("tools")
             return super().answer(body)
@@ -3538,7 +3643,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             write_workspace_check(journal, str(workspace), next_verifier)
         launch_check = ["--require-check", verifier] if exit_code else []
         if reservation:
-            launch_check.extend(["--max-tool-rounds", "3"])
+            launch_check.extend(["--max-tool-rounds", str(total_rounds)])
         if reservation == "cli":
             launch_check.extend(["--reserve-check-round", "--check-tail-lines", str(preview)])
 
@@ -3549,7 +3654,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             if not exit_code:
                 peer.send(f"/verify {verifier}\r".encode())
                 peer.terminal(b"Required shell check for new turns")
-                if reservation == "slash":
+                if slash_reservation:
                     peer.send(b"/verify reserve\r")
                     peer.terminal(b"Final tool round reserved for verification.")
                     peer.send(f"/verify --tail-lines {preview}\r".encode())
@@ -3557,7 +3662,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 peer.send(b"/verify save\r")
                 peer.terminal(b"Workspace verifier saved.")
                 assert read_workspace_check_selection(journal, str(workspace)) == RequiredCheckSelection(
-                    verifier, reserve_round=reservation == "slash", output_tail_lines=preview,
+                    verifier, reserve_round=slash_reservation, output_tail_lines=preview,
                 )
                 assert not script.requests and not counter.exists()
             peer.send(f"/model deepseek:{fixture.MODEL}\r".encode())
@@ -3574,8 +3679,8 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             assert pending.opened["required_check"] == verifier
             assert pending.status()["required_check"]["status"] == "pending"
             if reservation:
-                assert pending.ordinary_tool_round_limit == pending.check_reminder_step == 2
-                assert pending.tool_round_limit == 3
+                assert pending.ordinary_tool_round_limit == total_rounds - 1 and pending.tool_round_limit == total_rounds
+                assert pending.check_reminder_step == (4 if rejection else 2)
             [approval] = pending.pending_approval_requests()
             assert workspace.joinpath("quote.py").read_text() == fixture.EXPECTED and not counter.exists()
             if not exit_code:
@@ -3598,11 +3703,13 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 review_verifier(script, "/allow 1")
                 peer.send(b"/allow 1\r")
                 peer.terminal(b"Required shell check " + line)
+                if rejection:
+                    peer.terminal(b"invalid native proposal")
                 peer.terminal(b"turn 1")
                 peer.send(b"/usage last\r")
                 peer.terminal(line)
                 if reservation:
-                    peer.terminal(b"2 ordinary + 1 reserved round")
+                    peer.terminal(f"{total_rounds - 1} ordinary + 1 reserved round".encode())
                 peer.send(b"/verify\r")
                 peer.terminal(next_verifier.encode())
                 peer.send(b"/quit\r")
@@ -3614,11 +3721,12 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         [reply] = json.loads(output)["turns"]
         check = reply["required_check"]
         assert check == summary["required_check"] and check["status"] == outcome and check["exit_code"] == exit_code
-        assert check.get("ordinary_round_limit") == (2 if reservation else None)
+        assert check.get("ordinary_round_limit") == (total_rounds - 1 if reservation else None)
         assert check.get("output_tail_lines") == preview
+        assert summary.get("tool_stop") == ("invalid_tool_proposal" if rejection else None)
         [history] = recorded_transcript_ranges(journal, str(workspace), "owner", pending.opened["llmcore_session_id"])
         restored = list(recorded_turn_rows(history))[-1]
-        assert restored["required_check"] == check and (restored.get("kind") == "diagnostic") == bool(exit_code)
+        assert restored["required_check"] == check and (restored.get("kind") == "diagnostic") == bool(exit_code or rejection)
         with journal.transaction() as db:
             transcript = read_conversation(db, str(workspace), turn_id, 0, None, 256)
         [closing] = [row for row in transcript["records"] if row["kind"] == "turn.closed"]

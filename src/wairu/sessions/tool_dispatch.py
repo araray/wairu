@@ -2854,8 +2854,10 @@ class ToolDispatcher:
             CHECK_REMINDER_VERSIONS,
             CHECKPOINT_NO_RESULT_PROMPT,
             CHECKPOINT_PROMPT,
+            REJECTED_PROPOSAL_CHECK_GUIDANCE,
             REQUIRED_CHECK_EVIDENCE_VERSIONS,
             SMOKE_CHECK_FEEDBACK,
+            check_follows_rejected_proposal,
             check_reminder_needed,
             checkpoint_repair_prompt,
             readiness_guidance,
@@ -3450,6 +3452,7 @@ class ToolDispatcher:
             await receipts.add("check.checkpoint", "0", **checkpoint)
         initial_readiness = readiness_guidance(receipts.opened) if reserves_check else None
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
+        check_after_rejection = reserves_check and check_follows_rejected_proposal(receipts, check_step)
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         for _round in range(start, round_limit):
             input_changed = False
@@ -3471,6 +3474,8 @@ class ToolDispatcher:
                 llmcore_tools = [check_tool.model_copy(update={"parameters": schema})]
                 if _round > 0 and not receipts.steps[_round - 1]["calls"]:
                     request_text, request_options = CHECK_REMINDER_PROMPT, {}
+                    if check_after_rejection:
+                        request_text += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
                 exclusive = {*exclusive, "run_command"}
             if check_finish_step is not None and _round >= check_finish_step:
                 llmcore_tools = None
@@ -3889,6 +3894,17 @@ class ToolDispatcher:
                         structured_output = response_schema.result(AnswerCheck("tool_proposal_rejected"), repair_step is not None)
                     if steering_enabled and await asyncio.to_thread(queued_steering, receipts):
                         raise UnsettledTurn("steering_boundary", "The preceding native tool group was rejected")
+                    if (reserves_check and check_step in (None, _round + 1)
+                            and check_follows_rejected_proposal(receipts, _round + 1)
+                            and check_reminder_needed(receipts)):
+                        if check_step is None:
+                            check_step = _round + 1
+                            await receipts.add("check.reminder", str(check_step), step=check_step)
+                        check_after_rejection = True
+                        continue
+                    break
+                if check_after_rejection and response_schema:
+                    structured_output = response_schema.result(AnswerCheck("tool_proposal_rejected"), repair_step is not None)
                     break
                 if response_schema:
                     if repair_step == _round + 1:
@@ -4100,6 +4116,8 @@ class ToolDispatcher:
                 and check["step"] == _round
             ):
                 continuation += "\n\nPytest reported failures with shell exit 0. The required check is incomplete."
+            if check_after_rejection:
+                continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
             results_text = format_tool_results_as_message(
                 round_results, continuation=continuation, include_error_code=include_error_code,
             )
@@ -4122,6 +4140,10 @@ class ToolDispatcher:
         if tool_stall:
             stop = tool_stall.get("reason", TOOL_STALLED)
             response_text = stalled_tool_response(stop, response_text)
+        elif check_after_rejection:
+            stop = TOOL_REJECTED
+            if empty_synthesis:
+                response_text = EMPTY_SYNTHESIS_NOTICE
         elif empty_synthesis:
             response_text, stop = EMPTY_SYNTHESIS_NOTICE, TOOL_SYNTHESIS_EMPTY
         else:

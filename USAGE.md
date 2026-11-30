@@ -10123,6 +10123,13 @@ resume. The `required_check` result includes `ordinary_round_limit` for
 these turns. Headless JSONL and `wairu turn watch` report `check.reminder`
 when Wairu requests the check.
 
+If Wairu runs out of proposal corrections during ordinary work, Lite can
+use the reservation immediately to verify the candidate left on disk.
+Only the exact required command is available, and it goes through the
+usual approval. A passing check still records the turn's
+`invalid_tool_proposal` stop. The headless exit remains 7 for that stop,
+or 4 when it also invalidates a requested structured response.
+
 Add `--check-tail-lines N` to bind 1 to 2,000 final lines per output stream
 to the exact verifier. A dedicated verifier request pins both arguments.
 The normal shell exit still governs the check, and `required_check` includes
