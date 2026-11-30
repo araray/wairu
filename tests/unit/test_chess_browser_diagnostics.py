@@ -50,6 +50,41 @@ def test_chess_browser_reports_scoped_asset_failures_without_a_dom_snapshot(grad
     assert "static_asset_failures" not in page.failure_observations()
 
 
+def test_keyboard_move_http_evidence_is_scoped_to_the_fresh_game(grader):
+    origin = "http://127.0.0.1:4000/"
+    url = origin + "api/games/private-game-id/moves"
+    page = grader._Page(None, origin)
+    page.document_loader = "active"
+    page.evaluate = lambda _expression: None
+    page.watch_keyboard_move("private-game-id")
+
+    def request(ident, url, *, loader="active", method="POST"):
+        page.observe({"method": "Network.requestWillBeSent", "params": {
+            "requestId": ident, "loaderId": loader, "request": {"url": url, "method": method},
+        }})
+
+    def response(ident, url, status):
+        page.observe({"method": "Network.responseReceived", "params": {
+            "requestId": ident, "loaderId": "active", "response": {"url": url, "status": status},
+        }})
+
+    request("previous", url, loader="old")
+    request("other-game", origin + "api/games/other/moves")
+    request("other-method", url, method="GET")
+    request("wrong-origin", "http://example.invalid/api/games/private-game-id/moves")
+    request("first", url)
+    request("second", url)
+    response("previous", url, 200)
+    response("first", url, 422)
+    response("second", "http://example.invalid/private", 200)
+    observed = page.failure_observations()["keyboard_move"]
+    assert observed == {
+        "focused_squares": [], "server_state": "unavailable", "move_request_count": 2, "move_http_statuses": [422, None],
+    }
+    page.reset_observations()
+    assert "keyboard_move" not in page.failure_observations()
+
+
 @pytest.mark.parametrize(("points", "expected_side"), [
     ({"e2": (120, 189, 0, 102), "e4": (120, 109, 0, 102)}, 48),
     ({"e2": (120, 189, 0, 102), "e4": (120, 169, 0, 102)}, 20),

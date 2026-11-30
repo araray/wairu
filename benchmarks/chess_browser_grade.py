@@ -34,7 +34,9 @@ _ACTIVE_GAME = "[data-chess-game]"
 _ASSET_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:js|mjs|cjs|css)\Z")
 _PENDING_ASSET_LIMIT = 64
 _ASSET_FAILURE_LIMIT = 8
+_MOVE_REQUEST_LIMIT = 8
 _MAX_CANVAS_CLIP_RADIUS = 24
+_KEYBOARD_SQUARES = ("e2", "e4")
 _FAILURE_SNAPSHOT = """
 (() => {
     const canvas = document.querySelector('canvas[data-chess-webgl]');
@@ -68,6 +70,21 @@ _DRAW_OBSERVATION = """
     }
 })();
 """
+_KEYBOARD_OBSERVATION = """
+(() => {
+    const squares = {e2: {enter: false, click: false}, e4: {enter: false, click: false}};
+    const observe = event => {
+        if (!event.isTrusted) return;
+        const square = event.target?.closest?.('[data-chess-square]')?.dataset.chessSquare;
+        if (!Object.hasOwn(squares, square)) return;
+        if (event.type === 'keydown' && event.key === 'Enter') squares[square].enter = true;
+        if (event.type === 'click') squares[square].click = true;
+    };
+    document.addEventListener('keydown', observe, true);
+    document.addEventListener('click', observe, true);
+    Object.defineProperty(window, '__wairuChessKeyboard', {value: () => squares});
+})();
+"""
 
 
 class _Bridge(BaseRequestHandler):
@@ -98,6 +115,9 @@ class _Page:
         self.exceptions = 0
         self.first_static_exception = None
         self.canvas_move = None
+        self.keyboard_move = None
+        self.move_url = None
+        self.move_requests = {}
         self.game_requests = {}
         self.document_loader = None
         self.static_requests = {}
@@ -138,6 +158,9 @@ class _Page:
             if (request["method"] == "POST" and request["url"] == self.game_url
                     and len(self.game_requests) < 8):
                 self.game_requests[request_id] = None
+            if (self.move_url is not None and request["method"] == "POST" and request["url"] == self.move_url
+                    and params.get("loaderId") == self.document_loader and len(self.move_requests) < _MOVE_REQUEST_LIMIT):
+                self.move_requests.setdefault(request_id, None)
             self.static_requests.pop(request_id, None)  # Redirects reuse the request ID.
             if len(self.static_requests) < _PENDING_ASSET_LIMIT and (asset := self.static_asset(request["url"])):
                 self.static_requests[request_id] = params.get("loaderId"), asset
@@ -147,6 +170,9 @@ class _Page:
             status = response["status"]
             if params["requestId"] in self.game_requests:
                 self.game_requests[params["requestId"]] = status
+            if (params["requestId"] in self.move_requests and response.get("url") == self.move_url
+                    and 100 <= status <= 599):
+                self.move_requests[params["requestId"]] = int(status)
             if 400 <= status <= 599 and (asset := self.static_asset(response.get("url"))):
                 self.static_requests.pop(params["requestId"], None)
                 self.record_static_failure(params.get("loaderId"), asset, http_status=int(status))
@@ -236,7 +262,18 @@ class _Page:
             result["static_asset_failures"] = failures
         if self.canvas_move is not None:
             result["canvas_move"] = self.canvas_move
+        if self.keyboard_move is not None:
+            result["keyboard_move"] = self.keyboard_observations()
         return result
+
+    def watch_keyboard_move(self, game_id):
+        self.move_url = f"{self.game_url}/{game_id}/moves"
+        self.keyboard_move = {"focused_squares": [], "server_state": "unavailable"}
+        self.evaluate(_KEYBOARD_OBSERVATION)
+
+    def keyboard_observations(self):
+        return {**self.keyboard_move, "move_request_count": len(self.move_requests),
+                "move_http_statuses": list(self.move_requests.values())}
 
     def screenshot_patch(self, clip):
         from PIL import Image
@@ -245,12 +282,13 @@ class _Page:
         with Image.open(BytesIO(b64decode(result["data"], validate=True))) as image:
             return image.convert("RGB")
 
-    def press_enter(self, selector):
-        self.find(selector, """
+    def press_enter(self, square):
+        self.find(_square(square), """
             if (!node || !node.getClientRects().length) return false;
             node.focus();
             return document.activeElement === node;
         """, issue="square_not_keyboard_focusable")
+        self.keyboard_move["focused_squares"].append(square)
         for action in ("keyDown", "keyUp"):
             self.call("Input.dispatchKeyEvent", type=action, key="Enter", code="Enter", windowsVirtualKeyCode=13,
                       **({"text": "\r"} if action == "keyDown" else {}))
@@ -258,6 +296,45 @@ class _Page:
 
 def _square(square):
     return f'[data-chess-square="{square}"]'
+
+
+def _played_e2e4(state):
+    return state["history"] == ["e2e4"] and state["fen"].split()[:2] == [_AFTER_E4, "b"]
+
+
+def _play_keyboard_move(page, client, fresh):
+    from websocket import WebSocketException
+
+    diagnostic_errors = (GradeFailure, OSError, ValueError, http.client.HTTPException, WebSocketException)
+    served = None
+    with suppress(*diagnostic_errors):
+        page.watch_keyboard_move(fresh["id"])
+    try:
+        for square in _KEYBOARD_SQUARES:
+            page.press_enter(square)
+        page.find(_square("e4") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
+                  issue="legal_move_did_not_render")
+        served = client.get(fresh)
+        _require(_played_e2e4(served), "rendered_move_missing_from_backend")
+    finally:
+        if served is None:
+            with suppress(*diagnostic_errors):
+                served = client.get(fresh)
+        if served is not None:
+            if _played_e2e4(served):
+                page.keyboard_move["server_state"] = "expected_move"
+            elif (served["fen"], served["history"]) == (fresh["fen"], fresh["history"]):
+                page.keyboard_move["server_state"] = "unchanged"
+            else:
+                page.keyboard_move["server_state"] = "different_move"
+        with suppress(*diagnostic_errors):
+            events = page.evaluate("window.__wairuChessKeyboard?.()")
+            if isinstance(events, dict) and all(isinstance(events.get(square), dict) for square in _KEYBOARD_SQUARES):
+                page.keyboard_move["trusted_events"] = {
+                    square: {kind: events[square].get(kind) is True for kind in ("enter", "click")}
+                    for square in _KEYBOARD_SQUARES
+                }
+    return page.keyboard_observations()
 
 
 def _grade_page(page, client, origin, renderer, *, startup_only=False):
@@ -289,6 +366,8 @@ def _grade_page(page, client, origin, renderer, *, startup_only=False):
             case["observations"] = page.failure_observations(snapshot)
         except (OSError, ValueError, http.client.HTTPException, WebSocketException) as exc:
             case = {"passed": False, "reason": "browser_connection_failed", "detail": type(exc).__name__}
+            if page.keyboard_move is not None:
+                case["observations"] = {"keyboard_move": page.keyboard_observations()}
         checks.append({"case": name, "renderer": renderer, "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
                        **case})
         return case["passed"]
@@ -331,22 +410,14 @@ def _grade_page(page, client, origin, renderer, *, startup_only=False):
             page.find(_square("e2") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
                       issue="illegal_move_changed_rendered_board")
 
-    def verify_move(fresh):
-        served = client.get(fresh)
-        return served["history"] == ["e2e4"] and served["fen"].split()[:2] == [_AFTER_E4, "b"]
-
     def play_legal():
         fresh = open_game(initial["id"])
         if webgl:
-            observations = _play_canvas_move(page, lambda: verify_move(fresh))
-            _unchanged(client.get(initial), initial, "illegal_browser_move_changed_game")
-            return observations
-        page.press_enter(_square("e2"))
-        page.press_enter(_square("e4"))
-        page.find(_square("e4") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
-                  issue="legal_move_did_not_render")
-        _require(verify_move(fresh), "rendered_move_missing_from_backend")
+            observations = _play_canvas_move(page, lambda: _played_e2e4(client.get(fresh)))
+        else:
+            observations = {"keyboard_move": _play_keyboard_move(page, client, fresh)}
         _unchanged(client.get(initial), initial, "illegal_browser_move_changed_game")
+        return observations
 
     if check("start_local_game", start) and not startup_only:
         check("reject_illegal_square", reject_illegal)
