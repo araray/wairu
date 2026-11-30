@@ -416,8 +416,8 @@ def print_command(
     if reserve_check_round and (effective_engine != "lite" or max_tool_rounds < 2):
         print("Error: --reserve-check-round requires Lite and at least two tool rounds.", file=sys.stderr)
         return EXIT_FATAL
-    if key_from_dotenv is not None and (effective_engine != "lite" or budget is not None or preview_context):
-        print("Error: --key-from-dotenv requires a direct headless Lite run or resume.", file=sys.stderr)
+    if key_from_dotenv is not None and (effective_engine not in ("lite", "darwin") or budget is not None or preview_context):
+        print("Error: --key-from-dotenv requires a direct headless Lite or Darwin run, or a recorded Lite resume.", file=sys.stderr)
         return EXIT_FATAL
     if preview_context and effective_engine != "lite":
         print("Error: --preview-context requires --engine lite", file=sys.stderr)
@@ -434,7 +434,9 @@ def print_command(
             print("Error: --effort requires a new direct route", file=sys.stderr)
             return EXIT_FATAL
     explicit_instance = provider is not None and (provider_default_model or record_turn or effective_engine != "darwin")
-    direct_route = resume_turn is None and budget is None and (qualified or effort is not None or explicit_instance)
+    direct_route = resume_turn is None and budget is None and (
+        qualified or effort is not None or explicit_instance or key_from_dotenv is not None
+    )
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
     # this run's effective config (which honors --config), not from its own
@@ -1205,6 +1207,7 @@ async def _run_headless(
                 stream=stream,
                 effort=route_options.get("effort"),
                 listed_effort=route_options.get("listed_effort", False),
+                pin_route=key_from_dotenv is not None,
                 recorder=recorder,
             )
             if handled:
@@ -1622,6 +1625,7 @@ async def _run_headless_darwin(
     stream: HeadlessJsonl | None = None,
     effort: str | None = None,
     listed_effort: bool = False,
+    pin_route: bool = False,
     recorder: TraceRecorder | None = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
@@ -1678,6 +1682,7 @@ async def _run_headless_darwin(
             max_iterations=max_iterations,
             rune_catalog=rune_catalog,
             persona_tool_allow=persona_tool_allow,
+            pin_route=pin_route,
             **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
             **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
             **({"trace": recorder} if recorder is not None else {}),

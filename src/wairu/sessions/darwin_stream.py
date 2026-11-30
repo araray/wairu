@@ -126,20 +126,23 @@ def streaming_available(manager: Any) -> bool:
     return cycle is not None and callable(getattr(cycle, "run_streaming", None))
 
 
-class _DarwinEffortRoute:
+class _DarwinDirectRoute:
     """Bind the cycle's model phases to one validated provider and model."""
 
-    def __init__(self, provider_manager: Any, provider: str, model: str, effort: str, listed_effort: bool):
-        from wairu.repl.route_picker import provider_effort_options
-
+    def __init__(self, provider_manager: Any, provider: str, model: str, effort: str | None, listed_effort: bool):
         self._manager = provider_manager
         self._provider = provider_manager.get_provider(provider)
         self._model = model
-        self._options = provider_effort_options(self._provider, model, effort, listed_effort=listed_effort)
-        supported = self._provider.get_supported_parameters(model)
-        if not self._options.keys() <= supported.keys():
-            raise ValueError("The selected Darwin route cannot send this reasoning effort.")
-        self._sampling = "temperature" in supported
+        self._options: dict[str, Any] = {}
+        self._sampling = True
+        if effort is not None:
+            from wairu.repl.route_picker import provider_effort_options
+
+            self._options = provider_effort_options(self._provider, model, effort, listed_effort=listed_effort)
+            supported = self._provider.get_supported_parameters(model)
+            if not self._options.keys() <= supported.keys():
+                raise ValueError("The selected Darwin route cannot send this reasoning effort.")
+            self._sampling = "temperature" in supported
 
     def get_provider(self, name: str | None = None) -> Any:
         if name is not None and self._manager.get_provider(name) is not self._provider:
@@ -677,6 +680,7 @@ async def stream_cognitive_updates(
     skip_validation: bool = True,
     effort: str | None = None,
     listed_effort: bool = False,
+    pin_route: bool = False,
     usage: DarwinUsage | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
@@ -703,6 +707,7 @@ async def stream_cognitive_updates(
             handler remains the real gate.
         effort: Validated reasoning effort for the direct provider and model.
         listed_effort: Use the effort parameter from the provider's live catalog.
+        pin_route: Require the selected provider and model even with default effort.
         usage: Optional collector for provider attempts made in this stream.
 
     Yields:
@@ -714,14 +719,14 @@ async def stream_cognitive_updates(
     cycle = cognitive_cycle_of(manager)
     if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
         raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
-    if effort is not None:
+    if pin_route or effort is not None:
         provider_manager = getattr(cycle, "provider_manager", None)
         if not provider or not model or not callable(getattr(provider_manager, "chat_completion_with_retry", None)):
-            raise ValueError("Darwin reasoning effort requires a direct provider and model.")
+            raise ValueError("Darwin requires a direct provider and model for this launch.")
         # The cycle keeps its work on the supplied state. Copy its dependency
         # references so this turn's route cannot affect another run.
         cycle = copy(cycle)
-        cycle.provider_manager = _DarwinEffortRoute(provider_manager, provider, model, effort, listed_effort)
+        cycle.provider_manager = _DarwinDirectRoute(provider_manager, provider, model, effort, listed_effort)
 
     single_agent = getattr(manager, "single_agent", None)
     prepare_streaming_state(

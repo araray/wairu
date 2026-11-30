@@ -290,6 +290,35 @@ class TestStreamingSurface:
                 )
             )
 
+    async def test_pinned_stream_blocks_other_routes_without_changing_default_effort(self):
+        selected, alternate = object(), object()
+        send = AsyncMock()
+        providers = SimpleNamespace(
+            get_provider={"selected": selected, "alternate": alternate}.__getitem__,
+            chat_completion_with_retry=send,
+        )
+
+        class RouteCycle(FakeCycle):
+            async def run_streaming(self, **kwargs):
+                route = self.provider_manager
+                assert route.get_provider() is selected
+                with pytest.raises(ValueError, match="change the selected provider"):
+                    route.get_provider("alternate")
+                with pytest.raises(ValueError, match="change the selected model"):
+                    await route.chat_completion_with_retry(selected, model="wrong")
+                await route.chat_completion_with_retry(selected, model="m", temperature=0.1)
+                yield make_update(is_final=True)
+
+        cycle = RouteCycle([])
+        cycle.provider_manager = providers
+        await collect(stream_cognitive_updates(
+            make_darwin_manager(cycle), agent_state=make_agent_state(), session_id="pinned", goal="g",
+            provider="selected", model="m", pin_route=True,
+        ))
+
+        send.assert_awaited_once_with(selected, model="m", temperature=0.1)
+        assert cycle.provider_manager is providers
+
 
 # ---------------------------------------------------------------------------
 # register_plugin_tools (REPL-side bridging)

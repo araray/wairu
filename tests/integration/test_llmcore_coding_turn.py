@@ -669,7 +669,7 @@ def test_headless_darwin_exposes_typed_auth_failure_without_provider_body(tmp_pa
     assert "private provider detail" not in result.stdout + capture.read_text()
 
 
-@pytest.mark.parametrize("mode", ["headless", "retained", "avui"])
+@pytest.mark.parametrize("mode", ["headless", "retained", "avui", "named-key"])
 def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch, mode):
     if mode == "avui":
         pytest.importorskip("avui")
@@ -692,6 +692,16 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
     traces = workspace / "captures"
     traces.mkdir()
     prompt = "Give a short answer about this private Darwin fixture."
+    auth = []
+    if mode == "named-key":
+        class Handler(replacement.BaseHTTPRequestHandler):
+            def parse_request(self):
+                parsed = super().parse_request()
+                if parsed:
+                    auth.append((self.path, self.headers.get("Authorization")))
+                return parsed
+
+        monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
     with replacement.serve(script) as endpoint:
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
@@ -705,6 +715,18 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
         ).replace('thinking="disabled"', 'responses_api="never"'))
         command = ["--config", str(profile)]
         capture_flags = ["--engine", "darwin", "--trace-context", "--trace-http"]
+        if mode == "named-key":
+            profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"\n', "").replace(
+                '/v1"', '/selected/v1"',
+            ).replace('default_provider="openai"', 'default_provider="alternate"') + (
+                f'\n[providers.alternate]\ntype="openai"\nbase_url="{endpoint}/alternate/v1"\n'
+                'api_key="alternate-api-key"\ndefault_model="gpt-4.1-mini"\n'
+            ))
+            (workspace / ".env").write_text(f'OPENAI_API_KEY=ambient-key\nLLMCORE_PROVIDERS__OPENAI__BASE_URL={endpoint}/ambient/v1\n')
+            key_file = tmp_path / "provider.env"
+            key_file.write_text(f'DARWIN_KEY={replacement.KEY}\nUNRELATED=unused-value\n')
+            command.extend(["--provider", "openai", "--model", "gpt-4.1-mini",
+                            "--key-from-dotenv", str(key_file), "DARWIN_KEY"])
         if mode == "avui":
             profile.write_text(profile.read_text().replace('default_provider="openai"', 'default_provider="desk"')
                                .replace('[providers.openai]', '[providers.desk]\ntype="openai"'))
@@ -745,6 +767,11 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
             ], env, workspace, 45)
             assert not timed_out and code == 0, (stdout, stderr)
             assert json.loads(stdout)["response"] == reply
+            if mode == "named-key":
+                assert auth and all(path.startswith("/selected/v1/") and value == f"Bearer {replacement.KEY}"
+                                    for path, value in auth)
+                assert all(r["body"]["model"] == "gpt-4.1-mini" for r in script.requests)
+                assert all(value not in stdout + stderr for value in (replacement.KEY.encode(), b"ambient-key", b"unused-value"))
 
     report = inspect_trace(capture, include_context=True)
     assert report["closed"] and report["exit_code"] == 0 and report["missing_events"] == 0

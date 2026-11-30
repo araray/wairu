@@ -9521,7 +9521,18 @@ clear that source before using the flag.
 
 Use the same flag with `--resume-turn ID` to supply the key again for
 the recorded provider route. A completed turn can be replayed without
-opening the source file. The option applies to direct headless Lite routes.
+opening the source file.
+
+For a new unrecorded Darwin turn, use `--engine darwin`. Every model phase
+uses the selected provider and model, including at default effort. Named
+routes and recorded turn resume use Lite.
+
+```sh
+wairu-next --config profile.toml --engine darwin --model openrouter:z-ai/glm-5.3-flash \
+  --effort low --key-from-dotenv /path/to/private.env OPENROUTER_API_KEY_NEW \
+  --permission-mode deny-all --allowed-tools read_file_lines \
+  -p 'Review the project and cite the relevant source ranges.'
+```
 
 ### Preview the opening headless context
 

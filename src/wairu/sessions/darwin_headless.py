@@ -102,6 +102,7 @@ async def run_headless_darwin_turn(
     on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
     effort: str | None = None,
     listed_effort: bool = False,
+    pin_route: bool = False,
     trace: TraceRecorder | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
@@ -132,6 +133,7 @@ async def run_headless_darwin_turn(
         on_tool_outcome: Optional observer for completed public tool records.
         effort: Optional validated reasoning effort for the selected route.
         listed_effort: Use the provider's catalog-specific effort parameter.
+        pin_route: Require the selected provider and model even with default effort.
         trace: Optional semantic recorder for provider and tool observations.
 
     Returns:
@@ -232,6 +234,7 @@ async def run_headless_darwin_turn(
         skip_validation=skip_validation,
         effort=effort,
         listed_effort=listed_effort,
+        pin_route=pin_route,
         usage=usage,
     )
     try:

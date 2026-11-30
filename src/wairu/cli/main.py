@@ -384,7 +384,7 @@ def main_callback(
     route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
     key_from_dotenv: tuple[Path, str] | None = typer.Option(
         None, "--key-from-dotenv", metavar="FILE VARIABLE",
-        help="Use one literal dotenv value as the selected provider's key for this headless Lite launch.",
+        help="Use one literal dotenv value as the selected provider's key for this direct headless launch.",
     ),
     max_tool_rounds: int | None = typer.Option(
         None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",
