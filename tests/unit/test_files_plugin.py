@@ -619,6 +619,36 @@ class TestEditFile:
         assert "errors" in result
         assert f.read_text() == "x\nx\n"
 
+    @pytest.mark.parametrize("atomic", [False, True])
+    async def test_edit_file_mixed_success_and_ambiguity(self, initialized_plugin, tmp_path, atomic):
+        f = tmp_path / "mixed.txt"
+        f.write_bytes(b"unique\r\nduplicate\r\nduplicate\r\n")
+        result = await initialized_plugin.edit_file(path=str(f), atomic=atomic, edits=[
+            {"old": "unique", "new": "changed"},
+            {"old": "duplicate", "new": "ambiguous"},
+        ])
+        assert result["applied"] == (0 if atomic else 1) and result["failed"] == 1
+        assert result["errors"] == ["edit 1: old text appears 2 times (not unique)"]
+        assert ("revision" in result) is not atomic
+        assert f.read_bytes() == (b"unique" if atomic else b"changed") + b"\r\nduplicate\r\nduplicate\r\n"
+
+    async def test_atomic_edit_file_preserves_a_write_after_its_implicit_read(self, initialized_plugin, tmp_path, monkeypatch):
+        from wairu.plugins.builtin import files
+
+        target = tmp_path / "concurrent.txt"
+        target.write_bytes(b"original\n")
+        apply = files.apply_text_edits
+
+        def propose_then_write(content, edits):
+            proposal = apply(content, edits)
+            target.write_bytes(b"external change\n")
+            return proposal
+
+        monkeypatch.setattr(files, "apply_text_edits", propose_then_write)
+        result = await initialized_plugin.edit_file(str(target), [{"old": "original", "new": "replacement"}], atomic=True)
+        assert "Stale file revision" in result["error"]
+        assert target.read_bytes() == b"external change\n"
+
     async def test_edit_file_missing_old_reports_error(self, initialized_plugin, tmp_path):
         f = tmp_path / "c.txt"
         f.write_text("hello\n")

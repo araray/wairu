@@ -10,10 +10,8 @@ The preview is surfaced to the approval flow (see
 the exact edit — not just the raw arguments — before granting approval.
 
 The preview mirrors each tool's own write logic WITHOUT side effects: it
-never writes, and a preview failure (unreadable file, non-unique
-``old_string``, oversized file) degrades to a diff-less preview carrying an
-``error`` note instead of raising.  The tool itself remains the source of
-truth — a preview is advisory only.
+never writes. A preview failure carries an ``error`` note. An invalid
+all-or-nothing batch can be rejected before offering approval.
 """
 
 from __future__ import annotations
@@ -33,6 +31,7 @@ from wairu.plugins.text_edits import (
     apply_text_edits,
     byte_revision,
     decode_editable,
+    rejected_edit_batch,
     replace_unique_text,
 )
 from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
@@ -58,10 +57,10 @@ class MutationPreview:
         diff: Unified diff of current vs. proposed content (``""`` when no
             textual diff could be computed — see ``error`` — or when the
             proposed content is identical).
-        error: Why no diff could be computed (e.g. the edit's
-            ``old_string`` does not match), or ``None``.  A preview error
-            does NOT block the tool; the tool will surface its own error.
+        error: Why the preview could not produce a diff, if available.
         image_bytes: Total original and proposed bytes available for undo.
+        rejected_batch: The preview verified that an all-or-nothing batch
+            contains at least one failed replacement.
     """
 
     path: str
@@ -74,6 +73,7 @@ class MutationPreview:
     files: list[dict] | None = None
     proposed_text: str | None = field(default=None, repr=False, compare=False)
     image_bytes: int | None = field(default=None, repr=False, compare=False)
+    rejected_batch: bool = False
 
 
 def mutation_target_path(
@@ -229,6 +229,11 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
             )
         proposed, applied, errors = apply_text_edits(current, edits)
         failed_edits = len(errors)
+        if errors and arguments.get("atomic") is True:
+            return MutationPreview(
+                path=str(target), revision=revision, error=rejected_edit_batch(errors),
+                failed_edits=failed_edits, rejected_batch=True,
+            )
         error = None if applied else "no edit applies cleanly (tool will fail)"
     else:
         proposed, error = _propose_content(tool_name, arguments, current)

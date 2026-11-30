@@ -161,6 +161,18 @@ class TestComputeMutationPreview:
         assert preview.diff == ""
         assert preview.error is not None
 
+    def test_atomic_edit_file_does_not_offer_a_partial_diff(self, tmp_path):
+        target = tmp_path / "mixed.txt"
+        target.write_text("unique\nduplicate\nduplicate\n")
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [{"old": "unique", "new": "changed"}, {"old": "duplicate", "new": "ambiguous"}],
+        })
+        assert preview.rejected_batch and preview.failed_edits == 1
+        assert "No edits were applied" in preview.error and "2 times" in preview.error
+        assert not preview.diff and preview.proposed_revision is None
+        assert target.read_text() == "unique\nduplicate\nduplicate\n"
+
     def test_target_path_expansion(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         resolved = mutation_target_path("write_file", {"path": "rel.txt"})

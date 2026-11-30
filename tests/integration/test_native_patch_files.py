@@ -9,6 +9,100 @@ from threading import Lock
 import pytest
 
 
+def test_avui_rejects_a_partial_edit_then_recovers_the_corrected_approval(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    target = root / "target.txt"
+    original = b"name=old\r\nx=one\r\nx=two\r\n"
+    expected = b"name=new\r\nx=fixed\r\nx=two\r\n"
+    target.write_bytes(original)
+    target.chmod(0o640)
+    arguments = {"path": target.name, "expected_revision": byte_revision(original)}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.step = 0
+
+        def answer(self, request):
+            messages = request["messages"]
+            if fixture.TITLE in json.dumps(messages) and not request.get("tools"):
+                return "All-or-nothing edit"
+            current = self.step
+            self.step += 1
+            if current == 0:
+                edit = next(item["function"] for item in request["tools"] if item["function"]["name"] == "edit_file")
+                atomic = edit["parameters"]["properties"]["atomic"]
+                assert atomic["default"] is True and atomic["enum"] == [True]
+                return "invalid-batch", "edit_file", {**arguments, "edits": [
+                    {"old": "name=old", "new": "name=new"}, {"old": "x=", "new": "other="},
+                ]}
+            if current == 1:
+                _, feedback = fixture.native_feedback(messages, "invalid-batch")
+                assert "No edits were applied" in feedback[1] and "not unique" in feedback[1]
+                assert target.read_bytes() == original
+                return "corrected-batch", "edit_file", {**arguments, "edits": [
+                    {"old": "name=old", "new": "name=middle"},
+                    {"old": "name=middle", "new": "name=new"},
+                    {"old": "x=one", "new": "x=fixed"},
+                ]}
+            assert current == 2
+            _, feedback = fixture.native_feedback(messages, "corrected-batch")
+            result = json.loads(feedback[1])
+            assert result["applied"] == 3 and result["failed"] == 0
+            assert result["revision"] == byte_revision(expected)
+            return "The full edit was applied."
+
+    script = Script()
+    entry = Path(sys.executable).with_name("wairu-next")
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns"]
+        launch = [*command, "--session", "atomic-edit", "--model", f"deepseek:{fixture.MODEL}"]
+        with Peer(launch, env, root, 45, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Apply the two requested changes as one batch.\r")
+            peer.terminal(b"/allow 1")
+            [stream] = journal.streams(str(root), "coding")
+            turn = CodingReceipts(journal, str(root), stream["id"], parent="atomic-edit")
+            turn.load()
+            bad = turn.results[turn.call_key(0, "invalid-batch")]
+            assert bad["executed"] is False and bad["result"]["error_code"] == "invalid_args"
+            [approval] = turn.pending_approval_requests()
+            assert list(turn.requests.values()) == [approval] and approval["call_id"] == "corrected-batch"
+            assert approval["file"]["before"] == byte_revision(original)
+            assert approval["file"]["after"] == byte_revision(expected)
+            assert "+name=new" in approval["diff"] and "+x=fixed" in approval["diff"]
+            assert target.read_bytes() == original
+            peer.kill()
+
+        with Peer([*command, "--resume-turn", turn.id], env, root, 45, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"/allow 1")
+            turn.load()
+            assert list(turn.pending_approval_requests()) == [approval]
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"The full edit was applied.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    turn.load()
+    assert len(turn.approvals) == len(turn.effects) == 1
+    assert target.read_bytes() == expected and target.stat().st_mode & 0o777 == 0o640
+    assert script.step == 3 and not script.failures
+
+
 @pytest.mark.parametrize("tool", ["write_file", "patch_file", "edit_file"])
 def test_headless_reports_a_busy_directory_and_accepts_a_fresh_edit(tmp_path, tool):
     fcntl = pytest.importorskip("fcntl")

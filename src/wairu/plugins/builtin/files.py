@@ -63,6 +63,7 @@ from wairu.plugins.text_edits import (
     apply_text_edits,
     byte_revision,
     read_editable,
+    rejected_edit_batch,
     replace_unique_text,
 )
 from wairu.plugins.workspace import file_reference_dirs, open_canonical_directory, resolve_workspace_path
@@ -662,6 +663,7 @@ class FilesPlugin(WairuPlugin):
         path: str,
         edits: list[dict[str, str]],
         expected_revision: str = "",
+        atomic: bool = False,
     ) -> dict[str, Any]:
         """Apply multiple find-and-replace edits to one file.
 
@@ -670,6 +672,7 @@ class FilesPlugin(WairuPlugin):
             edits: Ordered list of ``{old, new}`` mappings. Each ``old`` must
                 be unique in the file at the point it is applied.
             expected_revision: Optional full-file revision from read_file_lines.
+            atomic: Require every replacement to apply before writing the file.
 
         Returns:
             Dict with ``path``, ``applied`` (count), ``failed`` (count),
@@ -690,8 +693,15 @@ class FilesPlugin(WairuPlugin):
         except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 
+        if atomic and not expected_revision:
+            expected_revision = byte_revision(content.encode("utf-8"))
         content, applied, errors = apply_text_edits(content, edits)
 
+        if atomic and errors:
+            return {
+                "path": str(resolved), "applied": 0, "failed": len(errors), "errors": errors,
+                "error": rejected_edit_batch(errors),
+            }
         if applied == 0:
             return {
                 "path": str(resolved),

@@ -3500,6 +3500,15 @@ When a guarded edit has an undo snapshot, `/undo` compares the current bytes
 against the intended post-image before restoring or deleting anything. On
 conflict, it keeps both the human edit and the snapshot.
 
+### Apply several replacements to one file
+
+New Lite coding turns apply a built-in local `edit_file` batch as a single
+change. Replacements match in order, so a later replacement can build on
+an earlier one. A missing or ambiguous match rejects the batch. Wairu
+returns the failed replacement and asks for unique surrounding text.
+When the file can be previewed, that rejection happens before any
+approval prompt. A valid batch shows the complete diff for review.
+
 ### Review several file edits together
 
 When a tool needs approval in AVUI, press **Alt+R** to open its review panel.

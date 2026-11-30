@@ -100,3 +100,11 @@ def apply_text_edits(content: str, edits: list[Any]) -> tuple[str, int, list[str
         content = updated
         applied += 1
     return content, applied, errors
+
+
+def rejected_edit_batch(errors: list[str]) -> str:
+    """Explain why a batch was rejected without copying file content."""
+    details = ". ".join(errors[:4])
+    if len(errors) > 4:
+        details += f". {len(errors) - 4} more replacements failed"
+    return f"No edits were applied. {details}. Re-read the file and use unique surrounding text."

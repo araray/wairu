@@ -149,6 +149,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     from wairu.sessions import tool_dispatch
 
+    legacy_edit = (workspace / "legacy-edit-batch").exists()
+    if crash and legacy_edit:
+        tool_dispatch._with_atomic_edit_default = lambda tool: tool_dispatch._catalog_before_atomic_edits([tool])[0]
+
     if crash == "foreground-before-supervisor":
         from threading import Event
 
@@ -391,6 +395,19 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if legacy_edit:
+            edit = next(tool for tool in tools if tool.name == "edit_file")
+            assert "atomic" not in edit.parameters["properties"]
+            if feedback:
+                result = json.loads(feedback[-1].content)
+                assert result["applied"] == 1 and result["failed"] == 1
+                return {"message": {"role": "assistant", "content": "Reported the original partial edit."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "legacy-edit", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({
+                    "path": "answer.py",
+                    "edits": [{"old": "value = 1", "new": "value = 2"}, {"old": "duplicate", "new": "other"}],
+                })},
+            }]}}
         if text_read_case:
             if len(feedback) == 3:
                 expected = ["contentAhidden-1", "contentAhidden-1", "contentBhidden-2"]
@@ -914,7 +931,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     if historic_shell or load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result", "prompt.headless_admitted",
-        "tools.stalled", "turn.closed",
+        "tools.stalled", "turn.closed", "approval.decided",
         "before-tool-stall", "before-read-stall", "before-read-cycle", "before-mixed-stop",
     } or saved_step is not None:
         add = CodingReceipts.add
@@ -986,6 +1003,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",glob,grep"
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
+    if (workspace / "legacy-edit-batch").exists():
+        allowed += ",edit_file"
     if any((workspace / name).exists() for name in ("repeat-failure", "repeat-read", "proposal-repair", "host-proposal", "handler-failure")):
         allowed += ",read_file_lines"
     response = CliRunner().invoke(
@@ -3568,6 +3587,22 @@ def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspa
     code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Verified the edit.", result
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+def test_previously_approved_partial_edit_preserves_its_original_post_image(workspace):
+    (workspace / "legacy-edit-batch").touch()
+    target = workspace / "answer.py"
+    original = b"value = 1\nduplicate\nduplicate\n"
+    target.write_bytes(original)
+    turn = interrupted(workspace, "approval.decided")
+    assert target.read_bytes() == original
+    [approval] = turn.approvals.values()
+    assert approval["approved"] is True
+    code, report, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and report["response"] == "Reported the original partial edit.", (report, stderr)
+    assert target.read_bytes() == b"value = 2\nduplicate\nduplicate\n"
+    turn.load()
+    assert list(turn.approvals.values()) == [approval] and len(turn.effects) == 1
 
 
 def write_patch_group(workspace, states, *, denied=False):

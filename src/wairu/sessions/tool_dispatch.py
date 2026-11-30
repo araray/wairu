@@ -714,9 +714,35 @@ def _catalog_before_grouped_grep_default(definitions: list[Any]) -> list[Any]:
     ]
 
 
-def _bind_lexical_search_definitions(entries, definitions):
+def _with_atomic_edit_default(tool):
+    if tool.name != "edit_file" or not local_edit(tool) or "atomic" not in tool.parameters:
+        return tool
+    return replace(tool, parameters={
+        **tool.parameters, "atomic": {
+            "type": "boolean", "default": True, "enum": [True],
+            "description": "Apply every replacement or leave the file unchanged. This is the default.",
+        },
+    })
+
+
+def _catalog_before_atomic_edits(definitions: list[Any]) -> list[Any]:
+    return [
+        replace(td, parameters={key: value for key, value in td.parameters.items() if key != "atomic"})
+        if td.name == "edit_file" and local_edit(td) and "atomic" in td.parameters else td
+        for td in definitions
+    ]
+
+
+def _coding_file_defaults(tool, source):
+    if source is None:
+        tool = _with_atomic_edit_default(tool)
+    return _with_dependency_filter_default(_with_grouped_grep_default(tool))
+
+
+def _bind_file_tool_definitions(entries, definitions):
     """Keep native execution on the same default as the recovered catalog."""
-    restored = {id(td.handler): td for td in definitions if _is_builtin_lexical_search(td)}
+    restored = {id(td.handler): td for td in definitions
+                if _is_builtin_lexical_search(td) or (td.name == "edit_file" and local_edit(td))}
     return [(restored.get(id(td.handler), td), source) for td, source in entries]
 
 
@@ -733,6 +759,14 @@ def _lexical_search_arguments(tool, arguments):
 
 
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
+    old_edits = _catalog_before_atomic_edits(definitions)
+    yield from _historical_search_and_read_catalogs(definitions)
+    if any(current is not old for current, old in zip(definitions, old_edits, strict=True)):
+        yield old_edits
+        yield from _historical_search_and_read_catalogs(old_edits)
+
+
+def _historical_search_and_read_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
     search_catalogs = (
         definitions, _catalog_before_dependency_filter(definitions),
         _catalog_before_grouped_grep_default(definitions), _catalog_before_grouped_grep(definitions),
@@ -2500,8 +2534,7 @@ class ToolDispatcher:
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))
         if self.coding_loop:
-            entries = [(_with_dependency_filter_default(_with_grouped_grep_default(td)), source)
-                       for td, source in entries]
+            entries = [(_coding_file_defaults(td, source), source) for td, source in entries]
         deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
                                           schema_budget=0 if planning else self.tool_schema_budget)
         definitions = ([td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
@@ -2929,8 +2962,7 @@ class ToolDispatcher:
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         if self.coding_loop:
-            tool_entries = [(_with_dependency_filter_default(_with_grouped_grep_default(td)), source)
-                            for td, source in tool_entries]
+            tool_entries = [(_coding_file_defaults(td, source), source) for td, source in tool_entries]
         # F7: hide tools the active persona disallows from the advertised list
         # (the model never sees them).  The FULL entry list is still passed to
         # the execution round so a disallowed tool called anyway resolves to a
@@ -3015,7 +3047,7 @@ class ToolDispatcher:
                     prior = convert_tools_to_llmcore(definitions)
                     if saved == [tool.model_dump(mode="json") for tool in prior]:
                         llmcore_tools = prior or None
-                        tool_entries = _bind_lexical_search_definitions(tool_entries, definitions)
+                        tool_entries = _bind_file_tool_definitions(tool_entries, definitions)
                         break
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
@@ -3126,7 +3158,7 @@ class ToolDispatcher:
                         runtime_digest = prior_digest
                         if llmcore_tools:
                             llmcore_tools = active_catalog(prior)
-                        tool_entries = _bind_lexical_search_definitions(tool_entries, prior)
+                        tool_entries = _bind_file_tool_definitions(tool_entries, prior)
                         previous_patch = next((td for td in prior if bound_patch(td)), None)
                         if previous_patch is not None:
                             tool_entries = [(previous_patch if bound_patch(td) else td, source)
@@ -5586,6 +5618,17 @@ class ToolDispatcher:
                         continue
 
             proposed_arguments = _lexical_search_arguments(tool_def, call["arguments"])
+            if (tool_source is None and call["name"] == "edit_file" and local_edit(tool_def)
+                    and tool_def.parameters.get("atomic", {}).get("default") is True):
+                if proposed_arguments.get("atomic", True) is not True:
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"],
+                        **tool_failure("invalid_args", "This edit_file requires an all-or-nothing batch."),
+                    })
+                    continue
+                proposed_arguments = {**proposed_arguments, "atomic": True}
             execution_arguments = proposed_arguments
             if tool_source is None and not _accepts_arguments(tool_def.handler, execution_arguments):
                 if recorder:
@@ -5732,7 +5775,7 @@ class ToolDispatcher:
                     context = ApprovalContext(PATCH_FILES, "medium", review)
                 else:
                     context = await self._build_approval_context(
-                        tool_def, call["arguments"], local=tool_source is None
+                        tool_def, proposed_arguments, local=tool_source is None
                     )
                 preview = context.preview
                 if index_launch is not None:
@@ -5760,6 +5803,17 @@ class ToolDispatcher:
                         })
                         continue
                     expected_post = preview.proposed_revision
+                if preview is not None and preview.rejected_batch:
+                    key = receipts.call_key(step, call["id"]) if receipts else None
+                    if not receipts or (key not in receipts.requests and key not in receipts.approvals):
+                        if recorder:
+                            recorder.tool_event("call.blocked", ref)
+                        await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                        round_results.append({
+                            "tool_name": call["name"], "call_id": call["id"],
+                            **tool_failure("invalid_args", preview.error),
+                        })
+                        continue
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
                 reviewed = False
@@ -6583,9 +6637,8 @@ class ToolDispatcher:
     ) -> ApprovalContext:
         """Assemble the :class:`ApprovalContext` for one gated tool call (F3).
 
-        The diff preview reads the target file, so it runs off the event
-        loop.  Preview failures degrade to a preview-less context — they
-        must never block dispatch.
+        The preview reads the target file off the event loop. A read
+        failure returns an unavailable preview to the caller.
         """
         preview: Optional[MutationPreview] = None
         try:
