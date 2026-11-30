@@ -474,8 +474,8 @@ def tool_effect_ok(tool_name: str, execution: dict) -> bool:
 
 
 def tool_outcome_status(outcome: dict) -> str:
-    if outcome.get("state") == "detached":
-        return "detached"
+    if (state := outcome.get("state")) in ("detached", "unconfirmed"):
+        return state
     if not outcome["approved"]:
         return "denied"
     return "success" if outcome["ok"] else "error"

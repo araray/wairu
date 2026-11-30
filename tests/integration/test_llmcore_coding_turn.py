@@ -805,15 +805,129 @@ def test_headless_darwin_deadline_leaves_started_tool_unconfirmed(tmp_path, monk
     ])
     assert result.exit_code == 1, result.output
     output = json.loads(result.stdout)
-    assert output["termination_reason"] == "deadline" and output["tool_calls"] == []
+    assert output["termination_reason"] == "deadline"
+    assert output["tool_calls"] == [{"name": "report", "approved": True, "ok": False, "state": "unconfirmed"}]
     assert output["usage"]["model_attempts"] == 2
     assert executions == ["started", "stopped"]
     trace = inspect_trace(capture)
     [call] = trace["tool_calls"]
-    assert call["last_observation"] == "effect.started"
+    assert call["last_observation"] == "effect.unconfirmed"
     assert trace["closed"]
     stop = trace["darwin_timeline"]["host_stop"]
     assert stop["reason"] == "deadline" and stop["calls"] == [call["call"]]
+
+
+@pytest.mark.parametrize("boundary", ["provider", "shell", "after-read"])
+def test_installed_darwin_sigint_exports_observed_work(tmp_path, boundary):
+    import os
+    import shlex
+    import signal
+    import subprocess
+    import time
+    from threading import Event
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("private source fixture\n")
+    child = workspace / "shell.pid"
+    (workspace / "hold.py").write_text(
+        "import os, time\nfrom pathlib import Path\nPath('shell.pid').write_text(str(os.getpid()))\n"
+        "time.sleep(35)\nPath('unexpected-completion').touch()\n"
+    )
+    started, release = Event(), Event()
+    script = Script()
+    cap = {"provider": 1, "shell": 2, "after-read": 3}[boundary]
+
+    def answer(_body):
+        number = len(script.requests)
+        if number == cap and boundary != "shell":
+            def wait():
+                started.set()
+                release.wait(25)
+                return "Late response fixture"
+
+            return wait
+        if number == 1:
+            return "1. Use the requested tool.\n2. Verify the result."
+        if number == 2:
+            if boundary == "shell":
+                started.set()
+                return "hold", "run_command", {"command": f"exec {shlex.quote(sys.executable)} -B hold.py"}
+            return "read", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+        raise ValueError("SIGINT allowed an extra provider request")
+
+    script.answer = answer
+    capture = tmp_path / "interrupted.jsonl"
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(PYTHONDONTWRITEBYTECODE="1", NO_PROXY="127.0.0.1")
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(replacement.MODEL, "gpt-4.1-mini").replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace('[providers.deepseek]', '[providers.openai]\ntransport="httpx"')
+            .replace('thinking="disabled"', 'responses_api="never"'))
+        flags = ["--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
+                 "--trace-file", str(capture), "--trace-http", "--allowed-tools", "run_command,read_file_lines",
+                 "--permission-mode", "approve-all", "-p", "Check the fixture with the requested tool."]
+        with subprocess.Popen([str(entry), *flags], env=env, cwd=workspace, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as owner:
+            try:
+                assert started.wait(20) and owner.poll() is None
+                pid = None
+                if boundary == "shell":
+                    deadline = time.monotonic() + 10
+                    while not child.is_file() or not child.read_text():
+                        assert owner.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.02)
+                    pid = int(child.read_text())
+                owner.send_signal(signal.SIGINT)
+                stdout, stderr = owner.communicate(timeout=12)
+                assert owner.returncode == 130, (stdout, stderr)
+                if pid is not None:
+                    with pytest.raises(ProcessLookupError):
+                        os.kill(pid, 0)
+                    assert not (workspace / "unexpected-completion").exists()
+            finally:
+                release.set()
+                if owner.poll() is None:
+                    owner.kill()
+
+    frames = [json.loads(line) for line in stdout.splitlines()]
+    terminal = frames[-1]
+    assert terminal["type"] == "result" and terminal["status"] == "interrupted"
+    result = terminal["result"]
+    assert result["termination_reason"] == "operator_interrupt"
+    assert result["usage"]["model_attempts"] == len(script.requests) == cap
+    assert result["usage"]["unmetered_attempts"] == (boundary != "shell")
+    assert "private source fixture" not in stdout and "Late response fixture" not in stdout
+    trace = inspect_trace(capture)
+    assert trace["closed"] and trace["exit_code"] == 130
+    stop = trace["darwin_timeline"]["host_stop"]
+    assert stop["reason"] == "operator_interrupt" and stop["attempts"] == list(range(1, cap + 1))
+    if boundary == "provider":
+        assert not result["tool_calls"] and stop["calls"] == []
+    else:
+        [call] = trace["tool_calls"]
+        [tool] = result["tool_calls"]
+        [activity] = [row for row in frames if row["type"] == "tool.activity"]
+        assert stop["calls"] == [call["call"]]
+        if boundary == "shell":
+            assert call["last_observation"] == "effect.unconfirmed" and tool["state"] == "unconfirmed"
+            assert activity["status"] == "unconfirmed"
+        else:
+            assert call["last_observation"] == "effect.succeeded" and tool["ok"]
+            assert activity["status"] == "success"
+    exported = tmp_path / "shareable.jsonl"
+    export_shareable_trace(capture, exported)
+    assert read_trace_report(exported)["darwin_timeline"] == trace["darwin_timeline"]
 
 
 @pytest.mark.parametrize("mode", ["headless", "retained", "avui", "named-key"])
@@ -942,6 +1056,7 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
     if mode == "retained":
         monkeypatch.chdir(workspace)
         monkeypatch.setenv("HOME", env["HOME"])
+        monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
         attempt = report["provider_attempts"][-1]
         [exchange] = attempt["http"]["exchanges"]
         saved = traces / "response.body"

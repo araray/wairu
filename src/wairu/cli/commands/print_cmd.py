@@ -39,10 +39,12 @@ import asyncio
 import json
 import logging
 import shlex
+import signal
 import sys
+import threading
 import uuid
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from functools import partial
 from inspect import signature
@@ -1619,6 +1621,36 @@ def _resolve_headless_engine(engine: str, prompt: str) -> str:
         return "lite"
 
 
+@contextmanager
+def _observe_headless_sigint():
+    """Recognize a signal without replacing asyncio.Runner's cancellation policy."""
+    received = False
+    previous = signal.getsignal(signal.SIGINT)
+
+    def handle(signum, frame):
+        nonlocal received
+        received = True
+        previous(signum, frame)
+
+    def claim() -> bool:
+        nonlocal received
+        task = asyncio.current_task()
+        if not received or task is None or task.cancelling() != 1:
+            return False
+        received = False
+        task.uncancel()
+        return True
+
+    if threading.current_thread() is not threading.main_thread() or not callable(previous):
+        yield claim
+        return
+    signal.signal(signal.SIGINT, handle)
+    try:
+        yield claim
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 async def _run_headless_darwin(
     *,
     llmcore: Any,
@@ -1686,33 +1718,39 @@ async def _run_headless_darwin(
     except (TypeError, ValueError):
         max_iterations = 10
 
-    try:
-        result = await run_headless_darwin_turn(
-            llmcore=llmcore,
-            session_id=session_id,
-            prompt=prompt,
-            provider=provider,
-            model=model,
-            tools=tools,
-            approval_callback=approval_callback,
-            hooks=hooks,
-            moderation=moderation,
-            skip_validation=skip_validation,
-            max_iterations=max_iterations,
-            rune_catalog=rune_catalog,
-            persona_tool_allow=persona_tool_allow,
-            pin_route=pin_route,
-            limits=limits,
-            **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
-            **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
-            **({"trace": recorder} if recorder is not None else {}),
-        )
-    except DarwinUnavailable as e:
-        if limits is None:
-            logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
-            return False, EXIT_OK
-        logger.warning("Bounded headless Darwin unavailable (%s)", e)
-        result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="limits_unavailable")
+    with _observe_headless_sigint() as claim_interrupt:
+        try:
+            result = await run_headless_darwin_turn(
+                llmcore=llmcore,
+                session_id=session_id,
+                prompt=prompt,
+                provider=provider,
+                model=model,
+                tools=tools,
+                approval_callback=approval_callback,
+                hooks=hooks,
+                moderation=moderation,
+                skip_validation=skip_validation,
+                max_iterations=max_iterations,
+                rune_catalog=rune_catalog,
+                persona_tool_allow=persona_tool_allow,
+                pin_route=pin_route,
+                limits=limits,
+                claim_interrupt=claim_interrupt,
+                **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
+                **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
+                **({"trace": recorder} if recorder is not None else {}),
+            )
+        except asyncio.CancelledError:
+            if not claim_interrupt():
+                raise
+            result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="operator_interrupt")
+        except DarwinUnavailable as e:
+            if limits is None:
+                logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
+                return False, EXIT_OK
+            logger.warning("Bounded headless Darwin unavailable (%s)", e)
+            result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="limits_unavailable")
 
     response = clean_assistant_text(result.response)
     failure = getattr(result, "provider_failure", None)
@@ -1748,7 +1786,8 @@ async def _run_headless_darwin(
             print(format_provider_failure(failure), file=sys.stderr)
     else:
         print(response)
-    return True, EXIT_OK if response else EXIT_FATAL
+    failure_code = 130 if reason == "operator_interrupt" else EXIT_FATAL
+    return True, EXIT_OK if response else failure_code
 
 
 def _resolve_prompt(prompt: str) -> str:

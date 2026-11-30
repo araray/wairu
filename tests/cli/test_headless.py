@@ -76,6 +76,7 @@ def test_turn_watch_keeps_approval_timing_across_a_cursor_and_reused_call_ids(tm
     from wairu.sessions.journal import default_journal
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.chdir(tmp_path)
     journal = default_journal()
     turn = "9" * 32
@@ -146,6 +147,7 @@ def test_turn_watch_validates_every_capture_against_the_observed_journal(tmp_pat
     from wairu.sessions.journal import default_journal
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.chdir(tmp_path)
     journal = default_journal()
     turn = "9" * 32

@@ -9553,11 +9553,16 @@ provider awaits, retry delays, and async tool execution. Client setup and
 cleanup have their normal time limits. With either setting active, Darwin
 requires provider admission support from llmcore.
 
-A stopped cycle exits 1. JSON contains `termination_reason` as
+A limit stop exits 1. JSON contains `termination_reason` as
 `model_attempt_limit`, `deadline`, or `limits_unavailable` and keeps recorded
-usage and settled tool outcomes. A tool interrupted during execution may have
-had an effect. Its trace can retain `effect.started` without a final tool
-result, so check the workspace before launching a fresh turn.
+usage and settled tool outcomes.
+
+Press Ctrl+C during headless Darwin to stop the active cycle. Wairu exits 130
+and reports `operator_interrupt` with observed usage and tool outcomes in JSON
+and JSONL. The trace links the stop to the model and tool calls that preceded
+it. An effect interrupted during execution is `unconfirmed` and may have
+changed the workspace. A completed result stays available if interruption
+arrives during its post-tool hook.
 
 ### Preview the opening headless context
 

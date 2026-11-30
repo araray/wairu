@@ -11,6 +11,7 @@ HOST_STOP_MESSAGES = {
     "deadline": "Darwin reached its cycle deadline.",
     "model_attempt_limit": "Darwin reached its model attempt limit.",
     "limits_unavailable": "Darwin could not enforce the configured headless limits.",
+    "operator_interrupt": "Darwin was interrupted by the operator.",
 }
 
 _STATUSES = frozenset({"in_progress", "complete", "stopped", "max_iterations", "circuit_breaker_tripped", "error", "other"})
@@ -95,7 +96,7 @@ class DarwinTimeline:
         reason = row.get("reason")
         if (row.keys() - {"schema", "run", "seq", "sequence", "kind", "elapsed_ns"} != set(STOP_FIELDS)
                 or not isinstance(reason, str) or reason not in HOST_STOP_MESSAGES
-                or self.previous_terminal or self.host_stop is not None):
+                or self.host_stop is not None):
             raise ValueError("Invalid Darwin host stop observation")
         self.host_stop = {"reason": reason, "sequence": sequence, "after_sequence": self.previous,
                           **self._take_activity(self.previous)}

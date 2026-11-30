@@ -22,6 +22,7 @@ Covered here:
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -352,6 +353,27 @@ class TestFixedOrder:
             await fail_handler()
         assert "record" not in recorder.events
         assert "post_tool" in recorder.events  # post_tool observes failures too
+
+    async def test_cancellation_during_post_hook_keeps_the_completed_tool_result(self, monkeypatch):
+        post_started = asyncio.Event()
+
+        async def hold_hook(*args):
+            post_started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr("wairu.sessions.darwin_stream.observe_post_tool_hook", hold_hook)
+        events = _Recorder()
+        outcomes = []
+        handler = build_darwin_tool_handler(_make_tool(events), on_outcome=outcomes.append)
+        task = asyncio.create_task(handler())
+        try:
+            await asyncio.wait_for(post_started.wait(), timeout=2)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert events.events == ["execute"]
+        assert outcomes == [{"name": "probe", "approved": True, "ok": True}]
 
     async def test_suppliers_resolve_per_call(self):
         """hooks/moderation are suppliers — late-bound state is honored

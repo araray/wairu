@@ -802,6 +802,7 @@ def _emit_outcome(
     execution: Optional[dict[str, Any]] = None,
     *,
     denied: bool = False,
+    unconfirmed: bool = False,
     hook=None,
 ) -> None:
     """Publish one outcome per invocation without tool arguments or output."""
@@ -814,10 +815,10 @@ def _emit_outcome(
             active.event("call.denied" if denied else "call.blocked", hook=hook)
         elif detached:
             active.event("effect.detached", hook=hook)
-        elif execution is not None and (
+        elif unconfirmed or (execution is not None and (
             shell_result_summary(name, execution).get("state") == "unconfirmed"
             or execution.get("error_code") == "outcome_unknown"
-        ):
+        )):
             active.event("effect.unconfirmed", hook=hook)
         else:
             active.event("effect.succeeded" if ok else "effect.failed", hook=hook)
@@ -829,6 +830,8 @@ def _emit_outcome(
         if execution is not None:
             outcome.update(tool_error_summary(execution))
             outcome.update(shell_result_summary(name, execution))
+        if unconfirmed:
+            outcome["state"] = "unconfirmed"
         on_outcome(outcome)
     except Exception as exc:  # pragma: no cover - telemetry must not kill tools
         logger.debug("Darwin tool outcome callback failed: %s", exc)
@@ -1013,21 +1016,25 @@ def build_darwin_tool_handler(
         if active is not None:
             active.effect_started = True
             active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)
-        if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
-            from wairu.plugins.builtin.shell import shell_exit_receipt
+        try:
+            if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
+                from wairu.plugins.builtin.shell import shell_exit_receipt
 
-            async def record_exit(payload: dict) -> None:
-                await effects.observe_shell_exit(receipt, payload)
+                async def record_exit(payload: dict) -> None:
+                    await effects.observe_shell_exit(receipt, payload)
 
-            token = shell_exit_receipt.set(record_exit)
-            try:
+                token = shell_exit_receipt.set(record_exit)
+                try:
+                    result = await execute_tool(tool_def, execution_arguments)
+                finally:
+                    shell_exit_receipt.reset(token)
+            else:
                 result = await execute_tool(tool_def, execution_arguments)
-            finally:
-                shell_exit_receipt.reset(token)
-        else:
-            result = await execute_tool(tool_def, execution_arguments)
-        if receipt is not None:
-            await effects.settle(receipt, result)
+            if receipt is not None:
+                await effects.settle(receipt, result)
+        except asyncio.CancelledError:
+            _emit_outcome(on_outcome, name, True, False, unconfirmed=True)
+            raise
         returned = bool(result.get("success"))
         ok = tool_outcome_ok(name, result)
         structured = result.get("result")
@@ -1042,9 +1049,12 @@ def build_darwin_tool_handler(
                 logger.debug("Darwin tool result recorder failed: %s", exc)
 
         # 7. post_tool — observational; exit code and failures ignored.
-        post_tool = await observe_post_tool_hook(runner, name, risk, {**result, "success": ok})
-        _emit_outcome(on_outcome, name, True, ok, result,
-                      hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
+        post_tool = None
+        try:
+            post_tool = await observe_post_tool_hook(runner, name, risk, {**result, "success": ok})
+        finally:
+            _emit_outcome(on_outcome, name, True, ok, result,
+                          hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
         if ok or shell_detached(name, result):
             return structured
         if not returned:

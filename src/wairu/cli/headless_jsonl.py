@@ -183,10 +183,10 @@ class HeadlessJsonl:
             fields.update(status="unsettled", state=self.state)
         if exit_code == 3 and self.credential_failure is not None:
             fields.update(self.credential_failure)
-        if self.payload is not None and exit_code in (
+        if self.payload is not None and (exit_code in (
             0, 1, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED, EXIT_TOOL_REJECTED, EXIT_OUTPUT_TRUNCATED,
             EXIT_REQUIRED_CHECK_FAILED,
-        ):
+        ) or (exit_code == 130 and self.cancellation is None)):
             fields.update(result=self.payload, replayed=self.replayed)
         if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:
             fields["approval"] = self.program_approval

@@ -123,6 +123,7 @@ async def run_headless_darwin_turn(
     listed_effort: bool = False,
     pin_route: bool = False,
     limits: DarwinHeadlessLimits | None = None,
+    claim_interrupt: Callable[[], bool] | None = None,
     trace: TraceRecorder | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
@@ -155,6 +156,7 @@ async def run_headless_darwin_turn(
         listed_effort: Use the provider's catalog-specific effort parameter.
         pin_route: Require the selected provider and model even with default effort.
         limits: Optional host limits on the cycle duration and actual model attempts.
+        claim_interrupt: Identify and consume the CLI's SIGINT cancellation.
         trace: Optional semantic recorder for provider and tool observations.
 
     Returns:
@@ -286,6 +288,10 @@ async def run_headless_darwin_turn(
                     final_reason = update.get("termination_reason") or final_reason
     except DarwinStop as stop:
         host_stop = stop.reason
+    except asyncio.CancelledError:
+        if claim_interrupt is None or not claim_interrupt():
+            raise
+        host_stop = "operator_interrupt"
     except Exception as e:
         stream_failed = True
         if cycle_timeout.expired():
@@ -294,7 +300,12 @@ async def run_headless_darwin_turn(
             final_error = str(e)
             logger.warning("Headless Darwin stream interrupted (%s)", type(e).__name__)
     finally:
-        await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None), observed=usage)
+        try:
+            await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None), observed=usage)
+        except asyncio.CancelledError:
+            if claim_interrupt is None or not claim_interrupt():
+                raise
+            host_stop = "operator_interrupt"
 
     reason = host_stop or getattr(state, "termination_reason", None) or final_reason
     answer = "" if stream_failed or host_stop else (getattr(state, "final_answer", None) or "").strip()
