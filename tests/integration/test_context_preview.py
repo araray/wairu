@@ -79,6 +79,8 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert len(script.requests) == 2 and not script.failures
         system = script.requests[0]["body"]["messages"][0]["content"]
         assert "Use the tools declared on the current request" in system
+        assert "Start source inspection with the dedicated tools when declared" in system
+        assert "`grep` to find text with surrounding lines" in system
         assert "a trailing command can hide the build or test exit" in system
         assert "Use it as a standalone command so the recorded exit belongs to the verifier" in system
         assert "Available Tools" not in system and "web_search" not in system
@@ -375,6 +377,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             assert {"read_file_lines", "find_tools"} <= names and "demo__record_message" not in names
             assert ("web_search" in names) == (schema_budget == 0)
             assert "Use the tools declared on the current request" in messages[0]["content"]
+            assert "`read_file_lines` to read a numbered range or the end of a file" in messages[0]["content"]
             assert "Available Tools" not in messages[0]["content"] and "web_search" not in messages[0]["content"]
             assert "Workspace guidance for the preview fixture." in messages[-1]["content"]
             feedback = fixture.native_feedback(messages, "context-read")
