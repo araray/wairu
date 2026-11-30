@@ -190,12 +190,14 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
         get_tools = FilesPlugin.get_tools
         restore = {
+            "pre-dependencies": tool_dispatch._catalog_before_dependency_filter,
             "opt-in": tool_dispatch._catalog_before_grouped_grep_default,
             "flat": tool_dispatch._catalog_before_grouped_grep,
             "paged": tool_dispatch._catalog_before_search_ignores,
             "unpaged": tool_dispatch._catalog_before_search_pages,
         }[search_version]
-        tool_dispatch._with_grouped_grep_default = lambda tool: tool
+        if search_version != "pre-dependencies":
+            tool_dispatch._with_grouped_grep_default = lambda tool: tool
         FilesPlugin.get_tools = lambda self: restore(tool_dispatch._catalog_before_tail_reads(get_tools(self)))
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
@@ -345,6 +347,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             assert {
                 tool.name: contract_digest(tool.model_dump(mode="json")) for tool in tools if tool.name in {"grep", "glob"}
             } == {
+                "pre-dependencies": {
+                    "glob": "b7da0a421fe3f28a99bdccfe6b91250c185f19a8f6fc6c3a0e0c0ec2b9aa864a",
+                    "grep": "c7df26c7ab47eb63a48a57dc480d4afed7788737fede17cc1e422f165de4dc3c",
+                },
                 "opt-in": {
                     "glob": "b7da0a421fe3f28a99bdccfe6b91250c185f19a8f6fc6c3a0e0c0ec2b9aa864a",
                     "grep": "ef9999dab0c2ab89e25dac11a4f1e577c454c1a8989b4d536058c0e853cd33b8",
@@ -761,7 +767,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             elif search_version is not None and names[-1] == "grep":
                 page = json.loads(last.content)
                 assert page["truncated"] and ("next_search" in page) == (search_version != "unpaged")
-                assert page["matches"] and "files" not in page
+                if search_version == "pre-dependencies":
+                    assert page["files"][0]["file"] == str(workspace / ".venv/history.py")
+                else:
+                    assert page["matches"] and "files" not in page
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
             elif names[-1] == "run_command":
                 expected = ["read_file_lines", handoff_tool or "patch_file"]
@@ -3548,9 +3557,13 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
-@pytest.mark.parametrize("version", ["unpaged", "paged", "flat", "opt-in"])
+@pytest.mark.parametrize("version", ["unpaged", "paged", "flat", "opt-in", "pre-dependencies"])
 def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspace, version):
     (workspace / "historic-search").write_text(version)
+    if version == "pre-dependencies":
+        site_packages = workspace / ".venv"
+        site_packages.mkdir()
+        (site_packages / "history.py").write_text("value = 0\n")
     turn = interrupted(workspace, "patch_file")
     code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Verified the edit.", result

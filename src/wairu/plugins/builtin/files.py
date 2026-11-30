@@ -76,6 +76,9 @@ _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in 
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 _SEARCH_REPLY_BYTES = 64 * 1024
 _SEARCH_SECONDS = 30.0
+_DEPENDENCY_DIRS = frozenset({
+    ".venv", "venv", "node_modules", "__pycache__", ".tox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+})
 PRE_PAGE_GLOB_DESCRIPTION = (
     "Find files whose name matches a glob pattern (e.g. '**/*.py', "
     "'src/**/*.toml'). Recursive by default. Returns matching file paths."
@@ -243,6 +246,7 @@ class FilesPlugin(WairuPlugin):
         max_results: int = 0,
         cursor: str = "",
         include_ignored: bool = True,
+        include_dependencies: bool = True,
     ) -> dict[str, Any]:
         """Find files matching a glob pattern.
 
@@ -252,14 +256,15 @@ class FilesPlugin(WairuPlugin):
             max_results: Page size up to the configured ceiling (0 uses the ceiling).
             cursor: Continuation returned by a previous page.
             include_ignored: Search ignored paths as usual. False applies project ignore rules.
+            include_dependencies: Include installed dependency and tool cache directories.
 
         Returns:
             Dict with ``pattern``, ``path``, ``count`` and ``matches`` (list of paths).
         """
-        return await self._run_search(self._glob, pattern, path, max_results, cursor, include_ignored)
+        return await self._run_search(self._glob, pattern, path, max_results, cursor, include_ignored, include_dependencies)
 
     def _glob(self, pattern: str, path: str, max_results: int, cursor: str, include_ignored: bool,
-              budget: SearchBudget) -> dict[str, Any]:
+              include_dependencies: bool, budget: SearchBudget) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -278,10 +283,13 @@ class FilesPlugin(WairuPlugin):
         query = {"pattern": pattern, "path": str(resolved)}
         if not include_ignored:
             query["include_ignored"] = False
+        if not include_dependencies:
+            query["include_dependencies"] = False
         page = SearchPage("glob", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
         rules = None if include_ignored else self._ignore_rules(resolved, directory=True, budget=budget)
         files = discover_files(
             resolved, parsed, recursive=len(parsed.parts) == 1, budget=budget, skipped=skipped, rules=rules,
+            excluded_directories=frozenset() if include_dependencies else _DEPENDENCY_DIRS,
         ) if include_ignored or rules is not None else ()
         for found in files:
             if not self._search_path_current(found):
@@ -314,6 +322,7 @@ class FilesPlugin(WairuPlugin):
         cursor: str = "",
         include_ignored: bool = True,
         view: Literal["lines", "grouped"] = "lines",
+        include_dependencies: bool = True,
     ) -> dict[str, Any]:
         """Search file contents with a regex.
 
@@ -325,6 +334,7 @@ class FilesPlugin(WairuPlugin):
             cursor: Continuation returned by a previous page.
             include_ignored: Search ignored paths as usual. False applies project ignore rules.
             view: Use grouped for a shared path and revision per file. The lines view returns flat matches.
+            include_dependencies: Include installed dependency and tool cache directories.
 
         Returns:
             A page with flat ``matches`` or grouped ``files``, plus ``count``
@@ -332,7 +342,8 @@ class FilesPlugin(WairuPlugin):
         """
         if view not in ("lines", "grouped"):
             return {"error": "Grep view must be 'lines' or 'grouped'.", "code": "invalid_args"}
-        page = await self._run_search(self._grep, pattern, path, include, max_results, cursor, include_ignored)
+        page = await self._run_search(self._grep, pattern, path, include, max_results, cursor, include_ignored,
+                                      include_dependencies)
         return grouped_grep_page(page) if view == "grouped" and "matches" in page else page
 
     async def _run_search(self, operation, *args) -> dict[str, Any]:
@@ -348,7 +359,7 @@ class FilesPlugin(WairuPlugin):
             budget.stop.set()
 
     def _grep(self, pattern: str, path: str, include: str, max_results: int, cursor: str, include_ignored: bool,
-              budget: SearchBudget) -> dict[str, Any]:
+              include_dependencies: bool, budget: SearchBudget) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -376,12 +387,17 @@ class FilesPlugin(WairuPlugin):
         query = {"pattern": pattern, "path": str(resolved), "include": include or "*"}
         if not include_ignored:
             query["include_ignored"] = False
+        if not include_dependencies:
+            query["include_dependencies"] = False
         page = SearchPage("grep", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
         rules = None if include_ignored else self._ignore_rules(resolved, directory=directory, budget=budget)
         if not include_ignored and rules is None:
             files = ()
         elif directory:
-            files = discover_files(resolved, parsed, recursive=True, budget=budget, skipped=skipped, rules=rules)
+            files = discover_files(
+                resolved, parsed, recursive=True, budget=budget, skipped=skipped, rules=rules,
+                excluded_directories=frozenset() if include_dependencies else _DEPENDENCY_DIRS,
+            )
         else:
             files = (resolved,)
         files_searched = 0

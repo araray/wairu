@@ -121,6 +121,9 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
     (root / ".gitignore").write_text("/generated/\n")
     (root / "generated").mkdir()
     (root / "generated/report.txt").write_text("marker in generated output\n")
+    dependency = root / ".venv/dependency.txt"
+    dependency.parent.mkdir()
+    dependency.write_text("marker in an installed dependency\n")
     old_continuation = "Older Grimoire follow-up used only in model history."
     overlay = tmp_path / "grimoire"
     spell = overlay / "spells/wairu/turn/continuation_direct_answer.spell.md"
@@ -152,6 +155,8 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
             schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request.get("tools", [])}
             assert "cursor" in schemas["glob"]["properties"] and "cursor" in schemas["grep"]["properties"]
             assert schemas["grep"]["properties"]["include_ignored"]["default"] is True
+            assert all(schemas[name]["properties"]["include_dependencies"]["default"] is False
+                       for name in ("glob", "grep"))
             step = self.step
             self.step += 1
             match step:
@@ -170,6 +175,7 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
                     assert any(row["content"] == old_continuation for row in messages)
                     saved = self.result(messages, "glob-first", "glob")
                     assert saved["next_search"]["include_ignored"] is False
+                    assert saved["next_search"]["include_dependencies"] is False
                     return "glob-next", "glob", {**saved["next_search"], "max_results": 2}
                 case 4:
                     second = self.result(messages, "glob-next", "glob")
@@ -177,11 +183,21 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
                     assert "next_search" not in second
                     saved = self.result(messages, "grep-first", "grep")
                     assert saved["next_search"]["include_ignored"] is False and saved["next_search"]["view"] == "grouped"
+                    assert saved["next_search"]["include_dependencies"] is False
                     return "grep-next", "grep", {**saved["next_search"], "max_results": 2}
                 case 5:
                     second = self.result(messages, "grep-next", "grep")
                     assert [group["file"] for group in second["files"]] == [str(root / name) for name in ("b.txt", "c.txt")]
                     assert "next_search" not in second
+                    return "glob-wide", "glob", {"pattern": "*.txt", "max_results": 1, "include_dependencies": True}
+                case 6:
+                    wide = self.result(messages, "glob-wide", "glob")
+                    assert wide["matches"] == [str(dependency)]
+                    assert "include_dependencies" not in wide["next_search"]
+                    return "glob-wide-next", "glob", wide["next_search"]
+                case 7:
+                    second = self.result(messages, "glob-wide-next", "glob")
+                    assert second["matches"] == [str(root / "a.txt")]
                     return "Both searches are complete."
             raise AssertionError("Unexpected model request")
 
@@ -222,4 +238,4 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
             [*command[:3], "session", "show", "paged-search"], cwd=root, env=env, timeout=15,
         )
         assert json.loads(history)["settled_turns"] == 2
-        assert script.step == 6 and not script.failures
+        assert script.step == 8 and not script.failures

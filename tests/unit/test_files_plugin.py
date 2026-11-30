@@ -435,6 +435,34 @@ async def test_unreadable_project_rules_do_not_silently_expand_filtered_search(i
     assert (await initialized_plugin.glob("*.txt", str(tmp_path)))["count"] == 1
 
 
+async def test_native_search_filters_dependencies_before_entering_them(initialized_plugin, tmp_path, monkeypatch):
+    from wairu.plugins import lexical_search
+
+    for name in (".venv", "src/node_modules", "build"):
+        directory = tmp_path / name
+        directory.mkdir(parents=True)
+        (directory / "entry.txt").write_text("marker\n")
+    (tmp_path / "top.txt").write_text("marker\n")
+    assert (await initialized_plugin.glob("**/*", str(tmp_path)))["count"] == 4
+
+    original_open = lexical_search.open_canonical_directory
+
+    def checked_directory(path):
+        assert path.name not in {".venv", "node_modules"}
+        return original_open(path)
+
+    monkeypatch.setattr(lexical_search, "open_canonical_directory", checked_directory)
+    first = await initialized_plugin.glob("**/*", str(tmp_path), max_results=1, include_dependencies=False)
+    assert first["matches"] == [str(tmp_path / "build/entry.txt")]
+    assert first["next_search"]["include_dependencies"] is False
+    assert (await initialized_plugin.glob(**first["next_search"]))["matches"] == [str(tmp_path / "top.txt")]
+    assert (await initialized_plugin.glob(**{**first["next_search"], "include_dependencies": True}))["code"] == (
+        "invalid_search_cursor"
+    )
+    matches = await initialized_plugin.grep("marker", str(tmp_path), view="grouped", include_dependencies=False)
+    assert [file["file"] for file in matches["files"]] == [str(tmp_path / name) for name in ("build/entry.txt", "top.txt")]
+
+
 class TestReadFileLines:
     async def test_read_file_lines_basic(self, initialized_plugin, tmp_path):
         f = tmp_path / "lines.txt"

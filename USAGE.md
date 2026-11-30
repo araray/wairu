@@ -3423,6 +3423,12 @@ across each file's hits. To reread a grouped hit, pass `read_defaults` to
 files and skip VCS metadata and symbolic links. `truncated` reports omitted
 hits when a count or byte budget is reached.
 
+New coding turns prune installed dependency and cache directories during
+recursive `glob` and `grep` searches. This includes `.venv`, `venv`, and
+`node_modules`. Set `include_dependencies=true` to include them. A filtered
+`next_search` carries `include_dependencies=false` so later pages use the
+same scope.
+
 When `glob` or `grep` returns `next_search`, pass that object to the same tool to retrieve the next page. Both tools accept a `max_results` page size. The cursor checks the previously returned matches against the live checkout, including `grep` file revisions. If the tool reports `search_changed`, restart without a cursor.
 
 Both tools include ignored files by default. Set `include_ignored` to `false` to apply project `.gitignore`, `.ignore`, and `.rgignore` rules. If a search reports `search_timeout`, narrow the path or simplify the pattern and retry.
