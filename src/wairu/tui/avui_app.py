@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from avui import Application, LifecycleError
@@ -39,6 +39,7 @@ from avui.widgets import (
 )
 from rich.text import Text
 
+from wairu.credentials import ProviderKeyStorage
 from wairu.host.job_access import JobNotices, LocalJobAccess, plain_output, run_job_command
 from wairu.repl.command_input import (
     command_token,
@@ -511,11 +512,11 @@ class WairuAvui:
                 ),
             )
 
-    async def prompt_provider_key_storage(self, instance: str) -> Literal["session", "vault"] | None:
-        """Hand the terminal to the key storage dialog before hidden input."""
+    async def prompt_provider_key_storage(self, instance: str, *, vault_available: bool = True) -> ProviderKeyStorage | None:
+        """Hand the terminal to the key source and storage dialog before hidden input."""
         from wairu.credentials import read_provider_key_storage
 
-        return await self.app.suspend_for(lambda: read_provider_key_storage(instance))
+        return await self.app.suspend_for(lambda: read_provider_key_storage(instance, vault_available=vault_available))
 
     async def prompt_provider_secret(self, prompt: str) -> str | None:
         """Suspend AVUI input before reading a key in a separate terminal prompt."""

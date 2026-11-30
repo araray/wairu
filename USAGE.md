@@ -6129,16 +6129,19 @@ When present, the CLI uses the tokenizer files in the virtual environment’s
 
 Type `/provider` to choose a configured provider and switch to its default
 model. Ready entries appear first. Choose an entry marked as missing to
-enter a key in a hidden prompt. If a keyring is available, the picker first
-lets you choose session-only or keyring storage. In AVUI, type to filter by
+enter a key or choose **From file** to import a named dotenv entry. Choose
+**Session** to keep the key in memory for this run or **Keyring** to save it
+when the system keyring is available. Enter the file path and exact variable
+name in the two hidden prompts. Paths can contain spaces. In AVUI, type to filter by
 provider name or key status, such as `openr`, `environment`, or `missing`.
 Use the arrow keys and Enter to choose a match. Type `/provider list` to
 inspect the same entries, or `/provider openai` to select one directly.
 Choose **Manage provider keys** inside `/provider`, or open
 `/provider credentials INSTANCE` directly. The menu shows the key source and
 destination. For a Wairu-managed key, use it for this session, save it to the
-system keyring, replace it, or remove it. Removal asks you to confirm the
-destination. The menu leaves the conversation's route selected.
+system keyring, replace it, import a named dotenv entry, or remove it. Removal
+asks you to confirm the destination. The menu keeps the conversation on its
+current route.
 
 Add an OpenAI-compatible endpoint to the active TOML profile with
 `/provider add NAME BASE_URL MODEL`. Supply an HTTPS address or an HTTP

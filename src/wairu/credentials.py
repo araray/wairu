@@ -33,6 +33,7 @@ class DetachedReviewCredentialsError(ValueError):
 
 AUTH_PROVIDER_OPERATIONS = frozenset({"add", "session", "save", "remove"})
 AUTH_DOTENV_FLAGS = {"--env-file": "Read a named key from a dotenv file", "--env-var": "Select the exact variable"}
+ProviderKeyStorage = Literal["session", "vault", "file-session", "file-vault"]
 _USAGE = ("Use /auth [list], /auth add INSTANCE, /auth session INSTANCE, /auth save INSTANCE or /auth remove INSTANCE. "
           "Add and session accept --env-file FILE --env-var NAME together. Enter key values only at the hidden prompt.")
 _UNAVAILABLE = (
@@ -521,28 +522,39 @@ async def read_provider_secret(prompt: str) -> str | None:
         raise CredentialError("The hidden terminal prompt is unavailable.") from None
 
 
-async def read_provider_key_storage(instance: str) -> Literal["session", "vault"] | None:
-    """Choose a storage destination without an editable input field."""
+async def read_provider_key_storage(instance: str, *, vault_available: bool = True) -> ProviderKeyStorage | None:
+    """Choose how to supply and store a key without an editable input field."""
     from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
     from prompt_toolkit.shortcuts import button_dialog
 
     if not sys.stdin.isatty():
         raise CredentialError("Adding a key requires an interactive terminal with hidden input.")
-    try:
-        dialog = button_dialog(
-            title=f"API key for {instance}",
-            text="Use the key for this session or save it in the system keyring.\nTab moves between choices.",
-            buttons=[("Session", "session"), ("Keyring", "vault"), ("Cancel", None)],
-        )
-        bindings = KeyBindings()
+    buttons = [("Session", "session")]
+    if vault_available:
+        buttons.append(("Keyring", "vault"))
+    bindings = KeyBindings()
 
-        @bindings.add("escape", eager=True)
-        @bindings.add("c-c", eager=True)
-        def cancel(event):
-            event.app.exit(result=None)
+    @bindings.add("escape", eager=True)
+    @bindings.add("c-c", eager=True)
+    def cancel(event):
+        event.app.exit(result=None)
 
+    async def select(title, text, choices):
+        dialog = button_dialog(title=title, text=f"{text}\nTab moves between choices.",
+                               buttons=[*choices, ("Cancel", None)])
         dialog.key_bindings = merge_key_bindings([dialog.key_bindings, bindings])
         return await dialog.run_async()
+
+    hint = "The system keyring is unavailable.\n" if not vault_available else ""
+    try:
+        choice = await select(f"API key for {instance}", f"{hint}Enter a key or choose a dotenv file.",
+                              [*buttons, ("From file", "file")])
+        if choice != "file":
+            return choice
+        if not vault_available:
+            return "file-session"
+        return await select(f"Import key for {instance}", "Choose where to keep the imported key.",
+                            [("Session", "file-session"), ("Keyring", "file-vault")])
     except (EOFError, KeyboardInterrupt):
         return None
     except (OSError, RuntimeError):
@@ -843,15 +855,27 @@ async def load_compatible_provider_key(client, name: str, resolver) -> bool:
     return True
 
 
-async def _read_key(session: Any, prompt: str) -> str:
+async def _read_private_input(session: Any, prompt: str) -> str:
     ui = getattr(session, "_ui", None)
     reader = getattr(ui, "prompt_provider_secret", None) if ui is not None else read_provider_secret
     if not callable(reader):
         raise CredentialError("Use the local terminal REPL or AVUI to enter a key securely.")
-    key = await reader(prompt)
-    if not key:
+    value = await reader(prompt)
+    if not value:
         raise CredentialError("Credential setup cancelled.")
-    return _validate_key(key)
+    return value
+
+
+async def _read_key(session: Any, prompt: str) -> str:
+    return _validate_key(await _read_private_input(session, prompt))
+
+
+async def _choose_dotenv_source(session: Any, binding: _Binding) -> tuple[Path, str]:
+    path = await _read_private_input(
+        session, f"Dotenv file path for {binding.instance} ({binding.destination}), input hidden: ",
+    )
+    variable = await _read_private_input(session, "Exact variable name in that file, input hidden: ")
+    return Path(path), variable
 
 
 def _validate_key(key: str) -> str:
@@ -973,22 +997,31 @@ async def register_provider_credential(
             await asyncio.to_thread(vault.persistent_collection)
             mode = await asyncio.to_thread(vault.status, binding)
         except CredentialError:
-            if temporary:
-                return await _register_session_key(session, binding, settings)
-            raise
-        if temporary and mode in {"locked", _AMBIGUOUS}:
-            return await _register_session_key(session, binding, settings)
-        if mode == _AMBIGUOUS:
+            if not temporary:
+                raise
+            mode = "locked"
+        if mode == _AMBIGUOUS and not temporary:
             raise CredentialError(_DUPLICATE_KEY)
         if temporary:
+            vault_available = mode not in {"locked", _AMBIGUOUS}
+            if not vault_available and not sys.stdin.isatty():
+                return await _register_session_key(session, binding, settings)
             ui = getattr(session, "_ui", None)
             choose = getattr(ui, "prompt_provider_key_storage", None) if ui is not None else read_provider_key_storage
             if not callable(choose):
                 raise CredentialError("Use the local terminal REPL or AVUI to choose key storage.")
-            storage = await choose(binding.instance)
+            storage = await (
+                choose(binding.instance) if vault_available else choose(binding.instance, vault_available=False)
+            )
             if storage == "session":
                 return await _register_session_key(session, binding, settings)
-            if storage != "vault":
+            if storage == "file-session" or (storage == "file-vault" and vault_available):
+                source = await _choose_dotenv_source(session, binding)
+                return await register_provider_credential(
+                    session, instance, session_only=storage == "file-session", dotenv_source=source,
+                    active_config=active_config, expected_binding=binding,
+                )
+            if storage != "vault" or not vault_available:
                 raise CredentialError("Credential setup cancelled.")
         if dotenv_source is not None:
             key = await asyncio.to_thread(_read_dotenv_key, *dotenv_source)
@@ -1156,12 +1189,17 @@ class ProviderKeyMenu:
                 "session": "Replace this session key",
                 "add": "Enter a replacement key in the keyring",
                 "remove": "Remove Wairu keys for this destination",
+                "file-session": "Import a dotenv key for this session",
+                "file-vault": "Import a dotenv key into the keyring",
             }
         actions = {"session": "Enter a key for this session"}
         if self.source != _AMBIGUOUS:
             actions["add"] = "Replace key in the keyring" if self.source == "saved" else "Enter a key for the keyring"
         if self.source in {"saved", "locked"}:
             actions["remove"] = "Remove Wairu keys for this destination"
+        actions["file-session"] = "Import a dotenv key for this session"
+        if "add" in actions:
+            actions["file-vault"] = "Import a dotenv key into the keyring"
         return actions
 
 
@@ -1193,15 +1231,17 @@ def provider_key_menu(session: Any, instance: str) -> ProviderKeyMenu:
 
 async def apply_provider_key_action(session: Any, menu: ProviderKeyMenu, action: str) -> str:
     current = await asyncio.to_thread(provider_key_menu, session, menu.instance)
-    if menu.binding != current.binding or menu.source != current.source or action not in current.actions():
+    binding = current.binding
+    if binding is None or menu.binding != binding or menu.source != current.source or action not in current.actions():
         raise CredentialError("The credential source or destination changed. Open the key menu again.")
     if action == "remove":
-        return await _remove_provider_credentials(session, current.instance, expected_binding=current.binding)
+        return await _remove_provider_credentials(session, current.instance, expected_binding=binding)
     if action == "save":
-        return await _save_session_provider_credential(session, current.instance, expected_binding=current.binding)
+        return await _save_session_provider_credential(session, current.instance, expected_binding=binding)
+    dotenv_source = await _choose_dotenv_source(session, binding) if action.startswith("file-") else None
     _, message = await register_provider_credential(
-        session, current.instance, session_only=action == "session", expected_binding=current.binding,
-        active_config=getattr(getattr(session, "_llmcore", None), "config", None),
+        session, current.instance, session_only=action in {"session", "file-session"}, expected_binding=binding,
+        active_config=getattr(getattr(session, "_llmcore", None), "config", None), dotenv_source=dotenv_source,
     )
     return message
 

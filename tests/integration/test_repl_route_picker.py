@@ -1695,6 +1695,92 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             assert key not in content and replacement_key not in content
 
 
+@pytest.mark.parametrize("backend,vault_available", [("classic", True), ("avui", False)])
+def test_provider_picker_imports_one_named_key_in_terminal(tmp_path, monkeypatch, backend, vault_available):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / "benchmarks"))
+    from replacement_interactive import Peer
+
+    key = "fixture-named-provider-key"
+    other = "fixture-unselected-provider-key"
+    variable = "OPENROUTER_API_KEY_NEW"
+    model = "team/fixture-chat"
+    source = tmp_path / "selected keys.env"
+    source.write_text(f"{variable}={key}\nOPENROUTER_API_KEY={other}\n"
+                      "OPENROUTER_BASE_URL=https://unused.example/v1\n")
+    source.chmod(0o600)
+    original_source = source.read_bytes()
+    authorization = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                authorization.append((self.command, self.path, self.headers.get("Authorization")))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    fake = Script()
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="offline-startup", name="openrouter",
+                                 adapter="openrouter", model=model)
+        original_profile = config.read_bytes()
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   PYTHONPATH=os.pathsep.join((str(root / "src"), str(root))))
+        command = [sys.executable, "-B", "-c", (
+            "from tests.unit.test_provider_credentials import FakeKeyring; "
+            "from wairu import credentials; from wairu.cli.main import main; "
+            f"vault = FakeKeyring(); vault.unavailable = {not vault_available}; "
+            "credentials.SecretServiceKeyring = lambda: vault; main()"
+        ), "--config", str(config), "run", "--engine", "lite", "--provider", "offline-startup"]
+        if backend == "avui":
+            command.extend(["--tui-backend", "avui", "--record-turns"])
+        with Peer(command, env, tmp_path, 45, tmp_path / "terminal.log") as peer:
+            if backend == "avui":
+                peer.terminal(b"Enter sends")
+                peer.send(b"/provider\r")
+                peer.terminal(b"Filter providers")
+                peer.send(b"openrouter missing\r")
+            else:
+                peer.terminal(b"wairu [")
+                peer.send(b"/provider openrouter\r")
+            peer.terminal(b"From file")
+            peer.send(b"\t" * (2 if vault_available else 1) + b"\r")
+            if vault_available:
+                peer.terminal(b"Choose where to keep the imported key")
+                peer.send(b"\t\r")
+            peer.terminal(b"Dotenv file path for openrouter")
+            peer.send(os.fsencode(source) + b"\r")
+            peer.terminal(b"Exact variable name in that file")
+            peer.send(variable.encode() + b"\r")
+            peer.terminal(b"Route selected")
+            assert authorization == []
+            peer.send(b"/auth\r")
+            peer.terminal(b"openrouter \xc2\xb7 " + (b"saved" if vault_available else b"session key"))
+            peer.send(b"Check the imported provider key.\r")
+            peer.terminal(b"Wairu route verified.")
+            if backend == "classic":
+                peer.terminal(b"wairu [")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert authorization == [
+            ("GET", "/v1/models", f"Bearer {key}"),
+            ("POST", "/v1/chat/completions", f"Bearer {key}"),
+        ]
+        [request] = fake.requests
+        assert request["body"]["model"] == model
+        assert not fake.failures
+        assert config.read_bytes() == original_profile
+        assert source.read_bytes() == original_source
+        for path in tmp_path.rglob("*"):
+            if path != source and path.is_file() and not path.is_symlink():
+                content = path.read_bytes()
+                assert all(value not in content for value in (key.encode(), other.encode(), os.fsencode(source), variable.encode()))
+
+
 @pytest.mark.parametrize("record", [False, True])
 async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, record):
     original_completion = replacement.completion

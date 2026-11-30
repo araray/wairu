@@ -480,6 +480,27 @@ async def test_picker_can_choose_storage_or_cancel_with_keyring_available(vault,
     assert "sample-keyring-value" not in message
 
 
+async def test_picker_import_rechecks_destination_before_reading_file(tmp_path, vault, session, monkeypatch):
+    settings = {"kimi": {"type": "kimi", "base_url": "https://original.example/v1"}}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _, **_kwargs: settings)
+    session._session_provider_keys = credentials.SessionProviderKeys()
+    session._ui.prompt_provider_key_storage = AsyncMock(return_value="file-vault")
+    read = AsyncMock()
+    monkeypatch.setattr(credentials, "_read_dotenv_key", read)
+
+    async def source(prompt):
+        if prompt.startswith("Dotenv file path"):
+            return str(tmp_path / "keys.env")
+        settings["kimi"]["base_url"] = "https://changed.example/v1"
+        return "KIMI_API_KEY"
+
+    session._ui.prompt_provider_secret = source
+    saved, message = await credentials.register_provider_credential(session, "kimi", allow_session=True)
+    assert not saved and "destination changed" in message
+    read.assert_not_called()
+    assert not vault.keys
+
+
 async def test_keyring_write_rejects_a_destination_change_during_entry(vault, session, monkeypatch):
     settings = {"kimi": {"type": "kimi"}}
     monkeypatch.setattr(credentials, "_provider_settings", lambda _: settings)
@@ -498,7 +519,7 @@ async def test_key_menu_adds_and_rotates_credentials_without_selecting_a_route(v
     session._session_provider_keys = credentials.SessionProviderKeys()
     prompt = session._ui.prompt_provider_secret
     missing = credentials.provider_key_menu(session, "kimi")
-    assert missing.source == "missing" and set(missing.actions()) == {"session", "add"}
+    assert missing.source == "missing" and set(missing.actions()) == {"session", "add", "file-session", "file-vault"}
     assert "Destination · https://api.moonshot.ai" in missing.details()
     assert "interactive session" in await credentials.apply_provider_key_action(session, missing, "session")
     temporary = credentials.provider_key_menu(session, "kimi")
@@ -517,6 +538,22 @@ async def test_key_menu_adds_and_rotates_credentials_without_selecting_a_route(v
     with pytest.raises(credentials.CredentialError, match="source or destination changed"):
         await credentials.apply_provider_key_action(session, saved, "remove")
     assert list(vault.keys.values()) == ["sample-replacement-key"]
+
+
+async def test_key_menu_imports_without_switching_the_active_route(tmp_path, vault, session, monkeypatch):
+    settings = {"kimi": {"type": "kimi"}}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _, **_kwargs: settings)
+    session.provider = "openai"
+    session._session_provider_keys = credentials.SessionProviderKeys()
+    source = tmp_path / "local keys.env"
+    source.write_text("FIRST=unused-key\nOTHER_KIMI_KEY=selected-key\n")
+    session._ui.prompt_provider_secret = AsyncMock(side_effect=[str(source), "OTHER_KIMI_KEY"])
+    menu = credentials.provider_key_menu(session, "kimi")
+    message = await credentials.apply_provider_key_action(session, menu, "file-session")
+    assert "this interactive session" in message and "selected-key" not in message
+    assert session._session_provider_keys.lookup(menu.binding) == "selected-key"
+    assert session.provider == "openai" and not vault.keys
+    session._ensure_provider_ready.assert_not_awaited()
 
 
 async def test_key_menu_rejects_removal_after_the_destination_changed(vault, session, monkeypatch):
