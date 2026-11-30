@@ -8,28 +8,31 @@ import time
 from contextlib import suppress
 from contextvars import ContextVar
 
+from wairu.sessions.local_process import shell_command_argv
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
 
 FOREGROUND_EXIT_STATES = frozenset({"exited", "timed_out"})
 
 
 class ForegroundCommand:
-    def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0):
+    def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
         self.env = env
+        self.pipefail = pipefail
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
-            self.jobs.start, ["/bin/sh", "-c", command], label="Shell command", timeout_seconds=timeout_seconds,
+            self.jobs.start, shell_command_argv(command, pipefail=self.pipefail), label="Shell command",
+            timeout_seconds=timeout_seconds,
             job_id=self.job_id, foreground_turn=self.turn_id, detach_after_seconds=self.detach_after_seconds,
             env=self.env,
         )
 
     async def recover(self, command, *, allow_launch):
         await self._launch(self.jobs.resume_foreground, self.job_id, self.turn_id, command,
-                           allow_launch=allow_launch, env=self.env)
+                           allow_launch=allow_launch, env=self.env, pipefail=self.pipefail)
 
     async def _launch(self, operation, *args, **kwargs):
         worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))

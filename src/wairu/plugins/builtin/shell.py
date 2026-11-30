@@ -29,6 +29,7 @@ from wairu.credentials import provider_command_environment
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.patch_files import PatchDirectoryBusy, write_revision
 from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
+from wairu.sessions.local_process import BASH_PATH, shell_command_argv
 from wairu.sessions.local_process import (
     ShellOutputSink as ShellOutputSink,
 )
@@ -75,6 +76,7 @@ class ShellPlugin(WairuPlugin):
         timeout = 30            # command timeout in seconds
         max_output = 50000      # max stdout/stderr chars
         max_read_size = 1000000 # max file read size in chars
+        pipefail = false        # opt in to Bash pipeline exit statuses
         allowed_dirs = []       # restrict file ops to these dirs (empty = no restriction)
         blocked_commands = ["rm -rf /", ":(){ :|:& };:"]
     """
@@ -90,6 +92,11 @@ class ShellPlugin(WairuPlugin):
         self._llmcore = None
         if type(self.config.get("native_read_advice", False)) is not bool:
             raise ValueError("[wairu.plugins.shell] native_read_advice must be a boolean")
+        self.pipefail = self.config.get("pipefail", False)
+        if type(self.pipefail) is not bool:
+            raise ValueError("[wairu.plugins.shell] pipefail must be a boolean")
+        if self.pipefail and (os.name != "posix" or not os.access(BASH_PATH, os.X_OK)):
+            raise ValueError(f"[wairu.plugins.shell] pipefail requires executable {BASH_PATH}")
         self.timeout: int = int(self.config.get("timeout", _DEFAULT_TIMEOUT))
         self.max_output: int = int(self.config.get("max_output", _DEFAULT_MAX_OUTPUT))
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
@@ -110,7 +117,14 @@ class ShellPlugin(WairuPlugin):
         self._llmcore = client
 
     def command_environment(self) -> dict[str, str]:
-        return provider_command_environment(self._llmcore)
+        env = provider_command_environment(self._llmcore)
+        if self.pipefail:
+            # Noninteractive Bash can still source BASH_ENV and import functions.
+            env = {
+                name: value for name, value in env.items()
+                if name not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} and not name.startswith("BASH_FUNC_")
+            }
+        return env
 
     # ------------------------------------------------------------------
     # Tools
@@ -161,7 +175,8 @@ class ShellPlugin(WairuPlugin):
 
         try:
             result = await run_local_command(
-                command, timeout_seconds=effective_timeout, output_limit=self.max_output,
+                shell_command_argv(command, pipefail=True) if self.pipefail else command,
+                timeout_seconds=effective_timeout, output_limit=self.max_output,
                 output_excerpt=shell_output_excerpt.get(), cwd=shell_execution_cwd.get(), env=self.command_environment(),
                 on_usage=shell_resource_usage.get(), on_process_sample=shell_process_sample.get(),
             )

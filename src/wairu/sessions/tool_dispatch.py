@@ -6539,7 +6539,7 @@ class ToolDispatcher:
         jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
         return ForegroundCommand(
             jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output,
-            detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(),
+            detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(), pipefail=shell.pipefail,
         )
 
     async def _execute_foreground(self, tool, arguments, foreground, step, call_id, effect_at):

@@ -398,10 +398,12 @@ runpy.run_path(entry, run_name="__main__")
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
 @pytest.mark.parametrize("action", [
-    "pass", "detach", "recover", "recover_detach", "recover_hooks", "cancel", "deadline", "recover_deadline",
+    "pass", "detach", "recover", "recover_pipefail", "recover_detach", "recover_hooks", "cancel", "deadline", "recover_deadline",
 ])
 async def test_native_foreground_shell_survives_detach_or_recovers_original_result(plan_host, action, request):
     workspace, connect, model, transport, command, _ = plan_host
+    if action == "recover_pipefail" and not os.access("/bin/bash", os.X_OK):
+        pytest.skip("requires Bash at /bin/bash")
     request.addfinalizer((workspace / "finish").touch)
     profile = Path(command[-1])
     original = await asyncio.to_thread(profile.read_text)
@@ -411,6 +413,8 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
         if action == "recover_hooks" else ""
     )
     foreground_profile = original + hooks + PROFILE
+    if action == "recover_pipefail":
+        foreground_profile += "\n[wairu.plugins.shell]\npipefail=true\n"
     if automatic or action == "cancel":
         foreground_profile += "detach_after_seconds=3\n"
     await asyncio.to_thread(profile.write_text, foreground_profile)
@@ -424,6 +428,8 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
         f"print('after release', flush=True); raise SystemExit({exit_code})"
     )
     shell = f"{shlex.quote(PYTHON)} -c {shlex.quote(code)}"
+    if action == "recover_pipefail":
+        shell += " | tail -n 2"
 
     def answer(body):
         messages = body["messages"]
@@ -504,7 +510,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
             await asyncio.gather(work, return_exceptions=True)
 
     try:
-        if action in ("recover", "recover_detach", "recover_hooks", "recover_deadline"):
+        if action in ("recover", "recover_pipefail", "recover_detach", "recover_hooks", "recover_deadline"):
             if action == "recover_detach":
                 detached = await asyncio.to_thread(host.call, "job.detach", {"turn_id": turn, "job_id": job})
                 assert detached["job"]["attachment"] == "detached"
@@ -517,12 +523,12 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
                 await _initialize(connection)
                 await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
                 work = asyncio.create_task(_prompt(connection, session, "resume"))
-                if action in ("recover", "recover_hooks"):
+                if action in ("recover", "recover_pipefail", "recover_hooks"):
                     await asyncio.to_thread((workspace / "finish").touch)
                 assert (await work).stop_reason == "end_turn"
             assert not resumed.permissions
             [reply] = feedback
-            if action in ("recover", "recover_hooks"):
+            if action in ("recover", "recover_pipefail", "recover_hooks"):
                 assert f"Job ID: {job}" in reply and "Exit code: 6" in reply and "after release" in reply
             else:
                 assert json.loads(reply)["job_id"] == job and json.loads(reply)["returncode"] is None
@@ -539,7 +545,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
     await asyncio.to_thread(receipts.load)
     [original_effect] = receipts.effects.values()
     assert original_effect["proof"] == {"foreground_job": job}
-    if action in ("pass", "recover", "recover_hooks"):
+    if action in ("pass", "recover", "recover_pipefail", "recover_hooks"):
         check = receipts.closed["required_check"]
         [saved] = receipts.results.values()
         assert check["status"] == ("passed" if action == "pass" else "failed")
@@ -586,7 +592,9 @@ def test_detach_and_foreground_stop_compete_for_the_same_job(tmp_path):
     assert settled(jobs, bounded)["state"] == "timed_out"
 
 
-def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pipefail", [False, True])
+def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tmp_path, monkeypatch, pipefail):
+    from wairu.sessions.local_process import shell_command_argv
     from wairu.sessions.process_jobs import START_GRACE
 
     launched = []
@@ -594,20 +602,23 @@ def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tm
     monkeypatch.setattr(jobs, "_launch_supervisor", lambda job_id, **_: launched.append(job_id))
     turn = "a" * 32
     command = "printf hello"
-    first = jobs.start(["/bin/sh", "-c", command], foreground_turn=turn)["job_id"]
+    argv = shell_command_argv(command, pipefail=pipefail)
+    first = jobs.start(argv, foreground_turn=turn)["job_id"]
     with jobs.journal.transaction(write=True) as db:
         db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, first))
     with pytest.raises(JobError, match="approved command"):
-        jobs.resume_foreground(first, turn, "printf different", allow_launch=True)
+        jobs.resume_foreground(first, turn, "printf different", allow_launch=True, pipefail=pipefail)
     with pytest.raises(JobError, match="Current shell policy"):
-        jobs.resume_foreground(first, turn, command, allow_launch=False)
+        jobs.resume_foreground(first, turn, command, allow_launch=False, pipefail=pipefail)
+    with pytest.raises(JobError, match="differs from the queued command's shell"):
+        jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=not pipefail)
     assert jobs.stop(first, foreground_turn=turn)["state"] == "cancelled"
-    jobs.resume_foreground(first, turn, command, allow_launch=True)
+    jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=pipefail)
 
-    second = jobs.start(["/bin/sh", "-c", command], foreground_turn=turn)["job_id"]
+    second = jobs.start(argv, foreground_turn=turn)["job_id"]
     assert jobs.begin(second) is not None
     assert jobs.inspect(second)["state"] == "unknown"
-    jobs.resume_foreground(second, turn, command, allow_launch=True)
+    jobs.resume_foreground(second, turn, command, allow_launch=True, pipefail=not pipefail)
     assert jobs.inspect(second)["state"] == "unknown"
     assert launched == [first, second]
 

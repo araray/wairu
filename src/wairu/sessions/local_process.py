@@ -17,6 +17,14 @@ from typing import Any, Protocol
 from wairu.sessions.live_process_usage import observe_local_process
 from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
 
+BASH_PATH = "/bin/bash"
+
+
+def shell_command_argv(command: str, *, pipefail: bool) -> list[str]:
+    if pipefail:
+        return [BASH_PATH, "--noprofile", "--norc", "-o", "pipefail", "-c", command]
+    return ["/bin/sh", "-c", command]
+
 
 class ShellOutputSink(Protocol):
     def append(self, descriptor: int, data: bytes) -> None: ...
@@ -192,10 +200,10 @@ def _reap_with_usage(process):
     return encode_resource_usage(usage)
 
 
-async def _run_accounted_shell(command, capture, options, timeout_seconds, on_usage, on_process_sample):
-    # asyncio's subprocess watcher reaps with waitpid. Own the wait for this shell
+async def _run_accounted_command(command, capture, options, timeout_seconds, on_usage, on_process_sample):
+    # asyncio's subprocess watcher reaps with waitpid. Own the wait for this child
     # so concurrent children cannot either consume or inflate its measurements.
-    process = subprocess.Popen(command, shell=True, bufsize=0, **options)  # noqa: ASYNC220
+    process = subprocess.Popen(command, shell=isinstance(command, str), bufsize=0, **options)  # noqa: ASYNC220
     loop = asyncio.get_running_loop()
     pipes = ((1, process.stdout), (2, process.stderr))
     readers = {}
@@ -277,9 +285,9 @@ async def run_local_command(
         "start_new_session": os.name == "posix",
         "stdin": asyncio.subprocess.DEVNULL if stdin_data is None else asyncio.subprocess.PIPE,
     }
-    if (sys.platform == "linux" and on_usage is not None and isinstance(command, str)
+    if (sys.platform == "linux" and on_usage is not None
             and stdin_data is None and on_started is None and not termination_grace):
-        return await _run_accounted_shell(command, capture, options, timeout_seconds, on_usage, on_process_sample)
+        return await _run_accounted_command(command, capture, options, timeout_seconds, on_usage, on_process_sample)
     if isinstance(command, str):
         pending = loop.subprocess_shell(lambda: capture, command, **options)
     else:

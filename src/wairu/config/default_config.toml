@@ -665,6 +665,10 @@ retrieval_config = {}
 # [wairu.mcp.serve]
 # allow = []
 
+# Make an upstream failure count in a local run_command pipeline (requires /bin/bash).
+# [wairu.plugins.shell]
+# pipefail = false
+
 # -----------------------------------------------------------------------------
 # Multimodal Media Plugin (F12)
 # -----------------------------------------------------------------------------

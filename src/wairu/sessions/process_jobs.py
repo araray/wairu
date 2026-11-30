@@ -19,6 +19,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.live_process_usage import valid_process_sample
+from wairu.sessions.local_process import shell_command_argv
 from wairu.sessions.process_usage import valid_resource_usage
 
 START_JOB = "start_job"
@@ -398,18 +399,21 @@ class ProcessJobs:
         else:
             Thread(target=proc.wait, daemon=True).start()
 
-    def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None):
+    def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False):
         """Reissue the supervisor launch for a scoped job that never began."""
         with self._db(write=True) as db:
             row = self._row(db, job_id)
             if row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
-            if json.loads(row["argv"]) != ["/bin/sh", "-c", command]:
+            admitted = json.loads(row["argv"])
+            if admitted not in (shell_command_argv(command, pipefail=False), shell_command_argv(command, pipefail=True)):
                 raise JobError("The queued job differs from the approved command")
             if not self._unstarted_foreground(row) or self._alive(job_id):
                 return
             if not allow_launch:
                 raise JobError("Current shell policy blocks launching the queued command")
+            if admitted != shell_command_argv(command, pipefail=pipefail):
+                raise JobError("Current shell policy differs from the queued command's shell")
             self._check_start_capacity(db, job_id)
             db.execute(
                 "UPDATE local_jobs SET state='queued', detail=NULL, launch_retry_at=? WHERE id=?",

@@ -3869,6 +3869,24 @@ environment you supply.
 `run_command` starts with closed stdin. For a command that needs terminal
 input, use a PTY job or an interactive shell.
 
+#### Preserve failures in shell pipelines
+
+In a POSIX profile with `/bin/bash`, enable pipeline failure reporting for
+local built-in `run_command`, including supervised foreground commands.
+
+```toml
+[wairu.plugins.shell]
+pipefail = true
+```
+
+With this setting, a failing `pytest` in `pytest 2>&1 | tail -n 20` reports a
+nonzero exit even if `tail` succeeds. Wairu starts Bash without startup
+files or inherited Bash functions. The default uses the platform shell.
+Shell control flow still determines the final status. An unconditional
+`; true` after a pipeline can still mask its failure, and a short reader
+such as `head` can cause an upstream command to exit on SIGPIPE. Run a
+required verifier directly when possible.
+
 #### Prefer native tools for source inspection
 
 In a recorded Lite profile, enable source-read advice to present native

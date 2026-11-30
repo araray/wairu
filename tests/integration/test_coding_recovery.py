@@ -223,6 +223,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         FilesPlugin.get_tools = historic_tools
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
+    shell_pipeline = (workspace / "shell-pipeline").exists()
     reject_compact = (workspace / "reject-compact").exists()
     search_feedback = (workspace / "search-feedback").exists()
     search_full = (workspace / "search-feedback-full").exists()
@@ -875,6 +876,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     name, args = "grep", {"pattern": "value", "include": "*.py", "max_results": 1}
                 if Path("shell-timeout").exists():
                     args["timeout"] = 1
+                if name == "run_command" and shell_pipeline:
+                    args["command"] += " 2>&1 | tail -n 2"
             elif search_version is not None and names[-1] == "grep":
                 page = json.loads(last.content)
                 assert page["truncated"] and ("next_search" in page) == (search_version != "unpaged")
@@ -3168,12 +3171,25 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
 @pytest.mark.parametrize(
     ("mode", "returncode", "response"),
     [("success", 0, "Verified the edit."), ("nonzero", 7, "Verifier exited with code 7."),
+     ("pipeline", 7, "Verifier exited with code 7."), ("legacy-pipeline", 0, "Verified the edit."),
      ("timeout", -1, "Verifier timed out."), ("pre-hook", 0, "Verified the edit."),
      ("post-hook", 0, "Verified the edit.")],
 )
 def test_shell_exit_is_committed_before_the_handler_returns(workspace, monkeypatch, mode, returncode, response):
     script = workspace / "verify.py"
-    if mode == "timeout":
+    if mode in ("pipeline", "legacy-pipeline"):
+        if mode == "pipeline" and not os.access("/bin/bash", os.X_OK):
+            pytest.skip("requires Bash at /bin/bash")
+        (workspace / "shell-pipeline").touch()
+        script.write_text(script.read_text() + "raise SystemExit(7)\n")
+        if mode == "pipeline":
+            (workspace / "shell-nonzero").touch()
+            with (workspace / "fixture.toml").open("a") as config:
+                config.write("pipefail=true\n")
+            startup = workspace / "bash-env"
+            startup.write_text("touch bash-env-ran\nset +o pipefail\n")
+            monkeypatch.setenv("BASH_ENV", str(startup))
+    elif mode == "timeout":
         (workspace / "shell-timeout").touch()
         script.write_text(script.read_text() + 'import time\nprint("timing out", flush=True)\ntime.sleep(30)\n')
     elif mode == "nonzero":
@@ -3205,6 +3221,10 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, monkeypat
     shell = call["shell_outcome"]
     assert shell["exit_code"] == returncode and shell["timed_out"] is (mode == "timeout")
     assert "file checked" in result["stdout"]
+    if mode == "pipeline":
+        assert not (workspace / "bash-env-ran").exists()
+        if sys.platform == "linux":
+            assert call["resource_usage"]["basis"] == "waited_children"
     if mode == "success":
         record, = turn.output_records()
         _, tail = turn.read_output(record["artifact_id"], record["retained_bytes"] - 5, 5)
