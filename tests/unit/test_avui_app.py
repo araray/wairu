@@ -2797,6 +2797,37 @@ async def test_browser_opens_export_without_its_source_or_journal(tmp_path, monk
         await run
 
 
+@pytest.mark.parametrize("portable", [False, True])
+async def test_browser_shows_darwin_host_stop_with_linked_activity(tmp_path, portable):
+    from wairu.sessions.trace import TraceRecorder
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    source, export = tmp_path / "stopped.jsonl", tmp_path / "portable.jsonl"
+    capture = TraceRecorder(source, provider_attempts=True, agent_turn=True, darwin_timeline=True)
+    with capture.attempt(1, 0, 0, darwin_phase="think"):
+        call = capture.propose("read_file_lines")
+        capture.tool_event("effect.started", call)
+    capture.darwin_stop("model_attempt_limit")
+    await capture.aclose(1)
+    if portable:
+        export_shareable_trace(source, export)
+
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text(f'/trace browse "{export if portable else source}"')
+        assert host.composer.submit()
+        await wait_for(lambda: "Host stop · model attempt limit" in backend.plain_text())
+        details = host.trace_browser.details.export_text
+        assert "0 observed updates" in details
+        assert "Model calls #1" in details and f"Tool calls #{call}" in details
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_inspection_reports_durable_workers_and_funds_during_a_running_turn(
     tmp_path, monkeypatch
 ):

@@ -77,7 +77,9 @@ from wairu.sessions.trace_tool_calls import (
     validate_hook_observation,
 )
 from wairu.sessions.trace_feedback import adapter_feedback_matches, validate_feedback_basis
-from wairu.sessions.trace_darwin import DARWIN_UPDATE, DarwinTimeline, format_darwin_timeline, update_fields
+from wairu.sessions.trace_darwin import (
+    DARWIN_STOP, DARWIN_UPDATE, HOST_STOP_MESSAGES, DarwinTimeline, format_darwin_timeline, update_fields,
+)
 from wairu.sessions.headless_prompt import validate_prepared_system
 from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
 
@@ -254,6 +256,7 @@ class TraceRecorder:
             raise ValueError("Tracked drafts require a foreground coding trace with context")
         self._draft_context = draft_context
         self._darwin_timeline = darwin_timeline
+        self._darwin_stopped = False
         self._context_key = (draft_context.key if draft_context is not None
                              else secrets.token_bytes(32) if trace_context else None)
         self._http_key = secrets.token_bytes(32) if trace_http else None
@@ -449,6 +452,15 @@ class TraceRecorder:
     def darwin_update(self, mark, update):
         sequence, started = mark
         self._event(DARWIN_UPDATE, **update_fields(update, sequence, time.monotonic_ns() - started))
+
+    def darwin_stop(self, reason: str) -> None:
+        if not self._darwin_timeline or reason not in HOST_STOP_MESSAGES:
+            return
+        with self._close_lock:
+            if not self._closing and not self._darwin_stopped:
+                self._darwin_stopped = True
+                # Keep the terminal reason even when the sample queue is full.
+                self._queue.put(self._record(DARWIN_STOP, reason=reason))
 
     @contextmanager
     def attempt(self, schemas: int, feedback: int, staged: int, *, darwin_phase: str | None = None):
@@ -921,7 +933,7 @@ class TraceProjection:
         if self.schema == _HTTP_SCHEMA:
             allowed_kinds = allowed_kinds | {HTTP_KIND}
         if self.darwin_timeline is not None:
-            allowed_kinds = allowed_kinds | {DARWIN_UPDATE}
+            allowed_kinds = allowed_kinds | {DARWIN_UPDATE, DARWIN_STOP}
         if (
             type(number) is not int
             or number <= self.seq

@@ -4,7 +4,14 @@ from collections import deque
 from math import isfinite
 
 DARWIN_UPDATE = "darwin.update"
+DARWIN_STOP = "darwin.stopped"
 UPDATE_FIELDS = ("after_sequence", "duration_ns", "iteration", "limit", "progress_percent", "status", "phase", "terminal", "reason")
+STOP_FIELDS = ("reason",)
+HOST_STOP_MESSAGES = {
+    "deadline": "Darwin reached its cycle deadline.",
+    "model_attempt_limit": "Darwin reached its model attempt limit.",
+    "limits_unavailable": "Darwin could not enforce the configured headless limits.",
+}
 
 _STATUSES = frozenset({"in_progress", "complete", "stopped", "max_iterations", "circuit_breaker_tripped", "error", "other"})
 _PHASES = frozenset({"perceive", "plan", "think", "validate", "act", "observe", "reflect", "update", "finalize", "complete", "error", "other"})
@@ -44,6 +51,7 @@ class DarwinTimeline:
         self.activity = deque(maxlen=_LIMIT)
         self.previous = 1
         self.previous_terminal = False
+        self.host_stop = None
         self.updates_seen = 0
         self.orphaned = 0
         self.evicted_at = 0
@@ -52,7 +60,11 @@ class DarwinTimeline:
         kind = row["kind"]
         if kind == DARWIN_UPDATE:
             self._accept_update(row, sequence)
+        elif kind == DARWIN_STOP:
+            self._accept_stop(row, sequence)
         elif kind in ("attempt.started", "call.proposed"):
+            if self.host_stop is not None:
+                raise ValueError("New Darwin activity after host stop")
             key = "attempt" if kind == "attempt.started" else "call"
             if not _integer(number := row.get(key), 1):
                 raise ValueError("Invalid observed Darwin activity number")
@@ -65,7 +77,8 @@ class DarwinTimeline:
         if row.keys() - {"schema", "run", "seq", "sequence", "kind", "elapsed_ns"} != set(UPDATE_FIELDS):
             raise ValueError("Invalid Darwin iteration observation fields")
         fields = {name: row[name] for name in UPDATE_FIELDS}
-        if (self.previous_terminal or not _integer(fields["after_sequence"], self.previous, sequence - 1)
+        if (self.previous_terminal or self.host_stop is not None
+                or not _integer(fields["after_sequence"], self.previous, sequence - 1)
                 or any(not _integer(fields[key]) for key in ("duration_ns", "iteration", "limit"))
                 or (fields["progress_percent"] is not None and not _integer(fields["progress_percent"], 0, 100))
                 or type(fields["terminal"]) is not bool
@@ -73,7 +86,21 @@ class DarwinTimeline:
                 or _enum(fields["phase"], _PHASES) != fields["phase"]
                 or (fields["reason"] is not None and _enum(fields["reason"], _REASONS) != fields["reason"])):
             raise ValueError("Invalid Darwin iteration observation")
-        after = fields["after_sequence"]
+        self.updates.append({**fields, "sequence": sequence, **self._take_activity(fields["after_sequence"])})
+        self.updates_seen += 1
+        self.previous = sequence
+        self.previous_terminal = fields["terminal"]
+
+    def _accept_stop(self, row, sequence):
+        reason = row.get("reason")
+        if (row.keys() - {"schema", "run", "seq", "sequence", "kind", "elapsed_ns"} != set(STOP_FIELDS)
+                or not isinstance(reason, str) or reason not in HOST_STOP_MESSAGES
+                or self.previous_terminal or self.host_stop is not None):
+            raise ValueError("Invalid Darwin host stop observation")
+        self.host_stop = {"reason": reason, "sequence": sequence, "after_sequence": self.previous,
+                          **self._take_activity(self.previous)}
+
+    def _take_activity(self, after):
         attempts, calls = [], []
         for at, key, number in self.activity:
             if at <= after:
@@ -81,22 +108,30 @@ class DarwinTimeline:
             else:
                 (attempts if key == "attempt" else calls).append(number)
         self.activity.clear()
-        self.updates.append({**fields, "sequence": sequence, "attempts": attempts, "calls": calls,
-                             "activity_clipped": self.evicted_at > after})
-        self.updates_seen += 1
-        self.previous = sequence
-        self.previous_terminal = fields["terminal"]
+        clipped = self.evicted_at > after
         self.evicted_at = 0
+        return {"attempts": attempts, "calls": calls, "activity_clipped": clipped}
 
     def snapshot(self):
         return {"updates": list(self.updates), "omitted_updates": self.updates_seen - len(self.updates),
-                "unassigned_activity": self.orphaned + len(self.activity)}
+                "unassigned_activity": self.orphaned + len(self.activity),
+                **({"host_stop": self.host_stop} if self.host_stop is not None else {})}
 
 
 def format_darwin_timeline(timeline, *, limit=12):
     updates = timeline["updates"]
     total = len(updates) + timeline["omitted_updates"]
     lines = [f"Darwin iterations · {total} observed updates"]
+
+    def append_activity(row):
+        for key, label in (("attempts", "Model calls"), ("calls", "Tool calls")):
+            if row[key]:
+                ids = ", ".join(f"#{number}" for number in row[key][:12])
+                more = f" and {len(row[key]) - 12} more" if len(row[key]) > 12 else ""
+                lines.append(f"    {label} {ids}{more}")
+        if row["activity_clipped"]:
+            lines.append("    Additional activity falls outside the retained window")
+
     if total > limit:
         lines.append(f"Showing the latest {min(limit, len(updates))} updates")
     for row in updates[-limit:]:
@@ -105,13 +140,10 @@ def format_darwin_timeline(timeline, *, limit=12):
         reason = f" · stop {row['reason'].replace('_', ' ')}" if row["reason"] else ""
         lines.append(f"  Iteration {row['iteration']}{limit_text} · {row['phase']} · {row['status'].replace('_', ' ')}"
                      f"{progress} · {row['duration_ns'] / 1_000_000:.1f} ms{reason}")
-        for key, label in (("attempts", "Model calls"), ("calls", "Tool calls")):
-            if row[key]:
-                ids = ", ".join(f"#{number}" for number in row[key][:12])
-                more = f" and {len(row[key]) - 12} more" if len(row[key]) > 12 else ""
-                lines.append(f"    {label} {ids}{more}")
-        if row["activity_clipped"]:
-            lines.append("    Additional activity falls outside the retained window")
+        append_activity(row)
+    if stop := timeline.get("host_stop"):
+        lines.append(f"  Host stop · {stop['reason'].replace('_', ' ')}")
+        append_activity(stop)
     if timeline["unassigned_activity"]:
-        lines.append(f"  {timeline['unassigned_activity']} activity starts without a retained iteration link")
+        lines.append(f"  {timeline['unassigned_activity']} activity starts without a retained timeline link")
     return "\n".join(lines)

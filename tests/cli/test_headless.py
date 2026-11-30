@@ -625,8 +625,8 @@ class TestHeadlessEngine:
         """No --engine and no config → lite (never darwin)."""
         import wairu.cli.commands.print_cmd as print_cmd
 
-        assert print_cmd._resolve_headless_engine("lite", object(), "hi") == "lite"
-        assert print_cmd._resolve_headless_engine("darwin", object(), "hi") == "darwin"
+        assert print_cmd._resolve_headless_engine("lite", "hi") == "lite"
+        assert print_cmd._resolve_headless_engine("darwin", "hi") == "darwin"
 
     @pytest.mark.parametrize("output_format", ["json", "jsonl"])
     def test_darwin_json_shape(self, monkeypatch, make_mock_llmcore, output_format):

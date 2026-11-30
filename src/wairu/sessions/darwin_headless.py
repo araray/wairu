@@ -57,13 +57,6 @@ class DarwinUnavailable(RuntimeError):
     """Darwin could not be set up before entering its cycle."""
 
 
-DARWIN_LIMIT_ERRORS = {
-    "deadline": "Darwin reached its cycle deadline.",
-    "model_attempt_limit": "Darwin reached its model attempt limit.",
-    "limits_unavailable": "Darwin could not enforce the configured headless limits.",
-}
-
-
 @dataclass(frozen=True)
 class DarwinHeadlessLimits:
     max_model_attempts: int | None

@@ -50,6 +50,46 @@ def test_darwin_iteration_correlates_only_activity_in_its_observed_span(tmp_path
         inspect_trace(invalid)
 
 
+def test_darwin_host_stop_survives_trace_backpressure_and_round_trip(tmp_path, monkeypatch):
+    from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
+
+    gate = threading.Event()
+    write = TraceRecorder._write
+
+    def delayed(recorder):
+        gate.wait(3)
+        write(recorder)
+
+    monkeypatch.setattr(TraceRecorder, "_write", delayed)
+    source = tmp_path / "stopped.jsonl"
+    capture = TraceRecorder(source, capacity=2, agent_turn=True, provider_attempts=True, darwin_timeline=True)
+    try:
+        with capture.attempt(1, 0, 0, darwin_phase="think"):
+            capture.propose("private-tool")
+        capture.darwin_stop("deadline")
+        capture.darwin_stop("model_attempt_limit")
+    finally:
+        gate.set()
+        capture.close(1)
+
+    native = inspect_trace(source)
+    timeline = native["darwin_timeline"]
+    stop = timeline["host_stop"]
+    assert stop["after_sequence"] == 1 and stop["reason"] == "deadline"
+    assert not timeline["updates"] and stop["attempts"] == [1]
+    assert native["missing_events"] > 0 and native["counts"]["darwin.stopped"] == 1
+    exported = tmp_path / "stopped-shareable.jsonl"
+    export_shareable_trace(source, exported)
+    assert read_trace_report(exported)["darwin_timeline"] == timeline
+
+    records = [json.loads(line) for line in source.read_text().splitlines()]
+    records[-2]["reason"] = ["private error from the provider"]
+    invalid = tmp_path / "invalid-stop.jsonl"
+    invalid.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="Invalid Darwin host stop observation"):
+        inspect_trace(invalid)
+
+
 def test_live_and_saved_http_observations_enforce_the_same_field_allowlist():
     observation = {
         "request_id": "a" * 32, "attempt_id": "b" * 32, "sequence": 1, "dropped_before": 0,

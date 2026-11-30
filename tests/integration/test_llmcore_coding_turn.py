@@ -669,7 +669,8 @@ def test_headless_darwin_exposes_typed_auth_failure_without_provider_body(tmp_pa
     assert "private provider detail" not in result.stdout + capture.read_text()
 
 
-def test_headless_darwin_attempt_limit_keeps_a_settled_tool_effect(tmp_path, darwin_provider):
+@pytest.mark.parametrize("engine", ["darwin", "auto"])
+def test_headless_darwin_attempt_limit_keeps_a_settled_tool_effect(tmp_path, monkeypatch, darwin_provider, engine):
     from wairu.cli.main import app
     from wairu.sessions.trace import inspect_trace
 
@@ -677,6 +678,11 @@ def test_headless_darwin_attempt_limit_keeps_a_settled_tool_effect(tmp_path, dar
     config.write_text(config.read_text().replace(
         "skip_validation=true", "skip_validation=true\nheadless_max_model_attempts=2",
     ))
+    if engine == "auto":
+        monkeypatch.setattr("wairu.router.build_router", lambda *a, **kw: SimpleNamespace(
+            classify=lambda prompt: SimpleNamespace(complexity="complex"),
+        ))
+
     async def respond(*, tools=None, **kwargs):
         if not tools:
             return {"message": {"role": "assistant", "content": "1. Write report.txt.\n2. Verify the report."}}
@@ -689,7 +695,7 @@ def test_headless_darwin_attempt_limit_keeps_a_settled_tool_effect(tmp_path, dar
     provider.chat_completion.side_effect = respond
     capture = tmp_path / "bounded.jsonl"
     result = CliRunner().invoke(app, [
-        "--config", str(config), "-p", "Write a report and verify the result.", "--engine", "darwin",
+        "--config", str(config), "-p", "Write a report and verify the result.", "--engine", engine,
         "--allowed-tools", "write_file", "--permission-mode", "approve-all",
         "--trace-file", str(capture), "--output-format", "json",
     ])
@@ -705,6 +711,11 @@ def test_headless_darwin_attempt_limit_keeps_a_settled_tool_effect(tmp_path, dar
     assert call["last_observation"] == "effect.succeeded"
     assert trace["closed"] and trace["exit_code"] == 1
     assert [attempt["darwin_phase"] for attempt in trace["provider_attempts"]][:2] == ["plan", "think"]
+    timeline = trace["darwin_timeline"]
+    assert not timeline["updates"] and timeline["unassigned_activity"] == 0
+    stop = timeline["host_stop"]
+    assert stop["reason"] == "model_attempt_limit"
+    assert stop["attempts"] == [1, 2] and stop["calls"] == [call["call"]]
 
 
 @pytest.mark.parametrize("stop", ["retry-count", "retry-backoff", "in-flight"])
@@ -800,7 +811,9 @@ def test_headless_darwin_deadline_leaves_started_tool_unconfirmed(tmp_path, monk
     trace = inspect_trace(capture)
     [call] = trace["tool_calls"]
     assert call["last_observation"] == "effect.started"
-    assert trace["closed"] and trace["darwin_timeline"]["unassigned_activity"] > 0
+    assert trace["closed"]
+    stop = trace["darwin_timeline"]["host_stop"]
+    assert stop["reason"] == "deadline" and stop["calls"] == [call["call"]]
 
 
 @pytest.mark.parametrize("mode", ["headless", "retained", "avui", "named-key"])

@@ -30,7 +30,9 @@ from wairu.sessions.trace import (
     inspect_trace,
 )
 from wairu.sessions.trace_http import END_STATES, HTTP_KIND, MAX_EXCHANGES, PHASES
-from wairu.sessions.trace_darwin import DARWIN_UPDATE, UPDATE_FIELDS, DarwinTimeline, format_darwin_timeline
+from wairu.sessions.trace_darwin import (
+    DARWIN_STOP, DARWIN_UPDATE, STOP_FIELDS, UPDATE_FIELDS, DarwinTimeline, format_darwin_timeline,
+)
 from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _OUTCOMES, _PHASE_ORDER
 
 SHAREABLE_SCHEMA = "wairu.trace.shareable.v1"
@@ -64,6 +66,8 @@ def _member(value, options):
 def _event_keys(kind):
     if kind == DARWIN_UPDATE:
         return UPDATE_FIELDS
+    if kind == DARWIN_STOP:
+        return STOP_FIELDS
     if kind == "provider.observation":
         return ("provider_attempt", "phase")
     if kind == "provider.unavailable":
@@ -218,7 +222,7 @@ def _validate_payload(payload):
     darwin = None
     if kind == "darwin":
         _valid(observed_provider)
-        allowed |= {DARWIN_UPDATE}
+        allowed |= {DARWIN_UPDATE, DARWIN_STOP}
         darwin = DarwinTimeline()
     seq, unavailable = 0, 0
     phases = {}
@@ -247,7 +251,7 @@ def _validate_payload(payload):
             unavailable += 1
         elif name == HTTP_KIND:
             _validate_transport_marker(event, len(attempts))
-        elif name != DARWIN_UPDATE:
+        elif name not in (DARWIN_UPDATE, DARWIN_STOP):
             for key in event.keys() - {"kind", "sequence", "status"}:
                 _valid(_number(event[key], 0 if key == "attempt" and kind != "council" else 1))
             _valid("status" not in event or _member(event["status"], _COUNCIL_STATUSES))

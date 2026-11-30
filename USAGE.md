@@ -6710,8 +6710,9 @@ AVUI. A headless capture opened with `wairu trace show FILE --tree` includes
 the same timeline. Each update shows reported progress, the measured time
 until the update, and the model-call and tool-call numbers observed during
 that interval. The terminal update shows Darwin's stop reason when available.
-Activity from an interrupted interval stays visible in the trace.
-Shareable trace exports carry the bounded iteration timeline.
+When the headless host enforces a deadline or model attempt cap, a separate
+**Host stop** row shows the reason and the activity since the last observed
+update. Shareable trace exports include the same row and call numbers.
 
 Recorded turn usage also counts local tool outcomes by tool name and shows
 the turn's journal span. Request, approval, and effect timings show coverage,

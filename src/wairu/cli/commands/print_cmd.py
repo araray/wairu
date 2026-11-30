@@ -577,6 +577,7 @@ def print_command(
     saved_route = named_launch_route
     direct_opening = None
     exit_code = EXIT_FATAL
+    run_engine = _resolve_headless_engine(effective_engine, resolved_prompt)
     try:
         receipts = (
             CodingReceipts(
@@ -595,8 +596,8 @@ def print_command(
             recorder = TraceRecorder(
                 trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
                 trace_context=trace_context or trace_draft, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
-                agent_turn=effective_engine != "lite",
-                darwin_timeline=effective_engine == "darwin",
+                agent_turn=run_engine == "darwin",
+                darwin_timeline=run_engine == "darwin",
                 **({"draft_context": draft_context} if draft_context is not None else {}),
             )
         with receipts.coordinate() if receipts else nullcontext():
@@ -870,7 +871,7 @@ def print_command(
                 hooks=hook_runner,
                 moderation=moderation_guard,
                 attachments=attachments,
-                engine=effective_engine,
+                engine=run_engine,
                 permission_mode=permission_mode,
                 darwin_config=darwin_section,
                 **({"darwin_limits": darwin_limits} if darwin_limits is not None else {}),
@@ -1199,8 +1200,7 @@ async def _run_headless(
 
         # A Darwin setup failure can fall through to Lite. Once the cycle
         # runs, its outcome ends the turn because tools may have executed.
-        run_engine = _resolve_headless_engine(engine, llmcore, prompt)
-        if run_engine == "darwin":
+        if engine == "darwin":
             handled, exit_code = await _run_headless_darwin(
                 llmcore=llmcore,
                 session_id=session_id,
@@ -1594,7 +1594,7 @@ def _build_rune_catalog(
         return None
 
 
-def _resolve_headless_engine(engine: str, llmcore: Any, prompt: str) -> str:
+def _resolve_headless_engine(engine: str, prompt: str) -> str:
     """Resolve the effective engine for a headless turn (``lite`` or ``darwin``).
 
     ``lite``/``darwin`` pass through.  ``auto`` consults the F5 router
@@ -1656,12 +1656,12 @@ async def _run_headless_darwin(
     """
     from wairu.repl.session import clean_assistant_text
     from wairu.sessions.darwin_headless import (
-        DARWIN_LIMIT_ERRORS,
         DarwinHeadlessResult,
         DarwinUnavailable,
         run_headless_darwin_turn,
     )
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE
+    from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
 
     if attachments:
         # The cognitive cycle takes a text goal; image attachments have no
@@ -1717,7 +1717,9 @@ async def _run_headless_darwin(
     response = clean_assistant_text(result.response)
     failure = getattr(result, "provider_failure", None)
     reason = getattr(result, "termination_reason", None)
-    interrupted = DARWIN_LIMIT_ERRORS.get(reason, DARWIN_INTERRUPTED_MESSAGE)
+    interrupted = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
+    if not response and recorder is not None and reason in HOST_STOP_MESSAGES:
+        recorder.darwin_stop(reason)
     if output_format in ("json", "jsonl"):
         usage = getattr(result, "usage", None)
         payload = {
