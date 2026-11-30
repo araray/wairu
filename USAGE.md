@@ -10878,6 +10878,16 @@ workspace, or reviewed file revision requires a fresh approval. One-use
 grants expire when that attempt ends or the process exits. Checkpoints from
 older Wairu versions require fresh approvals for their saved tool names.
 
+Darwin Fly stores the current effect and the latest settled receipt for each
+earlier exact tool invocation. On `--resume`, Wairu rejects repeats covered
+by those receipts before requesting approval or dispatching the tool. The
+model sees a summary of the latest 16 receipts, and the guard checks the
+entire saved history. If the latest effect is still uncertain, recovery
+checks the approved file revision or accepts `--skip-unknown-effect ID`
+after you inspect the workspace. The default checkpoint is
+`wairu/state/fly_state.json` under the same `XDG_DATA_HOME` as the journal.
+`--resume` requires an available checkpoint.
+
 In the REPL and `wairu -p`, Wairu can switch to Lite automatically if Darwin
 setup fails. Once the cycle starts, a stop without an answer ends the turn.
 Check for effects from the interrupted turn before retrying. Headless Darwin

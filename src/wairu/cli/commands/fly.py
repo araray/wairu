@@ -33,6 +33,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from rich.table import Table
 from rich.text import Text
 
+from wairu.config import get_user_data_dir
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
 from wairu.tui.components import display_error
@@ -394,9 +395,12 @@ async def _run_autonomous(
                     pending.get("state") in ("started", "unknown")
                 ):
                     raise ValueError(DarwinEffectCheckpoint.review_message(pending))
+        if resume and resume_state is None:
+            raise ValueError("No Fly checkpoint is available for --resume.")
         resume_session_id = (getattr(resume_state, "session_id", "") or None) if resume_state else None
         if not dry_run and resume_state is not None and (
-            previous_extra.get("darwin_effect") or previous_extra.get("darwin_recovered_effects")
+            previous_extra.get("darwin_effect") or previous_extra.get("darwin_effect_history")
+            or previous_extra.get("darwin_recovered_effects")
         ):
             if execution_engine != "darwin" or not resume_session_id:
                 raise ValueError("Resume a Darwin effect checkpoint with its original engine and session.")
@@ -1653,7 +1657,7 @@ def _create_state_manager(
 
     Reads the state file path from ``[autonomous.state].path`` in
     the TOML config.  Falls back to
-    ``~/.local/share/wairu/state/fly_state.json`` if not configured.
+    ``wairu/state/fly_state.json`` under the XDG data home if not configured.
 
     Returns ``None`` if the state module is unavailable.
 
@@ -1684,8 +1688,7 @@ def _create_state_manager(
             pass
 
         if state_path is None:
-            state_dir = Path.home() / ".local" / "share" / "wairu" / "state"
-            state_path = str(state_dir / "fly_state.json")
+            state_path = get_user_data_dir() / "state" / "fly_state.json"
 
         path = Path(os.path.expandvars(os.path.expanduser(str(state_path)))).resolve()
         return FlyStateManager(state_path=path)

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
+_RECOVERY_CONTEXT_LIMIT = 16
 
 
 def claim_fly_checkpoint(state_manager):
@@ -61,18 +62,20 @@ class DarwinEffectCheckpoint:
         self.workspace = str(workspace.resolve())
         self.session_id = session_id
         self._effect: dict | None = None
+        self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
 
     async def restore(self, extra: dict, skip: str | None = None) -> str:
         recorded = extra.get("darwin_effect")
         recovered = extra.get("darwin_recovered_effects", [])
-        if not isinstance(recovered, list):
+        history = extra.get("darwin_effect_history", [])
+        if not isinstance(recovered, list) or not isinstance(history, list):
             raise ValueError("Invalid recovered Darwin effect checkpoint.")
-        for receipt in [*recovered, *([recorded] if recorded is not None else [])]:
+        earlier = [*recovered, *history]
+        for receipt in [*earlier, *([recorded] if recorded is not None else [])]:
             self._validate(receipt)
-        if any(receipt["state"] in ("started", "unknown") for receipt in recovered):
+        if any(receipt["state"] in ("started", "unknown") for receipt in earlier):
             raise ValueError("Invalid recovered Darwin effect checkpoint.")
-        self._recovered = {receipt["signature"]: receipt for receipt in recovered}
         if recorded is not None and recorded["state"] in ("started", "unknown"):
             if skip == recorded["id"]:
                 recorded = {**recorded, "state": "skipped"}
@@ -82,13 +85,20 @@ class DarwinEffectCheckpoint:
                 raise ValueError(self.review_message(recorded))
         elif skip is not None:
             raise ValueError("No unresolved Darwin invocation matches --skip-unknown-effect.")
+        self._recovered = {receipt["signature"]: receipt for receipt in earlier}
         if recorded is not None:
+            self._recovered.pop(recorded["signature"], None)
             self._recovered[recorded["signature"]] = recorded
-            await self._save(None)
+        if recorded is not None or history:
+            await self._save(None, history={})
         if not self._recovered:
             return ""
         lines = ["Fly recovered the following earlier tool invocations. Continue from their recorded outcomes."]
-        for receipt in self._recovered.values():
+        receipts = list(self._recovered.values())
+        omitted = len(receipts) - _RECOVERY_CONTEXT_LIMIT
+        if omitted > 0:
+            lines.append(f"{omitted} older invocations are protected from replay. The latest receipts follow.")
+        for receipt in receipts[-_RECOVERY_CONTEXT_LIMIT:]:
             fields = receipt.get("evidence", {})
             evidence = [f"{name}={value}" for name, value in fields.items() if name != "post_image_observed"]
             if fields.get("post_image_observed"):
@@ -191,7 +201,13 @@ class DarwinEffectCheckpoint:
                     proof["failed_edits"] = review.failed_edits
                 receipt["file_edit"] = proof
         self._validate(receipt)
-        await self._save(receipt)
+        history = self._history.copy()
+        if previous := self._effect:
+            # Archive the last settled effect in the same atomic checkpoint
+            # that authorizes the next invocation. Live repeats still work.
+            history.pop(previous["signature"], None)
+            history[previous["signature"]] = previous
+        await self._save(receipt, history=history)
         return receipt
 
     async def observe_shell_exit(self, receipt: dict, payload: dict) -> None:
@@ -223,19 +239,22 @@ class DarwinEffectCheckpoint:
         if state == "unknown":
             raise DarwinStop("effect_outcome_unknown", self.review_message(settled))
 
-    async def _save(self, receipt: dict | None) -> None:
+    async def _save(self, receipt: dict | None, *, history: dict[str, dict] | None = None) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
+        history = self._history if history is None else history
         try:
             await self._manager.checkpoint(
                 session_id=self.session_id, extra={
                     "execution_engine": "darwin", "darwin_effect": receipt,
+                    "darwin_effect_history": list(history.values()),
                     "darwin_recovered_effects": list(self._recovered.values()),
                 },
             )
         except Exception as exc:
             raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin effect checkpoint.") from exc
         self._effect = receipt
+        self._history = history
 
 
 def _relative_file_path(value: Any) -> bool:

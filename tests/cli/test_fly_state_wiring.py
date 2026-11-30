@@ -39,12 +39,14 @@ class TestCreateStateManager:
         except ImportError:
             pytest.skip("typer not available in test environment")
 
-    def test_creates_manager_with_defaults(self):
+    def test_creates_manager_with_defaults(self, tmp_path, monkeypatch):
         """_create_state_manager returns a StateManager when available."""
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
         fn = self._import_helper()
         mgr = fn(config_path=None)
         assert mgr is not None
         assert isinstance(mgr, StateManager)
+        assert mgr.path == tmp_path / "wairu" / "state" / "fly_state.json"
 
     def test_creates_manager_with_config_path(self, tmp_path):
         """_create_state_manager reads state path from config."""

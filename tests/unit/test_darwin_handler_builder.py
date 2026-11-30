@@ -402,6 +402,26 @@ class TestFixedOrder:
 
 
 class TestOutcomeTelemetry:
+    async def test_recovery_checks_receipts_older_than_its_briefing(self, tmp_path):
+        from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+
+        storage = SimpleNamespace(checkpoint=AsyncMock())
+        writer = DarwinEffectCheckpoint(storage, tmp_path, "test-fly")
+        arguments = [{"path": f"report-{index}.txt"} for index in range(17)]
+        receipts = []
+        for args in arguments:
+            current = await writer.begin("write_file", args)
+            await writer.settle(current, {"success": True, "result": {"written": True}})
+            receipts.append(current)
+
+        recovery = DarwinEffectCheckpoint(storage, tmp_path, "test-fly")
+        context = await recovery.restore(storage.checkpoint.await_args.kwargs["extra"])
+        assert receipts[0]["id"] not in context and all(row["id"] in context for row in receipts[1:])
+        for args in arguments:
+            with pytest.raises(PermissionError, match="covered by Darwin recovery"):
+                recovery.check("write_file", args)
+        recovery.check("write_file", {"path": "fresh-report.txt"})
+
     @pytest.mark.parametrize("replacement", ["pre-image", "unrelated", "linked-file", "linked-parent", "expected"])
     async def test_file_recovery_requires_the_exact_post_image_at_the_original_path(self, tmp_path, replacement):
         from wairu.plugins.builtin.files import FilesPlugin
