@@ -33,7 +33,7 @@ from wairu.sessions.swarm_routes import (
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
 
 _FIELDS = {
-    "description", "prompt_template", "items", "resume_agent_ids",
+    "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
     "compare_models", "expected_destinations", "member_required_reads", "stream",
@@ -203,6 +203,17 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         args["member_models"] = comparison_routes(args.get("member_models"))
     if "resume_agent_ids" in args:
         args["resume_agent_ids"] = instructions
+    if "resume_verifications" in args:
+        checks = args["resume_verifications"]
+        if (not isinstance(checks, dict) or not checks or checks.keys() - instructions.keys()
+                or any(not isinstance(check, dict) or not {"run"} <= check.keys() <= {"run", "recheck"}
+                       or not isinstance(check["run"], str) or not re.fullmatch(r"[a-f0-9]{32}", check["run"])
+                       or type(check.get("recheck", False)) is not bool for check in checks.values())):
+            raise ValueError("resume_verifications must map continued worker IDs to a saved run ID and optional boolean recheck")
+        args["resume_verifications"] = {
+            agent: {"run": check["run"], **({"recheck": True} if check.get("recheck") else {})}
+            for agent, check in checks.items()
+        }
     if "member_worktrees" in args:
         choices = args["member_worktrees"]
         if (not items or not isinstance(choices, list) or len(choices) != len(items)
@@ -280,6 +291,7 @@ class OperatorSubmission:
     verification: dict | None = None
     recheck: bool = False
     draft_failure: dict | None = None
+    member_verifications: dict | None = None
 
     @property
     def verification_run(self):
@@ -287,7 +299,7 @@ class OperatorSubmission:
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
-             continued_worktrees=(), verification=None, recheck=False, draft_failure=None):
+             continued_worktrees=(), verification=None, recheck=False, draft_failure=None, member_verifications=None):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
@@ -320,10 +332,15 @@ class OperatorSubmission:
         if draft_failure is not None:
             _validate_draft_failure(draft_failure, verification, recheck)
             request["draft_failure"] = draft_failure
+        if member_verifications is not None:
+            if verification is not None or not worktrees or not source_pins:
+                raise ValueError("Per-worker verification requires continued writable workers")
+            request["member_verifications"] = member_verifications
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
-                   stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure)
+                   stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
+                   member_verifications=member_verifications)
 
     def record(self):
         if self.tower_plan is not None:
@@ -339,11 +356,26 @@ class OperatorSubmission:
                 **({"verification": self.verification} if self.verification is not None else {}),
                 **({"recheck": True} if self.recheck else {}),
                 **({"draft_failure": self.draft_failure} if self.draft_failure is not None else {}),
+                **({"member_verifications": self.member_verifications} if self.member_verifications is not None else {}),
                 **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
 
 
 def _selected_verification_run(verification, draft_failure):
     return draft_failure["failure"]["run"] if draft_failure is not None else (verification or {}).get("run")
+
+
+def bound_verifications(marker):
+    """Return admitted check bindings keyed by the member's one-based ordinal as text."""
+    if "member_verifications" in marker:
+        return marker["member_verifications"]
+    if "verification" in marker:
+        return {"1": {key: marker[key] for key in ("verification", "recheck", "draft_failure") if key in marker}}
+    return {}
+
+
+def admitted_draft_check(manifest, ordinal):
+    check = bound_verifications(manifest.get("operator_submission", {})).get(str(ordinal), {})
+    return check["verification"] if check.get("recheck") else None
 
 
 def _validate_draft_failure(draft, verification, recheck):
@@ -352,6 +384,31 @@ def _validate_draft_failure(draft, verification, recheck):
     if (recheck is not True or not verification or not valid_failed_draft(draft)
             or (draft["checkpoint"]["head"], draft["failure"]["check"]) != (verification["head"], verification["check"])):
         raise ValueError("A failed draft continuation requires its original check and --recheck")
+
+
+def _validate_member_verifications(body, marker):
+    from wairu.sessions.worktree_verifiers import valid_failure_pin
+
+    checks = marker["member_verifications"]
+    if (marker["version"] != 4 or not marker.get("source_pins") or not isinstance(checks, dict) or not checks
+            or marker.keys() & {"verification", "recheck", "draft_failure"}):
+        raise ValueError("Invalid per-worker verifier bindings")
+    sources = continuation_records(body)
+    bindings = member_worktrees(body)
+    if not checks.keys() <= {str(ordinal) for ordinal in range(1, len(sources) + 1)}:
+        raise ValueError("Verifier feedback must address a continued worker")
+    for position, check in checks.items():
+        binding = bindings[int(position) - 1]
+        if (not isinstance(check, dict) or check.keys() - {"verification", "recheck", "draft_failure"}
+                or not valid_failure_pin(pin := check.get("verification"))
+                or ("recheck" in check and check["recheck"] is not True)
+                or not binding or binding["assignment"] != pin["assignment"]
+                or (binding.get("checkpoint") or {}).get("head") != pin["head"]):
+            raise ValueError("Invalid verifier evidence for a continued writer")
+        if "draft_failure" in check:
+            _validate_draft_failure(check["draft_failure"], pin, check.get("recheck"))
+            if binding["checkpoint"] != check["draft_failure"]["checkpoint"]:
+                raise ValueError("The successor checkout differs from the sealed failed draft")
 
 
 def valid_reader_grants(workspace, readers):
@@ -383,7 +440,8 @@ def operator_admission(body, workspace):
         return marker
     extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
-            or marker.keys() - {"source_pins", "key_destination", "requires_reads", "verification", "recheck", "draft_failure"} !=
+            or marker.keys() - {"source_pins", "key_destination", "requires_reads", "verification", "recheck", "draft_failure",
+                                "member_verifications"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
@@ -423,6 +481,8 @@ def operator_admission(body, workspace):
         _validate_draft_failure(marker["draft_failure"], marker.get("verification"), marker.get("recheck"))
         if binding["checkpoint"] != marker["draft_failure"]["checkpoint"]:
             raise ValueError("The successor checkout differs from the sealed failed draft")
+    if "member_verifications" in marker:
+        _validate_member_verifications(body, marker)
     if marker["version"] == 3:
         if not valid_reader_grants(workspace, marker["readers"]) or body.get("policy", {}).get("readers") != marker["readers"]:
             raise ValueError("The background swarm exceeds its admitted reader scope")

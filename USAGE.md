@@ -8058,6 +8058,36 @@ If a writer stops with a sealed failed draft, use the draft run from
 saved diagnostic and keeps the same checkout. Its draft check must pass
 before Wairu can mark it complete and offer to commit it.
 
+#### Repair several writers and start fresh reviewers together
+
+Use `wairu swarm run --manifest repair.json` or `/swarm launch --manifest
+repair.json`. Replace the placeholders with stable `agent_id` values and
+failed check `run` IDs from the corresponding writer worktrees.
+
+```json
+{
+  "description": "Repair the engine and API in parallel",
+  "resume_agent_ids": {
+    "ENGINE_WRITER_ID": "Repair the failing promotion check.",
+    "API_WRITER_ID": "Repair the failing persisted-move check."
+  },
+  "resume_verifications": {
+    "ENGINE_WRITER_ID": {"run": "ENGINE_FAILED_RUN_ID", "recheck": true},
+    "API_WRITER_ID": {"run": "API_FAILED_RUN_ID", "recheck": true}
+  },
+  "prompt_template": "{{item}}",
+  "items": ["Review the browser tests for missing keyboard coverage."],
+  "model": "openrouter:z-ai/glm-5.3-flash"
+}
+```
+
+Each writer keeps its checkout and receives its own failed check. The fresh
+reviewer receives its listed assignment. A stale or mismatched check
+rejects the entire launch before any worker starts. Omit `recheck` to
+attach committed diagnostics alone. A sealed failed draft requires
+`recheck: true` with its own draft run ID. `swarm status` and
+`swarm timeline --member N` show the selected check for each writer.
+
 #### Ask a model council to review a worktree
 
 Send the exact verified candidate to independent model seats. A worktree

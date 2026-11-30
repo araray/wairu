@@ -220,6 +220,7 @@ def _submit_operator(
         args.pop("compare_models", None)
         args.pop("expected_destinations", None)
         args.pop("stream", None)
+        args.pop("resume_verifications", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:

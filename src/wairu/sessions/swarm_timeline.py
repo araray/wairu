@@ -28,6 +28,7 @@ from wairu.sessions.swarm_streams import (
     OPERATOR_WORKER_STREAM,
     RecordedWorker,
 )
+from wairu.sessions.swarm_submissions import admitted_draft_check, operator_admission
 from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees
 from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, ToolReceiptNotFound, read_tool_receipt_in
 from wairu.sessions.trace_timeline import (
@@ -255,10 +256,9 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     roles = manifest_roles(manifest)
     role = roles[worker.member - 1] if roles else None
     parent = manifest.get("parent_effect") or {}
-    operator = manifest.get("operator_submission", {})
     return replace(
         worker, generation=generation, checkout=WorkerCheckout(None, binding) if binding else None,
-        draft_check=operator.get("verification") if operator.get("recheck") else None,
+        draft_check=admitted_draft_check(manifest, worker.member),
         steering=manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS or bool(
             manifest.get("worker_checkpoint") and manifest.get("steering") == 1
         ),
@@ -308,8 +308,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     deliveries = {}
     draft_checks = {}
     draft_repairs = {}
-    operator = manifest.get("operator_submission", {})
-    draft_source = operator.get("verification") if operator.get("recheck") else None
+    draft_source = admitted_draft_check(manifest, worker.member)
 
     def bound_rows():
         for row in rows:
@@ -498,14 +497,27 @@ def swarm_batch_events(db, receipt, member):
     if member is not None and (type(member) is not int or not 1 <= member <= size):
         raise ValueError("Unknown member in this swarm")
     roster, starts = _batch_timeline(rows, size, batch)
-    if "verification" in (manifest.get("operator_submission") or {}):
-        from wairu.sessions.swarm_submissions import operator_admission
-
+    marker = manifest.get("operator_submission", {})
+    if "verification" in marker:
         operator = operator_admission(manifest, workspace)
         roster[0]["verification_feedback"] = operator["verification"]
         if seal := operator.get("draft_failure"):
             publisher = operator["source_pins"][0]["source_id"].split("/", 1)[0]
             roster[0]["draft_failure_feedback"] = {**seal["failure"], "turn_id": seal["turn"], "batch_id": publisher}
+    elif "member_verifications" in marker:
+        operator = operator_admission(manifest, workspace)
+        checks = []
+        for position, check in sorted(operator["member_verifications"].items(), key=lambda pair: int(pair[0])):
+            ordinal = int(position)
+            if member is not None and member != ordinal:
+                continue
+            feedback = {"member": ordinal, "verification_feedback": check["verification"], "recheck": bool(check.get("recheck"))}
+            if seal := check.get("draft_failure"):
+                publisher = operator["source_pins"][ordinal - 1]["source_id"].split("/", 1)[0]
+                feedback["draft_failure_feedback"] = {**seal["failure"], "turn_id": seal["turn"], "batch_id": publisher}
+            checks.append(feedback)
+        if checks:
+            roster[0]["member_verifications"] = checks
     return rows, manifest, roster, starts
 
 
@@ -739,18 +751,21 @@ def format_swarm_batch_entry(entry, parent):
         lines.append(f"  Member start · batch #{entry['start_sequence']}")
     if stop := _WORKER_SPEND_STOPS.get(entry.get("spend_stop")):
         lines.append(f"  {stop}")
-    if draft := entry.get("draft_failure_feedback"):
-        lines.extend((
-            f"  Failed draft check {draft['check']} · edit #{draft['edit_receipt']}",
-            f"  Checked draft {draft['draft_commit']}",
-            f"  Inspect · wairu swarm receipt {draft['batch_id']} {draft['turn_id']} {draft['edit_receipt']} --output",
-        ))
-    elif failure := entry.get("verification_feedback"):
-        lines.extend((
-            f"  Failed check {failure['check']} · receipt #{failure['seq']}",
-            f"  Checked commit {failure['head']}",
-            f"  Inspect · wairu worktree verification {failure['assignment']} {failure['run']}",
-        ))
+    for check in entry.get("member_verifications", [entry]):
+        if "member" in check and "verification_feedback" in check:
+            lines.append(f"  Member {check['member']}" + (" · recheck after edits" if check.get("recheck") else ""))
+        if draft := check.get("draft_failure_feedback"):
+            lines.extend((
+                f"  Failed draft check {draft['check']} · edit #{draft['edit_receipt']}",
+                f"  Checked draft {draft['draft_commit']}",
+                f"  Inspect · wairu swarm receipt {draft['batch_id']} {draft['turn_id']} {draft['edit_receipt']} --output",
+            ))
+        elif failure := check.get("verification_feedback"):
+            lines.extend((
+                f"  Failed check {failure['check']} · receipt #{failure['seq']}",
+                f"  Checked commit {failure['head']}",
+                f"  Inspect · wairu worktree verification {failure['assignment']} {failure['run']}",
+            ))
     if timeout := entry.get("member_timeout_seconds"):
         lines.append(f"  Reviewer time limit · {timeout:,} seconds")
     if deadline := entry.get("deadline"):

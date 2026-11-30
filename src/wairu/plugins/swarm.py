@@ -111,7 +111,13 @@ from wairu.sessions.swarm_streams import (
     OPERATOR_WORKER_STREAM,
     RecordedWorker,
 )
-from wairu.sessions.swarm_submissions import OperatorSubmission, comparison_routes, operator_manifest, require_comparison_size
+from wairu.sessions.swarm_submissions import (
+    OperatorSubmission,
+    bound_verifications,
+    comparison_routes,
+    operator_manifest,
+    require_comparison_size,
+)
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
     ASSIGNMENT_ID,
@@ -997,12 +1003,12 @@ class LocalSwarm:
                 return replace(resolved, listed_effort=True)
         return resolved
 
-    async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, draft_failure=None):
+    async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, verifications=None):
         sources, routes, items, packets = [], [], [], []
         writers = {}
         batches = {}
         seen = set()
-        for ref in requests:
+        for position, ref in enumerate(requests, 1):
             head = await asyncio.to_thread(
                 current_member, self.journal, receipt.workspace, receipt.parent, ref
             )
@@ -1045,7 +1051,8 @@ class LocalSwarm:
                     raise ValueError("Grant the original worktree assignment before continuing its writer")
                 if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
                     raise ValueError("Continue a writer under its original transport and budget")
-                writers[len(sources) + 1] = (binding, worker_settlement(binding, result, draft_failure=draft_failure), manifest)
+                draft = (verifications or {}).get(str(position), {}).get("draft_failure")
+                writers[position] = (binding, worker_settlement(binding, result, draft_failure=draft), manifest)
             service = result.get("last_service") or {}
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
                 raise ValueError("Source worker has no confirmed configured serving instance")
@@ -1391,11 +1398,12 @@ class LocalSwarm:
                 if any(selected_roles) or requests or worker_store or nested_limit or nested_parent:
                     scoped = freeze_readers(scoped)
                 sources, packets, writers = [], [], {}
+                verifications = bound_verifications(_operator_submission.record()) if _operator_submission else {}
                 if requests:
                     try:
                         sources, prior_routes, prior_items, packets, writers = await self._continuations(
                             receipt, requests, policy, budget_id, scoped,
-                            draft_failure=_operator_submission.draft_failure if _operator_submission else None,
+                            verifications=verifications,
                         )
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return {"ok": False, "error": str(exc)}
@@ -1437,17 +1445,18 @@ class LocalSwarm:
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
                         target=target, goal_handoff=_goal_handoff,
                     )
-                if _operator_submission and (pin := _operator_submission.verification):
+                if verifications:
                     from wairu.sessions.swarm_follow_up import verifier_feedback_prompt
 
-                    if len(checkout_mounts) != 1 or 1 not in checkout_mounts or len(sources) != 1 or len(prompts) != 1:
-                        raise ValueError("Verifier feedback requires one continued writable worker")
-                    checkout = checkout_mounts[1]
-                    prompts[0] = await asyncio.to_thread(
-                        verifier_feedback_prompt, checkout.worktrees, checkout.binding, pin, prompts[0],
-                        recheck=_operator_submission.recheck, draft_failure=_operator_submission.draft_failure,
-                        workspace=receipt.workspace,
-                    )
+                    for position, check in verifications.items():
+                        ordinal = int(position)
+                        if ordinal > len(sources) or not (checkout := checkout_mounts.get(ordinal)):
+                            raise ValueError("Verifier feedback requires a continued writable worker")
+                        prompts[ordinal - 1] = await asyncio.to_thread(
+                            verifier_feedback_prompt, checkout.worktrees, checkout.binding, check["verification"],
+                            prompts[ordinal - 1], recheck=check.get("recheck", False), draft_failure=check.get("draft_failure"),
+                            workspace=receipt.workspace,
+                        )
                 role_manifest = {}
                 if any(packets) or any(selected_roles):
                     from wairu.subagents import subagent_system_prompt
@@ -1702,8 +1711,7 @@ class LocalSwarm:
                     checkouts=checkout_mounts,
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
-                    draft_check=(_operator_submission.verification if _operator_submission and
-                                 _operator_submission.recheck else None),
+                    verifications=verifications,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2107,8 +2115,7 @@ class LocalSwarm:
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
-                    draft_check=(manifest["operator_submission"]["verification"]
-                                 if manifest.get("operator_submission", {}).get("recheck") else None),
+                    verifications=bound_verifications(manifest.get("operator_submission", {})),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2438,7 +2445,7 @@ class LocalSwarm:
         checkouts: dict[int, WorkerCheckout] | None = None,
         worktree_scope: tuple[list, list[dict]] | None = None,
         worktree_system: str | None = None,
-        draft_check: dict | None = None,
+        verifications: dict | None = None,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -2453,6 +2460,8 @@ class LocalSwarm:
                 if "deadline" in row and row.get("generation", 1) == receipt.generation
             }
         self._active_batch = (receipt, budget_id)
+        draft_checks = {int(position): check["verification"] for position, check in (verifications or {}).items()
+                        if check.get("recheck")}
         self._active_peers = bool(
             (nested_peers and not nested_parent) or (inboxes and inboxes[0].peers and inboxes[0].peers.grant)
         )
@@ -2462,6 +2471,7 @@ class LocalSwarm:
 
         async def member_event(position, result):
             ordinal = ordinals[position - 1]
+            draft_check = draft_checks.get(ordinal)
             stop_at = None
             if result is None and member_timeout_seconds is not None:
                 stop_at = member_deadlines.setdefault(ordinal, min(deadline, time.time() + member_timeout_seconds))
@@ -2579,7 +2589,7 @@ class LocalSwarm:
                     role_reader_tools=reader_tools[index],
                     on_receipt=self._on_worker_receipt,
                     native_stream=native_stream,
-                    draft_check=draft_check,
+                    draft_check=draft_checks.get(ordinal),
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

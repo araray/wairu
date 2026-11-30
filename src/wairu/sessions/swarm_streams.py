@@ -38,6 +38,7 @@ from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evide
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
 from wairu.sessions.swarm_retry import parent_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
+from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
@@ -189,8 +190,7 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
-        operator = manifest.get("operator_submission", {})
-        if self.draft_check != (operator.get("verification") if operator.get("recheck") else None):
+        if self.draft_check != admitted_draft_check(manifest, self.member):
             raise ValueError("The worker's draft check differs from admission")
         if manifest.get("worker_checkpoint", {}).get("transport") != (
             OPERATOR_WORKER_STREAM if self.native_stream else None

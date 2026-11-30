@@ -125,7 +125,7 @@ def member_worktrees(manifest):
     return bindings
 
 
-def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, draft_failure=None):
+def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifications=None):
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_worktree_owners (
         assignment TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL
     )""")
@@ -134,7 +134,8 @@ def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, draft_
             require_active_assignment(db, binding["assignment"])
         if binding and "checkpoint" in binding:
             source = goal_handoff if goal_handoff is not None else sources[member - 1]
-            _transfer_worktree(db, batch, member, binding, source, fresh=goal_handoff is not None, draft_failure=draft_failure)
+            draft = (verifications or {}).get(str(member), {}).get("draft_failure")
+            _transfer_worktree(db, batch, member, binding, source, fresh=goal_handoff is not None, draft_failure=draft)
         elif binding and not db.execute(
             "INSERT INTO swarm_worktree_owners VALUES (?,?,?) ON CONFLICT DO NOTHING",
             (binding["assignment"], batch, member),

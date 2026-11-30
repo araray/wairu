@@ -571,6 +571,178 @@ main()
         assert (checkout / "source.txt").read_text() == "verified\n" and (origin / "source.txt").read_text() == "original\n"
 
 
+def test_mixed_manifest_routes_failed_checks_to_their_own_writers_after_restart(tmp_path, monkeypatch):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "config", "user.name", "fixture")
+    fixture.git(origin, "config", "user.email", "fixture@example.invalid")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "commit", "-qm", "base")
+    base = fixture.git(origin, "rev-parse", "HEAD").strip()
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.selected = {}
+
+        def answer(self, body):
+            messages = body["messages"]
+            tasks = [row["content"].partition("Task: ")[2] for row in messages
+                     if row["role"] == "user" and "Task: " in row["content"]]
+            task = tasks[-1]
+            if task == "Review the base independently":
+                assert tasks == [task]
+                assert "patch_file" not in {tool["function"]["name"] for tool in body.get("tools") or []}
+                return "Independent review. GOAL_COMPLETE"
+            action, name = task.splitlines()[0].split()
+            initial = action == "Draft"
+            draft_repair = action == "Finish"
+            if not initial:
+                assert [prior for prior in tasks if prior.startswith("Draft ")] == [f"Draft {name}"]
+                evidence = json.loads(task.splitlines()[-1])
+                assert evidence["run"] == self.selected[action, name] and evidence["check"] == name
+                diagnostics = evidence["diagnostics"] if draft_repair else evidence
+                assert diagnostics["stdout"] == f"{name} diagnostic\n" and diagnostics["exit_code"] == 9
+            call = f"{action}-{name}"
+            if pair := fixture.native_feedback(messages, call + "-edit"):
+                output = json.loads(pair[-1][1])
+                if not initial:
+                    check = output["draft_check"]
+                    assert check["check"] == name
+                    assert check["state"] == ("failed" if name == "beta" and not draft_repair else "passed")
+                else:
+                    assert "draft_check" not in output
+                return f"{action} {name} complete. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, call + "-read"):
+                previous = "original" if initial else f"{'still-broken' if draft_repair else 'broken'} {name}"
+                updated = f"broken {name}" if initial else f"{'still-broken' if name == 'beta' and not draft_repair else 'fixed'} {name}"
+                return call + "-edit", "patch_file", {"path": "source.txt", "old_string": previous,
+                    "new_string": updated, "expected_revision": json.loads(pair[-1][1])["revision"]}
+            return call + "-read", "read_file_lines", {"path": "source.txt"}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                         '\n[wairu.subagents]\nmax_iterations_per_child=1\n')
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args, status=0, cut=False):
+            command = ["-B", "-c", HOST] if cut else []
+            code, expired, output, error = fixture.invoke(
+                sys.executable if cut else cli, [*command, *flags[:2], *args],
+                {**env, **({"CUT_WRITER_CONTINUATION": "1"} if cut else {})}, origin, 45,
+            )
+            assert code == status and not expired and not script.failures, (output, error, script.failures)
+            return json.loads(output) if output else error.decode()
+
+        writers = {}
+        for name in ("alpha", "beta"):
+            profile = tmp_path / f"{name}.toml"
+            check = ("from pathlib import Path\n"
+                     f"if Path('source.txt').read_text().strip() != 'fixed {name}':\n"
+                     f"    print('{name} diagnostic')\n"
+                     "    raise SystemExit(9)\n")
+            profile.write_text(f'version=1\n[[checks]]\nname="{name}"\ntimeout_seconds=10\n'
+                               f'argv={json.dumps([sys.executable, "-B", "-c", check])}\n')
+            checkout = tmp_path / name
+            assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
+                             "--verifier-profile", str(profile))["assignment"]
+            opened = run("swarm", "run", "--task", f"Draft {name}", "--model", f"deepseek:{fixture.MODEL}",
+                         "--worktree", f"1={assignment}")
+            [writer] = opened["members"]
+            assert writer["state"] == "completed"
+            commit = ("swarm", "commit", opened["batch_id"], "1", "--json")
+            run(*commit, "--apply", run(*commit)["sha256"])
+            head = fixture.git(checkout, "rev-parse", "HEAD").strip()
+            [failed] = run("worktree", "verify-profile", assignment, "--base", base, "--head", head, status=1)["checks"]
+            script.selected["Repair", name] = failed["run"]
+            writers[name] = (writer["agent_id"], assignment, head)
+
+        alpha, beta = (writers[name][0] for name in ("alpha", "beta"))
+        plan = tmp_path / "repair.json"
+        manifest = {
+            "description": "Repair the writers and review independently", "prompt_template": "{{item}}",
+            "items": ["Review the base independently"], "model": f"deepseek:{fixture.MODEL}",
+            "resume_agent_ids": {alpha: "Repair alpha", beta: "Repair beta"},
+            "resume_verifications": {
+                beta: {"run": script.selected["Repair", "alpha"], "recheck": True},
+                alpha: {"run": script.selected["Repair", "alpha"], "recheck": True},
+            },
+        }
+        launch = ("swarm", "run", "--manifest", str(plan), "--request-id", uuid.uuid4().hex)
+        plan.write_text(json.dumps(manifest))
+        assert "finished failed check" in run(*launch, status=2)
+        assert len(script.requests) == 6 and len(run("swarm", "list")) == 2
+        manifest["resume_verifications"][beta]["run"] = script.selected["Repair", "beta"]
+        plan.write_text(json.dumps(manifest))
+        run(*launch, cut=True, status=-signal.SIGKILL)
+        assert len(script.requests) == 6
+        [batch] = [row["id"] for row in run("swarm", "list") if row["id"] not in {alpha.split("/")[0], beta.split("/")[0]}]
+        report = run("swarm", "resume", batch, "--generation", "1", status=1)
+        first, second, fresh = report["members"]
+        for name, member in (("alpha", first), ("beta", second)):
+            worker, assignment, head = writers[name]
+            assert (member["agent_id"], member["worktree"]["assignment"]) == (worker, assignment)
+            assert member["verification_feedback"]["run"] == script.selected["Repair", name] and member["recheck"]
+            assert fixture.git(tmp_path / name, "rev-parse", "HEAD").strip() == head
+        assert first["state"] == fresh["state"] == "completed"
+        assert second["state"] == "failed" and "verification_feedback" not in fresh
+        seal = second["result"]["failed_draft"]["failure"]
+        assert seal["check"] == "beta"
+        timeline = run("swarm", "timeline", batch, "--member", "2")
+        [check] = timeline["batch_events"][0]["member_verifications"]
+        assert check["member"] == 2 and check["verification_feedback"] == second["verification_feedback"]
+        [edit] = [row for row in timeline["worker_events"] if "draft_check" in row]
+        assert edit["draft_check"]["run"] == seal["run"]
+        receipt = run("swarm", "receipt", batch, edit["turn_id"], str(edit["sequence"]), "--json", "--output")
+        assert json.loads(receipt["output"]["text"])["draft_check"]["stdout"] == "beta diagnostic\n"
+        assert "member_verifications" not in run("swarm", "timeline", batch, "--member", "3")["batch_events"][0]
+        calls = len(script.requests)
+        assert run(*launch)["submission_reused"] and len(script.requests) == calls
+        manifest["resume_verifications"][beta].pop("recheck")
+        plan.write_text(json.dumps(manifest))
+        assert "other verifier selections" in run(*launch, status=2)
+
+        script.selected["Finish", "beta"] = seal["run"]
+        manifest["resume_agent_ids"] = {beta: "Finish beta"}
+        manifest["resume_verifications"] = {beta: {"run": seal["run"], "recheck": True}}
+        plan.write_text(json.dumps(manifest))
+        jobs = ProcessJobs(SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal"), origin, "owner")
+        terminal = [str(cli), *flags[:2], "run", "--engine", "lite", "--session", "owner",
+                    "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL]
+        with Peer(terminal, env, origin, 60, tmp_path / "mixed-repair.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm launch --manifest {plan}\r".encode())
+            peer.terminal(b"Background swarm")
+            [job] = jobs.list()
+        deadline = time.monotonic() + 30
+        while (state := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert state["state"] == "exited" and state["returncode"] == 0 and not script.failures, state
+        recovered = run("swarm", "status", job["swarm_batch"])
+        writer, reviewer = recovered["members"]
+        assert writer["agent_id"] == beta and writer["source_id"] == second["id"]
+        assert writer["draft_failure_feedback"] == seal and writer["state"] == reviewer["state"] == "completed"
+        assert (tmp_path / "alpha" / "source.txt").read_text() == "fixed alpha\n"
+        assert (tmp_path / "beta" / "source.txt").read_text() == "fixed beta\n"
+        assert (origin / "source.txt").read_text() == "original\n"
+
+
 def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path):
     from benchmarks import replacement as fixture
 

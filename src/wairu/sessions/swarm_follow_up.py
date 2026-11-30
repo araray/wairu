@@ -14,6 +14,7 @@ from wairu.sessions.swarm_routes import MemberRoute, read_member_route
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     _selected_verification_run,
+    bound_verifications,
     operator_manifest,
     operator_parent,
     validate_submission,
@@ -108,6 +109,9 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
     """Bind saved reviewer heads for a follow-up or a mixed roster."""
     if recheck and verification is None:
         raise ValueError("--recheck requires --verification RUN_ID")
+    selections = args.get("resume_verifications", {})
+    if verification is not None and selections:
+        raise ValueError("Choose verifier feedback in the manifest or with --verification")
     if request_id is not None:
         batch = OperatorSubmission.bind(workspace, request_id, args, None).batch
         if replay := operator_manifest(journal, workspace, batch):
@@ -124,40 +128,63 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
                 raise ValueError("This request ID already names a different verifier selection")
             if recheck != marker.get("recheck", False):
                 raise ValueError("This request ID has a different --recheck value")
+            member_checks = marker.get("member_verifications")
+            saved_selections = {
+                pins[int(position) - 1]["agent_id"]: {
+                    "run": _selected_verification_run(check["verification"], check.get("draft_failure")),
+                    **({"recheck": True} if check.get("recheck") else {}),
+                }
+                for position, check in (member_checks or {}).items()
+            }
+            if selections != saved_selections:
+                raise ValueError("This request ID already binds other verifier selections")
             return saved_budget, OperatorSubmission.bind(
                 workspace, request_id, args, saved_budget, readers=marker.get("readers"),
                 destinations=marker.get("destinations"), source_pins=marker.get("source_pins"),
                 continued_worktrees=worktrees[:len(worktrees) - fresh_count], verification=saved_verification,
-                recheck=recheck, draft_failure=draft_failure,
+                recheck=recheck, draft_failure=draft_failure, member_verifications=member_checks,
             )
-    reviewers = [_settled_reviewer(journal, workspace, agent, allow_failed_draft=verification is not None)
+    reviewers = [_settled_reviewer(journal, workspace, agent, allow_failed_draft=verification is not None or agent in selections)
                  for agent in args["resume_agent_ids"]]
     pins = [row[3] for row in reviewers]
     _require_source(pins[0] if len(pins) == 1 else None, expected)
     _require_pins(pins, expected_pins)
     budget = _original_budget([row[1] for row in reviewers], budget)
-    failure = draft_failure = None
+    legacy_check = {}
     if verification is not None:
-        from wairu.sessions.worktrees import Worktrees
-
-        if len(reviewers) != 1 or args.get("items") or not (worktree := reviewers[0][2].get("worktree")):
+        if len(reviewers) != 1 or args.get("items"):
             raise ValueError("Verifier feedback requires one continued writable worker")
-        marker, _, row, _ = reviewers[0]
-        if draft_failure := row["result"].get("failed_draft"):
-            if not recheck or verification != draft_failure["failure"]["run"]:
-                raise ValueError("Select the writer's sealed failed draft run with --verification RUN_ID --recheck")
-            failure = marker["verification"]
-        else:
-            checkpoint = row["result"]["worktree_checkpoint"]
-            failure, _ = Worktrees(journal, Path(workspace)).failed_writer_check(worktree["assignment"], checkpoint, verification)
-    if not args.get("items") and all(row[0]["version"] == 3 for row in reviewers):
+        legacy_check = _bind_verifier(journal, workspace, reviewers[0], verification, recheck)
+    member_checks = {
+        str(ordinal): _bind_verifier(journal, workspace, reviewer, selection["run"], selection.get("recheck", False))
+        for ordinal, (worker, reviewer) in enumerate(zip(args["resume_agent_ids"], reviewers, strict=True), 1)
+        if (selection := selections.get(worker)) is not None
+    }
+    if not member_checks and not legacy_check and not args.get("items") and all(row[0]["version"] == 3 for row in reviewers):
         grants = _bound_follow_up(reviewers)
         return grants.budget, grants.submission(workspace, request_id, args)
     worktrees = [row[2]["worktree"]["assignment"] for row in reviewers if row[2].get("worktree")]
     return budget, OperatorSubmission.bind(
-        workspace, request_id, args, budget, source_pins=pins, continued_worktrees=worktrees, verification=failure,
-        recheck=recheck, draft_failure=draft_failure,
+        workspace, request_id, args, budget, source_pins=pins, continued_worktrees=worktrees,
+        member_verifications=member_checks or None, **legacy_check,
     )
+
+
+def _bind_verifier(journal, workspace, reviewer, run_id, recheck):
+    from wairu.sessions.worktrees import Worktrees
+
+    marker, _, row, _ = reviewer
+    if not (worktree := row.get("worktree")):
+        raise ValueError("Verifier feedback requires a continued writable worker")
+    draft = row["result"].get("failed_draft")
+    if draft:
+        if not recheck or run_id != draft["failure"]["run"]:
+            raise ValueError("Select the writer's sealed failed draft run with recheck enabled (--recheck)")
+        failure = bound_verifications(marker)[str(row["ordinal"])]["verification"]
+    else:
+        checkpoint = row["result"]["worktree_checkpoint"]
+        failure, _ = Worktrees(journal, Path(workspace)).failed_writer_check(worktree["assignment"], checkpoint, run_id)
+    return {"verification": failure, **({"recheck": True} if recheck else {}), **({"draft_failure": draft} if draft else {})}
 
 
 def _verifier_feedback(pin, run):
@@ -219,7 +246,8 @@ def writer_failure_choices(journal, workspace, ref):
 
         with journal.transaction() as db:
             db.execute("BEGIN")
-            evidence = read_failed_draft_in(db, workspace, draft, marker["verification"])
+            check = bound_verifications(marker)[str(settled["ordinal"])]["verification"]
+            evidence = read_failed_draft_in(db, workspace, draft, check)
         return saved_reviewer(settled), [(draft, {**draft["failure"], **evidence["diagnostics"]})]
     checks = Worktrees(journal, Path(workspace)).failed_writer_checks(
         worktree["assignment"], settled["result"]["worktree_checkpoint"],
