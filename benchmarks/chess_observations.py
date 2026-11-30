@@ -649,7 +649,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "turn_id", "through_seq", "phase", "closed", "recorded_route", "serving_routes", "model_requests",
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
-        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint", "check_finish")
+        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint", "checkpoints", "check_finish")
            if field in usage},
         **({"verification_steps": activity["verification_steps"]} if activity["verification_steps"] else {}),
         **({"verification_invocations": evidence} if (evidence := activity["verification_invocations"]) else {}),
@@ -793,7 +793,7 @@ def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=No
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
                     "wall_timing", "request_transitions", "first_stream_text_timing", "provider_latency", "tool_activity",
                     "output_truncated", "tool_stop", "steps",
-                    "shell_feedback_offload", "max_output_tokens", "task_list", "required_check", "check_checkpoint",
+                    "shell_feedback_offload", "max_output_tokens", "task_list", "required_check", "check_checkpoint", "checkpoints",
                     "check_finish")
     return {
         "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],

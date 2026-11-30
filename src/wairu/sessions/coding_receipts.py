@@ -64,9 +64,11 @@ from wairu.sessions.required_check import (
     CHECK_FINISH_TURN_VERSIONS,
     CHECK_REMINDER_VERSIONS,
     CHECKPOINT_TURN_VERSIONS,
+    CHECKPOINTS_TURN_VERSIONS,
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
+    INTERACTIVE_CHECKPOINTS_TURN_VERSION,
     INTERACTIVE_CHECK_FINISH_TURN_VERSION,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
     INTERACTIVE_SMOKE_CHECK_TURN_VERSION,
@@ -80,6 +82,7 @@ from wairu.sessions.required_check import (
     smoke_check_report,
     valid_check_after_rounds,
     valid_check_command,
+    valid_checkpoints,
 )
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision, mutation_target_path
@@ -524,7 +527,7 @@ class CodingReceipts(JournalWriter):
         self.response_schema: ResponseSchema | None = None
         self.response_repair: dict[str, Any] | None = None
         self.check_reminder_step: int | None = None
-        self.check_checkpoint: dict[str, int] | None = None
+        self.checkpoints: dict[int, int] = {}
         self.check_finish: dict[str, int] | None = None
         self.opened: dict[str, Any] = {}
         self.headless_prompt: dict[str, Any] | None = None
@@ -636,7 +639,7 @@ class CodingReceipts(JournalWriter):
                         or not valid_check_after_rounds(body.get("check_after_rounds"), limit)):
                     raise ValueError("Invalid required-check checkpoint round")
             if "finish_after_check" in body or version in CHECK_FINISH_TURN_VERSIONS:
-                if (version not in (*CHECK_FINISH_TURN_VERSIONS, *SMOKE_CHECK_TURN_VERSIONS)
+                if (version not in (*CHECK_FINISH_TURN_VERSIONS, *SMOKE_CHECK_TURN_VERSIONS, *CHECKPOINTS_TURN_VERSIONS)
                         or body.get("finish_after_check") is not True):
                     raise ValueError("Invalid recorded finish-after-check policy")
             if "check_checkpoint_command" in body or version in SMOKE_CHECK_TURN_VERSIONS:
@@ -644,6 +647,10 @@ class CodingReceipts(JournalWriter):
                         or not valid_check_command(body.get("check_checkpoint_command"))
                         or body["check_checkpoint_command"] == body.get("required_check")):
                     raise ValueError("Invalid recorded smoke-check command")
+            if "checkpoints" in body or version in CHECKPOINTS_TURN_VERSIONS:
+                if (version not in CHECKPOINTS_TURN_VERSIONS
+                        or not valid_checkpoints(body.get("checkpoints"), limit, body.get("required_check"))):
+                    raise ValueError("Invalid recorded verification checkpoints")
             if version in HEADLESS_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
                 if (
@@ -1126,7 +1133,7 @@ class CodingReceipts(JournalWriter):
             step = body.get("step")
             if set(body) != {"step"} or not self.check_checkpoint_due(step):
                 raise ValueError("Invalid recorded required-check checkpoint")
-            self.check_checkpoint = {"step": step, "sequence": sequence}
+            self.checkpoints[step] = sequence
         elif kind == "check.finish":
             candidate = self.check_finish_candidate(body.get("step"))
             if (candidate is None or body != candidate or type(body.get("result_sequence")) is not int):
@@ -1532,9 +1539,9 @@ class CodingReceipts(JournalWriter):
                 [call, *rest] = body["calls"]
                 if body["step"] != self.check_reminder_step or rest or not matches_verifier_call(call, self.opened["required_check"]):
                     raise ValueError("A required-check reminder can only admit its exact verifier")
-            if body["step"] == self.check_checkpoint_step and body["calls"]:
+            if body["step"] in self.checkpoints and body["calls"]:
                 [call, *rest] = body["calls"]
-                if rest or not matches_verifier_call(call, self.checkpoint_command):
+                if rest or not matches_verifier_call(call, self.checkpoint_command(body["step"])):
                     raise ValueError("An early verification checkpoint can only admit its exact verifier")
             if (("max_tool_rounds" in self.opened or self.opened.get("tool_limit_synthesis"))
                     and body["calls"] and body["step"] >= self.tool_round_limit):
@@ -1590,11 +1597,11 @@ class CodingReceipts(JournalWriter):
                 if (not isinstance(rejected, dict) or not {"reason", "repair"} <= rejected.keys() <= {"reason", "repair", "issue"}
                         or rejected["reason"] not in ("malformed", "rejected", HOST_TOOL_REJECTION)
                         or type(rejected["repair"]) is not bool
-                        or ((prior or step in (self.check_reminder_step, self.check_checkpoint_step)
+                        or type(step) is not int or step != self.inflight
+                        or ((prior or step == self.check_reminder_step or step in self.checkpoints
                              or reservation_blocks_repair) and rejected["repair"])
                         or body["calls"] or not _valid_digest(body.get("history"))
-                        or body.get("tool_round_rejected") is not True
-                        or type(step) is not int or step != self.inflight):
+                        or body.get("tool_round_rejected") is not True):
                     raise ValueError("Invalid rejected tool proposal receipt")
                 if "issue" in rejected and (
                     self.opened.get("host_tool_validation") != HOST_TOOL_VALIDATION_POLICY
@@ -2154,7 +2161,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("A cancelled turn cannot settle a final response")
             if self.check_reminder_step is not None and self.check_reminder_step not in self.steps:
                 raise ValueError("The required-check reminder has no settled reply")
-            if self.check_checkpoint is not None and self.check_checkpoint_step not in self.steps:
+            if self.checkpoints.keys() - self.steps.keys():
                 raise ValueError("The early verification checkpoint has no settled reply")
             if self.check_finish is not None and self.check_finish["step"] not in self.steps:
                 raise ValueError("Verification synthesis has no settled reply")
@@ -2617,7 +2624,9 @@ class CodingReceipts(JournalWriter):
             body["required_check_profile_version"] = version
             body["required_check_evidence"] = REQUIRED_CHECK_EVIDENCE_VERSION
             if reserve_check_round:
-                if "check_checkpoint_command" in body:
+                if "checkpoints" in body:
+                    version = INTERACTIVE_CHECKPOINTS_TURN_VERSION
+                elif "check_checkpoint_command" in body:
                     version = INTERACTIVE_SMOKE_CHECK_TURN_VERSION
                 elif "finish_after_check" in body:
                     version = INTERACTIVE_CHECK_FINISH_TURN_VERSION
@@ -2856,25 +2865,53 @@ class CodingReceipts(JournalWriter):
 
     @property
     def check_checkpoint_step(self) -> int | None:
-        return self.check_checkpoint["step"] if self.check_checkpoint is not None else None
+        step = self.opened.get("check_after_rounds")
+        return step if step in self.checkpoints else None
 
     @property
-    def checkpoint_command(self) -> str:
-        return self.opened.get("check_checkpoint_command") or self.opened["required_check"]
+    def check_checkpoint(self) -> dict[str, int] | None:
+        if (step := self.check_checkpoint_step) is not None:
+            return {"step": step, "sequence": self.checkpoints[step]}
+        return None
+
+    def checkpoint_command(self, step: int) -> str | None:
+        if step == self.opened.get("check_after_rounds"):
+            return self.opened.get("check_checkpoint_command") or self.opened["required_check"]
+        return next((row["command"] for row in self.opened.get("checkpoints", ()) if row["after_rounds"] == step), None)
 
     def check_checkpoint_status(self) -> dict[str, Any] | None:
         if (rounds := self.opened.get("check_after_rounds")) is not None:
-            result = smoke_check_report(self)
+            command = self.opened.get("check_checkpoint_command")
+            result = smoke_check_report(self, rounds, command) if command else None
             return {"after_rounds": rounds, **(self.check_checkpoint or {}), **({"result": result} if result else {})}
         return None
 
+    def checkpoint_status_fields(self) -> dict[str, Any]:
+        if schedule := self.opened.get("checkpoints"):
+            checks = []
+            for row in schedule:
+                step = row["after_rounds"]
+                check = {"after_rounds": step, "result": smoke_check_report(self, step, row["command"])}
+                if step in self.checkpoints:
+                    check.update(step=step, sequence=self.checkpoints[step])
+                checks.append(check)
+            return {"checkpoints": checks}
+        if checkpoint := self.check_checkpoint_status():
+            return {"check_checkpoint": checkpoint}
+        return {}
+
     def check_checkpoint_due(self, step: object) -> bool:
-        if (type(step) is not int or step != self.opened.get("check_after_rounds")
-                or self.check_checkpoint or self.check_reminder_step is not None
+        if (type(step) is not int or self.checkpoint_command(step) is None
+                or step in self.checkpoints or self.check_reminder_step is not None
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or step != max(self.steps, default=-1) + 1):
             return False
-        return (step == 0 or self._settled_tool_group(step - 1)) and check_reminder_needed(self)
+        if step and not self._settled_tool_group(step - 1):
+            return False
+        if "checkpoints" in self.opened:
+            check = required_check_report(self)
+            return check is not None and check["status"] != "passed"
+        return check_reminder_needed(self)
 
     def _settled_tool_group(self, step: int) -> bool:
         group = self.steps.get(step, {})
@@ -2888,7 +2925,7 @@ class CodingReceipts(JournalWriter):
         if (self.opened.get("finish_after_check") is not True or self.check_finish is not None
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or type(step) is not int or not 1 <= step <= self.tool_round_limit
-                or step != max(self.steps, default=-1) + 1 or step - 1 == self.check_checkpoint_step
+                or step != max(self.steps, default=-1) + 1 or step - 1 in self.checkpoints
                 or not self._settled_tool_group(step - 1)):
             return None
         check = required_check_report(self)
@@ -3248,7 +3285,7 @@ class CodingReceipts(JournalWriter):
         if previous and not previous["calls"]:
             return bool((self.is_response_repair(self.inflight) or self.is_final_redraft(self.inflight)
                          or self.inflight == self.check_reminder_step
-                         or self.inflight - 1 == self.check_checkpoint_step
+                         or self.inflight - 1 in self.checkpoints
                          or previous.get("tool_rejection", {}).get("repair"))
                         and previous.get("history")) or bool(
                 self.steering_enabled and self.steering_steps.get(self.inflight)
@@ -3494,7 +3531,7 @@ class CodingReceipts(JournalWriter):
                 for request in self.pending_approval_requests()
             ]} if self.opened.get("headless_review") else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
-            **({"check_checkpoint": checkpoint} if (checkpoint := self.check_checkpoint_status()) else {}),
+            **self.checkpoint_status_fields(),
             **({"check_finish": self.check_finish} if self.check_finish is not None else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"truncated_tool_stream": True} if self.truncated_tool_stream else {}),

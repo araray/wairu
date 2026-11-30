@@ -19,26 +19,29 @@ HEADLESS_CHECK_FINISH_TURN_VERSION = 40
 INTERACTIVE_CHECK_FINISH_TURN_VERSION = 41
 HEADLESS_SMOKE_CHECK_TURN_VERSION = 42
 INTERACTIVE_SMOKE_CHECK_TURN_VERSION = 43
+HEADLESS_CHECKPOINTS_TURN_VERSION = 44
+INTERACTIVE_CHECKPOINTS_TURN_VERSION = 45
+CHECKPOINTS_TURN_VERSIONS = (HEADLESS_CHECKPOINTS_TURN_VERSION, INTERACTIVE_CHECKPOINTS_TURN_VERSION)
 SMOKE_CHECK_TURN_VERSIONS = (HEADLESS_SMOKE_CHECK_TURN_VERSION, INTERACTIVE_SMOKE_CHECK_TURN_VERSION)
 CHECK_FINISH_TURN_VERSIONS = (HEADLESS_CHECK_FINISH_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION)
 CHECKPOINT_TURN_VERSIONS = (36, 37, HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION,
                             *SMOKE_CHECK_TURN_VERSIONS)
 CHECKPOINT_REPAIR_VERSIONS = (
     HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION, *CHECK_FINISH_TURN_VERSIONS,
-    *SMOKE_CHECK_TURN_VERSIONS,
+    *SMOKE_CHECK_TURN_VERSIONS, *CHECKPOINTS_TURN_VERSIONS,
 )
 RESERVED_CHECK_TURN_VERSIONS = (
     RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_TURN_VERSIONS,
-    *CHECK_FINISH_TURN_VERSIONS,
+    *CHECK_FINISH_TURN_VERSIONS, *CHECKPOINTS_TURN_VERSIONS,
 )
 HEADLESS_CHECK_TURN_VERSIONS = (
     27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, 36, HEADLESS_CHECKPOINT_TURN_VERSION,
-    HEADLESS_CHECK_FINISH_TURN_VERSION, HEADLESS_SMOKE_CHECK_TURN_VERSION,
+    HEADLESS_CHECK_FINISH_TURN_VERSION, HEADLESS_SMOKE_CHECK_TURN_VERSION, HEADLESS_CHECKPOINTS_TURN_VERSION,
 )
 INTERACTIVE_CHECK_TURN_VERSIONS = (
     28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     37, INTERACTIVE_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION,
-    INTERACTIVE_SMOKE_CHECK_TURN_VERSION,
+    INTERACTIVE_SMOKE_CHECK_TURN_VERSION, INTERACTIVE_CHECKPOINTS_TURN_VERSION,
 )
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
@@ -60,6 +63,8 @@ CHECK_FINISH_PROMPT = (
     "Report what changed, the verified result, and any remaining work supported by the conversation."
 )
 _WORKSPACE_CHECK = "workspace-required-check"
+_SINGLE_CHECKPOINT_FIELDS = {"check_after_rounds", "check_checkpoint_command"}
+RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check")
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +84,33 @@ def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
     return type(value) is int and 0 <= value <= tool_round_limit - 3
 
 
+def valid_checkpoints(value: object, tool_round_limit: int, required_command: object) -> bool:
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        return False
+    previous = -2
+    for row in value:
+        if (not isinstance(row, dict) or row.keys() != {"after_rounds", "command"}
+                or not valid_check_after_rounds(step := row["after_rounds"], tool_round_limit)
+                or step < previous + 2 or not valid_check_command(row["command"])
+                or row["command"] == required_command):
+            return False
+        previous = step
+    return True
+
+
 def reserved_check_fields(protocol: object, tool_round_limit: int, required_command: str | None = None) -> dict:
     if not isinstance(protocol, dict):
         return {}
     fields = {}
+    if "checkpoints" in protocol:
+        if _SINGLE_CHECKPOINT_FIELDS & protocol.keys():
+            raise ValueError("Use [wairu.protocol] checkpoints or the single-checkpoint settings.")
+        if not valid_checkpoints(protocol["checkpoints"], tool_round_limit, required_command):
+            raise ValueError(
+                "[wairu.protocol] checkpoints needs one to eight entries with after_rounds and a smoke command "
+                "distinct from the required check. Leave an ordinary round between checkpoints and before the final check."
+            )
+        fields["checkpoints"] = [dict(row) for row in protocol["checkpoints"]]
     if "check_after_rounds" in protocol:
         rounds = protocol["check_after_rounds"]
         if not valid_check_after_rounds(rounds, tool_round_limit):
@@ -209,13 +237,11 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     return {**report, **_shell_check_result(turn, step, key, detect_stale=True)}
 
 
-def smoke_check_report(turn) -> dict | None:
-    command = turn.opened.get("check_checkpoint_command")
-    if command is None:
-        return None
+def smoke_check_report(turn, step: int, command: str) -> dict:
     report = {"command_sha256": contract_digest({"command": command}),
               "status": "missing" if turn.closed else "pending"}
-    step = turn.check_checkpoint_step
+    if step not in turn.checkpoints:
+        return report
     calls = turn.steps.get(step, {}).get("calls", ())
     if not calls:
         return report
@@ -260,12 +286,14 @@ def check_reminder_needed(turn) -> bool:
 
 
 def checkpoint_repair_prompt(turn, step: int) -> str | None:
-    if (turn.opened.get("version") not in CHECKPOINT_REPAIR_VERSIONS or turn.check_checkpoint_step is None
-            or not turn.check_checkpoint_step < step < turn.ordinary_tool_round_limit):
+    if (turn.opened.get("version") not in CHECKPOINT_REPAIR_VERSIONS
+            or not any(checkpoint < step for checkpoint in turn.checkpoints)
+            or step >= turn.ordinary_tool_round_limit):
         return None
     if required_check_report(turn, pending=True)["status"] == "passed":
         return None
     remaining = turn.ordinary_tool_round_limit - step
+    remaining -= sum(row["after_rounds"] > step for row in turn.opened.get("checkpoints", ()))
     budget = ("One ordinary tool round remains" if remaining == 1 else
               f"{remaining} ordinary tool rounds remain")
     return (
@@ -275,5 +303,5 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     )
 
 
-def matches_verifier_call(call, command: str) -> bool:
-    return call["name"] == "run_command" and call["arguments"] == {"command": command}
+def matches_verifier_call(call, command: str | None) -> bool:
+    return command is not None and call["name"] == "run_command" and call["arguments"] == {"command": command}

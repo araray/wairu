@@ -265,10 +265,7 @@ def turn_usage(
             payload["max_output_tokens"] = limit
         if check := report.get("required_check"):
             payload["required_check"] = check
-        if checkpoint := report.get("check_checkpoint"):
-            payload["check_checkpoint"] = checkpoint
-        if finish := report.get("check_finish"):
-            payload["check_finish"] = finish
+        payload.update({key: report[key] for key in ("check_checkpoint", "checkpoints", "check_finish") if key in report})
         if feedback := report.get("shell_feedback_offload"):
             payload["shell_feedback_offload"] = feedback
         if task_list := report.get("task_list"):

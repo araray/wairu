@@ -70,6 +70,7 @@ from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
+    RESERVED_CHECK_FIELDS,
     RequiredCheckOverride,
     RequiredCheckSelection,
     read_workspace_check_selection,
@@ -1523,9 +1524,7 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {
-                "max_tool_rounds", "max_output_tokens", "check_after_rounds", "check_checkpoint_command", "finish_after_check",
-            }
+            frozen_keys = {"max_tool_rounds", "max_output_tokens", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):

@@ -234,7 +234,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reserved_recheck = check_followup in ("reserved-edit", "reserved-failed-edit")
     early_check = workspace / "early-check"
     early_case = early_check.read_text() if early_check.exists() else None
-    opening_checkpoint = early_case in {"opening", "opening-smoke"}
+    opening_checkpoint = early_case in {"opening", "opening-smoke", "staged-smoke"}
     declined_checkpoint = early_case == "decline"
     legacy_checkpoint = (workspace / "legacy-checkpoint").exists()
     finish = workspace / "finish-after-check"
@@ -732,7 +732,28 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
-        if opening_checkpoint:
+        if early_case == "staged-smoke":
+            step = len(feedback)
+            shell_commands = {0: "startup.py", 2: "play.py", 4: "verify.py"}
+            if step in shell_commands:
+                command = f"{shlex.quote(sys.executable)} {shell_commands[step]}"
+                [verifier] = tools
+                assert verifier.name == "run_command"
+                assert verifier.parameters["properties"]["command"]["enum"] == [command]
+                name, args = "run_command", {"command": command}
+            elif step in (1, 3):
+                assert any(tool.name == "patch_file" for tool in tools)
+                assert f"Exit code: {0 if step == 1 else 6}" in feedback[-1].content
+                assert "The separate required check still governs completion" in context[-1].content
+                if step == 3:
+                    assert "One ordinary tool round remains" in context[-1].content
+                value = 1 if step == 1 else 2
+                name, args = "patch_file", {"path": "answer.py", "old_string": f"value = {value}",
+                                             "new_string": f"value = {value + 1}"}
+            else:
+                assert step == 5 and not tools and "Exit code: 0" in feedback[-1].content
+                return {"message": {"role": "assistant", "content": "The final verifier passed."}}
+        elif opening_checkpoint:
             smoke = early_case == "opening-smoke"
             command = f"{shlex.quote(sys.executable)} verify.py"
             if len(feedback) in (0, 2):
@@ -1061,7 +1082,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
-    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish"}:
+    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "second-check-result"}:
         original_add = CodingReceipts.add
 
         async def stop_after_check_boundary(self, kind, *args, **kwargs):
@@ -1069,7 +1090,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
             if ((crash == "check-reminder" and kind == "check.reminder")
                     or (crash == "check-checkpoint" and kind == "check.checkpoint")
                     or (crash == "check-finish" and kind == "check.finish")
-                    or (crash == "check-result" and kind == "tool.result" and "shell_completion" in kwargs)):
+                    or (kind == "tool.result" and "shell_completion" in kwargs
+                        and (crash == "check-result" or (crash == "second-check-result" and kwargs["step"] == 2)))):
                 reached.set()
                 await asyncio.Event().wait()
 
@@ -2825,6 +2847,45 @@ def test_headless_smoke_pass_cannot_satisfy_failed_final_verifier(workspace):
     assert checkpoint["status"] == "passed" and checkpoint["step"] == 0 and checkpoint["exit_code"] == 0
     assert checkpoint["command_sha256"] != result["required_check"]["command_sha256"]
     assert smoke not in json.dumps(checkpoint)
+
+
+def test_headless_replays_two_distinct_smoke_checks_after_process_loss(workspace):
+    (workspace / "early-check").write_text("staged-smoke")
+    for name, code in (("startup", 0), ("play", 6)):
+        (workspace / f"{name}.py").write_text(
+            'from pathlib import Path\n'
+            f'with Path("{name}-effects").open("a") as out: out.write("once\\n")\n'
+            f'raise SystemExit({code})\n'
+        )
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\nassert Path("answer.py").read_text() == "value = 3\\n"\n',
+    )
+    config = workspace / "fixture.toml"
+    standard = config.read_text()
+    python = shlex.quote(sys.executable)
+    config.write_text(standard + '\n[wairu.protocol]\nfinish_after_check=true\ncheckpoints=['
+                      + f'{{after_rounds=0, command={json.dumps(f"{python} startup.py")}}}, '
+                      + f'{{after_rounds=2, command={json.dumps(f"{python} play.py")}}}]\n')
+    turn = interrupted(workspace, "second-check-result", launch_options=[
+        "--require-check", f"{python} verify.py", "--reserve-check-round", "--max-tool-rounds", "5",
+    ])
+    assert turn.opened["version"] == 44 and list(turn.checkpoints) == [0, 2]
+    config.write_text(standard)
+    code, result, diagnostics = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "The final verifier passed.", (result, diagnostics)
+    turn.load()
+    early = turn.status()["checkpoints"]
+    assert [(row["step"], row["result"]["exit_code"], row["result"]["status"]) for row in early] == [
+        (0, 0, "passed"), (2, 6, "failed"),
+    ]
+    assert result["required_check"]["step"] == 4 and turn.check_finish["step"] == 5
+    assert result["required_check"]["status"] == "passed"
+    assert [turn.steps[step]["calls"][0]["arguments"]["command"] for step in (0, 2, 4)] == [
+        f"{python} {script}.py" for script in ("startup", "play", "verify")
+    ]
+    assert not turn.steps[5]["calls"] and "check_checkpoint" not in turn.status()
+    for name in ("startup", "play"):
+        assert (workspace / f"{name}-effects").read_text() == "once\n"
 
 
 @pytest.mark.parametrize(("checkpoint", "finish", "smoke"), [

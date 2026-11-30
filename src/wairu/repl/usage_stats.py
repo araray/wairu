@@ -699,8 +699,7 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
         rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
         if check := snapshot.get("required_check"):
             rows.append(("Required shell check", required_check_summary(check)))
-        if checkpoint := snapshot.get("check_checkpoint"):
-            rows.append(_checkpoint_row(checkpoint))
+        rows.extend(_checkpoint_row(checkpoint) for checkpoint in _checkpoints(snapshot))
         if finish := snapshot.get("check_finish"):
             rows.append(_check_finish_row(finish))
         if route := snapshot.get("recorded_route"):
@@ -1425,17 +1424,17 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
     if parent:
         rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
-    checkpoint = report.get("check_checkpoint")
+    checkpoints = _checkpoints(report)
     if check := report.get("required_check"):
         summary = required_check_summary(check)
         if (ordinary := check.get("ordinary_round_limit")) is not None:
-            if checkpoint and "step" in checkpoint:
-                summary += f" · {ordinary - 1} ordinary + 1 early check + 1 reserved round"
+            if count := sum("step" in checkpoint for checkpoint in checkpoints):
+                checks = "early check" if count == 1 else "early checks"
+                summary += f" · {ordinary - count} ordinary + {count} {checks} + 1 reserved round"
             else:
                 summary += f" · {ordinary} ordinary + 1 reserved round"
         rows.append(("Required shell check", summary))
-    if checkpoint:
-        rows.append(_checkpoint_row(checkpoint))
+    rows.extend(_checkpoint_row(checkpoint) for checkpoint in checkpoints)
     if finish := report.get("check_finish"):
         rows.append(_check_finish_row(finish))
     return rows
@@ -1443,6 +1442,12 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
 
 def _check_finish_row(finish):
     return "Verification summary", f"tools disabled after shell result #{finish['result_sequence']}"
+
+
+def _checkpoints(report):
+    if checkpoint := report.get("check_checkpoint"):
+        return [checkpoint]
+    return report.get("checkpoints", [])
 
 
 def _checkpoint_row(checkpoint):

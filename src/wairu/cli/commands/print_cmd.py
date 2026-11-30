@@ -104,9 +104,11 @@ from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_CHECK_FINISH_TURN_VERSION,
+    HEADLESS_CHECKPOINTS_TURN_VERSION,
     HEADLESS_SMOKE_CHECK_TURN_VERSION,
     HEADLESS_CHECKPOINT_TURN_VERSION,
     REQUIRED_CHECK_EVIDENCE_VERSION,
+    RESERVED_CHECK_FIELDS,
     REQUIRED_CHECK_TURN_VERSION,
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
     required_check_report,
@@ -626,10 +628,7 @@ def print_command(
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
                 require_check = receipts.opened.get("required_check")
                 reserve_check_round = receipts.check_round_reserved
-                check_fields = {key: receipts.opened[key] for key in (
-                    "check_after_rounds", "check_checkpoint_command", "finish_after_check",
-                )
-                                if key in receipts.opened}
+                check_fields = {key: receipts.opened[key] for key in RESERVED_CHECK_FIELDS if key in receipts.opened}
                 if tool_round_limit is not None and tool_round_limit != receipts.opened.get(
                     "max_tool_rounds", DEFAULT_TOOL_ROUNDS,
                 ):
@@ -994,7 +993,9 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
     if "required_check" in opening:
         opening = dict(opening)
         if opening.pop("reserve_check_round", False):
-            if "check_checkpoint_command" in opening:
+            if "checkpoints" in opening:
+                version = HEADLESS_CHECKPOINTS_TURN_VERSION
+            elif "check_checkpoint_command" in opening:
                 version = HEADLESS_SMOKE_CHECK_TURN_VERSION
             elif "finish_after_check" in opening:
                 version = HEADLESS_CHECK_FINISH_TURN_VERSION

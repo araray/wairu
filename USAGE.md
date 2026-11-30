@@ -9930,6 +9930,24 @@ with `/verify` or `--require-check`. Wairu records the early result separately
 under `check_checkpoint.result`. The final verification still uses the
 selected full command. Renewed profiles apply to new turns.
 
+To run several smoke checks, configure a schedule in place of
+`check_after_rounds` and `check_checkpoint_command`.
+
+```toml
+[[wairu.protocol.checkpoints]]
+after_rounds = 0
+command = "python3 scripts/check_startup.py"
+
+[[wairu.protocol.checkpoints]]
+after_rounds = 4
+command = "python3 scripts/check_browser_play.py"
+```
+
+Put the checks in round order and leave an ordinary tool round between
+checks and before the final reserve. Each smoke command must differ from
+the required verifier. `wairu turn usage ID --json` shows the ordered
+`checkpoints` list with a separate result for each command.
+
 When the selected verifier covers the whole task, set
 `finish_after_check = true` under `[wairu.protocol]` and reserve the final
 round. An early checkpoint still leaves ordinary tools available. A later

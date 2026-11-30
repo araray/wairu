@@ -3338,15 +3338,15 @@ class ToolDispatcher:
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         for _round in range(start, round_limit):
             input_changed = False
-            checkpoint_round = check_reminder_enabled and _round == receipts.check_checkpoint_step
+            checkpoint_round = check_reminder_enabled and _round in receipts.checkpoints
             verifier_round = checkpoint_round or _round == check_step
             if check_step is not None and _round >= check_step:
                 llmcore_tools = None
             ordinary_tools, ordinary_exclusive = llmcore_tools, exclusive
             if verifier_round:
-                if check_tool is None or not self._is_tool_allowed("run_command"):
+                command = receipts.checkpoint_command(_round) if checkpoint_round else receipts.opened["required_check"]
+                if command is None or check_tool is None or not self._is_tool_allowed("run_command"):
                     raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
-                command = receipts.checkpoint_command if checkpoint_round else receipts.opened["required_check"]
                 schema = {
                     "type": "object", "additionalProperties": False, "required": ["command"],
                     "properties": {"command": {"type": "string", "enum": [command]}},
@@ -3952,7 +3952,7 @@ class ToolDispatcher:
                 continuation = CHECK_FINISH_PROMPT
             elif _round + 1 == check_step:
                 continuation = CHECK_REMINDER_PROMPT
-            elif check_reminder_enabled and _round + 1 == receipts.check_checkpoint_step:
+            elif check_reminder_enabled and _round + 1 in receipts.checkpoints:
                 continuation = CHECKPOINT_PROMPT
             elif limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
@@ -3960,9 +3960,10 @@ class ToolDispatcher:
                     continuation = f"{continuation} {worker_signal}"
             elif reserves_check and (repair_guidance := checkpoint_repair_prompt(receipts, _round + 1)):
                 continuation = repair_guidance
-            if checkpoint_round and (smoke := smoke_check_report(receipts)):
+            if (checkpoint_round and (smoke_command := receipts.checkpoint_command(_round))
+                    and smoke_command != receipts.opened["required_check"]):
                 continuation += f"\n\n{SMOKE_CHECK_FEEDBACK}"
-                if smoke["status"] == "inconsistent":
+                if smoke_check_report(receipts, _round, smoke_command)["status"] == "inconsistent":
                     continuation += " Pytest reported failures with shell exit 0. The early checkpoint is incomplete."
             if (
                 check_reminder_enabled
@@ -4714,7 +4715,7 @@ class ToolDispatcher:
         continuation = bool(previous and not previous["calls"] and (
             receipts.steering_enabled or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
             or step == receipts.check_reminder_step
-            or step - 1 == receipts.check_checkpoint_step
+            or step - 1 in receipts.checkpoints
             or previous.get("tool_rejection", {}).get("repair")
         ))
         if not self._can_pin_provider_input(receipts) or (
@@ -4893,6 +4894,7 @@ class ToolDispatcher:
         command = call["arguments"].get("command")
         key = receipts.call_key(step, call["id"])
         if (command in (receipts.opened.get("required_check"), receipts.opened.get("check_checkpoint_command"))
+                or any(command == row["command"] for row in receipts.opened.get("checkpoints", ()))
                 or key in receipts.requests
                 or key in receipts.approvals or key in receipts.effects):
             return None
@@ -5456,8 +5458,8 @@ class ToolDispatcher:
                 **instruction_target,
             }
             required = receipts.opened.get("required_check")
-            if required is not None and step == receipts.check_checkpoint_step:
-                required = receipts.checkpoint_command
+            if required is not None and step in receipts.checkpoints:
+                required = receipts.checkpoint_command(step)
             recover_command = saved_commands_enabled(receipts.coding_rolling_policy)
             if ((recover_command or (required is not None and call["arguments"].get("command") == required))
                     and call["name"] == "run_command" and result.get("success") is True
