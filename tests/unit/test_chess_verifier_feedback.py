@@ -1,3 +1,4 @@
+from benchmarks.chess_observations import _verification_invocation
 from benchmarks.chess_verifier_feedback import project_test_feedback
 
 
@@ -27,3 +28,16 @@ def test_project_test_feedback_preserves_pass_and_timeout_states():
         "status": "passed", "exit_code": 0, "counts": {"passed": 23},
     }
     assert project_test_feedback("partial output", None) == {"status": "timed_out"}
+
+
+def test_verification_observer_distinguishes_exact_calls_from_recorded_shell_wrappers():
+    verifier = "python3 -B /gate/check.py"
+    for command, relation in (
+        (verifier, "exact_command"),
+        (verifier + '; echo "exit=$?"', "shell_suffix"),
+        (verifier + " 2>&1 | tail -30", "shell_suffix"),
+        (verifier + "2>&1|tail", None),
+        (verifier + ".bak | tail", None),
+        ("cat /gate/check.py", None),
+    ):
+        assert _verification_invocation(verifier, {"name": "run_command", "arguments": {"command": command}}) == relation

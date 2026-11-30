@@ -162,7 +162,7 @@ Set a schema token budget for models with a smaller context window.
 
 ```toml
 [wairu.protocol]
-tool_schema_budget = 2304
+tool_schema_budget = 3072
 ```
 
 A positive budget enables dependent tool rounds. File reads, search, edits and

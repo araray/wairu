@@ -42,7 +42,7 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         profile.write_text(profile.read_text().replace(
             'default_provider="deepseek"', 'default_provider="openrouter"',
         ).replace('[providers.deepseek]', '[providers.openrouter]').replace(
-            '[wairu.protocol]\n', '[wairu.protocol]\ntool_schema_budget=2304\n',
+            '[wairu.protocol]\n', '[wairu.protocol]\ntool_schema_budget=3072\n',
         ) +
             '\n[wairu.hooks]\nsession_start="touch session-started"\n')
         common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--record-turn",
@@ -79,6 +79,8 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert len(script.requests) == 2 and not script.failures
         system = script.requests[0]["body"]["messages"][0]["content"]
         assert "Use the tools declared on the current request" in system
+        assert "a trailing command can hide the build or test exit" in system
+        assert "Use it as a standalone command so the recorded exit belongs to the verifier" in system
         assert "Available Tools" not in system and "web_search" not in system
         wire_tools = [item["function"]["name"] for item in script.requests[0]["body"]["tools"]]
         assert preview["tools"] == wire_tools

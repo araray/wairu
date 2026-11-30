@@ -2591,6 +2591,11 @@ def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, c
     assert passed["exit_code"] == 0 and passed["outcome"] == "succeeded"
     assert passed["result_sequence"] == result["required_check"]["result_sequence"]
     assert command not in json.dumps(summary["verification_steps"])
+    invocations = summary["verification_invocations"]
+    assert [row["step"] for row in invocations] == ([4] if decline else [2, 4])
+    assert all(row["kind"] == "exact_command" for row in invocations)
+    assert invocations[-1]["result_sequence"] == passed["result_sequence"]
+    assert command not in json.dumps(invocations)
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "checks").read_text() == checks
 
@@ -2656,6 +2661,9 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                 return super().answer(body)
             step = len(self.checks)
             tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body.get("tools") or []}
+            if step == 0:
+                assert any("Use it as a standalone command so the recorded exit belongs to the verifier" in row["content"]
+                           for row in messages if row["role"] == "system")
             if step in {checkpoint, checkpoint + 2}:
                 if step == checkpoint + 2 and finish:
                     assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]

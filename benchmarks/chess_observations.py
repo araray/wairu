@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import stat
 from collections import Counter, defaultdict
 from uuid import UUID, uuid4
@@ -24,6 +25,7 @@ _CONTEXT_OUTCOMES = {
 }
 _CONTEXT_MARKS = _CONTEXT_OUTCOMES | {"model.context_retry_prepared", "model.retry_scheduled"}
 _CHECK_MARKS = {"check.checkpoint", "check.reminder", "check.finish"}
+_CHECK_SUFFIX = re.compile(r"[ \t]*(?:[012]?>&[012][ \t]*)*[|;&\n]")
 _TOOL_MARKS = {
     "tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled",
     "tool.hook.started", "tool.hook.settled",
@@ -349,25 +351,48 @@ def _verification_steps(marks, requests, tool_calls):
                 proposal = next(event for event in call["events"] if event["type"].endswith("tool.proposed"))
                 if proposal.get("name") != "run_command":
                     continue
-                outcome = {"proposal_sequence": proposal["at"], "outcome": call["outcome"]}
-                for event in call["events"]:
-                    kind = event["type"].removeprefix("swarm.")
-                    if kind == "tool.approval_requested":
-                        outcome["approval_request_sequence"] = event["at"]
-                    elif kind == "tool.approval":
-                        outcome.update(approval_sequence=event["at"], approved=event["approved"])
-                        if "approval_wait_us" in event:
-                            outcome["approval_wait_us"] = event["approval_wait_us"]
-                    elif kind == "tool.started":
-                        outcome["effect_sequence"] = event["at"]
-                    elif kind == "tool.settled":
-                        outcome["result_sequence"] = event["at"]
-                        outcome.update({
-                            key: event[key] for key in ("exit_code", "timed_out", "executed") if key in event
-                        })
-                row["calls"].append(outcome)
+                row["calls"].append(_verification_outcome(call, proposal))
         report.append(row)
     return report
+
+
+def _verification_outcome(call, proposal):
+    outcome = {"proposal_sequence": proposal["at"], "outcome": call["outcome"]}
+    for event in call["events"]:
+        kind = event["type"].removeprefix("swarm.")
+        if kind == "tool.approval_requested":
+            outcome["approval_request_sequence"] = event["at"]
+        elif kind == "tool.approval":
+            outcome.update(approval_sequence=event["at"], approved=event["approved"])
+            if "approval_wait_us" in event:
+                outcome["approval_wait_us"] = event["approval_wait_us"]
+        elif kind == "tool.started":
+            outcome["effect_sequence"] = event["at"]
+        elif kind == "tool.settled":
+            outcome["result_sequence"] = event["at"]
+            outcome.update({key: event[key] for key in ("exit_code", "timed_out", "executed") if key in event})
+    return outcome
+
+
+def _verification_invocation(required, call):
+    if call["name"] != "run_command" or not isinstance(command := call["arguments"].get("command"), str):
+        return None
+    if command == required:
+        return "exact_command"
+    command, prefix = command.lstrip(), required.strip()
+    if prefix and command.startswith(prefix):
+        suffix = command[len(prefix):]
+        if suffix.startswith((" ", "\t", "|", ";", "&", "\n")) and _CHECK_SUFFIX.match(suffix):
+            return "shell_suffix"
+    return None
+
+
+def _verification_invocations(tool_calls):
+    for call in tool_calls:
+        proposal = next((event for event in call["events"] if "verification_invocation" in event), None)
+        if proposal:
+            yield {"step": call["step"], "kind": proposal["verification_invocation"],
+                   **_verification_outcome(call, proposal)}
 
 
 def _tool_hook_activity(events):
@@ -404,15 +429,25 @@ def _recorded_trial_activity(db, journal, workspace, turn_id, through):
     from wairu.cli.turn_watch import _WatchFrames
 
     projector = _WatchFrames()
-    frames = (
-        {**frame, "turn_id": turn_id, "at": row["seq"], "recorded_at": row["at"]}
-        for row in journal.replay_in(db, workspace, "coding", turn_id, through=through)
-        for frame in projector.consume(row)
-    )
-    report = report_activity(frames)
+
+    def frames():
+        required = None
+        for row in journal.replay_in(db, workspace, "coding", turn_id, through=through):
+            if row["kind"] == "turn.opened":
+                required = row["body"].get("required_check")
+            invocations = {}
+            if required and row["kind"] in ("attempt.settled", "attempt.reconciled"):
+                invocations = {call["id"]: _verification_invocation(required, call) for call in row["body"]["calls"]}
+            for frame in projector.consume(row):
+                if frame["type"] == "tool.proposed" and (relation := invocations.get(frame["call_id"])):
+                    frame["verification_invocation"] = relation
+                yield {**frame, "turn_id": turn_id, "at": row["seq"], "recorded_at": row["at"]}
+
+    report = report_activity(frames())
     return {**{key: report[key] for key in (
         "model_requests", "context_events", "tool_calls", "tool_stalls", "verification_steps",
     )},
+            "verification_invocations": list(_verification_invocations(report["tool_calls"])),
             "tool_outcomes": report["live_tool_outcomes"]}
 
 
@@ -613,6 +648,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint", "check_finish")
            if field in usage},
         **({"verification_steps": activity["verification_steps"]} if activity["verification_steps"] else {}),
+        **({"verification_invocations": evidence} if (evidence := activity["verification_invocations"]) else {}),
         "tools": usage["tool_activity"]["by_tool"], "local_reads": usage["tool_activity"]["local_reads"],
         **({"saved_text_recovery": recovery} if (recovery := usage["tool_activity"].get("saved_text_recovery")) else {}),
         "slowest_tool_effect": slowest_tool,
