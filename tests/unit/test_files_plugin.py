@@ -116,6 +116,36 @@ async def test_batch_source_ranges_validate_all_items_before_reading(initialized
     assert result == {"error": "Invalid read arguments at range 2.", "code": "invalid_args"}
 
 
+async def test_batch_anchors_use_literal_text_and_numbered_context(initialized_plugin, tmp_path):
+    source = tmp_path / "source.js"
+    source.write_bytes("above\r\nstate[0].active\u2028duplicate\nend\rduplicate".encode())
+    unique, ambiguous, missing = (await initialized_plugin.read_file_ranges([
+        {"path": str(source), "anchor": "[0].active", "before": 1, "after": 1},
+        {"path": str(source), "anchor": "duplicate"},
+        {"path": str(source), "anchor": "absent"},
+    ]))["results"]
+    assert unique["anchor_line"] == 2 and unique["lines"] == ["1|above", "2|state[0].active", "3|duplicate"]
+    assert ambiguous["code"] == "anchor_ambiguous" and ambiguous["lines"] == [3, 5]
+    assert ambiguous["revision"] == unique["revision"] and missing["code"] == "anchor_not_found"
+
+
+async def test_batch_anchors_reject_edits_between_selection_and_page(initialized_plugin, tmp_path, monkeypatch):
+    source = tmp_path / "source.txt"
+    source.write_text("first\nneedle\noriginal\n")
+    locate = initialized_plugin._locate_file_anchor
+
+    def locate_then_edit(*args):
+        position = locate(*args)
+        source.write_text("first\nneedle\nnew bytes\n")
+        return position
+
+    monkeypatch.setattr(initialized_plugin, "_locate_file_anchor", locate_then_edit)
+    [stale] = (await initialized_plugin.read_file_ranges([
+        {"path": str(source), "anchor": "needle", "after": 1},
+    ]))["results"]
+    assert "revision changed" in stale["error"] and "new bytes" not in str(stale)
+
+
 class TestListDir:
     async def test_list_dir_basic(self, initialized_plugin, tmp_path):
         (tmp_path / "a.py").write_text("print('a')")

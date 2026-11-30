@@ -3465,6 +3465,13 @@ Each page retains its own revision, and a path error occupies its original
 position. Pass a returned `next_read` object as a new range to continue that
 page. Resume a recorded batch read with the same profile.
 
+When the line number is unknown, give a range a unique literal `anchor` and
+optionally request up to 24 lines of `before` and `after` context. Leave
+`offset`, `limit`, `column_offset`, and `tail_lines` at their defaults. The
+result includes `anchor_line` and the revision used to read its context.
+Repeated text returns `anchor_ambiguous` with the first two locations. Anchor
+search uses the native search limit of 5,000,000 bytes per file.
+
 Each page scans the file in 64 KiB blocks. A short selection in a large file
 uses bounded memory and still reads through EOF to count lines and verify the
 complete revision. If the file changes during the scan, the tool returns an

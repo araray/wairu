@@ -59,7 +59,7 @@ from wairu.plugins.lexical_search import (
     line_match,
     snapshot_text,
 )
-from wairu.plugins.line_reader import MAX_TAIL_LINES, read_line_page
+from wairu.plugins.line_reader import LINE_BREAK_RE, MAX_TAIL_LINES, read_line_page
 from wairu.plugins.patch_files import PatchDirectoryBusy, write_revision
 from wairu.plugins.text_edits import (
     apply_text_edits,
@@ -121,6 +121,10 @@ REVISION_LINE_READER_DESCRIPTION = (
 FORWARD_LINE_READER_DESCRIPTION = (
     "Read numbered text lines. Limit each page with max_chars and continue the same revision with next_read."
 )
+PRE_ANCHORED_RANGE_DESCRIPTION = (
+    "Read up to four independent source ranges in one call. Each range uses read_file_lines "
+    "arguments with a 4096-character cap. Results stay in input order. Reuse next_read to continue."
+)
 
 
 class _FileRange(BaseModel):
@@ -133,6 +137,20 @@ class _FileRange(BaseModel):
     expected_revision: str = Field(default="", max_length=71)
     max_chars: int = Field(default=_RANGE_CHAR_LIMIT, ge=1, le=_RANGE_CHAR_LIMIT)
     tail_lines: int = Field(default=0, ge=0, le=MAX_TAIL_LINES)
+
+
+class _AnchoredFileRange(_FileRange):
+    anchor: str = Field(default="", max_length=256)
+    before: int = Field(default=0, ge=0, le=GREP_CONTEXT_LIMIT)
+    after: int = Field(default=0, ge=0, le=GREP_CONTEXT_LIMIT)
+
+
+def file_range_parameters(*, anchored=True):
+    model = _AnchoredFileRange if anchored else _FileRange
+    return {"ranges": {
+        "type": "array", "items": model.model_json_schema(),
+        "minItems": 1, "maxItems": _RANGE_COUNT_LIMIT, "required": True,
+    }}
 
 
 class FilesPlugin(WairuPlugin):
@@ -172,13 +190,7 @@ class FilesPlugin(WairuPlugin):
         if not self.config.get("batch_reads", False):
             return [definition for definition in definitions if definition.name != READ_FILE_RANGES]
         batch = next(definition for definition in definitions if definition.name == READ_FILE_RANGES)
-        batch.parameters["ranges"] = {
-            "type": "array",
-            "items": _FileRange.model_json_schema(),
-            "minItems": 1,
-            "maxItems": _RANGE_COUNT_LIMIT,
-            "required": True,
-        }
+        batch.parameters = file_range_parameters()
         return definitions
 
     # ------------------------------------------------------------------
@@ -562,8 +574,9 @@ class FilesPlugin(WairuPlugin):
         return page
 
     @tool(
-        description="Read up to four independent source ranges in one call. Each range uses read_file_lines "
-                    "arguments with a 4096-character cap. Results stay in input order. Reuse next_read to continue.",
+        description="Read up to four bounded source ranges in request order. Use a unique literal `anchor` "
+                    "with `before` and `after` for context when the line number is unknown. A numbered range "
+                    "uses read_file_lines arguments. Reuse next_read to continue the pinned revision.",
         risk_level="low",
         idempotent=True,
     )
@@ -574,18 +587,64 @@ class FilesPlugin(WairuPlugin):
         requests = []
         for index, item in enumerate(ranges, 1):
             try:
-                request = _FileRange.model_validate(item)
+                request = _AnchoredFileRange.model_validate(item)
             except ValidationError:
                 return {"error": f"Invalid read arguments at range {index}.", "code": "invalid_args"}
             if "\0" in request.path:
                 return {"error": f"Invalid path at range {index}.", "code": "invalid_args"}
+            if request.anchor:
+                if (not request.anchor.strip() or "\0" in request.anchor or LINE_BREAK_RE.search(request.anchor)
+                        or (request.offset, request.limit, request.column_offset, request.tail_lines) != (1, 500, 0, 0)):
+                    return {"error": f"Use a single-line anchor with before and after at range {index}.",
+                            "code": "invalid_args"}
+            elif request.before or request.after:
+                return {"error": f"Context requires an anchor at range {index}.", "code": "invalid_args"}
             if request.tail_lines and (request.offset, request.limit, request.column_offset) != (1, 500, 0):
                 return {"error": f"Use the default offset, limit and column_offset with tail_lines at range {index}.",
                         "code": "invalid_args"}
-            requests.append(request.model_dump())
+            requests.append(request)
         async with asyncio.TaskGroup() as group:
-            pages = [group.create_task(self.read_file_lines(**request)) for request in requests]
+            pages = [group.create_task(self._read_file_range(request)) for request in requests]
         return {"results": [page.result() for page in pages]}
+
+    async def _read_file_range(self, request: _AnchoredFileRange) -> dict[str, Any]:
+        if not request.anchor:
+            return await self.read_file_lines(**request.model_dump(exclude={"anchor", "before", "after"}))
+        position = await self._run_search(self._locate_file_anchor, request.path, request.anchor, request.expected_revision)
+        if "error" in position:
+            return position
+        line = position["line"]
+        offset = max(1, line - request.before)
+        page = await self.read_file_lines(
+            request.path, offset=offset, limit=line - offset + 1 + request.after,
+            expected_revision=position["revision"], max_chars=request.max_chars,
+        )
+        return page if "error" in page else {**page, "anchor_line": line}
+
+    def _locate_file_anchor(self, path: str, anchor: str, expected_revision: str, budget: SearchBudget) -> dict[str, Any]:
+        try:
+            resolved = self._resolve(path)
+            payload = snapshot_text(resolved, _DEFAULT_MAX_GREP_FILE_BYTES, budget.stop)
+        except SearchSkip as exc:
+            return {"error": f"The source is unavailable for anchor search ({exc}).", "code": "anchor_source_unavailable"}
+        except OSError as exc:
+            return {"error": str(exc), "code": "anchor_source_unavailable"}
+        revision = byte_revision(payload)
+        pinned = getattr(getattr(self, "worker_checkout", None), "read_revision", None)
+        if any(expected and expected != revision for expected in (expected_revision, pinned)):
+            return {"error": "File revision changed. Start a new read to inspect the current file."}
+        source = payload.decode("utf-8", errors="replace")
+        first = source.find(anchor)
+        budget.check()
+        if first < 0:
+            return {"error": "The literal anchor was not found.", "code": "anchor_not_found"}
+        line = 1 + sum(1 for _ in LINE_BREAK_RE.finditer(source, 0, first))
+        second = source.find(anchor, first + 1)
+        if second >= 0:
+            following_line = line + sum(1 for _ in LINE_BREAK_RE.finditer(source, first, second))
+            return {"error": "The literal anchor occurs more than once.", "code": "anchor_ambiguous",
+                    "lines": [line, following_line], "revision": revision}
+        return {"line": line, "revision": revision}
 
     def _read_line_page(
         self, path: str, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, tail_lines: int,

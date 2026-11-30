@@ -149,7 +149,17 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     from wairu.sessions import tool_dispatch
 
-    batch_read = (workspace / "batch-read").exists()
+    batch_fixture = workspace / "batch-read"
+    batch_read = batch_fixture.read_text() if batch_fixture.exists() else None
+    if crash and batch_read == "historical":
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        get_tools = FilesPlugin.get_tools
+
+        def get_old_batch_catalog(self):
+            return tool_dispatch._catalog_before_anchored_ranges(get_tools(self))
+
+        FilesPlugin.get_tools = get_old_batch_catalog
     legacy_edit = (workspace / "legacy-edit-batch").exists()
     if crash and legacy_edit:
         tool_dispatch._with_atomic_edit_default = lambda tool: tool_dispatch._catalog_before_atomic_edits([tool])[0]
@@ -408,22 +418,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
-        if batch_read:
+        if batch_read is not None:
             schema = next(tool.parameters["properties"]["ranges"] for tool in tools if tool.name == "read_file_ranges")
             assert schema["maxItems"] == 4 and schema["items"]["additionalProperties"] is False
+            assert ("anchor" in schema["items"]["properties"]) is (batch_read == "anchor")
             if feedback:
                 [result] = feedback
                 assert result.tool_call_id == "source-batch"
-                assert [page["lines"] for page in json.loads(result.content)["results"]] == [
-                    ["1|value = 1"], ["2|original support"],
-                ]
+                pages = json.loads(result.content)["results"]
+                assert [page["lines"] for page in pages] == [["1|value = 1"], ["2|original support"]]
+                if batch_read == "anchor":
+                    assert [page["anchor_line"] for page in pages] == [1, 2]
                 return {"message": {"role": "assistant", "content": "Read both original source ranges."}}
+            ranges = ([{"path": "answer.py", "anchor": "value = 1"},
+                       {"path": "support.txt", "anchor": "original support"}] if batch_read == "anchor" else
+                      [{"path": "answer.py", "limit": 1}, {"path": "support.txt", "offset": 2, "limit": 1}])
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "source-batch", "type": "function", "function": {
-                    "name": "read_file_ranges", "arguments": json.dumps({"ranges": [
-                        {"path": "answer.py", "limit": 1},
-                        {"path": "support.txt", "offset": 2, "limit": 1},
-                    ]}),
+                    "name": "read_file_ranges", "arguments": json.dumps({"ranges": ranges}),
                 },
             }]}}
         if legacy_edit:
@@ -1135,10 +1147,11 @@ def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
     return turn
 
 
-def test_native_batch_source_read_reopens_one_result_after_process_loss(workspace):
+@pytest.mark.parametrize("mode", ["anchor", "historical"])
+def test_native_batch_source_read_reopens_one_result_after_process_loss(workspace, mode):
     from wairu.sessions.turn_usage import read_turn_usage
 
-    (workspace / "batch-read").touch()
+    (workspace / "batch-read").write_text(mode)
     support = workspace / "support.txt"
     support.write_text("first line\noriginal support\n")
     config = workspace / "fixture.toml"

@@ -761,7 +761,8 @@ def _coding_file_defaults(tool, source):
 def _bind_file_tool_definitions(entries, definitions):
     """Keep native execution on the same default as the recovered catalog."""
     restored = {id(td.handler): td for td in definitions
-                if _is_builtin_lexical_search(td) or (td.name == "edit_file" and local_edit(td))}
+                if _is_builtin_lexical_search(td) or _is_builtin_range_reader(td)
+                or (td.name == "edit_file" and local_edit(td))}
     return [(restored.get(id(td.handler), td), source) for td, source in entries]
 
 
@@ -777,12 +778,27 @@ def _lexical_search_arguments(tool, arguments):
     return arguments
 
 
+def _catalog_before_anchored_ranges(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import PRE_ANCHORED_RANGE_DESCRIPTION, file_range_parameters
+
+    return [replace(td, description=PRE_ANCHORED_RANGE_DESCRIPTION, parameters=file_range_parameters(anchored=False))
+            if _is_builtin_range_reader(td)
+            and "anchor" in td.parameters.get("ranges", {}).get("items", {}).get("properties", {}) else td
+            for td in definitions]
+
+
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
-    old_edits = _catalog_before_atomic_edits(definitions)
-    yield from _historical_search_and_read_catalogs(definitions)
-    if any(current is not old for current, old in zip(definitions, old_edits, strict=True)):
-        yield old_edits
-        yield from _historical_search_and_read_catalogs(old_edits)
+    prior_ranges = _catalog_before_anchored_ranges(definitions)
+    variants = [definitions]
+    if any(current is not old for current, old in zip(definitions, prior_ranges, strict=True)):
+        variants.append(prior_ranges)
+        yield prior_ranges
+    for variant in variants:
+        old_edits = _catalog_before_atomic_edits(variant)
+        yield from _historical_search_and_read_catalogs(variant)
+        if any(current is not old for current, old in zip(variant, old_edits, strict=True)):
+            yield old_edits
+            yield from _historical_search_and_read_catalogs(old_edits)
 
 
 def _historical_search_and_read_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
@@ -968,6 +984,16 @@ def _is_builtin_file_reader(tool) -> bool:
         type(getattr(handler, "__self__", None)) is FilesPlugin
         and getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
     )
+
+
+def _is_builtin_range_reader(tool) -> bool:
+    if getattr(tool, "name", None) != "read_file_ranges":
+        return False
+    from wairu.plugins.builtin.files import FilesPlugin
+
+    handler = getattr(tool, "handler", None)
+    return (type(getattr(handler, "__self__", None)) is FilesPlugin
+            and getattr(handler, "__func__", None) is FilesPlugin.read_file_ranges)
 
 
 def _foreground_file_read(tool) -> bool:
