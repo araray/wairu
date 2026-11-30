@@ -104,6 +104,7 @@ from wairu.sessions.headless_prompt import (
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
+    CHECKPOINT_READINESS_FIELDS,
     EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_CHECK_FINISH_TURN_VERSION,
     HEADLESS_CHECKPOINTS_TURN_VERSION,
@@ -1023,7 +1024,7 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
         if opening.pop("reserve_check_round", False):
             if "checkpoints" in opening:
                 version = (HEADLESS_READY_CHECKPOINTS_TURN_VERSION
-                           if any("ready_after" in row for row in opening["checkpoints"])
+                           if any(CHECKPOINT_READINESS_FIELDS & row.keys() for row in opening["checkpoints"])
                            else HEADLESS_CHECKPOINTS_TURN_VERSION)
             elif "check_checkpoint_command" in opening:
                 version = HEADLESS_SMOKE_CHECK_TURN_VERSION

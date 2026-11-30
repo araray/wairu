@@ -3461,7 +3461,9 @@ class ToolDispatcher:
                 check_tool = next((tool for tool in llmcore_tools or () if tool.name == "run_command"), None)
         if reserves_check and check_tool is None:
             raise UnsettledTurn("contract_changed", "A reserved check requires the built-in local shell tool")
-        if reserves_check and start == 0 and (checkpoint := receipts.check_checkpoint_candidate(0)):
+        if reserves_check and start == 0 and (checkpoint := await asyncio.to_thread(
+            receipts.check_checkpoint_candidate, 0, observe_files=True,
+        )):
             await receipts.add("check.checkpoint", "0", **checkpoint)
         initial_readiness = readiness_guidance(receipts.opened) if reserves_check else None
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
@@ -4037,7 +4039,9 @@ class ToolDispatcher:
             ):
                 break
 
-            if reserves_check and tool_stall is None and (checkpoint := receipts.check_checkpoint_candidate(_round + 1)):
+            if reserves_check and tool_stall is None and (checkpoint := await asyncio.to_thread(
+                receipts.check_checkpoint_candidate, _round + 1, observe_files=True,
+            )):
                 await receipts.add("check.checkpoint", str(_round + 1), **checkpoint)
             if reserves_check and tool_stall is None and (finish := receipts.check_finish_candidate(_round + 1)):
                 await receipts.add("check.finish", str(_round + 1), **finish)

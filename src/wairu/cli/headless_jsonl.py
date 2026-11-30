@@ -424,6 +424,7 @@ class CodingFrames:
                 self._tool_stall.verification(body["step"], body["tool_stall_at"])
             self.emit(kind, **{key: body[key] for key in ("step", "after_rounds", "ready_result_sequence", "tool_stall_at")
                                if key in body},
+                      **({"ready_files_observed": len(body["ready_files"])} if "ready_files" in body else {}),
                       **origin)
         elif kind == "check.finish":
             self.emit(kind, step=body["step"], result_sequence=body["result_sequence"], **origin)

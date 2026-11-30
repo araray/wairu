@@ -271,6 +271,8 @@ def project_coding_timeline(rows, needed=()):
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
             entry["result_sequence"] = source
+        if kind == "check.checkpoint" and isinstance(files := body.get("ready_files"), list):
+            entry["ready_files_observed"] = len(files)
         if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
             if body.get("stream_finish_reason") == "length":
                 entry["outcome"] = "output limit reached"

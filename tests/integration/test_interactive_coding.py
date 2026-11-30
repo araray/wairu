@@ -2721,6 +2721,51 @@ def test_recorded_avui_owner_explains_a_denial(workspace, monkeypatch):
     assert turn.results[turn.call_key(2, "read-instead")]["executed"] is True
 
 
+def test_avui_recovers_a_file_ready_checkpoint_at_opening(workspace, monkeypatch):
+    import shlex
+
+    python = shlex.quote(sys.executable)
+    smoke = f"{python} startup.py"
+    config = workspace / "fixture.toml"
+    original = config.read_text()
+    config.write_text(original + '\n[wairu.protocol]\nfinish_after_check=true\n'
+                      + f'checkpoints=[{{after_rounds=3, command={json.dumps(smoke)}, ready_files=["answer.py"]}}]\n')
+    (workspace / "early-check").write_text("files-opening")
+    (workspace / "startup.py").write_text(
+        'from pathlib import Path\n'
+        'assert Path("answer.py").read_text() == "value = 1\\n"\n'
+        'with Path("startup-effects").open("a") as out: out.write("once\\n")\n',
+    )
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    options = ("--require-check", f"{python} verify.py", "--reserve-check-round", "--max-tool-rounds", "7")
+    with terminal("file-ready.log", "--session", "owner", "--record-turns", *options) as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"/allow 1")
+        turn = _turn(workspace)
+        [pending] = turn.pending_approval_requests()
+        assert turn.opened["version"] == 47 and list(turn.checkpoints) == [0] and pending["step"] == 0
+        assert turn.checkpoint_command(0) == smoke and not (workspace / "startup-effects").exists()
+        peer.kill()
+    config.write_text(original)
+    with terminal("file-ready-resumed.log", "--resume-turn", turn.id) as peer:
+        peer.terminal(b"/allow 1")
+        turn.load()
+        assert list(turn.pending_approval_requests()) == [pending]
+        for index in range(1, 4):
+            if index > 1:
+                peer.terminal(f"/allow {index}".encode())
+            peer.send(f"/allow {index}\r".encode())
+        peer.terminal(b"The file-triggered checkpoint passed.")
+        peer.terminal(b"Required shell check passed")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    turn.load()
+    assert (workspace / "startup-effects").read_text() == "once\n"
+    assert turn.closed["required_check"]["status"] == "passed"
+    assert turn.status()["checkpoints"][0]["ready_files_observed"] == 1
+
+
 def test_recorded_avui_verifies_after_two_denials_and_owner_restart(workspace, monkeypatch):
     import shlex
 

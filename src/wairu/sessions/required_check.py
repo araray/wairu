@@ -1,7 +1,11 @@
 """Derive a verification outcome from the recorded local shell exit."""
 
 import json
+import os
+import stat
+from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -15,7 +19,9 @@ REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION = 3
 DEFERRED_CHECKPOINT_EVIDENCE_VERSION = 4
 POST_REJECTION_CHECK_EVIDENCE_VERSION = 5
 POST_STALL_CHECK_EVIDENCE_VERSION = 6
-POST_REJECTION_CHECK_EVIDENCE_VERSIONS = (POST_REJECTION_CHECK_EVIDENCE_VERSION, POST_STALL_CHECK_EVIDENCE_VERSION)
+FILE_READINESS_CHECK_EVIDENCE_VERSION = 7
+POST_STALL_CHECK_EVIDENCE_VERSIONS = (POST_STALL_CHECK_EVIDENCE_VERSION, FILE_READINESS_CHECK_EVIDENCE_VERSION)
+POST_REJECTION_CHECK_EVIDENCE_VERSIONS = (POST_REJECTION_CHECK_EVIDENCE_VERSION, *POST_STALL_CHECK_EVIDENCE_VERSIONS)
 DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS = (
     DEFERRED_CHECKPOINT_EVIDENCE_VERSION, *POST_REJECTION_CHECK_EVIDENCE_VERSIONS,
 )
@@ -91,6 +97,7 @@ CHECK_FINISH_PROMPT = (
 )
 _WORKSPACE_CHECK = "workspace-required-check"
 _SINGLE_CHECKPOINT_FIELDS = {"check_after_rounds", "check_checkpoint_command"}
+CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files"})
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
                          "required_check_tail_lines")
 
@@ -115,7 +122,7 @@ def valid_check_tail_lines(value: object) -> bool:
 
 def required_check_evidence_version(turn_version: int) -> int:
     if turn_version in RESERVED_CHECK_TURN_VERSIONS:
-        return POST_STALL_CHECK_EVIDENCE_VERSION
+        return FILE_READINESS_CHECK_EVIDENCE_VERSION
     if turn_version in CHECK_REMINDER_VERSIONS:
         return REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
     return REQUIRED_CHECK_EVIDENCE_VERSION
@@ -139,12 +146,57 @@ def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
     return type(value) is int and 0 <= value <= tool_round_limit - 3
 
 
+def _valid_ready_files(value: object) -> bool:
+    return (
+        isinstance(value, list) and 1 <= len(value) <= 8
+        and all(isinstance(name, str) and name.isprintable() and len(name.encode("utf-8")) <= 512
+                and "\\" not in name and all(part not in ("", ".", "..") for part in name.split("/")) for name in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def observe_ready_files(workspace: str, names: list[str]) -> list[dict] | None:
+    """Observe regular files under the bound workspace without opening their contents."""
+    from wairu.workspace_instructions import open_directory_chain
+
+    if not _valid_ready_files(names) or os.stat not in os.supports_dir_fd or os.stat not in os.supports_follow_symlinks:
+        return None
+    root = Path(workspace)
+    evidence = []
+    try:
+        for name in names:
+            parts = name.split("/")
+            parents = (root, *(root.joinpath(*parts[:i]) for i in range(1, len(parts))))
+            with ExitStack() as stack:
+                handle = open_directory_chain(root, parents, stack)[-1]
+                if handle is None:
+                    return None
+                info = os.stat(parts[-1], dir_fd=handle, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            evidence.append({"path": name, "size": info.st_size, "mtime_ns": info.st_mtime_ns})
+    except OSError:
+        return None
+    return evidence
+
+
+def valid_ready_file_evidence(evidence: object, names: list[str]) -> bool:
+    return (
+        isinstance(evidence, list) and len(evidence) == len(names)
+        and all(isinstance(item, dict) and item.keys() == {"path", "size", "mtime_ns"}
+                and item["path"] == path and type(item["size"]) is int and 0 <= item["size"] < 2**63
+                and type(item["mtime_ns"]) is int and -(2**63) <= item["mtime_ns"] < 2**63
+                for item, path in zip(evidence, names, strict=True))
+    )
+
+
 def valid_checkpoints(value: object, tool_round_limit: int, required_command: object) -> bool:
     if not isinstance(value, list) or not 1 <= len(value) <= 8:
         return False
     previous = -2
     for row in value:
-        if (not isinstance(row, dict) or row.keys() not in ({"after_rounds", "command"}, {"after_rounds", "command", "ready_after"})
+        if (not isinstance(row, dict) or row.keys() not in (
+                    {"after_rounds", "command"}, {"after_rounds", "command", "ready_after"}, {"after_rounds", "command", "ready_files"})
                 or not valid_check_after_rounds(step := row["after_rounds"], tool_round_limit)
                 or step < previous + 2 or not valid_check_command(row["command"])
                 or row["command"] == required_command):
@@ -153,6 +205,8 @@ def valid_checkpoints(value: object, tool_round_limit: int, required_command: ob
             not step or not valid_check_command(row["ready_after"])
             or row["ready_after"] in (row["command"], required_command)
         ):
+            return False
+        if "ready_files" in row and (not step or not _valid_ready_files(row["ready_files"])):
             return False
         previous = step
     return True
@@ -169,7 +223,8 @@ def reserved_check_fields(protocol: object, tool_round_limit: int, required_comm
             raise ValueError(
                 "[wairu.protocol] checkpoints needs one to eight entries with after_rounds and a smoke command "
                 "distinct from the required check. Leave an ordinary round between deadlines and before the final check. "
-                "Optional ready_after needs a distinct readiness command and a positive after_rounds deadline."
+                "Optional ready_after needs a distinct readiness command. Optional ready_files needs one to eight "
+                "unique relative file paths. Either readiness option needs a positive after_rounds deadline."
             )
         fields["checkpoints"] = [dict(row) for row in protocol["checkpoints"]]
     if "check_after_rounds" in protocol:
@@ -402,7 +457,7 @@ def check_follows_tool_stall(turn, step: int | None) -> bool:
     """Allow only the step immediately after a stopped ordinary tool round."""
     stall = turn.tool_stall
     return bool(
-        turn.opened.get("required_check_evidence") == POST_STALL_CHECK_EVIDENCE_VERSION
+        turn.opened.get("required_check_evidence") in POST_STALL_CHECK_EVIDENCE_VERSIONS
         and stall and step == stall["step"] + 1 <= turn.ordinary_tool_round_limit
         and stall["step"] not in turn.checkpoints
     )

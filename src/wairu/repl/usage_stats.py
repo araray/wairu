@@ -1489,6 +1489,13 @@ def _checkpoint_row(checkpoint):
             summary = f"at round deadline {checkpoint['after_rounds']}"
         else:
             summary = f"after a passing readiness check or {checkpoint['after_rounds']} tool rounds"
+    elif count := checkpoint.get("ready_files_count"):
+        if observed := checkpoint.get("ready_files_observed"):
+            summary = f"at step {checkpoint['step']} after observing {observed} readiness files"
+        elif step is not None:
+            summary = f"at round deadline {checkpoint['after_rounds']}"
+        else:
+            summary = f"when {count} readiness files are present or after {checkpoint['after_rounds']} tool rounds"
     if sequence := checkpoint.get("sequence"):
         summary += f" · requested at journal #{sequence}"
     else:

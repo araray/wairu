@@ -10220,6 +10220,21 @@ its order and the reserved final verifier. `checkpoints` and JSONL expose the
 actual step, deadline and readiness result cursor when readiness triggered
 the check. Resume uses the original schedule and its admitted check step.
 
+Use `ready_files` when a checkpoint can run as soon as its inputs exist.
+
+```toml
+[[wairu.protocol.checkpoints]]
+ready_files = ["build/chess-engine", "perft-command.json"]
+command = "python3 scripts/check_engine.py"
+after_rounds = 8
+```
+
+List one to eight regular files relative to the workspace. Wairu checks
+at turn opening and after settled tool rounds. A missing file, symlink,
+or unsupported observation leaves the deadline in effect. Choose one
+readiness option for each checkpoint. The exact checkpoint command still
+goes through the normal approval path.
+
 When the selected verifier covers the whole task, set
 `finish_after_check = true` under `[wairu.protocol]` and reserve the final
 round. An early checkpoint still leaves ordinary tools available. A later

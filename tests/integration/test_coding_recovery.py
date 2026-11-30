@@ -249,7 +249,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     early_check = workspace / "early-check"
     early_case = early_check.read_text() if early_check.exists() else None
     readiness_step = {"readiness": 3, "readiness-deadline": 4}.get(early_case)
-    opening_checkpoint = early_case in {"opening", "opening-smoke", "staged-smoke"}
+    opening_checkpoint = early_case in {"opening", "opening-smoke", "staged-smoke", "files-opening"}
     declined_checkpoint = early_case == "decline"
     legacy_checkpoint = (workspace / "legacy-checkpoint").exists()
     finish = workspace / "finish-after-check"
@@ -882,7 +882,33 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
-        if terminal_check_case is not None:
+        if early_case in {"files-created", "files-opening", "files-deadline"}:
+            step = len(feedback)
+            checkpoint = {"files-created": 2, "files-opening": 0, "files-deadline": 3}[early_case]
+            python = shlex.quote(sys.executable)
+            if step < checkpoint:
+                assert any(tool.name == "patch_file" for tool in tools)
+                if early_case == "files-created":
+                    command = f"{python} stamp.py" if step == 0 else (workspace / "compile-command").read_text()
+                else:
+                    command = f"{python} -c {shlex.quote(f'print({step})')}"
+                name, args = "run_command", {"command": command}
+            elif step == checkpoint:
+                [check] = tools
+                command = f"{python} startup.py"
+                assert check.name == "run_command" and check.parameters["properties"]["command"]["enum"] == [command]
+                assert any("Run the early verification checkpoint now." in (row.content or "") for row in context)
+                name, args = "run_command", {"command": command}
+            elif step == checkpoint + 1:
+                assert "Exit code: 0" in feedback[-1].content
+                name, args = "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+            elif step == checkpoint + 2:
+                name, args = "run_command", {"command": f"{python} verify.py"}
+            else:
+                assert step == checkpoint + 3 and not tools
+                assert "Exit code: 0" in feedback[-1].content
+                return {"message": {"role": "assistant", "content": "The file-triggered checkpoint passed."}}
+        elif terminal_check_case is not None:
             command = f"{shlex.quote(sys.executable)} verify.py"
             guidance = "The ordinary tool loop stopped after an invalid proposal."
             name = "patch_file"
@@ -915,7 +941,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 "id": f"terminal-{name}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
             }]}}
-        if readiness_step is not None:
+        elif readiness_step is not None:
             step = len(feedback)
             python = shlex.quote(sys.executable)
             if step in (readiness_step, 6):
@@ -3458,6 +3484,97 @@ def test_headless_resumes_readiness_checkpoint_at_its_admitted_step(workspace, t
     assert turn.status()["checkpoints"][0]["result"]["status"] == "passed"
     assert (workspace / "startup-effects").read_text() == "once\n"
     assert (workspace / "readiness-effects").read_text() == "once\nonce\n"
+
+
+@pytest.mark.parametrize(("trigger", "step"), [("files-created", 2), ("files-opening", 0), ("files-deadline", 3)])
+def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(workspace, trigger, step):
+    import shutil
+
+    from wairu.cli.headless_jsonl import CodingFrames
+    from wairu.repl.usage_stats import _checkpoint_row
+
+    (workspace / "early-check").write_text(trigger)
+    (workspace / "build").mkdir()
+    names = ["build/chess-engine", "build/engine.version"]
+    binary, marker = (workspace / name for name in names)
+    startup = 'from pathlib import Path\n'
+    if trigger == "files-created":
+        if (compiler := shutil.which("g++")) is None:
+            pytest.skip("Requires a C++20 compiler")
+        (workspace / "perft.cpp").write_text('#include <iostream>\nint main() { std::cout << 8902; }\n')
+        (workspace / "compile-command").write_text(f"{shlex.quote(compiler)} -std=c++20 perft.cpp -o {names[0]}")
+        (workspace / "stamp.py").write_text(f'from pathlib import Path\nPath({names[1]!r}).write_text("v1")\n')
+        startup += f'import subprocess\nassert subprocess.check_output(["./{names[0]}"]) == b"8902"\n'
+    else:
+        marker.write_text("v1")
+        if trigger == "files-opening":
+            binary.write_bytes(b"staged compiler output")
+        else:
+            binary.symlink_to(workspace / "answer.py")
+    (workspace / "startup.py").write_text(startup + 'with Path("startup-effects").open("a") as out: out.write("once\\n")\n')
+    config = workspace / "fixture.toml"
+    standard = config.read_text()
+    python = shlex.quote(sys.executable)
+    smoke = f"{python} startup.py"
+    config.write_text(
+        standard + '\n[wairu.protocol]\nfinish_after_check=true\ncheckpoints=['
+        + f'{{after_rounds=3, command={json.dumps(smoke)}, ready_files={json.dumps(names)}}}]\n'
+    )
+    options = ["--require-check", f"{python} verify.py", "--reserve-check-round", "--max-tool-rounds", "8"]
+    turn = interrupted(workspace, "check-checkpoint", launch_options=options)
+    assert turn.opened["version"] == 46 and list(turn.checkpoints) == [step]
+    assert turn.checkpoint_command(step) == smoke and step not in turn.steps
+    receipt = turn.checkpoint_allocations[3]
+    early = step < 3
+    if early:
+        assert receipt["ready_files"] == [
+            {"path": name, "size": (info := (workspace / name).stat()).st_size, "mtime_ns": info.st_mtime_ns}
+            for name in names
+        ]
+    else:
+        assert "ready_files" not in receipt
+    assert not (workspace / "startup-effects").exists()
+    [checkpoint] = turn.status()["checkpoints"]
+    assert (checkpoint["after_rounds"], checkpoint["step"], checkpoint["ready_files_count"]) == (3, step, 2)
+    assert checkpoint.get("ready_files_observed") == (2 if early else None)
+    assert all(name not in json.dumps(checkpoint) for name in names)
+
+    marker.unlink()
+    config.write_text(standard)
+    code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "The file-triggered checkpoint passed.", (result, error)
+    turn.load()
+    assert turn.checkpoint_allocations[3] == receipt
+    [checkpoint] = turn.status()["checkpoints"]
+    assert checkpoint["result"]["status"] == "passed"
+    assert ("observing 2 readiness files" if early else "at round deadline 3") in _checkpoint_row(checkpoint)[1]
+    assert result["required_check"]["status"] == "passed" and result["required_check"]["step"] == step + 2
+    assert (workspace / "startup-effects").read_text() == "once\n"
+    assert (workspace / "checks").read_text() == "file checked\n"
+    frames = []
+    projection = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
+    for row in turn.journal.replay(str(workspace), "coding", turn.id):
+        projection.receipt(row["kind"], row["body"], row["seq"])
+    [boundary] = [row for row in frames if row["type"] == "check.checkpoint"]
+    assert boundary.get("ready_files_observed") == (2 if early else None)
+    assert all(name not in json.dumps(boundary) for name in names)
+
+
+def test_checkpoint_file_probe_requires_a_regular_path_under_the_workspace(workspace):
+    from wairu.sessions.required_check import observe_ready_files, valid_checkpoints
+
+    outside = workspace.parent / "outside"
+    outside.mkdir()
+    (outside / "real").write_text("outside")
+    (workspace / "linked-dir").symlink_to(outside, target_is_directory=True)
+    (workspace / "linked-file").symlink_to(outside / "real")
+    for path in ("linked-dir/real", "linked-file", "absent"):
+        assert observe_ready_files(str(workspace), ["answer.py", path]) is None
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(workspace / "fifo")
+        assert observe_ready_files(str(workspace), ["fifo"]) is None
+    for names in (["../outside/real"], [str(outside / "real")], ["answer.py", "answer.py"], ["build//engine"]):
+        assert not valid_checkpoints([{"after_rounds": 1, "command": "run check", "ready_files": names}], 5, "verify")
 
 
 @pytest.mark.parametrize("mode", ["deferred-smoke", "deferred-single", "deferred-limit", "deferred-legacy", "deferred-twice"])

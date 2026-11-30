@@ -65,7 +65,9 @@ from wairu.sessions.required_check import (
     CHECK_REMINDER_VERSIONS,
     CHECKPOINT_TURN_VERSIONS,
     CHECKPOINTS_TURN_VERSIONS,
+    CHECKPOINT_READINESS_FIELDS,
     DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
+    FILE_READINESS_CHECK_EVIDENCE_VERSION,
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
@@ -82,6 +84,7 @@ from wairu.sessions.required_check import (
     check_follows_tool_stall,
     check_reminder_needed,
     matches_verifier_call,
+    observe_ready_files,
     readiness_result_sequence,
     required_check_evidence_version,
     required_check_report,
@@ -90,6 +93,7 @@ from wairu.sessions.required_check import (
     valid_check_command,
     valid_check_tail_lines,
     valid_checkpoints,
+    valid_ready_file_evidence,
     valid_required_check_evidence,
 )
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
@@ -683,8 +687,9 @@ class CodingReceipts(JournalWriter):
                 if (version not in CHECKPOINTS_TURN_VERSIONS
                         or not valid_checkpoints(body.get("checkpoints"), limit, body.get("required_check"))
                         or (version in READY_CHECKPOINTS_TURN_VERSIONS) != any(
-                            "ready_after" in row for row in body["checkpoints"]
-                        )):
+                            CHECKPOINT_READINESS_FIELDS & row.keys() for row in body["checkpoints"]
+                        ) or (any("ready_files" in row for row in body["checkpoints"])
+                              and body.get("required_check_evidence") != FILE_READINESS_CHECK_EVIDENCE_VERSION)):
                     raise ValueError("Invalid recorded verification checkpoints")
             if version in HEADLESS_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
@@ -1166,7 +1171,7 @@ class CodingReceipts(JournalWriter):
             self.response_repair = body
         elif kind == "check.checkpoint":
             step = body.get("step")
-            candidate = self.check_checkpoint_candidate(step)
+            candidate = self.check_checkpoint_candidate(step, file_evidence=body.get("ready_files"))
             if candidate is None or body != candidate or (
                 "ready_result_sequence" in body and type(body["ready_result_sequence"]) is not int
             ) or ("after_rounds" in body and type(body["after_rounds"]) is not int):
@@ -2707,7 +2712,7 @@ class CodingReceipts(JournalWriter):
             if reserve_check_round:
                 if "checkpoints" in body:
                     version = (INTERACTIVE_READY_CHECKPOINTS_TURN_VERSION
-                               if any("ready_after" in row for row in body["checkpoints"])
+                               if any(CHECKPOINT_READINESS_FIELDS & row.keys() for row in body["checkpoints"])
                                else INTERACTIVE_CHECKPOINTS_TURN_VERSION)
                 elif "check_checkpoint_command" in body:
                     version = INTERACTIVE_SMOKE_CHECK_TURN_VERSION
@@ -2986,17 +2991,21 @@ class CodingReceipts(JournalWriter):
                 check = {"after_rounds": deadline, "result": smoke_check_report(self, step, row["command"])}
                 if "ready_after" in row:
                     check["ready_command_sha256"] = contract_digest({"command": row["ready_after"]})
+                if "ready_files" in row:
+                    check["ready_files_count"] = len(row["ready_files"])
                 if step is not None:
                     check.update(step=step, sequence=self.checkpoints[step])
                     if ready := event.get("ready_result_sequence"):
                         check["ready_result_sequence"] = ready
+                    if files := event.get("ready_files"):
+                        check["ready_files_observed"] = len(files)
                 checks.append(check)
             return {"checkpoints": checks}
         if checkpoint := self.check_checkpoint_status():
             return {"check_checkpoint": checkpoint}
         return {}
 
-    def check_checkpoint_candidate(self, step: object) -> dict[str, int] | None:
+    def check_checkpoint_candidate(self, step: object, *, observe_files: bool = False, file_evidence: object = None) -> dict | None:
         if (type(step) is not int or step in self.checkpoints or self.check_reminder_step is not None
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or step != max(self.steps, default=-1) + 1):
@@ -3024,6 +3033,14 @@ class CodingReceipts(JournalWriter):
                 if ready is None:
                     return None
                 candidate["ready_result_sequence"] = ready
+            candidate["after_rounds"] = deadline
+        elif "ready_files" in row:
+            if step < deadline:
+                names = row["ready_files"]
+                evidence = observe_ready_files(self.workspace, names) if observe_files else file_evidence
+                if not valid_ready_file_evidence(evidence, names):
+                    return None
+                candidate["ready_files"] = evidence
             candidate["after_rounds"] = deadline
         elif step < deadline:
             return None
