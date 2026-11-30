@@ -1254,6 +1254,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
         config = ["--config", str(tmp_path / "wairu.toml")]
         launch = [*config, "run", "--engine", "lite", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
 
         def cli(*args, ok=True):
             code, expired, output, error = fixture.invoke(host, [*config, *args], env, origin, timeout)
@@ -1284,6 +1285,20 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             peer.terminal(grant_command)
             peer.send(grant_command + b"\r")
 
+        def wait_for_turn_close(peer):
+            # AVUI can render the streamed answer before the turn closes in the journal.
+            [turn] = journal.streams(str(origin), "coding", limit=1)
+            deadline = time.monotonic() + timeout
+            after = turn["tail"] - 1
+            while True:
+                events = journal.events(str(origin), "coding", turn["id"], after=after)
+                if events and events[-1]["kind"] == "turn.closed":
+                    return
+                assert peer.process.poll() is None and time.monotonic() < deadline
+                if events:
+                    after = events[-1]["seq"]
+                time.sleep(0.025)
+
         bootstrap_env = env if guarded else {**env, "LEGACY_WORKTREE_CATALOG": "1"}
         with Peer([str(host), *launch, "--record-turns", "--session", "owner"], bootstrap_env, origin,
                   timeout, tmp_path / "start.log") as peer:
@@ -1292,6 +1307,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             peer.terminal(b"Local swarm on.")
             admit(peer, first)
             peer.terminal(done[first].encode())
+            wait_for_turn_close(peer)
 
         [source] = cli("swarm", "list")
         source_id = source["id"]
@@ -1315,9 +1331,8 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             verify = ("worktree", "verify-profile", script.assignment, "--base", assignment["base"], "--head", head)
             assert cli(*inspect)["verification"]["state"] == "pending"
             assert "requires passing worktree verification" in cli(*accept, ok=False)
-            board_journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
             with pytest.raises(sqlite3.IntegrityError, match="requires passing worktree verification"):
-                _update_task(board_journal, str(origin), "owner", board, "build", 3, "accept", reason="Older owner")
+                _update_task(journal, str(origin), "owner", board, "build", 3, "accept", reason="Older owner")
             first_verification = cli(*verify)
             preview = cli(*inspect)
             assert preview["verification"]["checks"] == first_verification["checks"]
@@ -1370,6 +1385,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             (checkout / "answer.txt").write_text("value = outside\n")
             admit(peer, stale)
             peer.terminal(done[stale].encode())
+            wait_for_turn_close(peer)
             assert len(cli("swarm", "list")) == 1 and script.writer_requests == original_requests
             (checkout / "answer.txt").write_text("value = 2\n")
             expected_head = fixture.git(checkout, "rev-parse", "HEAD").strip()
@@ -1383,7 +1399,6 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
         transferred = cli("swarm", "status", source_id)
         assert transferred["members"][0]["continued_as"] == f"{destination_id}/1"
         assert transferred["members"][1]["result"] == source["members"][1]["result"]
-        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         with journal.transaction() as db:
             owner = db.execute(
                 "SELECT batch, member FROM swarm_worktree_owners WHERE assignment=?", (script.assignment,),
@@ -1405,6 +1420,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             (checkout / "answer.txt").write_text("value = 2\n")
             peer.send(recovery.encode())
             peer.terminal(done[follow].encode())
+            wait_for_turn_close(peer)
 
         result = cli("swarm", "status", destination_id)
         continued = result["members"][0]
