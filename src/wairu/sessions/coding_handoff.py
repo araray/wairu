@@ -52,6 +52,11 @@ POLICY = 1
 DEFAULT_KEEP_RECENT = 8
 
 
+class HandoffSizeExceeded(ValueError):
+    def __init__(self):
+        super().__init__("The extract exceeds the handoff limit. Keep more recent messages.")
+
+
 @dataclass(frozen=True)
 class CompactionAnchor:
     workspace: str
@@ -166,11 +171,13 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
     excerpts = []
     calls_in_group = {}
     remaining = byte_limit - len("\n".join(lines).encode())
+    if remaining < 0:
+        raise HandoffSizeExceeded()
     included_read = False
     for message in sources:
         content = message.content
         if message.role == "user" and len(content) > remaining:
-            raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
+            raise HandoffSizeExceeded()
         quote = {"source": message.id, "role": message.role}
         read_page = None
         if native_calls:
@@ -199,8 +206,11 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             quote.update(read_page)
             included_read = True
         elif message.role != "user" and len(content) > head_chars + tail_chars:
-            quote.update(head=content[:head_chars], tail=content[-tail_chars:],
-                         omitted_chars=len(content) - head_chars - tail_chars)
+            if head_chars:
+                quote["head"] = content[:head_chars]
+            if tail_chars:
+                quote["tail"] = content[-tail_chars:]
+            quote["omitted_chars"] = len(content) - head_chars - tail_chars
         else:
             quote["text"] = content
         if saved_text_refs and message.id in saved_text_refs:
@@ -208,7 +218,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         line = json_line(quote)
         remaining -= 1 + len(line.encode())
         if remaining < 0:
-            raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
+            raise HandoffSizeExceeded()
         lines.append(line)
         excerpts.append(quote)
     if included_read:
@@ -217,9 +227,21 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             "Use current tool grants and verify the expected revision before relying on the excerpts."
         )
         if remaining < 1 + len(notice.encode()):
-            raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
+            raise HandoffSizeExceeded()
         lines.insert(2 + worker_evidence, notice)
     return "\n".join(lines), excerpts
+
+
+def _bounded_literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **options):
+    """Keep the reviewed interval and shrink optional excerpts when it is too large."""
+    while True:
+        try:
+            return _literal_extract(sources, byte_limit, head_chars=head_chars, tail_chars=tail_chars, **options)
+        except HandoffSizeExceeded:
+            if not (head_chars or tail_chars):
+                raise
+            head_chars //= 2
+            tail_chars //= 2
 
 
 def _select_sources(messages, keep_recent, *, offload_images=False, through_images=frozenset()):
@@ -470,7 +492,7 @@ async def _model_proposal(
     if rendered_footer:
         # Use the original excerpts for the summary request and identity. A
         # log expiring while the host is down must not initiate another call.
-        evidence, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES)
+        evidence, excerpts = await asyncio.to_thread(_bounded_literal_extract, covered, MAX_HANDOFF_BYTES)
         scope_cut = {key: value for key, value in baseline.items() if key != "recovery_footer"}
         scope_cut.update(text=evidence, estimate=await _local_estimate(
             covered, evidence, source_tokens=baseline["estimate"]["source_tokens"],
@@ -478,7 +500,7 @@ async def _model_proposal(
     elif worktree_pages:
         # The host attaches exact pages independently of the advisory summary.
         evidence, excerpts = await asyncio.to_thread(
-            _literal_extract, covered, MAX_HANDOFF_BYTES, head_chars=96, tail_chars=192,
+            _bounded_literal_extract, covered, MAX_HANDOFF_BYTES, head_chars=96, tail_chars=192,
             worker_evidence=worker_evidence, native_calls=True, line_evidence=True,
         )
     system = WORKER_SYSTEM if worker_evidence else SYSTEM
@@ -593,8 +615,8 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     excerpt_limits = {"head_chars": 160, "tail_chars": 256} if suffix else {}
     if compact_worker_reads:
         excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
-    literal, excerpts = _literal_extract(
-        covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence,
+    literal, excerpts = await asyncio.to_thread(
+        _bounded_literal_extract, covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence,
         worktree_read_pages=worktree_read_pages, **excerpt_limits,
     )
     literal += suffix

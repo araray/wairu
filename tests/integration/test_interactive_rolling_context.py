@@ -11,9 +11,135 @@ import pytest
 
 from tests.integration import test_interactive_handoff as conversation_fixture
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.headless_compaction import INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED
+from wairu.sessions.headless_compaction import (
+    INTERACTIVE_COMPACTION_EVENT,
+    INTERACTIVE_COMPACTION_SKIPPED,
+)
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
+
+
+def test_installed_avui_reopens_an_oversized_conversation_handoff(tmp_path, monkeypatch):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+    from llmcore.models import Message
+
+    from wairu.sessions.coding_handoff import CATEGORY, HandoffSizeExceeded, _literal_extract
+    from wairu.sessions.handoff_recovery import render_footer
+
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    counter = tmp_path / "verification-runs"
+    fixture.seed(workspace, verifier_counter=counter)
+    (workspace / "quote.py").write_text(fixture.EXPECTED)
+    prompt = "Recheck the verified checkout with python3 -B verify.py."
+    verifier = "python3 -B verify.py"
+    transcript = conversation_fixture.conversation()
+    marker = "Old exact body marker."
+    for index in range(164):
+        call_id = f"earlier-{index}"
+        transcript.messages[-2:-2] = [
+            Message(id=f"call-{index}", role="assistant", content="", tool_calls=[{
+                "id": call_id, "type": "function", "function": {"name": "read_file", "arguments": "{}"},
+            }]),
+            Message(id=f"result-{index}", role="tool", tool_call_id=call_id,
+                    content=f"Archive {index}. " + "é\t\\" * 450 + marker + " Archived data." * 55),
+        ]
+
+    class Script(fixture.CodingScript):
+        handoff = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return super().answer(body)
+            try:
+                assert self.handoff["text"] in [row["content"] for row in messages]
+                assert marker not in json.dumps(messages)
+                assert not fixture.native_feedback(messages, "earlier-0")
+                step = len(self.checks)
+                self.checks.append(step)
+                if step == 0:
+                    assert messages[-1]["role"] == "user" and messages[-1]["content"].endswith(prompt)
+                    return "exact-check", "run_command", {"command": verifier}
+                assert step == 1 and fixture.VERIFIED in fixture.native_feedback(messages, "exact-check")[-1][1]
+                return fixture.FINAL
+            except AssertionError as error:
+                raise ValueError(str(error)) from error
+
+    crash = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_handoff import KIND
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+async def stop_after_publishing(self, command, kind, body, **kwargs):
+    sequence = await record(self, command, kind, body, **kwargs)
+    if kind == KIND:
+        os._exit(75)
+    return sequence
+
+JournalWriter.record = stop_after_publishing
+next_main()
+"""
+    script = Script("wairu", workspace)
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + '\n[wairu.compaction]\nauto="literal"\nthreshold=0.01\nkeep_recent=2\n')
+        store = tmp_path / "sessions"
+        store.mkdir()
+        (store / "owner.json").write_text(transcript.model_dump_json())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        monkeypatch.setattr(conversation_fixture, "default_journal", lambda: journal)
+        previous = conversation_fixture._closed_turn(workspace, transcript.messages, "owner", "deepseek",
+                                                    fixture.MODEL, recovery=True)
+        command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui"]
+        launch = [*command, "--session", "owner", "--model", f"deepseek:{fixture.MODEL}", "--require-check", verifier]
+        with Peer([sys.executable, "-B", "-c", crash, *launch], env, workspace, 50, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(prompt.encode() + b"\r")
+            assert peer.process.wait(timeout=30) == 75, script.failures
+        assert not script.requests and not counter.exists()
+        [stream] = journal.streams(str(workspace), CATEGORY)
+        [sealed] = list(journal.replay(str(workspace), CATEGORY, stream["id"]))
+        handoff = script.handoff = sealed["body"]
+        covered = transcript.messages[1:-2]
+        footer = render_footer(handoff["recovery_footer"])
+        with pytest.raises(HandoffSizeExceeded):
+            _literal_extract(covered, MAX_HANDOFF_BYTES - len(footer.encode()), head_chars=160, tail_chars=256)
+        assert handoff["source_ids"] == [message.id for message in covered]
+        assert len(handoff["text"].encode()) <= MAX_HANDOFF_BYTES
+        assert json.loads(handoff["text"].splitlines()[-1]) == handoff["recovery_footer"]
+        constraint = json.loads(handoff["text"].splitlines()[2])
+        assert constraint["text"] == covered[0].content
+        assert handoff["source_turn"] == previous.id and handoff["recovery_footer"]["output"]
+
+        turn_id = handoff["automatic"]["turn"]
+        with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 50, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(fixture.FINAL.encode())
+            peer.terminal(b"Required shell check passed")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        turn = CodingReceipts(journal, str(workspace), turn_id, parent="owner")
+        turn.load()
+        pressure = turn.context_pressure
+        assert pressure["outcome"] == "compacted" and pressure["before_tokens"] > pressure["after_tokens"]
+        assert pressure["handoff"]["sequence"] == sealed["seq"]
+        assert turn.opened["compaction"]["threshold"] == 0.01
+        assert script.checks == [0, 1] and not script.failures
+        assert counter.read_text() == "verified\n" and turn.closed["required_check"]["status"] == "passed"
 
 
 def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch):

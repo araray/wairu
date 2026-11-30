@@ -9,6 +9,7 @@ from wairu.sessions.coding_handoff import (
     CATEGORY,
     DEFAULT_KEEP_RECENT,
     KIND,
+    HandoffSizeExceeded,
     _check_review,
     _event,
     _handoff,
@@ -22,7 +23,12 @@ from wairu.sessions.coding_handoff import (
 )
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, history_receipt
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE
-from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest
+from wairu.sessions.journal import (
+    JournalConflict,
+    JournalWriter,
+    UninitializedJournal,
+    contract_digest,
+)
 
 
 def compaction_policy(settings, *, admit_feedback_retry=False):
@@ -259,6 +265,8 @@ async def preview_context_pressure(
                 offload_images=bool(policy.get("offload_images")),
             )
             body, _ = await _literal_proposal(session, covered, review, coding_turn=closed)
+        except HandoffSizeExceeded:
+            result = {"outcome": "projection_limit_exceeded", **measure}
         except (ValueError, LLMCoreError):
             result = {"outcome": "no_eligible_cut", **measure}
         else:
@@ -318,6 +326,8 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         )
     except JournalConflict:
         raise
+    except HandoffSizeExceeded:
+        return {"outcome": "projection_limit_exceeded", **measure}
     except (ValueError, LLMCoreError):
         return {"outcome": "no_eligible_cut", **measure}
     summary_outcome = None

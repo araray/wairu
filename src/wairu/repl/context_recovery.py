@@ -10,7 +10,6 @@ from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_i
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 
-
 RECOVERY_OPTION = "--recovery"
 _PRESSURE = {
     "compacted": "compacted",
@@ -19,6 +18,7 @@ _PRESSURE = {
     "compaction_unavailable": "compaction unavailable",
     "no_closed_source": "no settled source",
     "no_eligible_cut": "no eligible history cut",
+    "projection_limit_exceeded": "required history exceeds the handoff byte limit",
     "no_reduction": "candidate would not reduce input",
     "still_over_budget": "candidate still exceeds budget",
 }

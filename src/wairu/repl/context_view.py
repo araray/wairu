@@ -52,6 +52,7 @@ def pressure_rows(pressure):
         "model_draft_required": "model summary at send time",
         "no_closed_source": "no settled history to compact",
         "no_eligible_cut": "no eligible history cut",
+        "projection_limit_exceeded": "required history exceeds the handoff byte limit",
         "no_reduction": "literal handoff would grow or preserve input",
         "still_over_budget": "literal handoff would still exceed the budget",
         "stale_source": "history changed during preview",

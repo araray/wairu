@@ -287,6 +287,43 @@ def test_a_second_cut_must_reduce_the_current_projection(routes, monkeypatch):
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_opening_pressure_reports_when_exact_user_text_cannot_fit(routes, monkeypatch):
+    from llmcore.context import history_handoff
+
+    from wairu.repl import session
+
+    _, start, calls, previous, transcript, _ = prepare(
+        routes, monkeypatch, 'auto="literal"\nthreshold=0.01',
+    )
+    # Tabs and backslashes cost more in the wire format than in the text.
+    instruction = "Preserve this exact argument. " + "é\t\\" * 70
+    transcript.messages[1].content = instruction
+    saved = routes[0].parent / "sessions/owner.json"
+    saved.write_text(transcript.model_dump_json())
+    monkeypatch.setattr(history_handoff, "MAX_HANDOFF_BYTES", 400)
+
+    class Prompts:
+        def __init__(self, **kwargs):
+            self.prompts = iter(("/context Confirm the evidence.", "Confirm the evidence.",
+                                 "/context --recovery", "/quit"))
+
+        async def prompt_async(self, label):
+            return next(self.prompts)
+
+    monkeypatch.setattr(session, "PromptSession", Prompts)
+    output = run(start)
+    assert " ".join(output.split()).count("required history exceeds the handoff byte limit") == 2
+    [payload] = [payload for _, payload in calls]
+    assert not any("Handoff from settled" in message["content"] for message in payload["messages"])
+    current, *_ = _command(["turn", "list"])
+    status = _command(["turn", "show", current["id"]])
+    assert status["context_pressure"]["outcome"] == "projection_limit_exceeded"
+    assert "history_handoff" not in status and not previous.journal.streams(previous.workspace, CATEGORY)
+    kept = type(transcript).model_validate_json(saved.read_text())
+    assert kept.messages[1].content == instruction
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 def test_available_input_uses_the_smallest_configured_lane_member(routes, monkeypatch):
     from llmcore.api import LLMCore
 
