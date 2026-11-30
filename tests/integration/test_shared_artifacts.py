@@ -31,6 +31,7 @@ from wairu.router import RouteDecision
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
+from wairu.sessions.provider_tool_usage import saved_provider_usage, tool_usage_observations
 from wairu.sessions.research_receipt import verify_research_receipt
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, artifact_directory
 from wairu.sessions.workflow_plan import PRESENT
@@ -457,8 +458,13 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
         assert run["This run · input / output"] == f"{prompt_tokens:,} / {completion_tokens:,} tokens"
         assert run["This run · provider tools"] == breakdown
         last = dict(await usage_rows(session, "last"))
-        assert last["Last turn · Lite"] == f"in {prompt_tokens:,} / out {completion_tokens:,} · {calls} calls"
-        assert last["Last turn · provider tools"] == breakdown
+        if record:
+            assert last["Recorded input / output"] == "100 / 25 tokens · 125 total"
+            assert last["Saved provider tools"] == breakdown
+            assert last["Saved provider tool tokens"] == "20 in / 5 out · 1/3 complete"
+        else:
+            assert last["Last turn · Lite"] == f"in {prompt_tokens:,} / out {completion_tokens:,} · {calls} calls"
+            assert last["Last turn · provider tools"] == breakdown
         status = dict(await status_rows(session))
         assert status["This run · Lite"] == f"{prompt_tokens + completion_tokens:,} tokens · {calls} calls"
         assert status["This run · provider tools"] == breakdown
@@ -467,8 +473,10 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
         assert len(assistant) == 5
         assert all(message.content != "Verified the inline image." for message in assistant)
         observed = assistant[-primary_calls:]
-        assert prompt_tokens > sum(message.metadata["prompt_tokens"] for message in observed)
-        assert completion_tokens > sum(message.metadata["completion_tokens"] for message in observed)
+        counts = [saved_provider_usage(message.metadata) for message in observed]
+        assert counts == [{"prompt_tokens": 20, "completion_tokens": 5}] * primary_calls
+        assert (prompt_tokens, completion_tokens) == (20 * (primary_calls + 1), 5 * (primary_calls + 1))
+        assert tally.token_sources == {"provider": primary_calls + 1}
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
@@ -518,6 +526,9 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
                     await successor.cleanup()
                 saved.load()
                 assert saved.closed["response"] == "Media dispatch completed."
+                [vision] = [usage for tool, usage in tool_usage_observations(saved.results.values())
+                            if tool == "describe_image"]
+                assert (vision["prompt_tokens"], vision["completion_tokens"]) == (20, 5)
         finally:
             server.shutdown()
             thread.join()

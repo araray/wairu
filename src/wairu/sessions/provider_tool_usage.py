@@ -53,6 +53,15 @@ def provider_tool_usage_fields(usage) -> dict:
     return {key: value for key, value in fields.items() if _valid_field(key, value)}
 
 
+def provider_tool_sample(usage) -> tuple[dict, str]:
+    """Select the provider report as one sample with its serving route."""
+    fields = provider_tool_usage_fields(usage)
+    if measured := normalize_provider_usage(getattr(usage, "provider_usage", None)):
+        identity = {key: fields[key] for key in (*_ROUTE_FIELDS, "reported_cost_usd") if key in fields}
+        return {**identity, **measured}, "provider"
+    return fields, "unclassified"
+
+
 def read_tool_usage(body) -> tuple[str, list[dict]]:
     """Validate usage as metadata of one executed tool result."""
     usage = body["provider_tool_usage"]

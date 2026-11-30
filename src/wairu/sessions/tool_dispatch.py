@@ -7569,26 +7569,28 @@ class ToolDispatcher:
         else:
             self._usage_tally.record_provider_tool(provider_tool)
         route = UsageRoute.observed(provider, service.get("model"), service.get("configured_instance"))
-        fee = getattr(usage, "reported_cost_usd", None)
-        if provider_tool is not None:
-            from wairu.sessions.provider_tool_usage import provider_tool_usage_fields
-
-            self._usage_tally.record_token_details(provider_tool_usage_fields(usage), route=route)
-            self._usage_tally.record_reported_fee(fee, route=route)
         if sample is None and provider_tool is None:
             from wairu.sessions.provider_tool_usage import normalize_provider_usage
 
             if observed := normalize_provider_usage(getattr(usage, "provider_usage", None)):
                 sample = {"source": "provider-reported", "fields": {**service, "provider": provider, **observed}}
-        if sample is not None:
+        if provider_tool is not None:
+            from wairu.sessions.provider_tool_usage import provider_tool_sample
+
+            fields, source = provider_tool_sample(usage)
+            fee = fields.get("reported_cost_usd")
+            self._usage_tally.record_token_details(fields, route=route)
+            self._usage_tally.record_reported_fee(fee, route=route)
+            prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
+        elif sample is not None:
             fields = sample["fields"]
             self._record_provider_usage_details(fields)
             prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
             fee = fields.get("reported_cost_usd")
             source = "provider" if sample["source"] == "provider-reported" else "estimate"
         else:
-            if provider_tool is None:
-                self._usage_tally.record_reported_fee(fee, route=route)
+            fee = getattr(usage, "reported_cost_usd", None)
+            self._usage_tally.record_reported_fee(fee, route=route)
             prompt = getattr(usage, "prompt_tokens", None)
             completion = getattr(usage, "completion_tokens", None)
         if self._recorder is not None and trace_usage and provider_tool is None:
