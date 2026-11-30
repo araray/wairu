@@ -31,8 +31,12 @@ EXCLUSIVE_TOOL_REPAIR_POLICY = 4
 # Version 5 records the bounded tool diagnosis and includes it in the correction.
 DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY = 5
 # Version 6 can also show the offending fields and their declared limits.
-HOST_TOOL_VALIDATION_POLICY = 6
-TOOL_DIAGNOSIS_POLICIES = (DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
+SCHEMA_LIMITS_TOOL_VALIDATION_POLICY = 6
+# Version 7 also records required properties and declared JSON types.
+HOST_TOOL_VALIDATION_POLICY = 7
+TOOL_SCHEMA_POLICIES = (SCHEMA_LIMITS_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
+TOOL_DIAGNOSIS_POLICIES = (DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_POLICIES)
+TOOL_SCHEMA_BOUND_RULES = ("minimum", "maximum")
 EXCLUSIVE_TOOL_REPAIR_POLICIES = (EXCLUSIVE_TOOL_REPAIR_POLICY, *TOOL_DIAGNOSIS_POLICIES)
 FLAT_TOOL_REPAIR_POLICIES = (FLAT_TOOL_REPAIR_POLICY, *EXCLUSIVE_TOOL_REPAIR_POLICIES)
 HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_TOOL_VALIDATION_POLICY,
@@ -137,8 +141,17 @@ def format_tool_proposal_issue(issue: dict) -> str:
         details = []
         for row in violations:
             path = "".join(f"[{part}]" if type(part) is int else f".{part}" for part in row["path"])[1:]
-            limit = "at least" if row["rule"] == "minimum" else "at most"
-            details.append(f"`{path}` must be {limit} {row['bound']}.")
+            rule = row["rule"]
+            if rule in TOOL_SCHEMA_BOUND_RULES:
+                limit = "at least" if rule == "minimum" else "at most"
+                details.append(f"`{path}` must be {limit} {row['bound']}.")
+            elif rule == "required":
+                details.append(f"`{path}` is required.")
+            elif rule == "type":
+                details.append(f"`{path}` must have JSON type `{row['expected']}`.")
+            else:
+                container = f"`{path}`" if path else "the arguments"
+                details.append(f"Additional values in {container} must each have JSON type `{row['expected']}`.")
         return f"Call {issue['call']} used `{issue['tool']}` with invalid arguments. " + " ".join(details)
     return f"Call {issue['call']} {_TOOL_PROPOSAL_ISSUES[issue['code']]}."
 

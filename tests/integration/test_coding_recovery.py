@@ -301,6 +301,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         from wairu.sessions.tool_outcomes import DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
 
         print_cmd.HOST_TOOL_VALIDATION_POLICY = DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
+    if reject_case == "fields-legacy" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
     host_proposal = workspace / "host-proposal"
     host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
     if host_rejection_case == "legacy" and crash:
@@ -681,6 +686,31 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 "id": "range", "type": "function",
                 "function": {"name": "read_file_ranges", "arguments": json.dumps(args)},
             }]}}
+        if reject_case and reject_case.startswith("fields-"):
+            if feedback:
+                assert [row.tool_call_id for row in feedback] == ["fixed"]
+                return {"message": {"role": "assistant", "content": "Applied the corrected edit."}}
+            request = context[-1].content
+            repairing = request.startswith("Your last native tool proposal was rejected")
+            assert all(not message.tool_calls and "private-" not in message.content for message in context)
+            correct = {"path": "answer.py", "edits": [{"old": "value = 1", "new": "value = 2"}]}
+            if repairing:
+                append_line("field-repair-prompt", request)
+                expected = {
+                    "fields-dictionary": "Additional values in `edits[0]` must each have JSON type `string`.",
+                    "fields-required": "`path` is required.",
+                    "fields-legacy": "Call 1 did not match the tool's argument schema.",
+                }[reject_case]
+                assert expected in request
+                calls = [("fixed", correct)]
+            else:
+                rejected = {"path": "answer.py", "edits": [{"private-key-marker": ["private-value-marker"]}]}
+                if reject_case == "fields-required":
+                    rejected = {"edits": [{"old": "value = 1", "new": "private-value-marker"}]}
+                calls = [("invalid", rejected), ("blocked-sibling", correct)]
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": key, "type": "function", "function": {"name": "edit_file", "arguments": json.dumps(args)},
+            } for key, args in calls]}}
         if reject_case is not None:
             if feedback:
                 assert [row.tool_call_id for row in feedback] == ["fixed"]
@@ -704,6 +734,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if diagnosis := diagnoses.get(reject_case):
                     from llmcore.api import LLMCore
 
+                    if reject_case == "schema" and getattr(LLMCore, "supports_tool_proposal_schema_fields", False):
+                        diagnosis = "`path` must have JSON type `string`."
                     assert (diagnosis in context[-1].content) is getattr(LLMCore, "supports_tool_proposal_issues", False)
                 assert "provider-only-tool-marker" not in context[-1].content
                 if reject_case == "exclusive-v4":
@@ -1251,8 +1283,11 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",edit_file"
     source_advice = workspace / "source-read-advice"
     proposal_repair = workspace / "proposal-repair"
+    repair_case = proposal_repair.read_text() if proposal_repair.exists() else ""
+    if repair_case.startswith("fields-"):
+        allowed += ",edit_file"
     if ((workspace / "batch-read").exists() or (source_advice.exists() and source_advice.read_text().startswith("cat-"))
-            or (proposal_repair.exists() and proposal_repair.read_text().startswith("limits-"))):
+            or repair_case.startswith("limits-")):
         allowed += ",read_file_ranges"
     if (workspace / "source-read-advice").exists():
         allowed += ",read_file_lines"
@@ -1753,6 +1788,10 @@ def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(worksp
     issue = {"schema": "argument_schema", "exclusive": "exclusive_tool", "unadvertised": "unadvertised_tool"}.get(case)
     if issue and getattr(LLMCore, "supports_tool_proposal_issues", False):
         expected["issue"] = {"code": issue, "call": 2}
+        if case == "schema" and getattr(LLMCore, "supports_tool_proposal_schema_fields", False):
+            expected["issue"].update(
+                tool="read_file_lines", violations=[{"path": ["path"], "rule": "type", "expected": "string"}],
+            )
     assert turn.steps[0]["tool_rejection"] == expected
     assert not turn.steps[0]["calls"]
     timeline = inspect_timeline([trace], journal=turn.journal, workspace=turn.workspace)
@@ -1790,6 +1829,46 @@ def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(worksp
         assert code == 0 and result["response"] == "Read the corrected target.", (result, stderr)
         assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+
+@pytest.mark.parametrize("case", ["fields-dictionary", "fields-required", "fields-legacy"])
+def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case):
+    from base64 import b64decode
+
+    from llmcore import LLMCore
+
+    from wairu.host.service import HostService
+
+    if not getattr(LLMCore, "supports_tool_proposal_schema_fields", False):
+        pytest.skip("requires saved schema-field diagnoses")
+    (workspace / "proposal-repair").write_text(case)
+    turn = interrupted(workspace, "response-saved/0")
+    assert not turn.steps and not (workspace / "handlers").exists()
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Applied the corrected edit.", (result, error)
+    turn.load()
+    base = {"code": "argument_schema", "call": 1}
+    expected = base
+    if case == "fields-dictionary":
+        expected = {**base, "tool": "edit_file",
+                    "violations": [{"path": ["edits", 0], "rule": "additional_type", "expected": "string"}]}
+    elif case == "fields-required":
+        expected = {**base, "tool": "edit_file", "violations": [{"path": ["path"], "rule": "required"}]}
+    assert turn.steps[0]["tool_rejection"] == {"reason": "rejected", "repair": True, "issue": expected}
+    assert turn.steps[0]["calls"] == []
+    assert "private-" not in json.dumps(turn.steps)
+    assert (workspace / "field-repair-prompt").read_text().count("Your last native tool proposal") == 1
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    assert (workspace / "handlers").read_text().splitlines() == ["edit_file"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    service = HostService(turn.journal, turn.workspace, read_only=True)
+    scope = {"turn_id": turn.id, "attempt": turn.reconciled_attempts[0]["attempt_sequence"],
+             "include_issues": True, "include_schema_limits": True}
+    older = json.loads(b64decode(service.call("turn.tools", scope)["data"]))["tool_execution"]
+    latest = service.call("turn.tools", {**scope, "include_schema_fields": True})
+    assert older["issue"] == base
+    assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
 
 
 @pytest.mark.parametrize("case", ["limits-max", "limits-offset", "limits-again", "limits-legacy"])

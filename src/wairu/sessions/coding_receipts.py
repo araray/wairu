@@ -137,6 +137,7 @@ from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
+    TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
@@ -1640,13 +1641,17 @@ class CodingReceipts(JournalWriter):
                         or body["calls"] or not _valid_digest(body.get("history"))
                         or body.get("tool_round_rejected") is not True):
                     raise ValueError("Invalid rejected tool proposal receipt")
-                if "issue" in rejected and (
-                    self.opened.get("host_tool_validation") not in TOOL_DIAGNOSIS_POLICIES
-                    or rejected["reason"] == "malformed" or not valid_tool_proposal_issue(rejected["issue"])
-                    or ("violations" in rejected["issue"]
-                        and self.opened.get("host_tool_validation") != HOST_TOOL_VALIDATION_POLICY)
-                ):
-                    raise ValueError("Invalid recorded tool proposal diagnosis")
+                if "issue" in rejected:
+                    issue = rejected["issue"]
+                    policy = self.opened.get("host_tool_validation")
+                    if (
+                        policy not in TOOL_DIAGNOSIS_POLICIES or rejected["reason"] == "malformed"
+                        or not valid_tool_proposal_issue(issue)
+                        or ("violations" in issue and policy not in TOOL_SCHEMA_POLICIES)
+                        or (policy != HOST_TOOL_VALIDATION_POLICY
+                            and any(row["rule"] not in TOOL_SCHEMA_BOUND_RULES for row in issue.get("violations", ())))
+                    ):
+                        raise ValueError("Invalid recorded tool proposal diagnosis")
                 if rejected["reason"] == HOST_TOOL_REJECTION:
                     policy = self.opened.get("host_tool_validation")
                     limit = self.tool_round_limit
