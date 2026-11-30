@@ -997,6 +997,8 @@ def turn_attempt_rows(report):
                     rows.append(("Provider phases", _format_route_phases(route)))
                 if timing := format_dispatch_timing(route.get("dispatch_timing")):
                     rows.append(("Dispatch timing", " · ".join(timing)))
+                if estimate := format_native_input(route.get("native_input")):
+                    rows.append(("Prepared Chat Completions input", estimate))
                 if packing := route.get("context_packing"):
                     rows.extend(context_packing_rows(packing))
                 if activity := format_stream_activity(route.get("stream_activity")):
