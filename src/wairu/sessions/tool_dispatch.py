@@ -7174,6 +7174,11 @@ class ToolDispatcher:
 
             self._usage_tally.record_token_details(provider_tool_usage_fields(usage), route=route)
             self._usage_tally.record_reported_fee(fee, route=route)
+        if sample is None and provider_tool is None:
+            from wairu.sessions.provider_tool_usage import normalize_provider_usage
+
+            if observed := normalize_provider_usage(getattr(usage, "provider_usage", None)):
+                sample = {"source": "provider-reported", "fields": {**service, "provider": provider, **observed}}
         if sample is not None:
             fields = sample["fields"]
             self._record_provider_usage_details(fields)

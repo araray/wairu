@@ -243,6 +243,7 @@ def test_installed_openrouter_key_usage_works_without_a_chat_client(tmp_path, mo
 
 async def test_model_switch_prices_live_and_reopened_usage_on_the_actual_instance(accounts, tmp_path, monkeypatch):
     from llmcore.model_cards.registry import ModelCardRegistry
+    from llmcore.usage import ChatUsage
 
     from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.sessions.tool_dispatch import ToolDispatcher
@@ -304,7 +305,13 @@ async def test_model_switch_prices_live_and_reopened_usage_on_the_actual_instanc
         for instance, rate in (("deepseek-lab", 10), ("deepseek-alt", 30)):
             usage = totals[instance]
             assert usage.cost_usd == pytest.approx((usage.input_tokens + usage.output_tokens) * rate / 1_000_000)
-            assert run[f"This run · {instance}:usage-fixture"].endswith("1/1 priced · before cache adjustments")
+            row = run[f"This run · {instance}:usage-fixture"]
+            if hasattr(ChatUsage, "provider_usage"):
+                assert (usage.input_tokens, usage.output_tokens) == (100, 20)
+                assert usage.token_details.tokens["cached_tokens"] == 50
+                assert row.endswith("1/1 priced · before cache adjustments · 1 provider-reported")
+            else:
+                assert row.endswith("1/1 priced · before cache adjustments · 1 source unverified")
         last = dict(await usage_rows(active, "last"))
         assert "Last turn · deepseek-alt:usage-fixture" in last
         assert "Last turn · deepseek-lab:usage-fixture" not in last

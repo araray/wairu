@@ -32,7 +32,10 @@ def valid_recorded_usage_fields(fields):
 
 
 def saved_provider_usage(metadata):
-    raw = metadata.get("llmcore_provider_usage")
+    return normalize_provider_usage(metadata.get("llmcore_provider_usage"))
+
+
+def normalize_provider_usage(raw):
     if (not isinstance(raw, Mapping) or type(raw.get("version")) is not int or raw["version"] != 1
             or not all(_valid_field(key, raw.get(key)) for key in ("prompt_tokens", "completion_tokens"))):
         return None
