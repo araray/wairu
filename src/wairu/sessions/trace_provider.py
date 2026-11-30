@@ -32,6 +32,7 @@ _COUNTS = ("messages", "tools", "prompt_tokens", "completion_tokens", "cached_pr
 _PREFLIGHT = ("required_input_tokens", "available_input_tokens")
 _PREFLIGHT_SOURCE = "required_context_source"
 _PREFLIGHT_SOURCE_V2 = "required_context_source_v2"
+NATIVE_INPUT_PHASE = "native_input_prepared"
 _NAMES = {
     "provider_request": "request_id", "provider_attempt": "attempt_id",
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
@@ -53,6 +54,9 @@ def _identity(value):
 def provider_fields(observation):
     """Project an explicit allowlist even if the producer adds other fields."""
     fields = {key: value for key, name in _NAMES.items() if (value := getattr(observation, name, None)) is not None}
+    if (native := getattr(observation, "native_input", None)) is not None:
+        fields["native_input"] = {key: getattr(native, key, None)
+                                  for key in ("version", "exchange", "input_tokens", "input_bytes")}
     if fields.get(_PREFLIGHT_SOURCE) == "request_guidance":
         fields[_PREFLIGHT_SOURCE_V2] = fields.pop(_PREFLIGHT_SOURCE)
     _validate_provider_fields(fields)
@@ -79,12 +83,21 @@ def validate_scope(row):
 
 
 def validate_provider_fields(row):
-    fields = {key: value for key, value in row.items() if (key in _NAMES or key == _PREFLIGHT_SOURCE_V2)
+    fields = {key: value for key, value in row.items() if (key in _NAMES or key in {_PREFLIGHT_SOURCE_V2, "native_input"})
               and value is not None}
     _validate_provider_fields(fields)
     if _PREFLIGHT_SOURCE_V2 in fields:
         fields[_PREFLIGHT_SOURCE] = fields.pop(_PREFLIGHT_SOURCE_V2)
     return fields
+
+
+def valid_native_input(value):
+    return (
+        isinstance(value, dict) and value.keys() == {"version", "exchange", "input_tokens", "input_bytes"}
+        and type(value["version"]) is int and value["version"] == 1
+        and _integer(value["exchange"], 1) and value["exchange"] <= 8
+        and _integer(value["input_tokens"], 1) and _integer(value["input_bytes"], value["input_tokens"])
+    )
 
 
 def _validate_provider_fields(row):
@@ -96,7 +109,7 @@ def _validate_provider_fields(row):
         or not _integer(row.get("dropped_before"))
         or row["dropped_before"] >= row["observation_sequence"]
         or type(row.get("streaming")) is not bool
-        or not isinstance(row.get("phase"), str) or row["phase"] not in _PHASE_ORDER
+        or not isinstance(row.get("phase"), str) or row["phase"] not in (*_PHASE_ORDER, NATIVE_INPUT_PHASE)
     ):
         raise ValueError("Invalid provider observation identity or boundary")
     for name in _LABELS:
@@ -106,6 +119,11 @@ def _validate_provider_fields(row):
     for name in _COUNTS:
         if row.get(name) is not None and not _integer(row[name]):
             raise ValueError("Invalid provider observation count")
+    if row["phase"] == NATIVE_INPUT_PHASE:
+        if not valid_native_input(row.get("native_input")):
+            raise ValueError("Invalid native input estimate")
+    elif "native_input" in row:
+        raise ValueError("Invalid native input estimate boundary")
     outcome = row.get("outcome")
     if row["phase"] == "finished":
         if not isinstance(outcome, str) or outcome not in _OUTCOMES:
@@ -185,9 +203,17 @@ class ProviderProjection:
             item["provider_request"] != request or item["route_ordinal"] != ordinal
             or any(item[key] != route[key] for key in _ROUTE)
             or item["streaming"] != event["streaming"]
-            or (item["phases"] and _PHASE_ORDER[phase] <= _PHASE_ORDER[item["phases"][-1]])
+            or (phase != NATIVE_INPUT_PHASE and item["phases"]
+                and _PHASE_ORDER[phase] <= _PHASE_ORDER[item["phases"][-1]])
         ):
             raise ValueError("Inconsistent provider attempt observation")
+        if phase == NATIVE_INPUT_PHASE:
+            estimate = event["native_input"]
+            if item["finished"] or estimate["exchange"] <= item.get("native_input", {}).get("exchange", 0):
+                raise ValueError("Inconsistent native input estimate order")
+            item["native_input"] = estimate
+            item["producer_dropped_before"] = event["dropped_before"]
+            return
         item["phases"].append(phase)
         if phase == "resolved":
             item["resolved_ns"] = elapsed

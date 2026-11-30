@@ -335,6 +335,17 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
 
         checkpoints = provider_outcomes_for_turn_in(db, turn.id)
         detail["provider_latency"] = provider_latency_profile(request_records, checkpoints)
+        measured = []
+        for request in request_records:
+            sequence = request["request_sequence"]
+            routes = checkpoints.get(sequence, {}).get("routes", ())
+            if routes and (estimate := routes[-1].get("native_input")):
+                measured.append({"request_sequence": sequence, **estimate})
+        if measured:
+            detail["native_input"] = {
+                "measured_requests": len(measured), "total_requests": len(request_records),
+                "latest": measured[-1], "peak_bytes": max(measured, key=lambda row: row["input_bytes"]),
+            }
     if include_requests:
         add_request_usage(db, turn, request_records)
         for request in request_records:

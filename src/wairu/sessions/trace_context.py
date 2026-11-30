@@ -622,6 +622,7 @@ def context_progression(report, *, last=None):
             "attempt", "provider_attempt", "provider", "configured_instance", "model", "reported_model",
             "route_ordinal", "participant", "round", "seat", "darwin_phase", "outcome",
             "required_input_tokens", "available_input_tokens", "required_context_source",
+            "native_input",
         ) if key in attempt}}
         item["adapter_entry_observed"] = "adapter_entered" in attempt["phases"]
         item["usage"] = {key: attempt[key] for key in _USAGE_FIELDS if key in attempt}
@@ -659,6 +660,8 @@ def context_progression(report, *, last=None):
 
 
 def format_context_progression(report, *, capture_state=None):
+    from wairu.sessions.recorded_provider import format_native_input
+
     state = capture_state or ("closed" if report["capture_closed"] else "open or interrupted")
     lines = [f"Context progression · capture {state}"]
     if not report["context_capture_enabled"]:
@@ -678,6 +681,8 @@ def format_context_progression(report, *, capture_state=None):
                      f"{row.get('model') or 'unknown model'} · {row['outcome']}")
         if sequence := row.get("pressure_sequence"):
             lines.append(f"  Launch pressure decision · turn sequence {sequence}")
+        if native := format_native_input(row.get("native_input")):
+            lines.append(f"  Prepared Chat Completions input · {native}")
         if (required := row.get("required_input_tokens")) is not None:
             lines.append(f"  Preflight refused · {required:,} required · {row['available_input_tokens']:,} available")
         elif evidence := row.get("input"):

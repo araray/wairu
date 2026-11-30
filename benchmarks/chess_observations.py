@@ -29,7 +29,7 @@ _SHELL_SAMPLE = (
 _MODEL_SAMPLE = (
     "state", "elapsed_ms", "observed_routes", "instance", "model", "provider_phase", "provider_outcome",
     "http_state", "http_outcome", "exchange", "status_code", "first_visible_ms", "http_transfer", "prepared_context",
-    "dispatch_timing", "context_packing", "context_change", "stream_activity",
+    "dispatch_timing", "context_packing", "context_change", "stream_activity", "native_input",
 )
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 _TRIAL_CAPTURE_LIMIT = 32
@@ -418,7 +418,7 @@ def workspace_grade(capture):
 
 
 def _request_evidence(trial, requests):
-    prepared, wire, waits, changes = [], [], [], []
+    prepared, native, wire, waits, changes = [], [], [], [], []
     largest_measured = None
     drafts = []
     visible = {"journal_dispatch": [], "trace_host_attempt": []}
@@ -443,6 +443,8 @@ def _request_evidence(trial, requests):
                         "attempt": attempt["number"]}
             if draft := attempt.get("draft_context"):
                 drafts.append({**selector, "instance": attempt.get("configured_instance"), "model": attempt["model"], **draft})
+            if estimate := attempt.get("native_input"):
+                native.append({**selector, **estimate})
             if attempt["adapter_entry_observed"] and (context := attempt.get("input")) is not None:
                 coverage["prepared_attempts"] += 1
                 budget = context["estimated_budget"]
@@ -494,6 +496,12 @@ def _request_evidence(trial, requests):
                                     key=lambda row: row["count_delta"]["estimated_input_tokens"], default=None),
             "largest_decrease": min((row for row in measured_deltas if row["count_delta"]["estimated_input_tokens"] < 0),
                                     key=lambda row: row["count_delta"]["estimated_input_tokens"], default=None),
+        },
+        "prepared_native_input": {
+            "measured_attempts": len(native),
+            "first": native[0] if native else None,
+            "peak": max(native, key=lambda row: row["input_bytes"], default=None),
+            "last": native[-1] if native else None,
         },
         "largest_wire_request": max(wire, key=lambda row: row["bytes"], default=None),
         **({"largest_measured_wire_request": largest_measured} if largest_measured else {}),

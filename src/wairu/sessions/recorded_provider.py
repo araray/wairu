@@ -40,7 +40,7 @@ from wairu.sessions.trace_context import (
     valid_context_packing,
 )
 from wairu.sessions.trace_http import HttpProjection, http_fields
-from wairu.sessions.trace_provider import _PHASE_ORDER, provider_fields
+from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _PHASE_ORDER, provider_fields, valid_native_input
 
 logger = logging.getLogger(__name__)
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
@@ -57,6 +57,7 @@ _ROUTE_ATTACHMENTS = {
     "dispatch_timing": "dispatch_timing",
     "context_packing": "context_packing",
     "stream_activity": "stream_activity",
+    "native_input": "native_input",
 }
 _ATTACHED_FIELDS = frozenset(_ROUTE_ATTACHMENTS.values())
 _STREAM_PAYLOAD_FIELDS = {"reasoning": "reasoning_chunks", "text": "text_chunks", "tool_call": "tool_call_chunks"}
@@ -123,6 +124,12 @@ class ProviderObservation:
             self._publish()
             return
         active = self.resolved and self.resolved[0] == identity
+        if phase == NATIVE_INPUT_PHASE:
+            estimate = fields["native_input"]
+            if active and estimate["exchange"] > self._current.get("native_input", {}).get("exchange", 0):
+                self._current["native_input"] = estimate
+                self._publish()
+            return
         if phase != "finished":
             if active and self._advance_phase(phase, stamp):
                 if phase == "adapter_entered":
@@ -153,6 +160,8 @@ class ProviderObservation:
                     route["stream_activity"] = self._current["stream_activity"]
             if "prepared_context" in self._current:
                 route["prepared_context"] = self._current["prepared_context"]
+            if "native_input" in self._current:
+                route["native_input"] = self._current["native_input"]
             if "phases" in route and "dispatch_timing" in self._current:
                 route["dispatch_timing"] = self._current["dispatch_timing"]
         if "status_code" in fields:
@@ -323,6 +332,7 @@ def _valid_route(route):
         and ("http" not in route or valid_wire(route["http"]))
         and ("http_transfers" not in route or valid_wire_transfers(route["http_transfers"], route.get("http")))
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
+        and ("native_input" not in route or valid_native_input(route["native_input"]))
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
         and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
         and ("context_packing" not in route or _valid_route_packing(route["context_packing"], route))
@@ -398,6 +408,8 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 
                 can_capture_preparation = hasattr(AttemptContextPolicy, "capture_preparation")
                 preparation = {"capture_preparation": True} if can_capture_preparation else {}
+                if hasattr(AttemptContextPolicy, "capture_native_input"):
+                    preparation["capture_native_input"] = True
                 progress = {"http_progress_observer": observe_progress} if hasattr(
                     AttemptContextPolicy, "http_progress_observer",
                 ) else {}
@@ -738,6 +750,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["stream_activity"]):
                 if _valid_stream_activity(values):
                     route["stream_activity"] = values
+        if "native_input" in columns:
+            for route, values in _evidence_items(result, raw, row["native_input"]):
+                if valid_native_input(values):
+                    route["native_input"] = values
     return result
 
 
@@ -772,7 +788,8 @@ def _decode_outcome(raw, attempt_sequence, step, raw_failure=None):
     return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
 
 
-def conversation_provider_attempts(journal, workspace, parent, *, instance=None, limit, include_first_text=False):
+def conversation_provider_attempts(journal, workspace, parent, *, instance=None, limit, include_first_text=False,
+                                   session_id=None):
     """Read recent observed routes in reverse conversation append order."""
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("Invalid provider attempt history limit")
@@ -798,14 +815,16 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
                        {timing_column} AS first_stream_text_ns
                 FROM ({positions}) p JOIN coding_provider_outcomes o ON o.turn_id=p.stream AND o.attempt_seq=p.seq
                 JOIN events a ON a.stream=p.stream AND a.seq=p.seq AND a.kind='attempt.started'
+                JOIN events opening ON opening.stream=p.stream AND opening.seq=1
                 {timing_join}
                 WHERE json_array_length(CASE WHEN json_valid(o.result) THEN o.result ELSE '{{}}' END, '$.routes') > 0
+                AND (? IS NULL OR json_extract(opening.body,'$.llmcore_session_id')=?)
                 AND (? IS NULL OR EXISTS (
                     SELECT 1 FROM json_each(CASE WHEN json_valid(o.result) THEN o.result ELSE '{{}}' END, '$.routes') r
                     WHERE json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{{}}' END, '$.instance')=?
                 ))
                 ORDER BY p.position DESC LIMIT ?
-            """, (*scope, instance, instance, limit))
+            """, (*scope, session_id, session_id, instance, instance, limit))
             for row in rows:
                 result = _read_outcome(row, row["seq"], row["step"])
                 if result is None:
@@ -1047,6 +1066,8 @@ def provider_activity_fields(summary):
         fields["dispatch_timing"] = timing
     if context := route.get("prepared_context"):
         fields["prepared_context"] = context
+    if native_input := route.get("native_input"):
+        fields["native_input"] = native_input
     if packing := route.get("context_packing"):
         fields["context_packing"] = packing
     if change := summary.get("context_change"):
@@ -1070,6 +1091,13 @@ def provider_activity_fields(summary):
 
 def format_prepared_context(context):
     return [f"{context[key]:,} {label}" for key, label in _PREPARED_LABELS.items() if key in context]
+
+
+def format_native_input(estimate):
+    if estimate:
+        return (f"{estimate['input_bytes']:,} B · {estimate['input_tokens']:,} tokens by character estimate"
+                f" · exchange {estimate['exchange']}")
+    return None
 
 
 def _valid_prepared_change(change, sequence):
@@ -1180,6 +1208,8 @@ def provider_outcome_lines(observed):
         yield f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}"
         if route.get("phases"):
             yield f"Provider phases · {_format_route_phases(route)}"
+        if estimate := format_native_input(route.get("native_input")):
+            yield f"Prepared Chat Completions input · {estimate}"
         if "http" in route:
             yield format_wire(route["http"], transfers=route.get("http_transfers", ()))
 
@@ -1194,6 +1224,8 @@ def provider_diagnostic_lines(summary):
         yield format_route_outcome(route)
         if route.get("phases"):
             yield f"  Provider phases · {_format_route_phases(route)}"
+        if estimate := format_native_input(route.get("native_input")):
+            yield f"  Prepared Chat Completions input · {estimate}"
         if "http" in route:
             yield "  " + format_wire(route["http"], transfers=route.get("http_transfers", ()))
     if failure := summary.get("failure"):

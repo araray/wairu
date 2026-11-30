@@ -459,6 +459,7 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
             **({key: attempt[key] for key in ("round", "brief_revision", "participant", "seat", "attempt")
                 if key in attempt} if council else {}),
             **({"status_code": attempt["status_code"]} if "status_code" in attempt else {}),
+            **({"native_input": attempt["native_input"]} if "native_input" in attempt else {}),
             **({"http": _timeline_http(attempt["http"])} if (worker or council) and "http" in attempt else {}),
         })
     unavailable, model_attempts, model_cursors = [], set(), set()
@@ -712,6 +713,10 @@ def _format_route(route):
     target = "/".join(part for part in (route["instance"], route["model"]) if part) or "unknown provider"
     status = f" · HTTP {route['status_code']}" if "status_code" in route else ""
     text = f"Route {route['route']} · {target} · {route['outcome']}{status}"
+    if native := route.get("native_input"):
+        from wairu.sessions.recorded_provider import format_native_input
+
+        text += f"\n      Prepared Chat Completions input · {format_native_input(native)}"
     if http := route.get("http"):
         if http["exchanges"]:
             for exchange in http["exchanges"]:

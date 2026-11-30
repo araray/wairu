@@ -15,7 +15,7 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu import __version__
-from wairu.sessions.context_observation import read_live_context, read_saved_context
+from wairu.sessions.context_observation import read_live_context, read_prepared_native_context, read_saved_context
 from wairu.sessions.provider_tool_usage import saved_provider_usage
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.usage import (
@@ -401,6 +401,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     rows[position:position] = provider_rows
     context = await _last_context(client, saved_id, workspace, parent)
     rows.append(("Last context", context))
+    if native := await read_prepared_native_context(workspace, parent, saved_id):
+        rows.append(("Prepared Chat Completions input", native))
     rows.extend(usage)
     if recovery_action:
         rows.append(recovery_action)
@@ -1519,6 +1521,14 @@ def _recorded_activity_rows(report) -> Rows:
         from wairu.sessions.provider_latency import provider_latency_rows
 
         rows.extend(provider_latency_rows(provider_latency))
+    if native := report.get("native_input"):
+        from wairu.sessions.recorded_provider import format_native_input
+
+        latest, peak = native["latest"], native["peak_bytes"]
+        rows.append(("Prepared Chat Completions input",
+                     f"latest measured #{latest['request_sequence']} · {format_native_input(latest)} · "
+                     f"{native['measured_requests']:,}/{native['total_requests']:,} requests measured"))
+        rows.append(("Peak measured native input", f"{peak['input_bytes']:,} B · request #{peak['request_sequence']}"))
     return rows
 
 

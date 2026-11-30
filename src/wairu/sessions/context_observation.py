@@ -85,3 +85,21 @@ async def read_saved_context(workspace, parent, session_id):
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug("Saved context measurement unavailable (%s)", type(exc).__name__)
     return None
+
+
+async def read_prepared_native_context(workspace, parent, session_id):
+    from wairu.sessions.recorded_provider import conversation_provider_attempts, format_native_input
+
+    if parent and session_id:
+        try:
+            attempts = await asyncio.to_thread(
+                conversation_provider_attempts, default_journal(), workspace, parent, limit=1, session_id=session_id,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.debug("Prepared native input unavailable (%s)", type(exc).__name__)
+        else:
+            if attempts:
+                item = attempts[0]
+                return (f"{item.route['instance']}:{item.route['model']} · request #{item.request_sequence} · "
+                        f"{format_native_input(item.route.get('native_input')) or 'estimate unavailable for this attempt'}")
+    return None

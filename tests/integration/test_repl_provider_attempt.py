@@ -261,7 +261,7 @@ def test_installed_terminal_archives_a_refused_route_and_restores_the_draft(tmp_
             elif with_image:
                 peer.send(b"\x1b[F openai:" + new_model.encode())
             else:
-                peer.send(b"openai")
+                peer.send(b"openai environment")
                 peer.terminal(b"1 matching provider")
                 peer.send(b"\r")
                 peer.terminal(b"Choose a model on openai")
@@ -408,7 +408,17 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
         with journal.transaction() as db:
             raw = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=? AND attempt_seq=?",
                              (turn["id"], observed["attempt_sequence"])).fetchone()["result"]
-        assert json.loads(raw) == {key: value for key, value in observed.items() if key != "failure"}
+        extensions = {"http_transfers", "dispatch_timing", "context_packing", "stream_activity", "native_input"}
+        assert json.loads(raw) == {**{key: value for key, value in observed.items() if key not in {"failure", "routes"}},
+                                   "routes": [{key: value for key, value in route.items() if key not in extensions}]}
+        from llmcore.routing.context_manifest import AttemptContextPolicy
+
+        if hasattr(AttemptContextPolicy, "capture_native_input"):
+            body = script.requests[0]["body"]
+            prepared = json.dumps({key: body[key] for key in ("messages", "tools", "response_format") if key in body},
+                                  ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            assert route["native_input"] == {"version": 1, "exchange": 1, "input_bytes": len(prepared.encode()),
+                                             "input_tokens": (len(prepared) + 3) // 4}
         assert observed["step"] == 0 and observed["attempt_sequence"] == data["recovery"]["attempt_sequence"]
         assert route["duration_ns"] >= 0
         assert {key: route[key] for key in ("instance", "model", "outcome", "status_code")} == {

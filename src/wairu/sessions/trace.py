@@ -610,6 +610,8 @@ class TraceRecorder:
                         foreground_selected = len(feedback)
                 if worker_input is not None and self._worker_history and "history_probes" in supported:
                     options["history_probes"] = tuple(probe for _, probe in self._worker_history)
+                if "capture_native_input" in supported:
+                    options["capture_native_input"] = True
                 if self._context_key is not None or options:
                     policy = AttemptContextPolicy(key, PUBLIC_TOOLS, **options)
 
@@ -1162,6 +1164,8 @@ def inspect_context_progression(path: Path | BinaryIO, *, extent: int | None = N
 
 
 def format_trace(summary: dict) -> str:
+    from wairu.sessions.recorded_provider import format_native_input
+
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
     if "exit_code" in summary:
@@ -1227,6 +1231,8 @@ def format_trace(summary: dict) -> str:
                 details.append(f"{attempt[key]} {label}")
         if details:
             lines.append("  " + " · ".join(details))
+        if native := format_native_input(attempt.get("native_input")):
+            lines.append(f"  Prepared Chat Completions input · {native}")
         if "required_input_tokens" in attempt:
             label = {
                 "history_handoff": "History handoff", "request_guidance": "Workspace guidance",

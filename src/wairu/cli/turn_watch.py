@@ -20,6 +20,7 @@ from wairu.sessions.process_usage import format_resource_usage
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
+    format_native_input,
     format_prepared_change,
     format_prepared_context,
     format_provider_phase,
@@ -332,6 +333,8 @@ def format_watch_record(record):
             parts.append(f"HTTP exchange {record['exchange']}")
         parts.extend(format_wire_transfer(record.get("http_transfer"), outcome=record.get("http_outcome")))
         parts.extend(format_prepared_context(record.get("prepared_context", {})))
+        if native := format_native_input(record.get("native_input")):
+            parts.append(f"Prepared Chat Completions input · {native}")
         if change := format_prepared_change(record.get("context_change")):
             parts.append(change)
         if "request_age_us" in record:

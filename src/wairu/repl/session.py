@@ -1625,15 +1625,18 @@ class REPLSession:
                 self.session_id, self.llmcore_session_id, fields[1] if len(fields) == 2 else "",
             )
         if not draft:
-            from wairu.sessions.context_observation import read_live_context, read_saved_context
+            from wairu.sessions.context_observation import read_live_context, read_prepared_native_context, read_saved_context
 
+            workspace = str(Path.cwd().resolve())
             details = await read_live_context(self._llmcore, self.llmcore_session_id)
+            native = await read_prepared_native_context(workspace, self.session_id, self.llmcore_session_id)
+            suffix = f"\nPrepared Chat Completions input · {native}" if native else ""
             if details is not None:
-                return format_context(details.model_dump())
-            if saved := await read_saved_context(str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id):
-                return format_saved_context(*saved)
+                return format_context(details.model_dump()) + suffix
+            if saved := await read_saved_context(workspace, self.session_id, self.llmcore_session_id):
+                return format_saved_context(*saved) + suffix
             return ("No context from a completed interaction in this process. Use /context DRAFT to preview "
-                    "or /context --recovery to inspect recorded decisions.")
+                    "or /context --recovery to inspect recorded decisions.") + suffix
         usage = "Use /context [--route INSTANCE:MODEL ...] [--text] [--track] DRAFT"
         references = []
         show_text = False

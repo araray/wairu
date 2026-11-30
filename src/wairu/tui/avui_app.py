@@ -67,6 +67,7 @@ from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
+    format_native_input,
     format_prepared_change,
     format_prepared_context,
     format_provider_phase,
@@ -198,6 +199,8 @@ class _ModelRequest:
             rows.append(("First visible text", f"{self.first_visible_ms:,} ms"))
         if prepared := format_prepared_context(fields.get("prepared_context", {})):
             rows.append(("Prepared input", " · ".join(prepared)))
+        if native := format_native_input(fields.get("native_input")):
+            rows.append(("Prepared Chat Completions input", native))
         if change := format_prepared_change(fields.get("context_change")):
             rows.append(("Prepared input change", change))
         if "exchange" in fields:

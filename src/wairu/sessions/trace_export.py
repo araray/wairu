@@ -30,7 +30,7 @@ from wairu.sessions.trace import (
     inspect_trace,
 )
 from wairu.sessions.trace_http import END_STATES, HTTP_KIND, MAX_EXCHANGES, PHASES
-from wairu.sessions.trace_provider import _OUTCOMES, _PHASE_ORDER
+from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _OUTCOMES, _PHASE_ORDER
 
 SHAREABLE_SCHEMA = "wairu.trace.shareable.v1"
 SHAREABLE_HTTP_SCHEMA = "wairu.trace.shareable.v2"
@@ -224,9 +224,14 @@ def _validate_payload(payload):
         _valid(event.keys() <= {"kind", "sequence", *_event_keys(name)})
         if name == "provider.observation":
             attempt, phase = event.get("provider_attempt"), event.get("phase")
-            _valid(_number(attempt, 1) and attempt <= len(attempts) and _member(phase, _PHASE_ORDER))
+            _valid(_number(attempt, 1) and attempt <= len(attempts)
+                   and _member(phase, (*_PHASE_ORDER, NATIVE_INPUT_PHASE)))
             _valid(attempt in phases or attempt == len(phases) + 1)
-            phases.setdefault(attempt, []).append(phase)
+            lifecycle = phases.setdefault(attempt, [])
+            if phase == NATIVE_INPUT_PHASE:
+                _valid("finished" not in lifecycle)
+            else:
+                lifecycle.append(phase)
         elif name == "provider.unavailable":
             _validate_host(event.get("host"), kind)
             unavailable += 1

@@ -27,6 +27,7 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
     from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.routing.context_manifest import AttemptContextPolicy
 
     from tests.integration.test_interactive_handoff import _closed_turn, conversation
     from wairu.cli.main import app
@@ -68,7 +69,7 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
     class Prompt:
         def __init__(self, **kwargs):
             self.prompts = iter(("Please request a file", "Summarize the verification.",
-                                 "/trace recent", "/trace latest", "/quit"))
+                                 "/context", "/status", "/usage last", "/trace recent", "/trace latest", "/quit"))
 
         async def prompt_async(self, label):
             return next(self.prompts)
@@ -95,6 +96,10 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
             "--provider", provider, "--model", model, *trace_args,
         ])
         assert result.exit_code == 0 and "Checked." in result.output, (result.output, result.exception)
+        if hasattr(AttemptContextPolicy, "capture_native_input"):
+            assert result.output.split("Trace closed")[0].count("Prepared Chat Completions input") == 3, result.output
+            assert "1/1 requests measured" in result.output
+            assert "Peak measured native input" in result.output
         if trace_args:
             assert "Recent traces for this conversation" in result.output
             assert "Trace closed" in result.output
@@ -110,9 +115,14 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
     reports = [cli(["trace", "show", str(capture)]) for capture in captures.glob("*.jsonl")]
     assert len({report["turn_id"] for report in reports}) == len(reports) == 2
     assert all(report["closed"] and report["context_comparison"] for report in reports)
+    if hasattr(AttemptContextPolicy, "capture_native_input"):
+        observed = [attempt["native_input"] for report in reports for attempt in report["provider_attempts"]]
+        serialized = [json.dumps({key: body[key] for key in ("messages", "tools", "response_format") if key in body},
+                                 ensure_ascii=False, sort_keys=True, separators=(",", ":")) for _, body in full_input[0]]
+        assert sorted((item["input_bytes"], item["input_tokens"]) for item in observed) == sorted(
+            (len(body.encode()), (len(body) + 3) // 4) for body in serialized
+        )
     if capture_http:
-        from llmcore.routing.context_manifest import AttemptContextPolicy
-
         assert all(report["schema"] == "wairu.trace.v4" for report in reports)
         supported = inspect.signature(AttemptContextPolicy).parameters
         if "http_observer" in supported:
