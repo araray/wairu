@@ -66,7 +66,7 @@ def valid_check_command(value: object) -> bool:
 
 
 def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
-    return type(value) is int and 1 <= value <= tool_round_limit - 3
+    return type(value) is int and 0 <= value <= tool_round_limit - 3
 
 
 def reserved_check_fields(protocol: object, tool_round_limit: int) -> dict:
@@ -77,7 +77,7 @@ def reserved_check_fields(protocol: object, tool_round_limit: int) -> dict:
         rounds = protocol["check_after_rounds"]
         if not valid_check_after_rounds(rounds, tool_round_limit):
             raise ValueError(
-                "[wairu.protocol] check_after_rounds must be a positive integer and leave three tool slots "
+                "[wairu.protocol] check_after_rounds must be a non-negative integer and leave three tool slots "
                 "for the early check, ordinary repair and final check."
             )
         fields["check_after_rounds"] = rounds

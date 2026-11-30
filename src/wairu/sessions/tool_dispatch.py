@@ -3215,6 +3215,8 @@ class ToolDispatcher:
                     check_tool = original.model_copy(update={"parameters": schema})
         if reserves_check and check_tool is None:
             raise UnsettledTurn("contract_changed", "A reserved check requires the built-in local shell tool")
+        if reserves_check and start == 0 and receipts.check_checkpoint_due(0):
+            await receipts.add("check.checkpoint", "0", step=0)
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         for _round in range(start, round_limit):
@@ -3228,7 +3230,7 @@ class ToolDispatcher:
                 if check_tool is None or not self._is_tool_allowed("run_command"):
                     raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
                 llmcore_tools = [check_tool]
-                if not receipts.steps[_round - 1]["calls"]:
+                if _round > 0 and not receipts.steps[_round - 1]["calls"]:
                     request_text, request_options = CHECK_REMINDER_PROMPT, {}
                 exclusive = {*exclusive, "run_command"}
             if check_finish_step is not None and _round >= check_finish_step:
@@ -3270,6 +3272,10 @@ class ToolDispatcher:
             elif cached is None:
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
+                if checkpoint_round and _round == 0:
+                    if not supports_request_guidance(self._llmcore):
+                        raise UnsettledTurn("contract_changed", "A starting checkpoint requires native request guidance")
+                    guidance = f"{guidance}\n\n{CHECKPOINT_PROMPT}" if guidance else CHECKPOINT_PROMPT
                 steered = None
                 while worker_inbox and not worker_turn:
                     try:

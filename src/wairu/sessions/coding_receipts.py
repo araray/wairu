@@ -2850,7 +2850,7 @@ class CodingReceipts(JournalWriter):
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or step != max(self.steps, default=-1) + 1):
             return False
-        return self._settled_tool_group(step - 1) and check_reminder_needed(self)
+        return (step == 0 or self._settled_tool_group(step - 1)) and check_reminder_needed(self)
 
     def _settled_tool_group(self, step: int) -> bool:
         group = self.steps.get(step, {})

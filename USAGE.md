@@ -9834,6 +9834,9 @@ After two settled tool rounds, Wairu requests the exact verifier if its
 result is missing or stale. The checkpoint uses one of the existing tool
 rounds and follows normal approval rules. Wairu restores the regular tools
 for repair and keeps the final reserved round for any necessary recheck.
+Set `check_after_rounds = 0` to run the checkpoint before the first ordinary
+request. The verifier is the only tool offered on that opening request,
+which still carries your task and attachments.
 The setting must leave room for the checkpoint, an ordinary repair round,
 and final verification. A resumed turn uses its recorded setting.
 `wairu turn usage ID --json` shows `check_checkpoint`, and JSONL records
