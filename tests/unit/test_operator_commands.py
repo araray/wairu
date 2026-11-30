@@ -188,7 +188,7 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
 
 async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_checkout(tmp_path, monkeypatch, capsys):
     from wairu.repl.session import REPLSession
-    from wairu.sessions.required_check import read_workspace_check
+    from wairu.sessions.required_check import read_workspace_check, read_workspace_check_selection
     from wairu.sessions.session_history import SessionSelection
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -211,17 +211,23 @@ async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_che
     assert "at least two tool rounds" in capsys.readouterr().out and not session.reserve_check_round
     assert await handler.handle("/tools limit 3") and await handler.handle("/verify reserve")
     assert "Final tool round reserved" in capsys.readouterr().out and session.reserve_check_round
+    assert await handler.handle("/verify --tail-lines 8")
+    assert "8 final lines per stream" in capsys.readouterr().out and session.check_tail_lines == 8
+    assert await handler.handle("/verify --tail-lines 2001")
+    assert "1 to 2000" in capsys.readouterr().out and session.check_tail_lines == 8
     assert await handler.handle("/tools limit 0")
     assert "at least two tool rounds" in capsys.readouterr().out and session.tool_round_limit == 3
     assert await handler.handle("/verify save")
+    assert read_workspace_check_selection(journal, str(tmp_path)).output_tail_lines == 8
     assert await handler.handle("/verify off")
     assert "off for new turns" in capsys.readouterr().out
     session.select_conversation(SessionSelection("different", None))
     assert session.session_selection.required_check_override is False
     assert await handler.handle("/verify default")
-    assert session.required_check == command and session.reserve_check_round
+    assert session.required_check == command and session.reserve_check_round and session.check_tail_lines == 8
     assert await handler.handle("/verify unreserve")
-    assert session.required_check == command and not session.reserve_check_round
+    assert session.required_check == command and not session.reserve_check_round and session.check_tail_lines == 8
+    assert await handler.handle("/verify --tail-lines 0") and session.check_tail_lines is None
     assert await handler.handle("/verify " + "x" * 8193)
     assert "8192" in capsys.readouterr().out and session.required_check == command
     assert await handler.handle("/verify off") and await handler.handle("/verify save")

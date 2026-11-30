@@ -2779,13 +2779,14 @@ class ToolDispatcher:
             CHECK_REMINDER_VERSIONS,
             CHECKPOINT_NO_RESULT_PROMPT,
             CHECKPOINT_PROMPT,
-            REQUIRED_CHECK_EVIDENCE_VERSION,
+            REQUIRED_CHECK_EVIDENCE_VERSIONS,
             SMOKE_CHECK_FEEDBACK,
             check_reminder_needed,
             checkpoint_repair_prompt,
             readiness_guidance,
             required_check_report,
             smoke_check_report,
+            verifier_arguments,
         )
 
         check_reminder_enabled = bool(
@@ -3383,9 +3384,11 @@ class ToolDispatcher:
                 command = receipts.checkpoint_command(_round) if checkpoint_round else receipts.opened["required_check"]
                 if command is None or check_tool is None or not self._is_tool_allowed("run_command"):
                     raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
+                verifier_input = verifier_arguments(receipts.opened, command)
                 schema = {
-                    "type": "object", "additionalProperties": False, "required": ["command"],
-                    "properties": {"command": {"type": "string", "enum": [command]}},
+                    "type": "object", "additionalProperties": False, "required": list(verifier_input),
+                    "properties": {name: {"type": "string" if name == "command" else "integer", "enum": [value]}
+                                   for name, value in verifier_input.items()},
                 }
                 llmcore_tools = [check_tool.model_copy(update={"parameters": schema})]
                 if _round > 0 and not receipts.steps[_round - 1]["calls"]:
@@ -4007,7 +4010,7 @@ class ToolDispatcher:
                     continuation += " Pytest reported failures with shell exit 0. The early checkpoint is incomplete."
             if (
                 check_reminder_enabled
-                and receipts.opened.get("required_check_evidence") == REQUIRED_CHECK_EVIDENCE_VERSION
+                and receipts.opened.get("required_check_evidence") in REQUIRED_CHECK_EVIDENCE_VERSIONS
                 and (check := required_check_report(receipts, pending=True))["status"] == "inconsistent"
                 and check["step"] == _round
             ):

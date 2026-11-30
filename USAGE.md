@@ -6095,6 +6095,10 @@ wairu-next run --require-check 'python -m pytest -q' --reserve-check-round --max
 Use `/verify save` to save the command and reservation for this checkout's
 recorded Lite sessions, including ACP. `--require-check` supplies the command
 and `--reserve-check-round` opts into the reservation for this launch.
+Use `/verify --tail-lines 8` to bind an eight-line preview per output stream
+to the selected command, or `/verify --tail-lines 0` for the default preview.
+The workspace default stores the preview with the command. At launch,
+`--check-tail-lines N` sets it alongside `--require-check`.
 Use `/verify default` to reload it, or `/verify off` to disable the check for
 this terminal. Saving while it is off clears the default. A resumed turn
 keeps its admitted command and round limit.
@@ -10060,6 +10064,11 @@ reservation and the normal approval policy are restored automatically on
 resume. The `required_check` result includes `ordinary_round_limit` for
 these turns. Headless JSONL and `wairu turn watch` report `check.reminder`
 when Wairu requests the check.
+
+Add `--check-tail-lines N` to bind 1 to 2,000 final lines per output stream
+to the exact verifier. A dedicated verifier request pins both arguments.
+The normal shell exit still governs the check, and `required_check` includes
+the bound `output_tail_lines` value. Recovery uses the original selection.
 
 To leave room for repairs within the same turn, configure an early check.
 This applies when a new recorded Lite turn has a selected verifier and a

@@ -30,7 +30,9 @@ from rich.text import Text
 from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
-from wairu.sessions.required_check import RequiredCheckOverride, RequiredCheckSelection, valid_check_command
+from wairu.sessions.required_check import (
+    RequiredCheckOverride, RequiredCheckSelection, valid_check_command, valid_check_tail_lines,
+)
 from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
 
@@ -132,6 +134,7 @@ def run_command(
     tool_round_limit: int | None = None,
     required_check: str | None = None,
     reserve_check_round: bool = False,
+    check_tail_lines: int | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -161,6 +164,8 @@ def run_command(
     """
     if reserve_check_round and required_check is None:
         raise ConfigurationError("Use --reserve-check-round with --require-check.")
+    if check_tail_lines is not None and (required_check is None or not valid_check_tail_lines(check_tail_lines)):
+        raise ConfigurationError("Use --check-tail-lines with --require-check and a preview of 1 to 2000 lines.")
     check_selection: RequiredCheckOverride = required_check
     if required_check is not None:
         if not valid_check_command(required_check):
@@ -172,7 +177,8 @@ def run_command(
         if reserve_check_round:
             if tool_round_limit is not None and tool_round_limit < 2:
                 raise ConfigurationError("--reserve-check-round needs at least two tool rounds.")
-            check_selection = RequiredCheckSelection(required_check, reserve_round=True)
+        if reserve_check_round or check_tail_lines is not None:
+            check_selection = RequiredCheckSelection(required_check, reserve_check_round, check_tail_lines)
         engine, record_turns = "lite", True
     from wairu.router import is_auto_model
 

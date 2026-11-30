@@ -1,6 +1,5 @@
 """Private prompt admission for resumable headless coding turns."""
 
-import json
 
 from wairu.sessions.memory_recall import bind_recall, validate_recorded_recall
 from wairu.sessions.session_tasks import valid_task_policy
@@ -29,14 +28,16 @@ SCHEMA_SPELL = "wairu/headless/response_schema"
 REPAIR_SPELL = "wairu/headless/response_repair"
 
 
-def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None, checkpoint=False):
+def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None, checkpoint=False, check_tail_lines=None):
     spells = {
         "base": runtime.capture_spell(BASE_SPELL, system=True),
         "continuation": runtime.capture_spell(CONTINUATION_SPELL),
     }
     if command is not None:
+        from wairu.sessions.required_check import verifier_prompt_command
+
         spell = CHECKPOINT_SPELL if checkpoint else CHECK_SPELL
-        spells["check"] = runtime.capture_spell(spell, command=json.dumps(command))
+        spells["check"] = runtime.capture_spell(spell, command=verifier_prompt_command(command, check_tail_lines))
     if schema is not None:
         spells["schema"] = runtime.capture_spell(SCHEMA_SPELL, schema=schema.text)
         spells["repair"] = runtime.capture_spell(REPAIR_SPELL)

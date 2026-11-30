@@ -6,9 +6,12 @@ from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
+from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES
 
 EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_EVIDENCE_VERSION = 1
+REQUIRED_CHECK_TAIL_EVIDENCE_VERSION = 2
+REQUIRED_CHECK_EVIDENCE_VERSIONS = (REQUIRED_CHECK_EVIDENCE_VERSION, REQUIRED_CHECK_TAIL_EVIDENCE_VERSION)
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -71,13 +74,15 @@ CHECK_FINISH_PROMPT = (
 )
 _WORKSPACE_CHECK = "workspace-required-check"
 _SINGLE_CHECKPOINT_FIELDS = {"check_after_rounds", "check_checkpoint_command"}
-RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check")
+RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
+                         "required_check_tail_lines")
 
 
 @dataclass(frozen=True, slots=True)
 class RequiredCheckSelection:
     command: str
     reserve_round: bool = False
+    output_tail_lines: int | None = None
 
 
 RequiredCheckOverride = RequiredCheckSelection | str | Literal[False] | None
@@ -85,6 +90,16 @@ RequiredCheckOverride = RequiredCheckSelection | str | Literal[False] | None
 
 def valid_check_command(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value and len(value) <= 8192
+
+
+def valid_check_tail_lines(value: object) -> bool:
+    return type(value) is int and 1 <= value <= MAX_OUTPUT_TAIL_LINES
+
+
+def required_check_evidence_version(opening: dict) -> int:
+    if "required_check_tail_lines" in opening:
+        return REQUIRED_CHECK_TAIL_EVIDENCE_VERSION
+    return REQUIRED_CHECK_EVIDENCE_VERSION
 
 
 def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
@@ -158,14 +173,13 @@ def _read_workspace_check(row) -> RequiredCheckSelection | None:
     if row is None:
         return None
     body = json.loads(row["body"])
-    if isinstance(body, dict) and body.keys() == {"command"}:
-        if body["command"] is None:
-            return None
-        if valid_check_command(body["command"]):
-            return RequiredCheckSelection(body["command"])
-    if (isinstance(body, dict) and body.keys() == {"command", "reserve_round"}
-            and body["reserve_round"] is True and valid_check_command(body["command"])):
-        return RequiredCheckSelection(body["command"], reserve_round=True)
+    if body == {"command": None}:
+        return None
+    if (isinstance(body, dict) and not body.keys() - {"command", "reserve_round", "output_tail_lines"}
+            and valid_check_command(body.get("command"))
+            and ("reserve_round" not in body or body["reserve_round"] is True)
+            and ("output_tail_lines" not in body or valid_check_tail_lines(body["output_tail_lines"]))):
+        return RequiredCheckSelection(body["command"], body.get("reserve_round", False), body.get("output_tail_lines"))
     raise ValueError("Invalid saved workspace shell check")
 
 
@@ -184,17 +198,22 @@ def read_workspace_check(journal, workspace: str) -> str | None:
     return selection.command if selection else None
 
 
-def write_workspace_check(journal, workspace: str, command: str | None, *, reserve_round: bool = False) -> None:
+def write_workspace_check(journal, workspace: str, command: str | None, *, reserve_round: bool = False,
+                          output_tail_lines: int | None = None) -> None:
     if command is not None and not valid_check_command(command):
         raise ValueError("Enter a nonempty shell command of at most 8192 characters.")
     if reserve_round and command is None:
         raise ValueError("Select a shell command before reserving a round.")
+    if output_tail_lines is not None and (command is None or not valid_check_tail_lines(output_tail_lines)):
+        raise ValueError(f"Select a shell command and an output preview of 1 to {MAX_OUTPUT_TAIL_LINES} lines.")
     if command is None and not journal.path.is_file():
         return
-    selection = RequiredCheckSelection(command, reserve_round) if command is not None else None
+    selection = RequiredCheckSelection(command, reserve_round, output_tail_lines) if command is not None else None
     body = {"command": command}
     if reserve_round:
         body["reserve_round"] = True
+    if output_tail_lines is not None:
+        body["output_tail_lines"] = output_tail_lines
     stream = uuid5(NAMESPACE_URL, f"wairu:{_WORKSPACE_CHECK}:{workspace}").hex
     with journal.transaction(write=True) as db:
         row = _workspace_check_row(db, workspace, stream)
@@ -233,12 +252,16 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     if command is None:
         return None
     report = {"command_sha256": contract_digest({"command": command}), "status": "pending" if pending else "missing"}
+    tail_lines = turn.opened.get("required_check_tail_lines")
+    if tail_lines is not None:
+        report["output_tail_lines"] = tail_lines
     if turn.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS:
         report["ordinary_round_limit"] = turn.ordinary_tool_round_limit
     matches = (
         (step, turn.call_key(step, call["id"]))
         for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])
         if call["name"] == "run_command" and call["arguments"].get("command") == command
+        and (tail_lines is None or matches_verifier_call(call, command, opening=turn.opened))
     )
     latest = next((
         (step, key) for step, key in matches
@@ -281,7 +304,7 @@ def _shell_check_result(turn, step, key, *, detect_stale):
     elif "exit_code" in outcome and outcome["exit_code"] != 0:
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
-        if turn.opened.get("required_check_evidence") == REQUIRED_CHECK_EVIDENCE_VERSION and (
+        if turn.opened.get("required_check_evidence") in REQUIRED_CHECK_EVIDENCE_VERSIONS and (
             observed_pytest_output("run_command", saved["result"]).get("pytest_output", {}).get("shell_exit_conflict")
         ):
             report["status"] = "inconsistent"
@@ -340,5 +363,23 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     )
 
 
-def matches_verifier_call(call, command: str | None) -> bool:
-    return command is not None and call["name"] == "run_command" and call["arguments"] == {"command": command}
+def verifier_arguments(opening: dict, command: str) -> dict:
+    arguments = {"command": command}
+    if command == opening.get("required_check") and "required_check_tail_lines" in opening:
+        arguments["output_tail_lines"] = opening["required_check_tail_lines"]
+    return arguments
+
+
+def verifier_prompt_command(command: str, output_tail_lines: int | None) -> str:
+    value = json.dumps(command)
+    if output_tail_lines is not None:
+        value += f"\n\nFor this verifier, pass output_tail_lines={output_tail_lines} in run_command."
+    return value
+
+
+def matches_verifier_call(call, command: str | None, *, opening: dict | None = None) -> bool:
+    if command is None or call["name"] != "run_command":
+        return False
+    expected = verifier_arguments(opening or {}, command)
+    actual = call["arguments"]
+    return actual == expected and ("output_tail_lines" not in expected or type(actual["output_tail_lines"]) is int)

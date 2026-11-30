@@ -78,6 +78,8 @@ from wairu.sessions.required_check import (
     required_check_report,
     reserved_check_fields,
     valid_check_command,
+    valid_check_tail_lines,
+    verifier_prompt_command,
     write_workspace_check,
 )
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
@@ -1147,6 +1149,11 @@ class REPLSession:
         selection = self._required_check_selection
         return selection.reserve_round if selection else False
 
+    @property
+    def check_tail_lines(self) -> int | None:
+        selection = self._required_check_selection
+        return selection.output_tail_lines if selection else None
+
     async def select_required_check(self, value: str) -> str | None:
         """Set the exact verifier for subsequent turns or manage the checkout default."""
         if not value:
@@ -1158,6 +1165,7 @@ class REPLSession:
         if action == "save":
             await asyncio.to_thread(
                 write_workspace_check, journal, workspace, self.required_check, reserve_round=self.reserve_check_round,
+                output_tail_lines=self.check_tail_lines,
             )
         elif action == "default":
             self._required_check_selection = await asyncio.to_thread(read_workspace_check_selection, journal, workspace)
@@ -1173,6 +1181,15 @@ class REPLSession:
             self._required_check_selection = self._required_check_override = replace(
                 selection, reserve_round=action == "reserve",
             )
+        elif (parts := action.split())[:1] == ["--tail-lines"]:
+            if not (selection := self._required_check_selection):
+                raise ValueError("Set a shell command with /verify COMMAND first.")
+            if len(parts) != 2 or not re.fullmatch(r"[0-9]{1,4}", parts[1]):
+                raise ValueError("Use /verify --tail-lines N with 1 to 2000 lines, or 0 for the default preview.")
+            lines = int(parts[1])
+            if lines and not valid_check_tail_lines(lines):
+                raise ValueError("Use /verify --tail-lines N with 1 to 2000 lines, or 0 for the default preview.")
+            self._required_check_selection = self._required_check_override = replace(selection, output_tail_lines=lines or None)
         elif valid_check_command(value):
             self._required_check_selection = self._required_check_override = RequiredCheckSelection(
                 value, reserve_round=self.reserve_check_round,
@@ -1903,8 +1920,12 @@ class REPLSession:
                 runtime = self._require_grimoire_runtime()
                 check_spell = (CHECKPOINT_SPELL if "check_after_rounds" in response_fields
                                and "check_checkpoint_command" not in response_fields else CHECK_SPELL)
-                system_prompt += "\n\n" + runtime.render(check_spell, command=json.dumps(self.required_check))
+                system_prompt += "\n\n" + runtime.render(
+                    check_spell, command=verifier_prompt_command(self.required_check, self.check_tail_lines),
+                )
                 response_fields["required_check"] = self.required_check
+                if self.check_tail_lines is not None:
+                    response_fields["required_check_tail_lines"] = self.check_tail_lines
             if planning and not self._tool_dispatcher.supports_planning():
                 raise UnsettledTurn(
                     "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",

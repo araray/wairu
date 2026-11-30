@@ -73,7 +73,6 @@ from wairu.sessions.required_check import (
     INTERACTIVE_CHECK_FINISH_TURN_VERSION,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
     INTERACTIVE_SMOKE_CHECK_TURN_VERSION,
-    REQUIRED_CHECK_EVIDENCE_VERSION,
     READY_CHECKPOINTS_TURN_VERSIONS,
     RESERVED_CHECK_TURN_VERSIONS,
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
@@ -81,10 +80,12 @@ from wairu.sessions.required_check import (
     check_reminder_needed,
     matches_verifier_call,
     readiness_result_sequence,
+    required_check_evidence_version,
     required_check_report,
     smoke_check_report,
     valid_check_after_rounds,
     valid_check_command,
+    valid_check_tail_lines,
     valid_checkpoints,
 )
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
@@ -647,10 +648,14 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
-            if "required_check_evidence" in body and (
+            if "required_check_tail_lines" in body and (
+                version not in CHECK_REMINDER_VERSIONS or not valid_check_tail_lines(body["required_check_tail_lines"])
+            ):
+                raise ValueError("Invalid recorded required-check output preview")
+            if {"required_check_evidence", "required_check_tail_lines"} & body.keys() and (
                 version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
-                or type(body["required_check_evidence"]) is not int
-                or body["required_check_evidence"] != REQUIRED_CHECK_EVIDENCE_VERSION
+                or type(evidence_version := body.get("required_check_evidence")) is not int
+                or evidence_version != required_check_evidence_version(body)
             ):
                 raise ValueError("Unsupported recorded required check evidence policy")
             limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
@@ -1567,11 +1572,12 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The reserved tool round requires a reminder for the exact verifier")
             if self.check_reminder_step is not None and body["step"] >= self.check_reminder_step and body["calls"]:
                 [call, *rest] = body["calls"]
-                if body["step"] != self.check_reminder_step or rest or not matches_verifier_call(call, self.opened["required_check"]):
+                if (body["step"] != self.check_reminder_step or rest
+                        or not matches_verifier_call(call, self.opened["required_check"], opening=self.opened)):
                     raise ValueError("A required-check reminder can only admit its exact verifier")
             if body["step"] in self.checkpoints and body["calls"]:
                 [call, *rest] = body["calls"]
-                if rest or not matches_verifier_call(call, self.checkpoint_command(body["step"])):
+                if rest or not matches_verifier_call(call, self.checkpoint_command(body["step"]), opening=self.opened):
                     raise ValueError("An early verification checkpoint can only admit its exact verifier")
             if (("max_tool_rounds" in self.opened or self.opened.get("tool_limit_synthesis"))
                     and body["calls"] and body["step"] >= self.tool_round_limit):
@@ -2658,7 +2664,7 @@ class CodingReceipts(JournalWriter):
             raise ValueError("A reserved check round requires an exact verifier")
         if "required_check" in body:
             body["required_check_profile_version"] = version
-            body["required_check_evidence"] = REQUIRED_CHECK_EVIDENCE_VERSION
+            body["required_check_evidence"] = required_check_evidence_version(body)
             if reserve_check_round:
                 if "checkpoints" in body:
                     version = (INTERACTIVE_READY_CHECKPOINTS_TURN_VERSION

@@ -256,6 +256,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     finish_case = finish.read_text() if finish.exists() else ""
     reminder = workspace / "check-reminder"
     reminder_case = reminder.read_text() if reminder.exists() else None
+    preview_fixture = (workspace / "check-tail-lines").is_file()
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
     file_config = workspace / "file-case"
     file_case = file_config.read_text() if file_config.exists() else ""
@@ -917,8 +918,14 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     [verifier_tool] = tools
                     assert verifier_tool.name == "run_command"
                     assert verifier_tool.parameters["properties"]["command"]["enum"] == [args["command"]]
+                    if preview_fixture:
+                        assert verifier_tool.parameters["required"] == ["command", "output_tail_lines"]
+                        assert verifier_tool.parameters["properties"]["output_tail_lines"] == {"type": "integer", "enum": [1]}
+                        args["output_tail_lines"] = 1
                     if reminder_case == "wrong":
                         args["command"] += " --wrong"
+                    elif reminder_case == "wrong-tail":
+                        args["output_tail_lines"] = 2
                 if search_version == "context":
                     name, args = "grep", {"pattern": "ContextMarker", "path": "context.py", "before": 1, "after": 1,
                                           "max_results": 1}
@@ -963,6 +970,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     assert "[approval_expired]" in last.content and "file checked" not in last.content
                     return {"message": {"role": "assistant", "content": "Remembered approval changed before execution."}}
                 assert "file checked" in last.content
+                if preview_fixture:
+                    assert "chars omitted" in last.content and "earlier verification output" not in last.content
                 if crash == "provider-verifier":
                     reached.set()
                     await asyncio.Event().wait()
@@ -2639,11 +2648,13 @@ def test_required_shell_check_distinguishes_later_reads_and_edits(workspace, fol
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
-@pytest.mark.parametrize("case", ["resume", "wrong"])
+@pytest.mark.parametrize("case", ["resume", "wrong", "wrong-tail"])
 def test_required_check_reminds_once_with_the_exact_verifier(workspace, case):
     (workspace / "check-reminder").write_text(case)
     verifier = f"{shlex.quote(sys.executable)} verify.py"
     flags = ["--require-check", verifier]
+    if case == "wrong-tail":
+        flags.extend(["--check-tail-lines", "1"])
     if case == "resume":
         turn = interrupted(workspace, "check-reminder", launch_options=flags)
         assert turn.check_reminder_step == 3 and not (workspace / "checks").exists()
@@ -2655,27 +2666,41 @@ def test_required_check_reminds_once_with_the_exact_verifier(workspace, case):
         code, result, diagnostics = run_host(workspace, [*flags, "-p", PROMPT])
         assert code != 0 and result["required_check"]["status"] == "missing", (result, diagnostics)
         assert not (workspace / "checks").exists()
+        if case == "wrong-tail":
+            assert result["required_check"]["output_tail_lines"] == 1
 
 
 @pytest.mark.parametrize("cut", ["check-reminder", "check-result"])
-def test_reserved_headless_tool_round_recovers_the_verifier_once(workspace, cut):
+@pytest.mark.parametrize("tail", [False, True], ids=["command-only", "tail-preview"])
+def test_reserved_headless_tool_round_recovers_the_verifier_once(workspace, cut, tail):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
     (workspace / "check-reminder").write_text("resume")
     command = f"{shlex.quote(sys.executable)} verify.py"
     options = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "3"]
+    if tail:
+        options.extend(["--check-tail-lines", "1"])
+        (workspace / "check-tail-lines").touch()
+        (workspace / "shell-nonzero").touch()
+        script = workspace / "verify.py"
+        script.write_text('print("earlier verification output")\n' + script.read_text() + "\nraise SystemExit(7)\n")
     turn = interrupted(workspace, cut, launch_options=options)
     assert (turn.ordinary_tool_round_limit, turn.tool_round_limit, turn.check_reminder_step) == (2, 3, 2)
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert (workspace / "checks").exists() is (cut == "check-result")
     resume = ["--resume-turn", turn.id]
     code, result, diagnostics = run_host(workspace, resume)
-    assert code == 0 and result["response"] == "Verified the edit.", (result, diagnostics)
+    expected = (EXIT_REQUIRED_CHECK_FAILED, "Verifier exited with code 7.") if tail else (0, "Verified the edit.")
+    assert (code, result["response"]) == expected, (result, diagnostics)
     assert result["tool_round_limit_reached"] == 3
     turn.load()
     check = result["required_check"]
     assert turn.status()["required_check"] == check
-    assert (check["status"], check["step"], check["exit_code"], check["ordinary_round_limit"]) == ("passed", 2, 0, 2)
+    assert (check["step"], check["ordinary_round_limit"]) == (2, 2)
+    assert (check["status"], check["exit_code"]) == (("failed", 7) if tail else ("passed", 0))
+    assert check.get("output_tail_lines") == (1 if tail else None)
     [call] = turn.steps[2]["calls"]
-    assert call["arguments"] == {"command": command}
+    assert call["arguments"] == {"command": command, **({"output_tail_lines": 1} if tail else {})}
     assert check["result_sequence"] == turn.result_sequences[turn.call_key(2, call["id"])]
     assert not turn.steps[3]["calls"]
     assert run_host(workspace, resume)[:2] == (code, result)
@@ -3175,6 +3200,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             verifier.write(f"raise SystemExit({exit_code})\n")
     before = fixture.snapshot(workspace)
     before_git = fixture.git_state(workspace)
+    preview = 8 if reservation else None
     class VerifierScript(ApprovalScript):
         def answer(self, body):
             if reservation and fixture.TITLE not in json.dumps(body["messages"]):
@@ -3183,8 +3209,9 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                     function = tool["function"]
                     assert function["name"] == "run_command"
                     assert function["parameters"] == {
-                        "type": "object", "additionalProperties": False, "required": ["command"],
-                        "properties": {"command": {"type": "string", "enum": [verifier]}},
+                        "type": "object", "additionalProperties": False, "required": ["command", "output_tail_lines"],
+                        "properties": {"command": {"type": "string", "enum": [verifier]},
+                                       "output_tail_lines": {"type": "integer", "enum": [preview]}},
                     }
                 elif len(self.checks) == 3:
                     assert not body.get("tools")
@@ -3192,6 +3219,8 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
 
     script = VerifierScript("wairu", workspace, counter, "allow")
     verifier = script.steps[2][1]["command"]
+    if preview is not None:
+        script.steps[2][1]["output_tail_lines"] = preview
     outcome = "failed" if exit_code else "passed"
     line = f"{outcome} (exit {exit_code})".encode()
 
@@ -3211,7 +3240,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         if reservation:
             launch_check.extend(["--max-tool-rounds", "3"])
         if reservation == "cli":
-            launch_check.append("--reserve-check-round")
+            launch_check.extend(["--reserve-check-round", "--check-tail-lines", str(preview)])
 
         with Peer([*command, *launch_check, "--session", "owner"], env, workspace, 65,
                   tmp_path / "required-check.log") as peer:
@@ -3223,10 +3252,12 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 if reservation == "slash":
                     peer.send(b"/verify reserve\r")
                     peer.terminal(b"Final tool round reserved for verification.")
+                    peer.send(f"/verify --tail-lines {preview}\r".encode())
+                    peer.terminal(b"8 final lines per stream")
                 peer.send(b"/verify save\r")
                 peer.terminal(b"Workspace verifier saved.")
                 assert read_workspace_check_selection(journal, str(workspace)) == RequiredCheckSelection(
-                    verifier, reserve_round=reservation == "slash",
+                    verifier, reserve_round=reservation == "slash", output_tail_lines=preview,
                 )
                 assert not script.requests and not counter.exists()
             peer.send(f"/model deepseek:{fixture.MODEL}\r".encode())
@@ -3284,6 +3315,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         check = reply["required_check"]
         assert check == summary["required_check"] and check["status"] == outcome and check["exit_code"] == exit_code
         assert check.get("ordinary_round_limit") == (2 if reservation else None)
+        assert check.get("output_tail_lines") == preview
         [history] = recorded_transcript_ranges(journal, str(workspace), "owner", pending.opened["llmcore_session_id"])
         restored = list(recorded_turn_rows(history))[-1]
         assert restored["required_check"] == check and (restored.get("kind") == "diagnostic") == bool(exit_code)

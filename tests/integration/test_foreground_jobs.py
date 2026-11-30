@@ -490,8 +490,8 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
             assert exchange[0] == ("call", "run_command")
             feedback.append(exchange[1][1])
             return "Acknowledged the shell result."
-        options = {"output_tail_lines": 1} if action == "recover_tail" else {}
-        return "shell", "run_command", {"command": shell, "timeout": 45, **options}
+        options = {"output_tail_lines": 1} if action == "recover_tail" else {"timeout": 45}
+        return "shell", "run_command", {"command": shell, **options}
 
     class JobEditor(EditorClient):
         def __init__(self, root):
@@ -509,7 +509,8 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
     model.answer = answer
     editor = JobEditor(workspace)
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
-    await asyncio.to_thread(write_workspace_check, journal, str(workspace), shell)
+    preview = 1 if action == "recover_tail" else None
+    await asyncio.to_thread(write_workspace_check, journal, str(workspace), shell, output_tail_lines=preview)
     host = HostService(journal, str(workspace))
     async with connect(editor) as (connection, process):
         session = await _new(connection, workspace, notices=True)
@@ -605,6 +606,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
         [saved] = receipts.results.values()
         assert check["status"] == ("passed" if action == "pass" else "failed")
         assert check["exit_code"] == exit_code and check["result_sequence"] == saved["sequence"]
+        assert check.get("output_tail_lines") == preview
         if action == "recover_hooks":
             assert (workspace / "before-tool").read_text() == "guard\n"
             assert not (workspace / "after-tool").exists()

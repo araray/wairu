@@ -110,13 +110,15 @@ from wairu.sessions.required_check import (
     HEADLESS_READY_CHECKPOINTS_TURN_VERSION,
     HEADLESS_SMOKE_CHECK_TURN_VERSION,
     HEADLESS_CHECKPOINT_TURN_VERSION,
-    REQUIRED_CHECK_EVIDENCE_VERSION,
     RESERVED_CHECK_FIELDS,
     REQUIRED_CHECK_TURN_VERSION,
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
     required_check_report,
     reserved_check_fields,
+    required_check_evidence_version,
     valid_check_command,
+    valid_check_tail_lines,
+    verifier_prompt_command,
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
@@ -224,6 +226,7 @@ def print_command(
     tool_round_limit: int | None = None,
     require_check: str | None = None,
     reserve_check_round: bool = False,
+    check_tail_lines: int | None = None,
     scoped_instructions_default: bool = False,
     swarm: bool = False,
     swarm_retry: str | None = None,
@@ -284,6 +287,11 @@ def print_command(
         record_turn |= resume_turn is None
     if reserve_check_round and (require_check is None or resume_turn is not None or preview_context):
         print("Error: --reserve-check-round requires a new Lite turn with --require-check.", file=sys.stderr)
+        return EXIT_FATAL
+    if check_tail_lines is not None and (
+        require_check is None or resume_turn is not None or not valid_check_tail_lines(check_tail_lines)
+    ):
+        print("Error: --check-tail-lines requires a new --require-check and a preview of 1 to 2000 lines.", file=sys.stderr)
         return EXIT_FATAL
 
     if engine is not None and engine not in ENGINES:
@@ -397,6 +405,8 @@ def print_command(
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
         if reserve_check_round:
             check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
+        if check_tail_lines is not None:
+            check_fields["required_check_tail_lines"] = check_tail_lines
         output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1027,7 +1037,7 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
             version = REQUIRED_CHECK_TURN_VERSION
         opening.update(
             required_check_profile_version=opening["version"],
-            required_check_evidence=REQUIRED_CHECK_EVIDENCE_VERSION,
+            required_check_evidence=required_check_evidence_version(opening),
             version=version,
         )
     before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None
@@ -1228,7 +1238,9 @@ async def _run_headless(
             if handled:
                 return exit_code
 
-        command = receipts.opened.get("required_check") if receipts else (opening_preview or {}).get("required_check")
+        check_opening = receipts.opened if receipts else opening_preview or {}
+        command = check_opening.get("required_check")
+        check_tail_lines = check_opening.get("required_check_tail_lines")
         saved_prompt = receipts.headless_prompt if receipts else None
         prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None
         native_tools = native_tool_feedback_supported(llmcore, tool_role)
@@ -1244,6 +1256,7 @@ async def _run_headless(
             saved_prompt = capture_headless_prompt(
                 runtime, tools_text, command, response_schema, recall=recall,
                 checkpoint=("check_after_rounds" in receipts.opened and "check_checkpoint_command" not in receipts.opened),
+                check_tail_lines=check_tail_lines,
             )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
@@ -1334,7 +1347,9 @@ async def _run_headless(
             system_prompt = (headless_prompt_text(saved_prompt) if saved_prompt else
                              _build_system_prompt(runtime, tools_for_prompt, native=native_tools))
             if saved_prompt is None and command is not None:
-                system_prompt += "\n\n" + runtime.render(CHECK_SPELL, command=json.dumps(command))
+                system_prompt += "\n\n" + runtime.render(
+                    CHECK_SPELL, command=verifier_prompt_command(command, check_tail_lines),
+                )
             response_options = {}
             if response_schema:
                 if saved_prompt is None:

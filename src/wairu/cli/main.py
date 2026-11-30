@@ -43,6 +43,7 @@ from wairu.cli.commands.workflow import app as workflow_app
 from wairu.cli.commands.worktree import app as worktree_app
 from wairu.config import get_user_data_dir
 from wairu.exceptions import WairuError
+from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES
 
 
 def _silence_third_party_progress_bars() -> None:
@@ -354,6 +355,9 @@ def main_callback(
     reserve_check_round: bool = typer.Option(
         False, "--reserve-check-round", help="Keep the final tool round for --require-check in a new Lite turn.",
     ),
+    check_tail_lines: int | None = typer.Option(
+        None, "--check-tail-lines", min=1, max=MAX_OUTPUT_TAIL_LINES, help="Keep this many final lines per verifier output stream.",
+    ),
     allowed_tools: Optional[str] = typer.Option(
         None,
         "--allowed-tools",
@@ -447,6 +451,8 @@ def main_callback(
         record_turn |= print_prompt is not None
     if reserve_check_round and (require_check is None or resume_turn is not None or preview_context):
         raise typer.BadParameter("Use --reserve-check-round with --require-check for new Lite turns.")
+    if check_tail_lines is not None and (require_check is None or resume_turn is not None):
+        raise typer.BadParameter("Use --check-tail-lines with --require-check for new Lite turns.")
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
@@ -531,6 +537,7 @@ def main_callback(
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 **({"require_check": require_check} if require_check is not None else {}),
                 **({"reserve_check_round": True} if reserve_check_round else {}),
+                **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
                 allowed_tools=allowed_tools,
                 permission_mode=permission_mode,
                 image=image,
@@ -570,6 +577,7 @@ def main_callback(
             **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
             **({"required_check": require_check} if require_check is not None else {}),
             **({"reserve_check_round": True} if reserve_check_round else {}),
+            **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
             **({"continue_session": True} if continue_session else {}),
             **({"resume_session": resume_session} if resume_session is not None else {}),
         )
@@ -971,6 +979,9 @@ def run(
     reserve_check_round: bool = typer.Option(
         False, "--reserve-check-round", help="Keep the final tool round for --require-check in new Lite turns.",
     ),
+    check_tail_lines: int | None = typer.Option(
+        None, "--check-tail-lines", min=1, max=MAX_OUTPUT_TAIL_LINES, help="Keep this many final lines per verifier output stream.",
+    ),
     continue_session: bool = typer.Option(
         False, "--continue", help="Reopen the latest recorded conversation in this workspace.",
     ),
@@ -1069,6 +1080,7 @@ def run(
         **({"response_schema": schema} if schema is not None else {}),
         **({"required_check": require_check} if require_check is not None else {}),
         **({"reserve_check_round": True} if reserve_check_round else {}),
+        **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
         **trace_options,
     )
 

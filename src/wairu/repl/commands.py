@@ -1085,11 +1085,12 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "verify", options=("default", "off", "reserve", "save", "unreserve"),
+        "verify", options=("--tail-lines", "default", "off", "reserve", "save", "unreserve"),
         help=(
             "Choose the required shell check for new coding turns\n"
             "/verify           Show the current verifier\n"
             "/verify COMMAND   Use the exact shell command, with normal tool approval\n"
+            "/verify --tail-lines N   Keep N final lines per stream, or 0 for the default preview\n"
             "/verify reserve   Keep the final tool round for this command\n"
             "/verify unreserve Use the ordinary tool budget for this command\n"
             "/verify off       Turn verification off for new turns\n"
@@ -1109,6 +1110,8 @@ class REPLCommandHandler:
                 console.print("Required shell check off for new turns.")
             else:
                 console.print(Text(f"Required shell check for new turns\n{_escape_terminal_controls(check)}"), soft_wrap=True)
+                if (lines := self.session.check_tail_lines) is not None:
+                    console.print(f"Output preview · {lines:,} final lines per stream.")
                 if self.session.reserve_check_round:
                     console.print("Final tool round reserved for verification.")
         return True
