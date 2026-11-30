@@ -8,6 +8,7 @@ import http.client
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 import select
 import shutil
 import socket
@@ -30,7 +31,9 @@ _RENDERERS = {
 _CANVAS = "canvas[data-chess-webgl]"
 _START_LOCAL = '[data-chess-start="local"]'
 _ACTIVE_GAME = "[data-chess-game]"
-_KNOWN_SCRIPTS = ("app.js", "webgl.js")
+_ASSET_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:js|mjs|cjs|css)\Z")
+_PENDING_ASSET_LIMIT = 64
+_ASSET_FAILURE_LIMIT = 8
 _FAILURE_SNAPSHOT = """
 (() => {
     const canvas = document.querySelector('canvas[data-chess-webgl]');
@@ -94,13 +97,28 @@ class _Page:
         self.exceptions = 0
         self.first_static_exception = None
         self.game_requests = {}
+        self.document_loader = None
+        self.static_requests = {}
+        self.static_failures = {}
+
+    def static_asset(self, url):
+        if not isinstance(url, str) or not url.startswith(self.static_url):
+            return None
+        name = url[len(self.static_url):len(self.static_url) + 193].partition("?")[0].partition("#")[0]
+        return name if len(name) <= 192 and _ASSET_PATH.fullmatch(name) else None
+
+    def record_static_failure(self, loader, asset, **failure):
+        if (self.document_loader is None or self.document_loader == loader) and len(self.static_failures) < _ASSET_FAILURE_LIMIT:
+            self.static_failures.setdefault((loader, asset), {"path": f"/static/{asset}", **failure})
 
     def exception_location(self, details):
         frames = details.get("stackTrace", {}).get("callFrames", ())
         for frame in (details, *frames):
-            url = frame.get("url", "")
-            if url.startswith(self.static_url) and (script := url[len(self.static_url):]) in _KNOWN_SCRIPTS:
-                return {"script": script, "line": frame["lineNumber"] + 1, "column": frame["columnNumber"] + 1}
+            script = self.static_asset(frame.get("url"))
+            line, column = frame.get("lineNumber"), frame.get("columnNumber")
+            if (script and not script.endswith(".css") and type(line) is int and type(column) is int
+                    and min(line, column) >= 0):
+                return {"script": script, "line": line + 1, "column": column + 1}
         return None
 
     def observe(self, frame):
@@ -114,13 +132,27 @@ class _Page:
         elif event == "Network.requestWillBeSent":
             params = frame["params"]
             request = params["request"]
+            request_id = params["requestId"]
             if (request["method"] == "POST" and request["url"] == self.game_url
                     and len(self.game_requests) < 8):
-                self.game_requests[params["requestId"]] = None
+                self.game_requests[request_id] = None
+            self.static_requests.pop(request_id, None)  # Redirects reuse the request ID.
+            if len(self.static_requests) < _PENDING_ASSET_LIMIT and (asset := self.static_asset(request["url"])):
+                self.static_requests[request_id] = params.get("loaderId"), asset
         elif event == "Network.responseReceived":
             params = frame["params"]
+            response = params["response"]
+            status = response["status"]
             if params["requestId"] in self.game_requests:
-                self.game_requests[params["requestId"]] = params["response"]["status"]
+                self.game_requests[params["requestId"]] = status
+            if 400 <= status <= 599 and (asset := self.static_asset(response.get("url"))):
+                self.static_requests.pop(params["requestId"], None)
+                self.record_static_failure(params.get("loaderId"), asset, http_status=int(status))
+        elif event in ("Network.loadingFinished", "Network.loadingFailed"):
+            params = frame["params"]
+            request = self.static_requests.pop(params["requestId"], None)
+            if request and event == "Network.loadingFailed" and not params.get("canceled"):
+                self.record_static_failure(*request, load_failed=True)
 
     def call(self, method, **params):
         self.sequence += 1
@@ -141,6 +173,8 @@ class _Page:
         navigation = self.call("Page.navigate", url=origin)
         loader = navigation.get("loaderId")
         _require(loader and "errorText" not in navigation, "page_navigation_failed")
+        self.document_loader = loader
+        self.static_failures = {key: row for key, row in self.static_failures.items() if key[0] == loader}
         deadline = time.monotonic() + 4
         while loader not in self.loaded_documents and time.monotonic() < deadline:
             # A protocol roundtrip receives lifecycle events dispatched while the page loads.
@@ -192,11 +226,13 @@ class _Page:
                              issue="visible_canvas_has_no_webgl_draws")
         return self.evaluate(f'window.__wairuChessDraws(document.querySelector({json.dumps(_CANVAS)}))')
 
-    def failure_observations(self):
-        snapshot = self.evaluate(_FAILURE_SNAPSHOT)
-        return {**snapshot, "game_creation_http_statuses": list(self.game_requests.values()),
-                "javascript_exceptions": self.exceptions,
-                "first_static_exception": self.first_static_exception}
+    def failure_observations(self, snapshot=None):
+        result = {**(snapshot or {}), "game_creation_http_statuses": list(self.game_requests.values()),
+                  "javascript_exceptions": self.exceptions, "first_static_exception": self.first_static_exception}
+        failures = [row for (loader, _), row in self.static_failures.items() if loader == self.document_loader]
+        if failures:
+            result["static_asset_failures"] = failures
+        return result
 
     def screenshot_patch(self, point):
         from PIL import Image
@@ -246,8 +282,10 @@ def _grade_page(page, client, origin, renderer):
             case = {"passed": True, **({"observations": observations} if observations else {})}
         except GradeFailure as exc:
             case = {"passed": False, "reason": str(exc)}
+            snapshot = None
             with suppress(GradeFailure, OSError, ValueError, WebSocketException):
-                case["observations"] = page.failure_observations()
+                snapshot = page.evaluate(_FAILURE_SNAPSHOT)
+            case["observations"] = page.failure_observations(snapshot)
         except (OSError, ValueError, http.client.HTTPException, WebSocketException) as exc:
             case = {"passed": False, "reason": "browser_connection_failed", "detail": type(exc).__name__}
         checks.append({"case": name, "renderer": renderer, "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
