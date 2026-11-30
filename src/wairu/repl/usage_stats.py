@@ -1452,6 +1452,13 @@ def _checkpoints(report):
 
 def _checkpoint_row(checkpoint):
     summary = f"after {checkpoint['after_rounds']} tool rounds"
+    if "ready_command_sha256" in checkpoint:
+        if ready := checkpoint.get("ready_result_sequence"):
+            summary = f"at step {checkpoint['step']} following readiness result #{ready}"
+        elif "step" in checkpoint:
+            summary = f"at round deadline {checkpoint['after_rounds']}"
+        else:
+            summary = f"after a passing readiness check or {checkpoint['after_rounds']} tool rounds"
     if sequence := checkpoint.get("sequence"):
         summary += f" · requested at journal #{sequence}"
     else:

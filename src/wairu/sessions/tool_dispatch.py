@@ -2744,6 +2744,7 @@ class ToolDispatcher:
             SMOKE_CHECK_FEEDBACK,
             check_reminder_needed,
             checkpoint_repair_prompt,
+            readiness_guidance,
             required_check_report,
             smoke_check_report,
         )
@@ -3332,8 +3333,9 @@ class ToolDispatcher:
                 check_tool = next((tool for tool in llmcore_tools or () if tool.name == "run_command"), None)
         if reserves_check and check_tool is None:
             raise UnsettledTurn("contract_changed", "A reserved check requires the built-in local shell tool")
-        if reserves_check and start == 0 and receipts.check_checkpoint_due(0):
-            await receipts.add("check.checkpoint", "0", step=0)
+        if reserves_check and start == 0 and (checkpoint := receipts.check_checkpoint_candidate(0)):
+            await receipts.add("check.checkpoint", "0", **checkpoint)
+        initial_readiness = readiness_guidance(receipts.opened) if reserves_check else None
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         for _round in range(start, round_limit):
@@ -3398,6 +3400,10 @@ class ToolDispatcher:
                     if not supports_request_guidance(self._llmcore):
                         raise UnsettledTurn("contract_changed", "A starting checkpoint requires native request guidance")
                     guidance = f"{guidance}\n\n{CHECKPOINT_PROMPT}" if guidance else CHECKPOINT_PROMPT
+                if initial_readiness and _round == 0:
+                    if not supports_request_guidance(self._llmcore):
+                        raise UnsettledTurn("contract_changed", "Readiness checkpoints require native request guidance")
+                    guidance = f"{guidance}\n\n{initial_readiness}" if guidance else initial_readiness
                 steered = None
                 while worker_inbox and not worker_turn:
                     try:
@@ -3878,8 +3884,8 @@ class ToolDispatcher:
             ):
                 break
 
-            if reserves_check and tool_stall is None and receipts.check_checkpoint_due(_round + 1):
-                await receipts.add("check.checkpoint", str(_round + 1), step=_round + 1)
+            if reserves_check and tool_stall is None and (checkpoint := receipts.check_checkpoint_candidate(_round + 1)):
+                await receipts.add("check.checkpoint", str(_round + 1), **checkpoint)
             if reserves_check and tool_stall is None and (finish := receipts.check_finish_candidate(_round + 1)):
                 await receipts.add("check.finish", str(_round + 1), **finish)
                 check_finish_step = finish["step"]
@@ -4894,7 +4900,7 @@ class ToolDispatcher:
         command = call["arguments"].get("command")
         key = receipts.call_key(step, call["id"])
         if (command in (receipts.opened.get("required_check"), receipts.opened.get("check_checkpoint_command"))
-                or any(command == row["command"] for row in receipts.opened.get("checkpoints", ()))
+                or any(command in (row["command"], row.get("ready_after")) for row in receipts.opened.get("checkpoints", ()))
                 or key in receipts.requests
                 or key in receipts.approvals or key in receipts.effects):
             return None
@@ -5461,7 +5467,11 @@ class ToolDispatcher:
             if required is not None and step in receipts.checkpoints:
                 required = receipts.checkpoint_command(step)
             recover_command = saved_commands_enabled(receipts.coding_rolling_policy)
-            if ((recover_command or (required is not None and call["arguments"].get("command") == required))
+            command = call["arguments"].get("command")
+            readiness_probe = command is not None and any(
+                row.get("ready_after") == command for row in receipts.opened.get("checkpoints", ())
+            )
+            if ((recover_command or readiness_probe or (required is not None and command == required))
                     and call["name"] == "run_command" and result.get("success") is True
                     and (receipts.effects.get(key, {}).get("proof") or {}).get("foreground_job")):
                 from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES

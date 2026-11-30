@@ -420,7 +420,8 @@ class CodingFrames:
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind in {"check.checkpoint", "check.reminder"}:
-            self.emit(kind, step=body["step"], **origin)
+            self.emit(kind, **{key: body[key] for key in ("step", "after_rounds", "ready_result_sequence") if key in body},
+                      **origin)
         elif kind == "check.finish":
             self.emit(kind, step=body["step"], result_sequence=body["result_sequence"], **origin)
         elif kind == "attempt.started":

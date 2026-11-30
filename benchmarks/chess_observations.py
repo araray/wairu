@@ -345,6 +345,8 @@ def _verification_steps(marks, requests, tool_calls):
             row["turn_id"] = turn
         if mark["type"] == "check.finish":
             row["result_sequence"] = mark["result_sequence"]
+        elif mark["type"] == "check.checkpoint":
+            row.update({key: mark[key] for key in ("after_rounds", "ready_result_sequence") if key in mark})
         for _, request in attempts:
             for index in request["tool_calls"]:
                 call = tool_calls[index - 1]

@@ -9966,6 +9966,24 @@ checks and before the final reserve. Each smoke command must differ from
 the required verifier. `wairu turn usage ID --json` shows the ordered
 `checkpoints` list with a separate result for each command.
 
+To check as soon as a component is ready, set `ready_after` on its entry.
+
+```toml
+[[wairu.protocol.checkpoints]]
+ready_after = "python3 scripts/check_server_ready.py"
+command = "python3 scripts/check_browser_play.py"
+after_rounds = 12
+```
+
+Wairu tells the model about the readiness command on the opening request.
+A recorded passing result from that exact standalone `run_command` can
+bring the next scheduled check forward. The command uses normal approvals.
+If there is no passing result in the preceding ordinary tool round, Wairu
+can still request the smoke check at the round deadline. The schedule keeps
+its order and the reserved final verifier. `checkpoints` and JSONL expose the
+actual step, deadline and readiness result cursor when readiness triggered
+the check. Resume uses the original schedule and its admitted check step.
+
 When the selected verifier covers the whole task, set
 `finish_after_check = true` under `[wairu.protocol]` and reserve the final
 round. An early checkpoint still leaves ordinary tools available. A later

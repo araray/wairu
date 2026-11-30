@@ -21,7 +21,12 @@ HEADLESS_SMOKE_CHECK_TURN_VERSION = 42
 INTERACTIVE_SMOKE_CHECK_TURN_VERSION = 43
 HEADLESS_CHECKPOINTS_TURN_VERSION = 44
 INTERACTIVE_CHECKPOINTS_TURN_VERSION = 45
-CHECKPOINTS_TURN_VERSIONS = (HEADLESS_CHECKPOINTS_TURN_VERSION, INTERACTIVE_CHECKPOINTS_TURN_VERSION)
+HEADLESS_READY_CHECKPOINTS_TURN_VERSION = 46
+INTERACTIVE_READY_CHECKPOINTS_TURN_VERSION = 47
+READY_CHECKPOINTS_TURN_VERSIONS = (HEADLESS_READY_CHECKPOINTS_TURN_VERSION, INTERACTIVE_READY_CHECKPOINTS_TURN_VERSION)
+CHECKPOINTS_TURN_VERSIONS = (
+    HEADLESS_CHECKPOINTS_TURN_VERSION, INTERACTIVE_CHECKPOINTS_TURN_VERSION, *READY_CHECKPOINTS_TURN_VERSIONS,
+)
 SMOKE_CHECK_TURN_VERSIONS = (HEADLESS_SMOKE_CHECK_TURN_VERSION, INTERACTIVE_SMOKE_CHECK_TURN_VERSION)
 CHECK_FINISH_TURN_VERSIONS = (HEADLESS_CHECK_FINISH_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION)
 CHECKPOINT_TURN_VERSIONS = (36, 37, HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION,
@@ -37,11 +42,13 @@ RESERVED_CHECK_TURN_VERSIONS = (
 HEADLESS_CHECK_TURN_VERSIONS = (
     27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, 36, HEADLESS_CHECKPOINT_TURN_VERSION,
     HEADLESS_CHECK_FINISH_TURN_VERSION, HEADLESS_SMOKE_CHECK_TURN_VERSION, HEADLESS_CHECKPOINTS_TURN_VERSION,
+    HEADLESS_READY_CHECKPOINTS_TURN_VERSION,
 )
 INTERACTIVE_CHECK_TURN_VERSIONS = (
     28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     37, INTERACTIVE_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION,
     INTERACTIVE_SMOKE_CHECK_TURN_VERSION, INTERACTIVE_CHECKPOINTS_TURN_VERSION,
+    INTERACTIVE_READY_CHECKPOINTS_TURN_VERSION,
 )
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
@@ -89,10 +96,15 @@ def valid_checkpoints(value: object, tool_round_limit: int, required_command: ob
         return False
     previous = -2
     for row in value:
-        if (not isinstance(row, dict) or row.keys() != {"after_rounds", "command"}
+        if (not isinstance(row, dict) or row.keys() not in ({"after_rounds", "command"}, {"after_rounds", "command", "ready_after"})
                 or not valid_check_after_rounds(step := row["after_rounds"], tool_round_limit)
                 or step < previous + 2 or not valid_check_command(row["command"])
                 or row["command"] == required_command):
+            return False
+        if "ready_after" in row and (
+            not step or not valid_check_command(row["ready_after"])
+            or row["ready_after"] in (row["command"], required_command)
+        ):
             return False
         previous = step
     return True
@@ -108,7 +120,8 @@ def reserved_check_fields(protocol: object, tool_round_limit: int, required_comm
         if not valid_checkpoints(protocol["checkpoints"], tool_round_limit, required_command):
             raise ValueError(
                 "[wairu.protocol] checkpoints needs one to eight entries with after_rounds and a smoke command "
-                "distinct from the required check. Leave an ordinary round between checkpoints and before the final check."
+                "distinct from the required check. Leave an ordinary round between deadlines and before the final check. "
+                "Optional ready_after needs a distinct readiness command and a positive after_rounds deadline."
             )
         fields["checkpoints"] = [dict(row) for row in protocol["checkpoints"]]
     if "check_after_rounds" in protocol:
@@ -237,7 +250,7 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     return {**report, **_shell_check_result(turn, step, key, detect_stale=True)}
 
 
-def smoke_check_report(turn, step: int, command: str) -> dict:
+def smoke_check_report(turn, step: int | None, command: str) -> dict:
     report = {"command_sha256": contract_digest({"command": command}),
               "status": "missing" if turn.closed else "pending"}
     if step not in turn.checkpoints:
@@ -277,6 +290,27 @@ def _shell_check_result(turn, step, key, *, detect_stale):
     return report
 
 
+def readiness_result_sequence(turn, step: int, command: str) -> int | None:
+    """Find a current passing readiness receipt in the preceding ordinary round."""
+    calls = turn.steps.get(step, {}).get("calls", ())
+    if step in turn.checkpoints or len(calls) != 1 or not matches_verifier_call(calls[0], command):
+        return None
+    result = _shell_check_result(turn, step, turn.call_key(step, calls[0]["id"]), detect_stale=True)
+    return result["result_sequence"] if result["status"] == "passed" else None
+
+
+def readiness_guidance(opening: dict) -> str | None:
+    probes = list(dict.fromkeys(row["ready_after"] for row in opening.get("checkpoints", ()) if "ready_after" in row))
+    if not probes:
+        return None
+    return (
+        "The operator configured readiness commands for early smoke checks. When the corresponding component is in place, "
+        "call run_command with its exact readiness command as a standalone call under the normal approval policy. "
+        "A passing result can bring the smoke check forward. The required final verifier still governs completion.\n"
+        + json.dumps(probes, ensure_ascii=False)
+    )
+
+
 def check_reminder_needed(turn) -> bool:
     report = required_check_report(turn)
     return report is not None and (
@@ -293,7 +327,10 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     if required_check_report(turn, pending=True)["status"] == "passed":
         return None
     remaining = turn.ordinary_tool_round_limit - step
-    remaining -= sum(row["after_rounds"] > step for row in turn.opened.get("checkpoints", ()))
+    remaining -= sum(
+        row["after_rounds"] > step and row["after_rounds"] not in turn.checkpoint_allocations
+        for row in turn.opened.get("checkpoints", ())
+    )
     budget = ("One ordinary tool round remains" if remaining == 1 else
               f"{remaining} ordinary tool rounds remain")
     return (

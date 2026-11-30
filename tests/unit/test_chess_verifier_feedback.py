@@ -1,4 +1,4 @@
-from benchmarks.chess_observations import _verification_invocation
+from benchmarks.chess_observations import _verification_invocation, report_activity
 from benchmarks.chess_verifier_feedback import project_test_feedback
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.pytest_output import pytest_summary_counts
@@ -67,3 +67,13 @@ def test_verification_observer_distinguishes_exact_calls_from_recorded_shell_wra
         ("cat /gate/check.py", None),
     ):
         assert _verification_invocation(verifier, {"name": "run_command", "arguments": {"command": command}}) == relation
+
+
+def test_chess_observer_retains_readiness_cursor_and_checkpoint_deadline():
+    frames = []
+    projector = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
+    projector.receipt("check.checkpoint", {"step": 3, "after_rounds": 5, "ready_result_sequence": 18}, 19, replayed=True)
+    assert report_activity(frames)["verification_steps"] == [{
+        "kind": "check.checkpoint", "step": 3, "after_rounds": 5, "ready_result_sequence": 18,
+        "sequence": 19, "request_sequences": [], "calls": [],
+    }]

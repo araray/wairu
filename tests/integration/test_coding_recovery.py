@@ -235,6 +235,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reserved_recheck = check_followup in ("reserved-edit", "reserved-failed-edit")
     early_check = workspace / "early-check"
     early_case = early_check.read_text() if early_check.exists() else None
+    readiness_step = {"readiness": 3, "readiness-deadline": 4}.get(early_case)
     opening_checkpoint = early_case in {"opening", "opening-smoke", "staged-smoke"}
     declined_checkpoint = early_case == "decline"
     legacy_checkpoint = (workspace / "legacy-checkpoint").exists()
@@ -399,7 +400,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "grep": "d9923a0f0837c7daff3c3aa836d479991d61c6eae484e31a7f3dd75edf664b5f",
                 },
             }[search_version]
-        if opening_checkpoint:
+        if opening_checkpoint or readiness_step is not None:
             assert sum(m.content.count(PROMPT) for m in context if m.role == "user") >= 1
         else:
             assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
@@ -733,7 +734,30 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
-        if early_case == "staged-smoke":
+        if readiness_step is not None:
+            step = len(feedback)
+            python = shlex.quote(sys.executable)
+            if step in (readiness_step, 6):
+                command = f"{python} {'startup' if step == readiness_step else 'verify'}.py"
+                [verifier] = tools
+                assert verifier.name == "run_command" and verifier.parameters["properties"]["command"]["enum"] == [command]
+                name, args = "run_command", {"command": command}
+            elif step in (0, 2):
+                command = f"{python} readiness.py"
+                if step == 0:
+                    assert any("configured readiness commands" in message.content and command in message.content
+                               for message in context), "Opening readiness guidance missing"
+                assert any(tool.name == "patch_file" for tool in tools)
+                name, args = "run_command", {"command": command}
+            elif step == 7:
+                assert not tools and "Exit code: 0" in feedback[-1].content
+                return {"message": {"role": "assistant", "content": "The ready project passed."}}
+            else:
+                assert any(tool.name == "patch_file" for tool in tools)
+                value = 1 if step == 1 else 3 if step == 5 else 2
+                name, args = "patch_file", {"path": "answer.py", "old_string": f"value = {value}",
+                                             "new_string": f"value = {value + 1}"}
+        elif early_case == "staged-smoke":
             step = len(feedback)
             shell_commands = {0: "startup.py", 2: "play.py", 4: "verify.py"}
             if step in shell_commands:
@@ -2850,6 +2874,58 @@ def test_headless_smoke_pass_cannot_satisfy_failed_final_verifier(workspace):
     assert checkpoint["status"] == "passed" and checkpoint["step"] == 0 and checkpoint["exit_code"] == 0
     assert checkpoint["command_sha256"] != result["required_check"]["command_sha256"]
     assert smoke not in json.dumps(checkpoint)
+
+
+@pytest.mark.parametrize("trigger", ["readiness", "readiness-deadline"])
+def test_headless_resumes_readiness_checkpoint_at_its_admitted_step(workspace, trigger):
+    (workspace / "early-check").write_text(trigger)
+    (workspace / "readiness.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("readiness-effects").open("a") as out: out.write("once\\n")\n'
+        f'assert Path("answer.py").read_text() == "value = {2 if trigger == "readiness" else 3}\\n"\n'
+    )
+    (workspace / "startup.py").write_text(
+        'from pathlib import Path\n'
+        'assert Path("answer.py").read_text() in ("value = 2\\n", "value = 3\\n")\n'
+        'with Path("startup-effects").open("a") as out: out.write("once\\n")\n'
+    )
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\nassert Path("answer.py").read_text() == "value = 4\\n"\n'
+    )
+    config = workspace / "fixture.toml"
+    standard = config.read_text()
+    python = shlex.quote(sys.executable)
+    readiness = f"{python} readiness.py"
+    smoke = f"{python} startup.py"
+    config.write_text(
+        standard + '\n[wairu.protocol]\nfinish_after_check=true\ncheckpoints=['
+        + f'{{after_rounds=4, command={json.dumps(smoke)}, ready_after={json.dumps(readiness)}}}]\n'
+    )
+    turn = interrupted(workspace, "check-checkpoint", launch_options=[
+        "--require-check", f"{python} verify.py", "--reserve-check-round", "--max-tool-rounds", "7",
+    ])
+    step = 3 if trigger == "readiness" else 4
+    assert turn.opened["version"] == 46 and list(turn.checkpoints) == [step]
+    assert turn.checkpoint_command(step) == smoke and step not in turn.steps
+    assert not (workspace / "startup-effects").exists()
+    [checkpoint] = turn.status()["checkpoints"]
+    assert checkpoint["step"] == step and checkpoint["after_rounds"] == 4
+    probe = turn.steps[2]["calls"][0]
+    probe_result = turn.results[turn.call_key(2, probe["id"])]
+    if trigger == "readiness":
+        assert checkpoint["ready_result_sequence"] == probe_result["sequence"]
+    else:
+        assert "ready_result_sequence" not in checkpoint
+    assert smoke not in json.dumps(checkpoint) and readiness not in json.dumps(checkpoint)
+    config.write_text(standard)
+    code, result, diagnostics = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "The ready project passed.", (result, diagnostics)
+    turn.load()
+    assert list(turn.checkpoints) == [step] and turn.check_finish["step"] == 7
+    assert result["required_check"]["step"] == 6 and result["required_check"]["status"] == "passed"
+    assert turn.status()["checkpoints"][0]["result"]["status"] == "passed"
+    assert (workspace / "startup-effects").read_text() == "once\n"
+    assert (workspace / "readiness-effects").read_text() == "once\nonce\n"
 
 
 def test_headless_replays_two_distinct_smoke_checks_after_process_loss(workspace):

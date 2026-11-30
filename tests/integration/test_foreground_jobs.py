@@ -109,6 +109,55 @@ main()
                         "saved_bytes": projection["original_bytes"] - projection["projected_bytes"]}
 
 
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+async def test_editor_uses_supervised_readiness_exit_for_early_smoke(plan_host):
+    workspace, connect, model, transport, command, _ = plan_host
+    readiness, smoke, final = ("printf ready", "printf smoked", "printf verified")
+    profile = Path(command[-1])
+    settings = (
+        "max_tool_rounds=6\nfinish_after_check=true\n"
+        f"checkpoints=[{{after_rounds=3, ready_after={json.dumps(readiness)}, command={json.dumps(smoke)}}}]\n"
+    )
+    original = await asyncio.to_thread(profile.read_text)
+    configured = original.replace('[wairu.protocol]\n', '[wairu.protocol]\n' + settings) + PROFILE
+    await asyncio.to_thread(profile.write_text, configured)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    await asyncio.to_thread(write_workspace_check, journal, str(workspace), final, reserve_round=True)
+
+    def answer(body):
+        messages = body["messages"]
+        functions = [tool["function"] for tool in body.get("tools") or ()]
+        if transport.native_feedback(messages, "final"):
+            assert not functions
+            return "The supervised check passed."
+        if transport.native_feedback(messages, "smoke"):
+            assert any(function["name"] == "patch_file" for function in functions)
+            return "final", "run_command", {"command": final}
+        if transport.native_feedback(messages, "readiness"):
+            [function] = functions
+            assert function["parameters"]["properties"]["command"]["enum"] == [smoke]
+            return "smoke", "run_command", {"command": smoke}
+        assert any("configured readiness commands" in message.get("content", "") for message in messages)
+        return "readiness", "run_command", {"command": readiness}
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    async with connect(editor) as (connection, _):
+        session = await _new(connection, workspace)
+        result = await _prompt(connection, session, "Verify the ready application.")
+        assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/requiredCheck"]["status"] == "passed"
+    assert len(editor.permissions) == 3
+    [row] = journal.streams(str(workspace), "coding")
+    turn = CodingReceipts(journal, str(workspace), row["id"], parent=session)
+    await asyncio.to_thread(turn.load)
+    [check] = turn.status()["checkpoints"]
+    readiness_result = turn.results[turn.call_key(0, "readiness")]
+    assert turn.opened["version"] == 47 and check["step"] == 1 and check["after_rounds"] == 3
+    assert check["ready_result_sequence"] == readiness_result["sequence"]
+    assert "shell_completion" in readiness_result and "job_id" in readiness_result["result"]["result"]
+    assert check["result"]["status"] == "passed"
+
+
 @pytest.mark.parametrize("supervised", [False, True], ids=["pipe", "supervisor"])
 def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervised):
     from benchmarks import replacement as fixture

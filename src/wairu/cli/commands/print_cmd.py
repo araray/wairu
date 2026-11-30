@@ -105,6 +105,7 @@ from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_CHECK_FINISH_TURN_VERSION,
     HEADLESS_CHECKPOINTS_TURN_VERSION,
+    HEADLESS_READY_CHECKPOINTS_TURN_VERSION,
     HEADLESS_SMOKE_CHECK_TURN_VERSION,
     HEADLESS_CHECKPOINT_TURN_VERSION,
     REQUIRED_CHECK_EVIDENCE_VERSION,
@@ -994,7 +995,9 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
         opening = dict(opening)
         if opening.pop("reserve_check_round", False):
             if "checkpoints" in opening:
-                version = HEADLESS_CHECKPOINTS_TURN_VERSION
+                version = (HEADLESS_READY_CHECKPOINTS_TURN_VERSION
+                           if any("ready_after" in row for row in opening["checkpoints"])
+                           else HEADLESS_CHECKPOINTS_TURN_VERSION)
             elif "check_checkpoint_command" in opening:
                 version = HEADLESS_SMOKE_CHECK_TURN_VERSION
             elif "finish_after_check" in opening:
