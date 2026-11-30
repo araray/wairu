@@ -1,4 +1,4 @@
-"""Join one chess trial's headless events and private trace metadata."""
+"""Join a recorded chess trial's journal and private trace metadata."""
 
 import json
 import os
@@ -7,7 +7,12 @@ from collections import Counter, defaultdict
 from uuid import UUID, uuid4
 
 from wairu.cli.headless_jsonl import QUESTION_REQUEST_EVENTS, QUESTION_RESOLUTION_EVENTS
-from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED
+from wairu.sessions.headless_compaction import (
+    HEADLESS_COMPACTION_EVENT,
+    HEADLESS_COMPACTION_SKIPPED,
+    INTERACTIVE_COMPACTION_EVENT,
+    INTERACTIVE_COMPACTION_SKIPPED,
+)
 from wairu.sessions.hooks import valid_hook_outcome
 from wairu.sessions.trace_context import compare_contexts, context_progression
 from wairu.sessions.trace_links import model_start_link
@@ -41,13 +46,17 @@ _GRADE_REPORTS = {
 _GRADE_REPORT_LIMIT = 64 * 1024
 
 
-def _trial_turn(run, workspace):
+def _trial_turn(run, workspace, turn_id=None):
     from wairu.sessions.journal import SessionJournal
 
     journal = SessionJournal(_trial_journal_directory(run))
+    if turn_id is not None:
+        return journal, turn_id
     turns = journal.streams(str(workspace), "coding", limit=2)
-    if len(turns) != 1:
-        raise ValueError("The trial must have one recorded coding turn")
+    if not turns:
+        raise ValueError("The trial has no recorded coding turn")
+    if len(turns) > 1:
+        raise ValueError("Choose the turn when the trial has more than one recorded coding turn")
     return journal, turns[0]["id"]
 
 
@@ -132,7 +141,7 @@ def observe_shell_process_sample(call, sample):
         activity["limited_samples"] = activity.get("limited_samples", 0) + 1
 
 
-def read_activity_capture(run, capture, workspace, *, binding=None, turn_id=None):
+def read_activity_capture(run, capture, workspace, *, binding=None, turn_id=None, trace_path=None):
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_bodies import _check_private_file, summarize_http_retention
     from wairu.sessions.trace_follow import open_capture
@@ -146,10 +155,10 @@ def read_activity_capture(run, capture, workspace, *, binding=None, turn_id=None
         if row["kind"] == "attempt.started" and "journal_seq" in row:
             starts.append(row)
 
-    native = capture / "native"
-    if native.is_symlink():
+    path = trace_path if trace_path is not None else capture / "native" / "trace.jsonl"
+    if path.parent.is_symlink():
         raise ValueError("Choose the original native trace directory")
-    with open_capture(native / "trace.jsonl", nofollow=True, binding=binding) as (stream, info):
+    with open_capture(path, nofollow=True, binding=binding) as (stream, info):
         if turn_id is not None:
             _check_private_file(info)
         report = inspect_trace(stream, extent=info.st_size, include_context=True, on_record=observe)
@@ -590,6 +599,10 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
                      for event in activity["context_events"] if event["type"] == HEADLESS_COMPACTION_EVENT]
     headless_skips = [{key: event[key] for key in (*pressure_fields, "outcome") if key in event}
                       for event in activity["context_events"] if event["type"] == HEADLESS_COMPACTION_SKIPPED]
+    interactive_cuts = [{key: event[key] for key in pressure_fields if key in event}
+                        for event in activity["context_events"] if event["type"] == INTERACTIVE_COMPACTION_EVENT]
+    interactive_skips = [{key: event[key] for key in (*pressure_fields, "outcome") if key in event}
+                         for event in activity["context_events"] if event["type"] == INTERACTIVE_COMPACTION_SKIPPED]
     rejections = [row["tool_rejection"] for row in activity["model_requests"] if "tool_rejection" in row]
     return {
         "schema": "wairu.chess.trial-summary.v1", "trial": trial,
@@ -615,6 +628,8 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         "context_events": dict(Counter(event["type"] for event in activity["context_events"])),
         **({"headless_compaction": headless_cuts} if headless_cuts else {}),
         **({"headless_compaction_skips": headless_skips} if headless_skips else {}),
+        **({"interactive_compaction": interactive_cuts} if interactive_cuts else {}),
+        **({"interactive_compaction_skips": interactive_skips} if interactive_skips else {}),
         **_request_evidence(trial, activity["model_requests"]),
         "observed_provider_outcomes": dict(outcomes), "omitted_captures": omitted,
         "captures": [{field: capture[field] for field in (
@@ -624,7 +639,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
     }
 
 
-def report_trial(run, workspace, *, summary=False):
+def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=None):
     """Join one workspace's durable turn and its original and successor observations."""
     from wairu.sessions.recorded_provider import prepared_request_change, provider_summary
     from wairu.sessions.trace_catalog import recorded_turn_captures
@@ -632,22 +647,30 @@ def report_trial(run, workspace, *, summary=False):
     from wairu.sessions.turn_usage import turn_usage_in
 
     workspace = str(workspace.resolve())
-    journal, turn_id = _trial_turn(run, workspace)
+    journal, turn_id = _trial_turn(run, workspace, turn_id)
     bindings = {item.path: item.binding for item in recorded_turn_captures(
-        journal, workspace, turn_id, limit=_TRIAL_CAPTURE_LIMIT,
+        journal, workspace, turn_id, limit=_TRIAL_CAPTURE_LIMIT + int(interactive),
     )}
-    continuations = sorted(path for path in run.glob("resume-*") if not path.is_symlink() and path.is_dir())
+    if interactive:
+        directory = run.absolute() / "trace"
+        paths = [path for path in bindings if path.parent == directory]
+        omitted = max(0, len(paths) - _TRIAL_CAPTURE_LIMIT)
+        selected = [(path.stem, None, path) for path in reversed(paths[:_TRIAL_CAPTURE_LIMIT])]
+    else:
+        continuations = sorted(path for path in run.glob("resume-*") if not path.is_symlink() and path.is_dir())
+        omitted = max(0, len(continuations) + 1 - _TRIAL_CAPTURE_LIMIT)
+        selected = [(path.name, path, path / "native" / "trace.jsonl") for path in [run, *continuations[omitted:]]]
     captures, sources, traces, seen_runs = [], [], {}, set()
     text_links = defaultdict(list)
-    omitted = max(0, len(continuations) + 1 - _TRIAL_CAPTURE_LIMIT)
-    for directory in [run, *continuations[omitted:]]:
-        label = directory.name
-        capture = {"capture": label, "workspace_grade": workspace_grade(directory)}
+    for label, directory, path in selected:
+        capture = {"capture": label}
+        if directory is not None:
+            capture["workspace_grade"] = workspace_grade(directory)
         captures.append(capture)
-        binding = bindings.get(directory / "native" / "trace.jsonl")
+        binding = bindings.get(path)
         try:
             trace, starts, retention = read_activity_capture(
-                run, directory, workspace, binding=binding, turn_id=turn_id,
+                run, directory, workspace, binding=binding, turn_id=turn_id, trace_path=path,
             )
         except FileNotFoundError:
             capture["state"] = "missing"
@@ -677,8 +700,9 @@ def report_trial(run, workspace, *, summary=False):
     with journal.transaction() as db:
         db.execute("BEGIN")
         usage = turn_usage_in(db, journal, workspace, None, turn_id, include_requests=True)
-        if usage is None or usage["parent_session"]:
-            raise ValueError("Choose a recorded headless trial")
+        if usage is None or bool(usage["parent_session"]) != interactive:
+            surface = "AVUI" if interactive else "headless"
+            raise ValueError(f"Choose a recorded {surface} trial")
         activity = _recorded_trial_activity(db, journal, workspace, turn_id, usage["through_seq"])
         checkpoints = usage["provider_checkpoints"]
 
@@ -737,3 +761,24 @@ def report_trial(run, workspace, *, summary=False):
         "unlinked_provider_attempts": unlinked,
         **activity,
     }
+
+
+def main():
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Inspect an AVUI chess trial without contacting the provider.")
+    parser.add_argument("trial", type=Path, help="Trial directory with its isolated journal and trace folder.")
+    parser.add_argument("--turn", help="Recorded turn ID for a trial with multiple turns.")
+    parser.add_argument("--summary", action="store_true", help="Show counts, timing and verification boundaries.")
+    options = parser.parse_args()
+    root = options.trial.resolve()
+    try:
+        report = report_trial(root, root / "chess", summary=options.summary, interactive=True, turn_id=options.turn)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

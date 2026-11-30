@@ -143,6 +143,8 @@ next_main()
 
 
 def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch):
+    from benchmarks.chess_observations import report_trial
+
     from llmcore.api import LLMCore
 
     pytest.importorskip("avui")
@@ -246,7 +248,7 @@ next_main()
                     '\n[wairu.compaction]\ninteractive_threshold_bytes=3000\nkeep_recent=1\n'
                     'interactive_reopen_text_reads=true\n')
         profile.write_text(profile.read_text() + settings)
-        traces = tmp_path / "traces"
+        traces = tmp_path / "trace"
         traces.mkdir()
         store = tmp_path / "sessions"
         store.mkdir()
@@ -266,7 +268,7 @@ next_main()
         prior = cli(handoff)
         cli([*handoff, "--commit", prior["proposal"]])
         script.prior = prior["text"]
-        command = [*flags[:2], "run", "--trace-dir", str(traces), "--trace-context"]
+        command = [*flags[:2], "run", "--trace-dir", str(traces), "--trace-context", "--trace-http-bodies", "1440"]
         launch = [*command, "--session", "owner", "--provider", "deepseek", "--model", fixture.MODEL,
                   "--max-tool-rounds", "4", "--require-check", verifier, "--reserve-check-round"]
         with Peer([sys.executable, "-B", "-c", crash, *launch], env, workspace, 65, tmp_path / "first.log") as peer:
@@ -316,5 +318,23 @@ next_main()
         manifests = [attempt["context"] for report in reports for attempt in report["provider_attempts"]
                      if "active_history_handoff" in attempt.get("context", {})]
         assert manifests and all("history_handoff" in manifest for manifest in manifests)
+        joined = report_trial(tmp_path, workspace, interactive=True, turn_id=turn_id)
+        assert [capture["linked_attempts"] for capture in joined["captures"]] == [2, 3]
+        assert all(capture["binding"] == "registered" for capture in joined["captures"])
+        assert [request["start"]["step"] for request in joined["model_requests"]] == list(range(5))
+        assert all(
+            request["provider_attempts"][0]["request_text_candidates"][0]["wire_summary"]["message_count"] > 0
+            for request in joined["model_requests"]
+        )
+        assert fixture.PROMPT not in json.dumps(joined)
+        summary = report_trial(tmp_path, workspace, summary=True, interactive=True, turn_id=turn_id)
+        assert summary["interactive_compaction"][0]["at"] == cut["seq"]
+        assert summary["required_check"]["status"] == "passed"
+        assert summary["verification_steps"][0]["calls"][0]["exit_code"] == 0
+        removed = traces / f"{joined['captures'][0]['capture']}.jsonl"
+        removed.rename(traces / "expired.jsonl")
+        gap = report_trial(tmp_path, workspace, summary=True, interactive=True, turn_id=turn_id)
+        assert gap["captures"][0]["state"] == "missing"
+        assert gap["model_requests"] == summary["model_requests"]
         assert counter.read_text() == "verified\n"
         assert script.checks == [0, 1, 2, 3, 4] and not script.failures
