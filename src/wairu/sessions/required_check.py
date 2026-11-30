@@ -109,6 +109,14 @@ def required_check_summary(report: dict) -> str:
     return state
 
 
+def _later_effect(turn, sequence: int) -> bool:
+    allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
+    return any(
+        seq > sequence and not (allow_local_reads and turn.effects.get(key, {}).get("proof") == {"local_read": True})
+        for key, seq in turn.effect_sequences.items()
+    )
+
+
 def required_check_report(turn, *, pending: bool = False) -> dict | None:
     from wairu.sessions.tool_outcomes import shell_exit_details
 
@@ -145,18 +153,16 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     elif "exit_code" in outcome and outcome["exit_code"] != 0:
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
-        allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
-        later_effect = any(
-            seq > sequence and not (allow_local_reads and turn.effects.get(key, {}).get("proof") == {"local_read": True})
-            for key, seq in turn.effect_sequences.items()
-        )
-        report["status"] = "superseded" if later_effect else "passed"
+        report["status"] = "superseded" if _later_effect(turn, sequence) else "passed"
     return report
 
 
 def check_reminder_needed(turn) -> bool:
     report = required_check_report(turn)
-    return report is not None and report["status"] in {"missing", "superseded"}
+    return report is not None and (
+        report["status"] in {"missing", "superseded"}
+        or (report["status"] == "failed" and _later_effect(turn, report["result_sequence"]))
+    )
 
 
 def matches_verifier_call(call, command: str) -> bool:

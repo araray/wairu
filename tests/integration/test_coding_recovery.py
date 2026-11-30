@@ -207,6 +207,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reader_case = reader_config.read_text() if reader_config.exists() else ""
     after_check = workspace / "after-check"
     check_followup = after_check.read_text() if after_check.exists() else None
+    reserved_recheck = check_followup in ("reserved-edit", "reserved-failed-edit")
     reminder = workspace / "check-reminder"
     reminder_case = reminder.read_text() if reminder.exists() else None
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
@@ -647,11 +648,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             paired = context[context.index(last) - 1].tool_calls
             assert paired[0]["id"] == last.tool_call_id
             names = [m.tool_calls[0]["function"]["name"] for m in context if m.tool_calls]
-            if check_followup == "reserved-edit" and names[-2:] == ["patch_file", "run_command"] and len(names) == 5:
+            if reserved_recheck and names[-2:] == ["patch_file", "run_command"] and len(names) == 5:
                 assert "Exit code: 0" in last.content and not tools
                 return {"message": {"role": "assistant", "content": "Verified the revised edit."}}
             if check_followup and names[-2:-1] == ["run_command"]:
-                if check_followup != "reserved-edit":
+                if not reserved_recheck:
                     assert names[-1] == ("patch_file" if check_followup == "edit" else "read_file_lines")
                     assert '"replaced": 1' in last.content if check_followup == "edit" else "value = 2" in last.content
                     return {"message": {"role": "assistant", "content": "Verified the edit."}}
@@ -752,11 +753,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         assert "metric summary: one failure" in last.content
                         assert last.content.count("chars omitted") == 2
                     return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
-                assert "Exit code: 0" in last.content
+                expected_exit = 7 if check_followup == "reserved-failed-edit" else 0
+                assert f"Exit code: {expected_exit}" in last.content
                 if spill_fixture:
                     assert len(last.content) < 1000 and "tail\n" in last.content
                     assert "Retained 60018 of 60018 bytes" in last.content
-                if check_followup in ("edit", "reserved-edit"):
+                if check_followup == "edit" or reserved_recheck:
                     name, args = "patch_file", {"path": "answer.py", "old_string": "value = 2", "new_string": "value = 3"}
                 elif check_followup:
                     name, args = "read_file_lines", {"path": "answer.py"}
@@ -2362,10 +2364,13 @@ def test_reserved_headless_round_preserves_exact_command_and_policy(workspace, c
         assert "tool_round_limit_reached" not in result
 
 
-def test_reserved_headless_round_rechecks_after_a_later_edit(workspace):
-    (workspace / "after-check").write_text("reserved-edit")
+@pytest.mark.parametrize("first_exit", [0, 7])
+def test_reserved_headless_round_rechecks_after_a_later_edit(workspace, first_exit):
+    (workspace / "after-check").write_text("reserved-failed-edit" if first_exit else "reserved-edit")
     script = workspace / "verify.py"
     script.write_text(script.read_text().replace('== b"value = 2\\n"', 'in (b"value = 2\\n", b"value = 3\\n")'))
+    with script.open("a") as verifier:
+        verifier.write(f'if Path("answer.py").read_bytes() == b"value = 2\\n":\n    raise SystemExit({first_exit})\n')
     command = f"{shlex.quote(sys.executable)} verify.py"
     code, result, diagnostics = run_host(workspace, [
         "--require-check", command, "--reserve-check-round", "--max-tool-rounds", "5", "-p", PROMPT,
@@ -2374,6 +2379,8 @@ def test_reserved_headless_round_rechecks_after_a_later_edit(workspace):
     assert result["required_check"]["step"] == 4 and result["required_check"]["status"] == "passed"
     assert result["tool_round_limit_reached"] == 5
     assert (workspace / "answer.py").read_text() == "value = 3\n"
+    assert (workspace / "checks").read_text() == "file checked\nfile checked\n"
+    assert run_host(workspace, ["--resume-turn", result["turn_id"]])[:2] == (code, result)
     assert (workspace / "checks").read_text() == "file checked\nfile checked\n"
 
 
