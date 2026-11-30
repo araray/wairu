@@ -10886,6 +10886,31 @@ and `ttl_seconds`. On a writable host, `swarm.peer_authority.apply` takes the
 same parameters plus the preview digest as `expected` and an application
 `command_id`. Reuse the UUID and exact parameters to recover a lost reply.
 
+#### Open the local browser companion
+
+With the host running, launch the browser bridge from the same workspace.
+
+```sh
+wairu web --socket /path/to/host.sock
+```
+
+Open the printed loopback link in your browser. It contains the access token
+for this bridge, so keep it private. The browser removes the token from the
+address bar and keeps it in tab storage. Stop the bridge with Ctrl+C to end
+access. Use `--port PORT` for a fixed loopback port.
+
+Select a recorded turn or enter its full ID. The transcript follows committed
+events and can page back. The other views open the saved conversation plan,
+reviewed file diffs, job output and verified artifact ranges. Pending tool
+requests include the recorded arguments and any saved patch.
+
+To approve or deny a reviewed proposal from the browser, start the bridge
+with `--control` and use a writable host. Decisions go to the same journal
+the terminal follows. The original turn runs the approved work. If the host
+disconnects, the browser keeps its transcript cursor and reconnects for
+reads. Check the transcript for a decision or reopen a still-pending proposal
+before acting again.
+
 ### Tool approval policy
 
 There is no human to approve tools, so approval-gated tools

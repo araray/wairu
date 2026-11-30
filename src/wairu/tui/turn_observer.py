@@ -21,7 +21,7 @@ from avui.widgets import (
     TranscriptStatus,
 )
 
-from wairu.host.client import attach_host
+from wairu.host.client import attach_host, interaction_arguments
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import TRANSCRIPT_WINDOW_LIMIT, HostError
 from wairu.sessions.coding_archive import describe_archive
@@ -1367,20 +1367,7 @@ class TurnObserver:
             or record["request_id"] != request_id or record["turn_id"] != turn_id
         ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
-        if managed := record.get("managed_job"):
-            from wairu.sessions.managed_jobs import review_arguments
-
-            review = review_arguments(managed)
-        elif swarm := record.get("swarm_job"):
-            from wairu.sessions.swarm_job_launch import review_arguments
-
-            review = review_arguments(swarm)
-        elif message := record.get("swarm_message"):
-            from wairu.sessions.swarm_job_control import steering_preview
-
-            review = steering_preview(record["arguments"], message)
-        else:
-            review = (record.get("index_job") or {}).get("arguments", record["arguments"])
+        review = interaction_arguments(record)
         title, text = f"{record['tool']} review {seq}", json.dumps(review, indent=2)
         if diff := record.get("diff"):
             if any(ch != "\n" and not ch.isprintable() for ch in diff):

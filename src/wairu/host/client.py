@@ -240,6 +240,23 @@ def _submission_reply(reply, command_id, *, at=None):
     return reply
 
 
+def interaction_arguments(record: dict[str, Any]) -> Any:
+    """Project the native review arguments for a recorded approval."""
+    if managed := record.get("managed_job"):
+        from wairu.sessions.managed_jobs import review_arguments
+
+        return review_arguments(managed)
+    if swarm := record.get("swarm_job"):
+        from wairu.sessions.swarm_job_launch import review_arguments
+
+        return review_arguments(swarm)
+    if message := record.get("swarm_message"):
+        from wairu.sessions.swarm_job_control import steering_preview
+
+        return steering_preview(record["arguments"], message)
+    return (record.get("index_job") or {}).get("arguments", record["arguments"])
+
+
 class HostClient:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, timeout: float):
         self._reader = reader
@@ -316,6 +333,41 @@ class HostClient:
         """Read an immutable committed prefix, optionally following later commits."""
         return self._transcript_pages(UUID(turn_id).hex, after_seq, through_seq, limit, follow,
                                       conversation=False, include_tool_text=include_tool_text)
+
+    async def conversation_plan(self, anchor_turn_id: str) -> dict[str, Any]:
+        anchor = UUID(anchor_turn_id).hex
+        view = await self._read_view("conversation.plan", "coding.view.page", anchor_turn_id=anchor)
+        if view.get("anchor_turn_id") != anchor or not isinstance(view.get("plan"), dict):
+            raise HostConnectionError("Invalid recorded plan scope")
+        return view["plan"]
+
+    async def turn_transcript_snapshot(
+        self, turn_id: str, *, after: int | None = None, through: int | None = None, limit: int = 60,
+    ) -> dict[str, Any]:
+        turn = UUID(turn_id).hex
+        interval = {key: value for key, value in (("after_seq", after), ("through_seq", through)) if value is not None}
+        view = await self._read_view(
+            "session.transcript.snapshot", "coding.view.page", turn_id=turn, limit=limit, recent=not interval,
+            include_headless=True, include_tool_text=True, **interval,
+        )
+        start, resume, end = (view.get(key) for key in ("after", "next_after", "through_seq"))
+        if (
+            view.get("turn_id") != turn or any(type(value) is not int for value in (start, resume, end))
+            or not 0 <= start <= resume <= end or resume - start > limit
+            or start != (max(0, end - limit) if not interval else after or 0)
+            or (through is not None and end != through)
+            or not isinstance(view.get("records"), list) or not isinstance(view.get("pending"), list)
+        ):
+            raise HostConnectionError("Invalid transcript snapshot scope")
+        return view
+
+    async def turn_diff(self, turn_id: str, *, operation: int | None = None, page: int = 1) -> dict[str, Any]:
+        turn = UUID(turn_id).hex
+        selection = {"operation": operation} if operation is not None else {}
+        view = await self._read_view("turn.diff", "coding.view.page", turn_id=turn, page=page, **selection)
+        if view.get("turn_id") != turn or not isinstance(view.get("operations"), list):
+            raise HostConnectionError("Invalid recorded diff scope")
+        return view
 
     async def transcript_window(self, turn_id: str, *, conversation: bool = False,
                                 limit: int = TRANSCRIPT_WINDOW_LIMIT) -> dict[str, Any]:

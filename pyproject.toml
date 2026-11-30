@@ -39,6 +39,7 @@ dependencies = [
     "jsonschema>=4.18",
     "referencing>=0.28.4",
     "aiofiles>=24.0.0",
+    "aiohttp>=3.11,<4",
     "python-dateutil>=2.9,<5",
     "python-dotenv>=1.1.0",
     "pathspec>=0.12.1",
@@ -110,7 +111,7 @@ Documentation = "https://github.com/araray/wairu/blob/main/README.md"
 where = ["src"]
 
 [tool.setuptools.package-data]
-wairu = ["py.typed", "config/*.toml", "prompts/**/*"]
+wairu = ["py.typed", "config/*.toml", "prompts/**/*", "host/web_assets/*"]
 
 [tool.ruff]
 exclude = [

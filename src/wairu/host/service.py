@@ -104,6 +104,8 @@ from wairu.sessions.turn_submissions import queue_submission, submission_status,
 from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
+         "session.transcript.snapshot",
+         "conversation.plan", "turn.diff", "coding.view.page",
          "transcript.window", "transcript.window.page", "conversation.transcript.text",
          "job.list", "job.read", "job.completions", "job.review-completions",
          "artifact.list", "artifact.open", "artifact.find", "artifact.transfer", "artifact.transfer.page",
@@ -258,6 +260,27 @@ class HostService:
             case "session.load":
                 require_fields(params, ("turn_id",))
                 return self._load(params["turn_id"])
+            case "conversation.plan":
+                from wairu.sessions.session_plans import read_plan
+
+                require_fields(params, ("anchor_turn_id",))
+                anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                parent = self._scope("coding", anchor)["parent"]
+                plan = read_plan(self.journal, self.workspace, parent) if parent else {"state": "inactive"}
+                return self._open_view("coding", {"anchor_turn_id": anchor, "plan": plan})
+            case "turn.diff":
+                from wairu.sessions.turn_diff import read_turn_diff
+
+                require_fields(params, ("turn_id",), ("operation", "page"))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                self._scope("coding", turn)
+                operation = _number(params["operation"], "operation", 1) if "operation" in params else None
+                page = _number(params.get("page", 1), "page", 1)
+                return self._open_view("coding", read_turn_diff(self.journal, self.workspace, turn, operation=operation, page=page))
+            case "coding.view.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("coding", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "turn.tools" | "turn.tools.transport":
                 require_fields(params, ("turn_id",), (
                     "attempt", "include_timing", "include_phases", "include_issues", "include_schema_limits",
@@ -327,23 +350,33 @@ class HostService:
                 after = _number(params.get("after_seq", 0), "after_seq", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 return self._page(category, stream, after, limit)
-            case "session.transcript":
-                require_fields(params, ("turn_id",), ("after_seq", "through_seq", "limit", "include_tool_text", "include_headless"))
+            case "session.transcript" | "session.transcript.snapshot":
+                snapshot = method == "session.transcript.snapshot"
+                optional = ("after_seq", "through_seq", "limit", "include_tool_text", "include_headless")
+                require_fields(params, ("turn_id",), (*optional, "recent") if snapshot else optional)
                 turn = _stream_id(params["turn_id"], "turn_id")
                 after = _number(params.get("after_seq", 0), "after_seq", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 through = _number(params["through_seq"], "through_seq", after) if "through_seq" in params else None
+                recent = _boolean(params.get("recent", False), "recent")
+                if recent and {"after_seq", "through_seq"} & params.keys():
+                    raise HostError("invalid_params", "Choose a recent window or an explicit transcript interval")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
                     scope = self._scope_in(db, "coding", turn)
                     tail = scope["tail"]
                     if after > tail or (through is not None and through > tail):
                         raise HostError("cursor_ahead", "Cursor is ahead of the committed stream", through_seq=tail)
-                    return read_transcript_page(
+                    if recent:
+                        after = max(0, tail - limit)
+                    view = read_transcript_page(
                         db, self.workspace, turn, after, tail if through is None else through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
                         include_headless=_boolean(params.get("include_headless", False), "include_headless") and not scope["parent"],
                     )
+                    if snapshot:
+                        view.update(after=after, pending=window_approvals(db, self.workspace, turn, tail))
+                return self._open_view("coding", view) if snapshot else view
             case "conversation.transcript":
                 require_fields(params, ("anchor_turn_id",), ("after_position", "through_position", "limit", "include_tool_text"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")

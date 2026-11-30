@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Wairu Companion</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div>
+      <h1>Wairu</h1>
+      <p id="workspace"></p>
+    </div>
+    <p id="connection" role="status">Connecting</p>
+  </header>
+  <main>
+    <aside class="rail" aria-labelledby="turn-heading">
+      <h2 id="turn-heading">Recorded turns</h2>
+      <form id="open-turn">
+        <label for="turn-id">Open by turn ID</label>
+        <div class="row">
+          <input id="turn-id" name="turn" required autocomplete="off" spellcheck="false"
+                 pattern="[0-9a-fA-F-]{32,36}">
+          <button>Open</button>
+        </div>
+      </form>
+      <ul id="turns" class="list"></ul>
+    </aside>
+    <section class="detail" aria-labelledby="selection">
+      <header class="detail-header">
+        <h2 id="selection">Select a recorded turn</h2>
+        <p id="turn-state"></p>
+      </header>
+      <nav id="views" aria-label="Turn views" hidden>
+        <button type="button" data-view="transcript" aria-pressed="true">Transcript</button>
+        <button type="button" data-view="plan" aria-pressed="false">Plan</button>
+        <button type="button" data-view="diff" aria-pressed="false">Diff</button>
+        <button type="button" data-view="jobs" aria-pressed="false">Jobs</button>
+        <button type="button" data-view="artifacts" aria-pressed="false">Artifacts</button>
+      </nav>
+      <p id="notice" role="status" hidden></p>
+      <section id="approvals" class="approvals" aria-label="Pending approvals" hidden>
+        <h3>Pending approvals</h3>
+        <div id="approval-list" class="row"></div>
+        <div id="approval-detail"></div>
+      </section>
+      <section id="transcript" aria-label="Transcript" hidden>
+        <button id="earlier" type="button" hidden>Load earlier events</button>
+        <ol id="records" class="list"></ol>
+      </section>
+      <section id="inspector" aria-label="Turn details" hidden></section>
+    </section>
+  </main>
+</body>
+</html>
