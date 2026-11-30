@@ -26,10 +26,10 @@ from threading import Event
 from typing import Any, ClassVar
 
 from wairu.credentials import provider_command_environment
-from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.plugins.patch_files import PatchDirectoryBusy, write_revision
 from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
-from wairu.sessions.local_process import BASH_PATH, shell_command_argv
+from wairu.sessions.local_process import BASH_PATH, MAX_OUTPUT_TAIL_LINES, shell_command_argv, valid_output_tail_lines
 from wairu.sessions.local_process import (
     ShellOutputSink as ShellOutputSink,
 )
@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TIMEOUT: int = 30  # seconds
 _DEFAULT_MAX_OUTPUT: int = 50_000  # characters
 _DEFAULT_MAX_READ: int = 1_000_000  # characters
+PRE_OUTPUT_TAIL_SHELL_DESCRIPTION = "Execute a shell command and return stdout/stderr"
 
 
 shell_exit_receipt: ContextVar[Callable[[dict[str, Any]], Awaitable[None]] | None] = ContextVar(
@@ -130,8 +131,17 @@ class ShellPlugin(WairuPlugin):
     # Tools
     # ------------------------------------------------------------------
 
+    def _discover_tools(self) -> list[ToolDefinition]:
+        definitions = super()._discover_tools()
+        for definition in definitions:
+            if definition.name == "run_command" and "output_tail_lines" in definition.parameters:
+                definition.parameters["output_tail_lines"].update(minimum=0, maximum=MAX_OUTPUT_TAIL_LINES)
+        return definitions
+
     @tool(
-        description="Execute a shell command and return stdout/stderr",
+        description=("Execute a shell command and return its exit code, stdout and stderr. "
+                     f"For build or test output, use output_tail_lines (1–{MAX_OUTPUT_TAIL_LINES}) "
+                     "to show only the last lines of each stream and preserve the command's exit code."),
         requires_approval=True,
         risk_level="high",
         owasp=[
@@ -144,17 +154,22 @@ class ShellPlugin(WairuPlugin):
         self,
         command: str,
         timeout: int = 0,  # noqa: ASYNC109 - timeout is part of the tool schema
+        output_tail_lines: int = 0,
     ) -> dict[str, Any]:
         """Execute a shell command.
 
         Args:
             command: The shell command to execute.
             timeout: Override timeout in seconds (0 = use default).
+            output_tail_lines: Show at most this many final lines per stream (0 = use default preview).
 
         Returns:
             Dict with ``returncode``, ``stdout``, ``stderr``, ``timed_out``.
             A blocked command or an unconfirmed exit also has ``status``.
         """
+        if not valid_output_tail_lines(output_tail_lines):
+            raise ValueError(f"output_tail_lines must be an integer between 0 and {MAX_OUTPUT_TAIL_LINES}.")
+
         # Safety check: blocked commands
         for blocked in self.blocked_commands:
             if blocked in command:
@@ -177,7 +192,8 @@ class ShellPlugin(WairuPlugin):
             result = await run_local_command(
                 shell_command_argv(command, pipefail=True) if self.pipefail else command,
                 timeout_seconds=effective_timeout, output_limit=self.max_output,
-                output_excerpt=shell_output_excerpt.get(), cwd=shell_execution_cwd.get(), env=self.command_environment(),
+                output_excerpt=shell_output_excerpt.get(), output_tail_lines=output_tail_lines,
+                cwd=shell_execution_cwd.get(), env=self.command_environment(),
                 on_usage=shell_resource_usage.get(), on_process_sample=shell_process_sample.get(),
             )
         except Exception as e:

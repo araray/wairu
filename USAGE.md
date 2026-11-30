@@ -3890,6 +3890,13 @@ Shell control flow still determines the final status. An unconditional
 such as `head` can cause an upstream command to exit on SIGPIPE. Run a
 required verifier directly when possible.
 
+For compact build or test feedback, call the command directly with
+`output_tail_lines`. For example, `run_command` accepts
+`{"command":"python -m pytest -q","output_tail_lines":20}`. Wairu returns the
+command's exit code and up to 20 final lines from each output stream. The
+current output cap still applies. In a recorded turn, use `read_tool_output`
+for retained direct-shell output or `read_job` for a supervised job.
+
 #### Prefer native tools for source inspection
 
 In a recorded Lite profile, enable source-read advice to present native

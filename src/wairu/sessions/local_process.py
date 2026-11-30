@@ -12,12 +12,29 @@ from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from wairu.sessions.live_process_usage import observe_local_process
 from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
 
 BASH_PATH = "/bin/bash"
+MAX_OUTPUT_TAIL_LINES = 2_000
+_PipeText = TypeVar("_PipeText", str, bytes)
+
+
+def last_output_lines(text: _PipeText, limit: int, newline: _PipeText) -> _PipeText:
+    """Select the suffix of a pipe, retaining its original line endings."""
+    if limit <= 0:
+        return text
+    # A trailing newline belongs to the previous line. An unterminated
+    # final line counts as a line too.
+    boundaries = limit + text.endswith(newline)
+    parts = text.rsplit(newline, boundaries)
+    return newline.join(parts[1:]) if len(parts) > boundaries else text
+
+
+def valid_output_tail_lines(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= MAX_OUTPUT_TAIL_LINES
 
 
 def shell_command_argv(command: str, *, pipefail: bool) -> list[str]:
@@ -75,25 +92,29 @@ class LiveShellOutput:
 class _OutputPreview:
     """Keep bounded UTF-8 text while draining the entire pipe."""
 
-    def __init__(self, limit: int, *, excerpt: bool) -> None:
+    def __init__(self, limit: int, *, excerpt: bool, tail_lines: int = 0) -> None:
         self.limit = max(0, limit)
         self.remaining = self.limit
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.parts: list[str] = []
         self.truncated = False
         self.excerpt = excerpt
-        self.tail_limit = self.limit - self.limit // 4 if excerpt else 0
+        self.tail_lines = tail_lines
+        self.tail_limit = self.limit if tail_lines else self.limit - self.limit // 4 if excerpt else 0
         self.tail = ""
         self.observed = 0
 
     def append(self, data: bytes, *, final: bool = False) -> None:
-        if self.truncated and not self.excerpt:
+        if self.truncated and not (self.excerpt or self.tail_lines):
             return
         decoded = self.decoder.decode(data, final=final)
-        if self.excerpt:
+        if self.excerpt or self.tail_lines:
             self.observed += len(decoded)
         if self.tail_limit and decoded:
             self.tail = (self.tail + decoded[-self.tail_limit:])[-self.tail_limit:]
+        if self.tail_lines:
+            self.truncated = self.observed > self.limit
+            return
         prefix = decoded[: self.remaining]
         if prefix:
             self.parts.append(prefix)
@@ -102,6 +123,13 @@ class _OutputPreview:
 
     def finish(self) -> str:
         self.append(b"", final=True)
+        if self.tail_lines:
+            text = last_output_lines(self.tail, self.tail_lines, "\n")
+            omitted = self.observed - len(text)
+            self.truncated = omitted > 0
+            if self.truncated:
+                return "\n".join(filter(None, (f"... ({omitted} chars omitted) ...", text)))
+            return text
         text = "".join(self.parts)
         if self.truncated:
             if self.excerpt:
@@ -114,9 +142,9 @@ class _OutputPreview:
 
 
 class _CommandCapture(asyncio.SubprocessProtocol):
-    def __init__(self, limit: int, *, excerpt: bool) -> None:
-        self.stdout = _OutputPreview(limit, excerpt=excerpt)
-        self.stderr = _OutputPreview(limit, excerpt=excerpt)
+    def __init__(self, limit: int, *, excerpt: bool, tail_lines: int = 0) -> None:
+        self.stdout = _OutputPreview(limit, excerpt=excerpt, tail_lines=tail_lines)
+        self.stderr = _OutputPreview(limit, excerpt=excerpt, tail_lines=tail_lines)
         self.sink = shell_output_sink.get()
         self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
@@ -269,6 +297,7 @@ async def run_local_command(
     timeout_seconds: float,
     output_limit: int,
     output_excerpt: bool = False,
+    output_tail_lines: int = 0,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     stdin_data: bytes | None = None,
@@ -278,7 +307,7 @@ async def run_local_command(
     on_process_sample: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """Run a command with isolated input, bounded output and process-group cancellation."""
-    capture = _CommandCapture(output_limit, excerpt=output_excerpt)
+    capture = _CommandCapture(output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines)
     loop = asyncio.get_running_loop()
     options = {
         "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,

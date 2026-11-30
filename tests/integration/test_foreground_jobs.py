@@ -447,10 +447,12 @@ runpy.run_path(entry, run_name="__main__")
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
 @pytest.mark.parametrize("action", [
-    "pass", "detach", "recover", "recover_pipefail", "recover_detach", "recover_hooks", "cancel", "deadline", "recover_deadline",
+    "pass", "detach", "recover", "recover_pipefail", "recover_tail", "recover_detach", "recover_hooks", "cancel",
+    "deadline", "recover_deadline",
 ])
 async def test_native_foreground_shell_survives_detach_or_recovers_original_result(plan_host, action, request):
     workspace, connect, model, transport, command, _ = plan_host
+    return_after_recovery = {"recover", "recover_pipefail", "recover_tail", "recover_hooks"}
     if action == "recover_pipefail" and not os.access("/bin/bash", os.X_OK):
         pytest.skip("requires Bash at /bin/bash")
     request.addfinalizer((workspace / "finish").touch)
@@ -488,7 +490,8 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
             assert exchange[0] == ("call", "run_command")
             feedback.append(exchange[1][1])
             return "Acknowledged the shell result."
-        return "shell", "run_command", {"command": shell, "timeout": 45}
+        options = {"output_tail_lines": 1} if action == "recover_tail" else {}
+        return "shell", "run_command", {"command": shell, "timeout": 45, **options}
 
     class JobEditor(EditorClient):
         def __init__(self, root):
@@ -559,7 +562,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
             await asyncio.gather(work, return_exceptions=True)
 
     try:
-        if action in ("recover", "recover_pipefail", "recover_detach", "recover_hooks", "recover_deadline"):
+        if action in return_after_recovery | {"recover_detach", "recover_deadline"}:
             if action == "recover_detach":
                 detached = await asyncio.to_thread(host.call, "job.detach", {"turn_id": turn, "job_id": job})
                 assert detached["job"]["attachment"] == "detached"
@@ -572,13 +575,16 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
                 await _initialize(connection)
                 await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
                 work = asyncio.create_task(_prompt(connection, session, "resume"))
-                if action in ("recover", "recover_pipefail", "recover_hooks"):
+                if action in return_after_recovery:
                     await asyncio.to_thread((workspace / "finish").touch)
                 assert (await work).stop_reason == "end_turn"
             assert not resumed.permissions
             [reply] = feedback
-            if action in ("recover", "recover_pipefail", "recover_hooks"):
+            if action in return_after_recovery:
                 assert f"Job ID: {job}" in reply and "Exit code: 6" in reply and "after release" in reply
+                if action == "recover_tail":
+                    assert "before detach" not in reply and "Use read_job for retained output" in reply
+                    assert (await asyncio.to_thread(jobs.read, job, "stdout", 0, 4096))[1] == b"before detach\nafter release\n"
             else:
                 assert json.loads(reply)["job_id"] == job and json.loads(reply)["returncode"] is None
                 assert (await asyncio.to_thread(jobs.inspect, job))["state"] == "running"
@@ -594,7 +600,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
     await asyncio.to_thread(receipts.load)
     [original_effect] = receipts.effects.values()
     assert original_effect["proof"] == {"foreground_job": job}
-    if action in ("pass", "recover", "recover_pipefail", "recover_hooks"):
+    if action in return_after_recovery | {"pass"}:
         check = receipts.closed["required_check"]
         [saved] = receipts.results.values()
         assert check["status"] == ("passed" if action == "pass" else "failed")

@@ -8,19 +8,20 @@ import time
 from contextlib import suppress
 from contextvars import ContextVar
 
-from wairu.sessions.local_process import shell_command_argv
+from wairu.sessions.local_process import last_output_lines, shell_command_argv
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
 
 FOREGROUND_EXIT_STATES = frozenset({"exited", "timed_out"})
 
 
 class ForegroundCommand:
-    def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False):
+    def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
         self.env = env
         self.pipefail = pipefail
+        self.tail_lines = tail_lines
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
@@ -98,9 +99,11 @@ class ForegroundCommand:
             return f"[{total} retained-output bytes. Use read_job to inspect them.]"
         offset = max(0, total - self.limit)
         page, data = self.jobs.read(self.job_id, stream, offset, self.limit)
-        body = data.decode("utf-8", errors="replace")
-        if page["offset"]:
-            return f"[Showing bytes {page['offset']} to {page['next_offset']} of {total}. Use read_job for retained output.]\n{body}"
+        selected = last_output_lines(data, self.tail_lines, b"\n")
+        body = selected.decode("utf-8", errors="replace")
+        start = page["offset"] + len(data) - len(selected)
+        if start:
+            return f"[Showing bytes {start} to {page['next_offset']} of {total}. Use read_job for retained output.]\n{body}"
         return body
 
 

@@ -766,10 +766,10 @@ def _coding_file_defaults(tool, source):
     return _with_dependency_filter_default(_with_grouped_grep_default(tool))
 
 
-def _bind_file_tool_definitions(entries, definitions):
+def _bind_recovered_tool_definitions(entries, definitions):
     """Keep native execution on the same default as the recovered catalog."""
     restored = {id(td.handler): td for td in definitions
-                if _is_builtin_lexical_search(td) or _is_builtin_range_reader(td)
+                if _is_builtin_lexical_search(td) or _is_builtin_range_reader(td) or _is_builtin_shell(td)
                 or (td.name == "edit_file" and local_edit(td))}
     return [(restored.get(id(td.handler), td), source) for td, source in entries]
 
@@ -793,6 +793,25 @@ def _catalog_before_anchored_ranges(definitions: list[Any]) -> list[Any]:
             if _is_builtin_range_reader(td)
             and "anchor" in td.parameters.get("ranges", {}).get("items", {}).get("properties", {}) else td
             for td in definitions]
+
+
+def _catalog_before_shell_output_tail(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.shell import PRE_OUTPUT_TAIL_SHELL_DESCRIPTION
+
+    return [
+        replace(td, description=PRE_OUTPUT_TAIL_SHELL_DESCRIPTION,
+                parameters={name: schema for name, schema in td.parameters.items() if name != "output_tail_lines"})
+        if _is_builtin_shell(td) and "output_tail_lines" in td.parameters else td
+        for td in definitions
+    ]
+
+
+def _historical_local_tool_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
+    yield from _historical_file_catalogs(definitions)
+    old_shell = _catalog_before_shell_output_tail(definitions)
+    if any(current is not old for current, old in zip(definitions, old_shell, strict=True)):
+        yield old_shell
+        yield from _historical_file_catalogs(old_shell)
 
 
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
@@ -947,7 +966,7 @@ def _historical_coding_catalogs(advertised, system_prompt, job_waits):
             catalogs.append((prior, prior_prompt))
             yield prior, prior_prompt
     for active, prompt in catalogs:
-        for prior in _historical_file_catalogs(active):
+        for prior in _historical_local_tool_catalogs(active):
             prior_prompt = prompt
             for current, older in zip(active, prior, strict=True):
                 if older is not current:
@@ -3120,11 +3139,11 @@ class ToolDispatcher:
             if saved != [tool.model_dump(mode="json") for tool in llmcore_tools or []]:
                 eligible = {td.name: td for td in advertised if td.name in current}
                 ordered = [eligible[name] for name in saved_names if name in eligible]
-                for definitions in _historical_file_catalogs(ordered):
+                for definitions in _historical_local_tool_catalogs(ordered):
                     prior = convert_tools_to_llmcore(definitions)
                     if saved == [tool.model_dump(mode="json") for tool in prior]:
                         llmcore_tools = prior or None
-                        tool_entries = _bind_file_tool_definitions(tool_entries, definitions)
+                        tool_entries = _bind_recovered_tool_definitions(tool_entries, definitions)
                         break
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
@@ -3233,7 +3252,7 @@ class ToolDispatcher:
                         runtime, runtime_digest = match
                         if llmcore_tools:
                             llmcore_tools = active_catalog(prior)
-                        tool_entries = _bind_file_tool_definitions(tool_entries, prior)
+                        tool_entries = _bind_recovered_tool_definitions(tool_entries, prior)
                         previous_patch = next((td for td in prior if bound_patch(td)), None)
                         if previous_patch is not None:
                             tool_entries = [(previous_patch if bound_patch(td) else td, source)
@@ -6600,13 +6619,16 @@ class ToolDispatcher:
     @staticmethod
     def _foreground_binding(definition, receipts, step, call, *, recover=False):
         from wairu.sessions.foreground_jobs import ForegroundCommand
+        from wairu.sessions.local_process import valid_output_tail_lines
         from wairu.sessions.process_jobs import ProcessJobs, recorded_job_id
 
+        tail_lines = call["arguments"].get("output_tail_lines", 0)
         if (
             not receipts.step_scoped or receipts.stream_category != "coding" or not _is_builtin_shell(definition)
             or getattr(definition, "execution_target", None) == "remote"
             or receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved") is not True
             or str(Path.cwd().resolve()) != receipts.workspace
+            or not valid_output_tail_lines(tail_lines)
         ):
             return None
         shell = definition.handler.__self__
@@ -6616,6 +6638,7 @@ class ToolDispatcher:
         return ForegroundCommand(
             jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output,
             detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(), pipefail=shell.pipefail,
+            tail_lines=tail_lines,
         )
 
     async def _execute_foreground(self, tool, arguments, foreground, step, call_id, effect_at):

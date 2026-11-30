@@ -199,6 +199,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
     historic_reader = workspace / "historic-reader"
     historic_shell = (workspace / "historic-shell-excerpt").exists()
+    historic_shell_schema = (workspace / "historic-shell-schema").exists()
+    if crash and historic_shell_schema:
+        from wairu.plugins.builtin.shell import ShellPlugin
+
+        get_shell_tools = ShellPlugin.get_tools
+
+        def historic_shell_tools(self):
+            return tool_dispatch._catalog_before_shell_output_tail(get_shell_tools(self))
+
+        ShellPlugin.get_tools = historic_shell_tools
     historic_search = workspace / "historic-search"
     search_version = historic_search.read_text() if historic_search.exists() else None
     reader_version = historic_reader.read_text() if historic_reader.exists() else None
@@ -364,6 +374,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     async def respond(*, context, tools, **kwargs):
         append_line("requests", "request")
+        if historic_shell_schema and tools:
+            shell = next(t for t in tools if t.name == "run_command")
+            assert shell.description == "Execute a shell command and return stdout/stderr"
+            assert set(shell.parameters["properties"]) == {"command", "timeout"}
         if reader_version is not None and tools:
             from wairu.sessions.journal import contract_digest
 
@@ -2432,7 +2446,8 @@ app()
         assert not fixture.failures
 
 
-def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("tail_lines", [0, 1], ids=["default-preview", "native-tail"])
+def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, monkeypatch, capsys, tail_lines):
     pytest.importorskip("avui")
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
@@ -2455,9 +2470,16 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
         def answer(self, body):
             feedback = [row["content"] for row in body["messages"] if row["role"] == "tool"]
             if not feedback:
-                return "verifier", "run_command", {"command": shlex.join([sys.executable, str(verifier)])}
+                tool = next(row["function"] for row in body["tools"] if row["function"]["name"] == "run_command")
+                field = tool["parameters"]["properties"]["output_tail_lines"]
+                assert field["minimum"] == 0 and field["maximum"] == 2000
+                options = {"output_tail_lines": tail_lines} if tail_lines else {}
+                return "verifier", "run_command", {"command": shlex.join([sys.executable, str(verifier)]), **options}
             [content] = feedback
-            assert "Exit code: 7" in content and "Fixture verifier started" in content
+            assert "Exit code: 7" in content
+            assert ("Fixture verifier started" in content) is (tail_lines == 0)
+            if tail_lines:
+                assert "progress\n" not in content
             assert "assertion at item 27" in content and "chars omitted" in content
             assert "Only in saved verifier log" not in content
             assert "Use read_tool_output with artifact" in content and len(content) < 1000
@@ -2519,6 +2541,7 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
         from wairu.sessions.turn_checks import shell_check_output_catalog, shell_check_snapshot
 
         monkeypatch.setenv("HOME", env["HOME"])
+        monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
         monkeypatch.chdir(tmp_path)
         reader = CodingReceipts(journal, str(tmp_path), turn["id"], parent=turn["parent"])
         reader.load()
@@ -3978,6 +4001,14 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
     assert code == 0 and result["response"] == "Verified the edit.", result
     assert (workspace / "checks").read_text() == "file checked\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+def test_saved_coding_catalog_resumes_without_the_new_shell_argument(workspace):
+    (workspace / "historic-shell-schema").touch()
+    turn = interrupted(workspace, "patch_file")
+    code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Verified the edit.", result
+    assert (workspace / "checks").read_text() == "file checked\n"
 
 
 @pytest.mark.parametrize("version", ["unpaged", "paged", "flat", "opt-in", "pre-dependencies", "pre-context"])

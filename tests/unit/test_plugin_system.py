@@ -773,6 +773,19 @@ class TestShellPlugin:
         assert result["stdout"] == "éééé\n... (truncated at 4 chars)"
         assert result["stderr"] == "1234\n... (truncated at 4 chars)"
 
+    async def test_native_output_tail_preserves_exit_and_streams(self, shell):
+        shell.max_output = 16
+        script = (
+            "import sys; sys.stdout.buffer.write('old\\r\\nﬁrst\\r\\n😀last'.encode()); "
+            "sys.stderr.write('earlier\\nerror\\n'); sys.exit(7)"
+        )
+        result = await shell.run_command(shlex.join([sys.executable, "-c", script]), output_tail_lines=1)
+        assert result["returncode"] == 7 and result["timed_out"] is False
+        assert result["stdout"] == "... (11 chars omitted) ...\n😀last"
+        assert result["stderr"] == "... (8 chars omitted) ...\nerror\n"
+        with pytest.raises(ValueError, match="output_tail_lines"):
+            await shell.run_command("exit 0", output_tail_lines=True)
+
     @pytest.mark.parametrize(("limit", "expected"), [
         (12, "ab😀cdefgh�Z"),
         (8, "ab\n... (3 chars omitted) ...\nefgh�Z"),
