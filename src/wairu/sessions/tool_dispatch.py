@@ -182,7 +182,12 @@ from wairu.sessions.swarm_routes import (
     MemberRoute, RouteEvidenceError, read_member_route, verify_worker_efforts, worker_replay_config,
 )
 from wairu.sessions.swarm_scheduling import MemberSchedule
-from wairu.sessions.source_read_advice import SOURCE_READ_ADVICE_VERSION, SOURCE_READ_SUGGESTED, source_read_calls
+from wairu.sessions.source_read_advice import (
+    SED_GREP_ADVICE_VERSION,
+    SOURCE_READ_ADVICE_VERSION,
+    SOURCE_READ_SUGGESTED,
+    source_read_calls,
+)
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
     ShellOutputSpill,
@@ -830,6 +835,19 @@ def _legacy_search_names(tools) -> set[str]:
         if tool.name in descriptions and descriptions[tool.name] == tool.description
         and "cursor" not in tool.parameters.get("properties", {})
     }
+
+
+def _match_coding_runtime(runtime, expected, *, budgeted):
+    versions = [runtime]
+    if runtime.get("native_read_advice") == SOURCE_READ_ADVICE_VERSION:
+        versions.append({**runtime, "native_read_advice": SED_GREP_ADVICE_VERSION})
+    for candidate in versions:
+        digest = contract_digest(candidate)
+        if expected == digest or (not budgeted and "retain_tool_requests" in candidate and expected == contract_digest({
+            key: value for key, value in candidate.items() if key != "retain_tool_requests"
+        })):
+            return candidate, digest
+    return None
 
 
 def _historical_coding_catalogs(advertised, system_prompt, job_waits):
@@ -3121,6 +3139,7 @@ class ToolDispatcher:
         verify_owner = (receipts.step_scoped if receipts else self._context_window is None) and self._retains_tool_requests()
         exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
         runtime_digest = ""
+        native_read_advice_version = None
         repair_tools = (
             self.coding_loop and self._context_window is None and self._retains_tool_requests()
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
@@ -3181,7 +3200,6 @@ class ToolDispatcher:
                 runtime["tool_proposal_repair"] = 1
             if output_redraft:
                 runtime["output_limit_redraft"] = OUTPUT_LIMIT_REDRAFT_POLICY
-            legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
             if receipts.budget_id:
@@ -3189,7 +3207,6 @@ class ToolDispatcher:
                     runtime["budgeted_pool"] = asdict(self._coding_pool)
                 else:
                     runtime["budgeted_route"] = self._member_route.record()
-                legacy_digest = contract_digest(runtime)
             runtime_digest = contract_digest(runtime)
             previous_attempt = recovered[0] if recovered else receipts.provider_attempt
             previous_completion = (previous_attempt or {}).get("completion") or {}
@@ -3199,24 +3216,19 @@ class ToolDispatcher:
             )
             if expected_runtime and repair_tools:
                 prior_contract = {key: value for key, value in runtime.items() if key != "tool_proposal_repair"}
-                prior_digest = contract_digest(prior_contract)
-                prior_legacy_digest = prior_digest if receipts.budget_id else contract_digest({
-                    key: value for key, value in prior_contract.items() if key != "retain_tool_requests"
-                })
-                if expected_runtime in (prior_digest, prior_legacy_digest):
+                if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=bool(receipts.budget_id)):
                     repair_tools = False
-                    runtime = prior_contract
-                    runtime_digest, legacy_digest = prior_digest, prior_legacy_digest
-            if expected_runtime and expected_runtime not in (runtime_digest, legacy_digest):
+                    runtime, runtime_digest = match
+            if expected_runtime and (match := _match_coding_runtime(runtime, expected_runtime, budgeted=bool(receipts.budget_id))):
+                runtime, runtime_digest = match
+            elif expected_runtime:
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_waits):
                     prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
                     if any(bound_patch(td) for td in advertised) and not any(bound_patch(td) for td in prior):
                         prior_contract["exclusive"] = [name for name in runtime["exclusive"] if name != PATCH_FILES]
-                    prior_digest = contract_digest(prior_contract)
-                    prior_contract.pop("retain_tool_requests", None)
-                    if expected_runtime in (prior_digest, contract_digest(prior_contract)):
+                    if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=False):
                         system_prompt = prior_prompt
-                        runtime_digest = prior_digest
+                        runtime, runtime_digest = match
                         if llmcore_tools:
                             llmcore_tools = active_catalog(prior)
                         tool_entries = _bind_file_tool_definitions(tool_entries, prior)
@@ -3236,6 +3248,7 @@ class ToolDispatcher:
                     raise UnsettledTurn(
                         "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                     )
+            native_read_advice_version = runtime.get("native_read_advice")
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
@@ -3827,7 +3840,7 @@ class ToolDispatcher:
                 round_results = await self._run_tool_step(
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,
-                    question_prompt=question_prompt, **round_options,
+                    question_prompt=question_prompt, native_read_advice_version=native_read_advice_version, **round_options,
                 )
             if legacy_searches:
                 # Retain the saved schema's model-facing follow-up affordances.
@@ -4892,10 +4905,12 @@ class ToolDispatcher:
             return preview.error
         return edit_rejection_feedback(preview, arguments["path"])
 
-    def _advise_native_reads(self, call, definition, source, entries, receipts, step, advertised):
-        if (not self.coding_loop or receipts is None or not receipts.step_scoped
+    def _advise_native_reads(self, call, definition, source, entries, receipts, step, advertised, version):
+        if (version is None or not self.coding_loop or receipts is None or not receipts.step_scoped
                 or receipts.stream_category != "coding" or advertised is None
                 or not _shell_advises_native_reads(definition, source)):
+            return None
+        if version != SED_GREP_ADVICE_VERSION and step + 1 >= receipts.ordinary_tool_round_limit:
             return None
         command = call["arguments"].get("command")
         key = receipts.call_key(step, call["id"])
@@ -4909,7 +4924,7 @@ class ToolDispatcher:
             if name in advertised and self._is_tool_allowed(name)
             and self._local_read_eligible(*self._resolve_tool(name, entries), receipts=receipts)
         }
-        calls = source_read_calls(command, available)
+        calls = source_read_calls(command, available, version=version)
         if calls is None:
             return None
         for number, proposal in receipts.steps.items():
@@ -4939,7 +4954,7 @@ class ToolDispatcher:
 
     async def _run_tool_step(
         self, calls, entries, *, receipts, step, moderation_reason, swarm_retry, question_prompt,
-        advertised_names, tools_executed, pending_approvals,
+        advertised_names, tools_executed, pending_approvals, native_read_advice_version=None,
     ):
         async def invoke(group, executed, pending):
             options = {"advertised_names": advertised_names, "tools_executed": executed, "pending_approvals": pending}
@@ -4947,7 +4962,8 @@ class ToolDispatcher:
                 return [
                     await self._recorded_call(
                         receipts, step, call, entries, moderation_reason,
-                        swarm_retry=swarm_retry, question_prompt=question_prompt, **options,
+                        swarm_retry=swarm_retry, question_prompt=question_prompt,
+                        native_read_advice_version=native_read_advice_version, **options,
                     )
                     for call in group
                 ]
@@ -5033,6 +5049,7 @@ class ToolDispatcher:
         pending_approvals: list,
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
         question_prompt=None,
+        native_read_advice_version=None,
     ) -> dict[str, Any]:
         call_id = call["id"]
         key = receipts.call_key(step, call_id)
@@ -5446,6 +5463,7 @@ class ToolDispatcher:
                     trace_ref=ref,
                     observed_activity=observed_activity,
                     post_tool=post_tool,
+                    native_read_advice_version=native_read_advice_version,
                 )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
@@ -5673,6 +5691,7 @@ class ToolDispatcher:
         repeat_read: dict | None = None,
         observed_activity: list[tuple[ObservedToolArguments, str]] | None = None,
         post_tool: list | None = None,
+        native_read_advice_version: int | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -5797,7 +5816,9 @@ class ToolDispatcher:
                     "tool_name": call["name"], "call_id": call["id"], **tool_failure("denied", KEYWORD_ONLY_REQUIRED),
                 })
                 continue
-            if advice := self._advise_native_reads(call, tool_def, tool_source, tool_entries, receipts, step, advertised_names):
+            if advice := self._advise_native_reads(
+                call, tool_def, tool_source, tool_entries, receipts, step, advertised_names, native_read_advice_version,
+            ):
                 if recorder:
                     recorder.tool_event("call.blocked", ref)
                 await self._emit_tool_activity(call["name"], {"error_code": SOURCE_READ_SUGGESTED}, "error")

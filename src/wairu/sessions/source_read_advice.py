@@ -3,8 +3,11 @@
 import re
 import shlex
 
-SOURCE_READ_ADVICE_VERSION = 1
+SOURCE_READ_ADVICE_VERSION = 2
+SED_GREP_ADVICE_VERSION = 1
 SOURCE_READ_SUGGESTED = "native_read_suggested"
+_PAGE_LIMIT = 8
+_RANGE_BATCH_SIZE = 4
 _FILE = re.compile(r"(?:[./])?[A-Za-z0-9_.-][A-Za-z0-9_./ -]{0,255}\Z")
 _ADDRESS = re.compile(r"([1-9][0-9]{0,7})(?:,([1-9][0-9]{0,7}))?p\Z")
 _CONTEXT = re.compile(r"-([ABC])([0-9]{1,2})?\Z")
@@ -28,6 +31,28 @@ def _sed_ranges(arguments):
             return None
         ranges.append({"path": arguments[3], "offset": first, "limit": last - first + 1, "max_chars": 4096})
     return ranges
+
+
+def _cat_ranges(arguments):
+    if not arguments or arguments[0] != "cat":
+        return None
+    paths = arguments[2:] if arguments[1:2] == ["--"] else arguments[1:]
+    if not 1 <= len(paths) <= _PAGE_LIMIT or any(not _source_file(path) or path.startswith("/") for path in paths):
+        return None
+    return [{"path": path, "offset": 1, "limit": 200, "max_chars": 4096} for path in paths]
+
+
+def _cat_calls(ranges, available):
+    if "read_file_ranges" not in available:
+        return [{"tool": "read_file_lines", "arguments": page} for page in ranges] if "read_file_lines" in available else []
+    calls = []
+    for start in range(0, len(ranges), _RANGE_BATCH_SIZE):
+        batch = ranges[start:start + _RANGE_BATCH_SIZE]
+        if len(batch) == 1 and "read_file_lines" in available:
+            calls.append({"tool": "read_file_lines", "arguments": batch[0]})
+        else:
+            calls.append({"tool": "read_file_ranges", "arguments": {"ranges": batch}})
+    return calls
 
 
 def _basic_pattern(pattern):
@@ -94,7 +119,7 @@ def _grep_read(arguments):
     return {"pattern": native, "path": path, "max_results": cap, **settings}
 
 
-def source_read_calls(command, available):
+def source_read_calls(command, available, *, version=SOURCE_READ_ADVICE_VERSION):
     """Return advice only when every statement is a recognized source read or label."""
     if not isinstance(command, str) or not 0 < len(command) <= 2048:
         return None
@@ -104,6 +129,7 @@ def source_read_calls(command, available):
     lexer.whitespace_split = True
     lexer.commenters = ""
     calls, statement = [], []
+    pages = 0
     try:
         tokens = list(lexer)
     except ValueError:
@@ -118,6 +144,7 @@ def source_read_calls(command, available):
             statement = []
             continue
         if ranges := _sed_ranges(statement):
+            pages += len(ranges)
             if len(ranges) > 1 and "read_file_ranges" in available:
                 calls.append({"tool": "read_file_ranges", "arguments": {"ranges": ranges}})
             elif "read_file_lines" in available:
@@ -125,10 +152,16 @@ def source_read_calls(command, available):
             else:
                 return None
         elif "grep" in available and (arguments := _grep_read(statement)):
+            pages += 1
             calls.append({"tool": "grep", "arguments": arguments})
+        elif version == SOURCE_READ_ADVICE_VERSION and (ranges := _cat_ranges(statement)):
+            pages += len(ranges)
+            if not (reads := _cat_calls(ranges, available)):
+                return None
+            calls.extend(reads)
         else:
             return None
-        if len(calls) > 4:
+        if (pages > _PAGE_LIMIT if version == SOURCE_READ_ADVICE_VERSION else len(calls) > 4):
             return None
         statement = []
     return calls or None

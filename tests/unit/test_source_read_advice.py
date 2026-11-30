@@ -1,6 +1,6 @@
 import pytest
 
-from wairu.sessions.source_read_advice import source_read_calls
+from wairu.sessions.source_read_advice import SED_GREP_ADVICE_VERSION, source_read_calls
 
 
 def test_observed_source_inspection_maps_to_native_reads():
@@ -30,11 +30,34 @@ def test_quoted_sed_ranges_use_only_available_readers():
     assert source_read_calls(command, {"grep"}) is None
 
 
+def test_chess_cat_inspection_suggests_all_five_paths_in_order():
+    paths = ["chess-api.json", "README.md", "Makefile", "requirements.txt", "perft-command.json"]
+    command = "cat " + " ".join(paths)
+    pages = [{"path": path, "offset": 1, "limit": 200, "max_chars": 4096} for path in paths]
+    assert source_read_calls(command, {"read_file_ranges", "read_file_lines"}) == [
+        {"tool": "read_file_ranges", "arguments": {"ranges": pages[:4]}},
+        {"tool": "read_file_lines", "arguments": pages[4]},
+    ]
+    assert source_read_calls(command, {"read_file_lines"}) == [
+        {"tool": "read_file_lines", "arguments": page} for page in pages
+    ]
+    assert source_read_calls(command, {"read_file_lines"}, version=SED_GREP_ADVICE_VERSION) is None
+    assert source_read_calls(command, {"grep"}) is None
+    assert source_read_calls('cat -- "project notes.txt"', {"read_file_ranges"}) == [{
+        "tool": "read_file_ranges",
+        "arguments": {"ranges": [{"path": "project notes.txt", "offset": 1, "limit": 200, "max_chars": 4096}]},
+    }]
+
+
 @pytest.mark.parametrize("command", [
     "sed -i 's/a/b/' file", "sed -n 1p file >other", "grep > file", "grep x file && echo ---",
     "sed -n 1p file; make", "sed -n 1p file\nmake", "grep x $(cat order)", "grep # file",
     "grep -n 'a.*' file", "grep -rn x dir", "grep -C2 x file | head", "sed -n '1,300p' file",
     "sed -n '1p' ../out", "sed -n '1p' dir/../../out", "sed -n '1p file", "echo ---", "grep x file | 'head -n 4'",
+    "cat", "cat -", "cat -n file", "cat /etc/hosts", "cat ../out", "cat dir/",
+    "cat *.json", "cat file >copy", "cat file | head", "cat a b c d e f g h; cat i",
+    "cat chess-api.json; echo ---; python3 -B /gate/check.py ready",
+    "cat chess-api.json README.md Makefile chess_web -r 2>/dev/null; ls -R chess_web engine tests static",
 ])
 def test_unsupported_shell_syntax_keeps_normal_review(command):
     assert source_read_calls(command, {"grep", "read_file_lines", "read_file_ranges"}) is None

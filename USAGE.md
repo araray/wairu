@@ -3897,13 +3897,17 @@ alternatives for common file inspections before requesting shell approval.
 native_read_advice = true
 ```
 
-Wairu recognizes bounded `sed -n` line ranges and simple `grep` searches
-over a named path, including supported context flags and a plain `head`
-limit. It returns the arguments for the native readers available in the
-current request. The proposed shell call has no execution receipt. If the
-model repeats that command, Wairu applies its ordinary approval policy.
-Required verifiers and shell commands outside the supported subset go
-straight to their existing execution path.
+Wairu recognizes plain `cat` on literal relative file paths, bounded
+`sed -n` ranges, and simple `grep` searches with supported context flags
+and `head` limits. A `cat` suggestion offers the first 200 lines and at most
+4,096 characters per file. With `batch_reads = true` under
+`[wairu.plugins.files]`, up to four pages share a `read_file_ranges` call.
+The suggestion uses only readers available in the current request. Large
+pages can be continued with the native reader's revision and cursor.
+
+The proposed shell call has no execution receipt. Repeating the command
+uses ordinary approval. Required verifiers, unsupported shell syntax, and
+the final ordinary round also use normal shell handling.
 
 #### Run a shell command from chat
 

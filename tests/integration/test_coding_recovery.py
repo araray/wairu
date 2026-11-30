@@ -151,6 +151,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     source_advice_fixture = workspace / "source-read-advice"
     source_advice = source_advice_fixture.read_text() if source_advice_fixture.exists() else None
+    if source_advice == "cat-legacy" and crash:
+        tool_dispatch.SOURCE_READ_ADVICE_VERSION = 1
     batch_fixture = workspace / "batch-read"
     batch_read = batch_fixture.read_text() if batch_fixture.exists() else None
     if crash and batch_read == "historical":
@@ -424,15 +426,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
         if source_advice is not None:
-            command = "sed -n '1p' answer.py"
+            cat = source_advice.startswith("cat-")
+            command = "cat answer.py support.txt" if cat else "sed -n '1p' answer.py"
             name, args = "run_command", {"command": command}
-            if len(feedback) == 1 and source_advice != "verifier":
+            if len(feedback) == 1 and source_advice not in {"verifier", "cat-verifier", "cat-legacy", "cat-last"}:
                 assert "[native_read_suggested]" in feedback[0].content and '"offset": 1' in feedback[0].content
                 if source_advice == "follow":
                     name, args = "read_file_lines", {"path": "answer.py", "limit": 1}
+                elif source_advice == "cat-follow":
+                    assert '"tool": "read_file_ranges"' in feedback[0].content
+                    name, args = "read_file_ranges", {
+                        "ranges": [{"path": path, "offset": 1, "limit": 200, "max_chars": 4096}
+                                   for path in ("answer.py", "support.txt")],
+                    }
             elif feedback:
-                expected = "1|value = 1" if source_advice == "follow" else "Exit code: 0"
+                expected = "1|value = 1" if source_advice in {"follow", "cat-follow"} else "Exit code: 0"
                 assert expected in feedback[-1].content
+                if cat:
+                    assert "support body" in feedback[-1].content
                 return {"message": {"role": "assistant", "content": "Inspected the source."}}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": f"inspect-{len(feedback)}", "type": "function", "function": {
@@ -1147,7 +1158,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",patch_files"
     if (workspace / "legacy-edit-batch").exists():
         allowed += ",edit_file"
-    if (workspace / "batch-read").exists():
+    source_advice = workspace / "source-read-advice"
+    if (workspace / "batch-read").exists() or (source_advice.exists() and source_advice.read_text().startswith("cat-")):
         allowed += ",read_file_ranges"
     if (workspace / "source-read-advice").exists():
         allowed += ",read_file_lines"
@@ -1225,32 +1237,44 @@ def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
     return turn
 
 
-@pytest.mark.parametrize("mode", ["follow", "repeat", "verifier"])
+@pytest.mark.parametrize("mode", [
+    "follow", "repeat", "verifier", "cat-follow", "cat-repeat", "cat-verifier", "cat-legacy", "cat-last",
+])
 def test_native_source_advice_keeps_shell_review_and_verifier_scope(workspace, mode):
     (workspace / "source-read-advice").write_text(mode)
     config = workspace / "fixture.toml"
     config.write_text(config.read_text().replace("[wairu.plugins.shell]\n", "[wairu.plugins.shell]\nnative_read_advice=true\n"))
-    if mode == "follow":
+    if mode.startswith("cat-"):
+        (workspace / "support.txt").write_text("support body\n")
+        config.write_text(config.read_text().replace("[wairu.plugins.files]\n", "[wairu.plugins.files]\nbatch_reads=true\n"))
+    if mode in {"follow", "cat-follow"}:
         turn = interrupted(workspace, "tool.result")
         key = turn.call_key(0, "inspect-0")
         assert turn.results[key]["result"]["error_code"] == "native_read_suggested"
         assert not turn.effects and not turn.approvals
         code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    elif mode == "cat-legacy":
+        turn = interrupted(workspace, "attempt.settled")
+        assert not turn.effects and not turn.approvals
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
     else:
-        flags = ["--require-check", "sed -n '1p' answer.py"] if mode == "verifier" else ["--record-turn"]
+        required = {"verifier": "sed -n '1p' answer.py", "cat-verifier": "cat answer.py support.txt"}
+        flags = ["--require-check", required[mode]] if mode in required else ["--record-turn"]
+        if mode == "cat-last":
+            flags += ["--max-tool-rounds", "1"]
         code, result, stderr = run_host(workspace, [*flags, "-p", PROMPT])
         journal = SessionJournal(workspace / ".local/share/wairu/journal")
         turn = CodingReceipts(journal, str(workspace), result["turn_id"])
     assert code == 0 and result["response"] == "Inspected the source.", (result, stderr)
     turn.load()
     assert len(turn.effects) == 1
-    if mode == "follow":
+    if mode in {"follow", "cat-follow"}:
         assert not turn.approvals
         assert next(iter(turn.effects.values()))["proof"] == {"local_read": True}
     else:
         assert len(turn.approvals) == 1 and list(turn.approvals.values())[0]["approved"]
         assert "shell_completion" in next(row for row in turn.results.values() if row["executed"])
-    if mode == "verifier":
+    if mode in {"verifier", "cat-verifier"}:
         assert result["required_check"]["status"] == "passed"
 
 
