@@ -30,6 +30,29 @@ from wairu.sessions.darwin_stream import (
 )
 from wairu.sessions.manager import AutonomousSession, SessionManager
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before_dispatch", "before_return"])
+async def test_model_checkpoint_failure_fences_the_provider_boundary(tmp_path, failure):
+    from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FlyDarwinAttempts
+    from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, _MeteredDarwinProvider
+
+    error = OSError("unavailable checkpoint")
+    writes = [error] if failure == "before_dispatch" else [None, error]
+    storage = SimpleNamespace(checkpoint=AsyncMock(side_effect=writes))
+    ledger = FlyDarwinAttempts(storage, tmp_path, "fly")
+    usage = DarwinUsage(fly_attempts=ledger)
+    provider = SimpleNamespace(get_name=lambda: "fixture", chat_completion=AsyncMock(return_value={
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+    }))
+    bridge = _MeteredDarwinProvider(provider, usage, "fixture", None, "plan")
+    with pytest.raises(DarwinStop) as stopped:
+        await bridge.chat_completion(model="fixture-model")
+    assert stopped.value.reason == ATTEMPT_CHECKPOINT_FAILED
+    assert provider.chat_completion.await_count == (failure == "before_return")
+    assert ledger.unmetered == (failure == "before_return")
+
+
 # ---------------------------------------------------------------------------
 # Fakes
 # ---------------------------------------------------------------------------
@@ -880,6 +903,7 @@ class TestRunAutonomousStreamingBranch:
                 ]
             ]
         )
+        session._darwin_model_checkpoint_available = True
         session.close = AsyncMock()
         session.run_iteration = AsyncMock()
         session.get_goal_status = MagicMock(return_value=None)

@@ -48,6 +48,7 @@ from datetime import datetime, timezone
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
 
+from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_total_tokens
 from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
     shell_detached,
@@ -59,6 +60,7 @@ from wairu.sessions.tool_outcomes import (
 from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
+    from wairu.sessions.darwin_attempts import FlyDarwinAttempts
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
@@ -179,6 +181,9 @@ class _MeteredDarwinProvider:
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
         self._usage.admit_model_attempt()
+        checkpoint = self._usage.fly_attempts
+        number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
+                                        phase=self._phase) if checkpoint is not None else None
         started = monotonic_ns()
         response = None
         failure = None
@@ -198,10 +203,15 @@ class _MeteredDarwinProvider:
             raise
         finally:
             try:
-                self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
-                                    phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure)
+                record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
+                                             phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure)
+                if checkpoint is not None:
+                    await checkpoint.finish(number, record)
+                    self._usage.checkpointed = len(self._usage.records)
                 await self._usage.save_attempts()
             except Exception as exc:
+                if checkpoint is not None:
+                    raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the Darwin model attempt.") from exc
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
 
@@ -429,6 +439,7 @@ class DarwinUsage:
         effects: DarwinEffectCheckpoint | None = None,
         attempt_writer: JournalWriter | None = None,
         max_model_attempts: int | None = None,
+        fly_attempts: FlyDarwinAttempts | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -438,6 +449,8 @@ class DarwinUsage:
         self._admission = admission
         self.effects = effects
         self.attempt_writer = attempt_writer
+        self.fly_attempts = fly_attempts
+        self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
 
@@ -464,7 +477,7 @@ class DarwinUsage:
             _usage_observer.reset(token)
 
     def observe(self, provider: str, model: str, response: Any, *, instance: str | None = None,
-                phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None) -> None:
+                phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None) -> dict[str, Any]:
         # An exhausted retry or a cancelled request can lack usage evidence.
         from wairu.sessions.provider_failure import provider_failure_metadata
 
@@ -483,6 +496,7 @@ class DarwinUsage:
         except Exception as exc:
             logger.debug("Could not read Darwin provider usage (%s)", type(exc).__name__)
         self.add(record)
+        return record
 
     async def save_attempts(self) -> None:
         writer = self.attempt_writer
@@ -513,6 +527,7 @@ class DarwinUsage:
     def summary(self, start: int = 0) -> dict[str, int | float | None]:
         records = self.records[start:]
         costs = [cost for row in records if (cost := nonnegative_usd(row.get("cost"))) is not None]
+        checkpointed = self.records[start:self.checkpointed]
         return {
             "model_attempts": len(records),
             "unmetered_attempts": sum(
@@ -521,12 +536,12 @@ class DarwinUsage:
             ),
             "input_tokens": sum(row.get("prompt_tokens", 0) for row in records),
             "output_tokens": sum(row.get("completion_tokens", 0) for row in records),
-            "total_tokens": sum(
-                row.get("total_tokens") or (row.get("prompt_tokens", 0) + row.get("completion_tokens", 0))
-                for row in records
-            ),
+            "total_tokens": sum(map(attempt_total_tokens, records)),
             "priced_attempts": len(costs),
             "estimated_cost_usd": sum(costs) if costs else None,
+            **({"checkpointed_tokens": sum(map(attempt_total_tokens, checkpointed)),
+                "checkpointed_cost_usd": sum(nonnegative_usd(row.get("cost")) or 0.0 for row in checkpointed)}
+               if checkpointed else {}),
         }
 
 

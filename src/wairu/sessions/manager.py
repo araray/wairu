@@ -380,6 +380,8 @@ class AutonomousSession:
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
         self._darwin_effects = None
+        self._darwin_attempts = None
+        self._darwin_model_checkpoint_available = False
         self._darwin_recovery_context = ""
         # W0: shared Grimoire control plane — the runtime owns the layered
         # instance; _grimoire aliases runtime.grimoire (the facade handed to
@@ -852,7 +854,7 @@ class AutonomousSession:
                 manager = await manager
             from wairu.sessions.darwin_stream import keep_wairu_tool_catalog
 
-            keep_wairu_tool_catalog(manager)
+            self._darwin_model_checkpoint_available = keep_wairu_tool_catalog(manager)
             self._darwin_manager = manager
             self._execution_engine = "darwin"
             self._darwin_unavailable_reason = None
@@ -2133,7 +2135,8 @@ class AutonomousSession:
 
         from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, record_darwin_usage
 
-        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary()), effects=self._darwin_effects)
+        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary()), effects=self._darwin_effects,
+                            fly_attempts=self._darwin_attempts)
         try:
             self._darwin_pending_tool_approval = []
             self._reset_darwin_tool_results()
@@ -2415,6 +2418,7 @@ class AutonomousSession:
         accounted = 0
         usage = DarwinUsage(
             admission=lambda: self._admit_darwin(usage.summary(accounted)), effects=self._darwin_effects,
+            fly_attempts=self._darwin_attempts,
         )
 
         self._darwin_pending_tool_approval = []

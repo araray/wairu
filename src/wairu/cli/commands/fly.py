@@ -35,6 +35,7 @@ from rich.text import Text
 
 from wairu.config import get_user_data_dir
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
+from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
 from wairu.tui.components import display_error
 
@@ -379,6 +380,7 @@ async def _run_autonomous(
 
     try:
         effects = None
+        attempts = None
         recovery_context = ""
         previous_extra = {}
         if state_mgr is not None:
@@ -398,6 +400,15 @@ async def _run_autonomous(
         if resume and resume_state is None:
             raise ValueError("No Fly checkpoint is available for --resume.")
         resume_session_id = (getattr(resume_state, "session_id", "") or None) if resume_state else None
+        if resume_state is not None and FLY_ATTEMPTS in previous_extra:
+            if execution_engine != "darwin" or not resume_session_id:
+                raise ValueError("Resume Darwin usage with its original engine and session.")
+            attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), resume_session_id, previous_extra)
+            console.print(f"[dim]Restored Darwin usage · {attempts.started} prior attempts · "
+                          f"{attempts.unmetered} without usage[/dim]")
+            if resume_state.total_cost_usd >= max_cost:
+                console.print("[yellow]Cost limit reached[/yellow]")
+                return
         if not dry_run and resume_state is not None and (
             previous_extra.get("darwin_effect") or previous_extra.get("darwin_effect_history")
             or previous_extra.get("darwin_recovered_effects")
@@ -434,16 +445,21 @@ async def _run_autonomous(
             session.set_research_evidence_observer(research_evidence.observe)
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
-        if effects is not None and session.execution_engine != "darwin":
-            raise ValueError("Could not start the Darwin engine for this recovered tool invocation.")
+        if (effects is not None or attempts is not None) and session.execution_engine != "darwin":
+            raise ValueError("Could not start the Darwin engine for this checkpoint.")
         if not dry_run and session.execution_engine == "darwin":
             if state_mgr is None:
                 raise ValueError("Darwin Fly needs its checkpoint store before executing tools.")
+            if getattr(session, "_darwin_model_checkpoint_available", False) is not True:
+                raise ValueError("Darwin Fly needs model attempt admission support from llmcore.")
             if effects is None:
                 effects = DarwinEffectCheckpoint(state_mgr, Path.cwd(), session.session_id)
                 await effects.initialize()
             session._darwin_effects = effects
             session._darwin_recovery_context = recovery_context
+            if attempts is None:
+                attempts = FlyDarwinAttempts(state_mgr, Path.cwd(), session.session_id)
+            session._darwin_attempts = attempts
 
         if dry_run:
             # In dry run mode, just show the plan
@@ -777,7 +793,7 @@ async def _run_autonomous(
                             )
 
                         termination = result.get("stop_reason")
-                        if termination in EFFECT_STOP_REASONS:
+                        if termination in EFFECT_STOP_REASONS or termination == ATTEMPT_CHECKPOINT_FAILED:
                             stop_reason = termination
                             break
                         if termination in ("deadline", "cost_limit"):
@@ -1033,8 +1049,13 @@ async def _checkpoint_autonomous_state(
     stop_reason: Optional[str] = None,
 ) -> None:
     """Persist one best-effort autonomous state checkpoint."""
+    result_data = result or {}
+    if result_data.get("stop_reason") == ATTEMPT_CHECKPOINT_FAILED:
+        return
     try:
-        result_data = result or {}
+        if isinstance(usage := result_data.get("usage"), dict):
+            tokens_used = max(0, tokens_used - usage.get("checkpointed_tokens", 0))
+            cost_usd = max(0.0, cost_usd - usage.get("checkpointed_cost_usd", 0.0))
         extra = _checkpoint_extra(result_data, session)
         extra["checkpoint_phase"] = phase
         if stop_reason:

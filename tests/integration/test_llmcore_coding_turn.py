@@ -1139,6 +1139,7 @@ async def test_fly_darwin_stops_at_limits_and_preserves_settled_effects(
     from llmcore.providers.manager import ProviderManager
 
     from wairu.plugins.base import ToolDefinition
+    from wairu.sessions.darwin_attempts import FlyDarwinAttempts
     from wairu.sessions.manager import AutonomousSession
 
     provider, config = darwin_provider
@@ -1149,6 +1150,8 @@ async def test_fly_darwin_stops_at_limits_and_preserves_settled_effects(
         provider="fixture", model="review-model", max_iterations=3, max_cost_usd=0.01 if limit == "cost_limit" else 1.0,
         deadline=None, manager=SimpleNamespace(config_path=config), execution_engine="darwin",
     )
+    storage = SimpleNamespace(checkpoint=AsyncMock())
+    session._darwin_attempts = FlyDarwinAttempts(storage, tmp_path, session.session_id)
     target = tmp_path / "report.txt"
     phases = []
     write_count = []
@@ -1197,6 +1200,9 @@ async def test_fly_darwin_stops_at_limits_and_preserves_settled_effects(
     assert not result["goal_complete"] and not result["needs_escalation"]
     assert result["tokens_used"] == stats.total_tokens == 14
     assert result["cost"] == session._total_cost == pytest.approx(0.02)
+    assert result["usage"]["checkpointed_tokens"] == 14
+    assert result["usage"]["checkpointed_cost_usd"] == pytest.approx(0.02)
+    assert sum(row.kwargs["cost_usd"] for row in storage.checkpoint.await_args_list) == pytest.approx(0.02)
     assert "cognitive.reflect" not in phases and "cognitive.finalize" not in phases
     if limit == "deadline":
         assert write_count == [1] and target.read_text() == "verified local effect\n"
@@ -1239,6 +1245,87 @@ async def test_fly_darwin_deadline_bounds_provider_wait_and_retries(darwin_provi
     provider.chat_completion.assert_awaited_once()
     assert result["stop_reason"] == "deadline"
     assert result["usage"]["unmetered_attempts"] == 1 and not result["goal_complete"]
+
+
+def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpoint(tmp_path):
+    import subprocess
+    from threading import Event
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+
+    state = tmp_path / "fly.json"
+    started, release = Event(), Event()
+    script = Script()
+
+    def answer(_body):
+        if len(script.requests) == 2:
+            def interrupted_response():
+                started.set()
+                release.wait(30)
+                return "Private unfinished provider reply"
+
+            return interrupted_response
+        return "1. Inspect the source.\n2. Summarize the observations."
+
+    script.answer = answer
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["NO_PROXY"] = "127.0.0.1"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(replacement.MODEL, "gpt-4.1-mini").replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace('[providers.deepseek]', '[providers.openai]\ntransport="httpx"')
+            .replace('thinking="disabled"', 'responses_api="never"') + (
+            f'\n[autonomous.state]\npath={json.dumps(str(state))}\n'
+        ))
+        command = [str(entry), "--config", str(profile), "fly", "Private fixture prompt. Inspect the source.",
+                   "--engine", "darwin", "--provider", "openai", "--model", "gpt-4.1-mini",
+                   "--max-iterations", "3", "--no-warm-up"]
+        with subprocess.Popen([*command, "--max-cost", "1"], cwd=tmp_path, env=env, start_new_session=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as owner:
+            try:
+                assert started.wait(18) and owner.poll() is None
+                owner.kill()
+                owner.communicate(timeout=8)
+            finally:
+                release.set()
+                if owner.poll() is None:
+                    owner.kill()
+        saved_text = state.read_text()
+        saved = json.loads(saved_text)
+        checkpoint = saved["extra"]["darwin_model_attempts"]
+        observed_cost, tokens = saved["total_cost_usd"], saved["total_tokens_used"]
+        assert saved["iteration"] == 0 and observed_cost > 0 and tokens > 0
+        assert (checkpoint["started"], checkpoint["unmetered"]) == (2, 1)
+        assert [row["outcome"] for row in checkpoint["recent"]] == ["completed", "started"]
+        assert checkpoint["recent"][0]["cost"] == observed_cost
+        assert "Private fixture prompt" not in json.dumps(checkpoint)
+        assert "Private unfinished provider reply" not in saved_text
+
+        def resume(limit):
+            result = subprocess.run([*command, "--resume", "--max-cost", str(limit)], cwd=tmp_path, env=env,
+                                    capture_output=True, text=True, timeout=25)
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert "Restored Darwin usage" in result.stdout and "Cost limit reached" in result.stdout
+
+        resume(observed_cost)
+        assert len(script.requests) == 2
+        resume(observed_cost * 1.5)
+        assert len(script.requests) == 3
+
+    resumed = json.loads(state.read_text())
+    checkpoint = resumed["extra"]["darwin_model_attempts"]
+    assert resumed["iteration"] == 1
+    assert resumed["total_cost_usd"] == pytest.approx(2 * observed_cost)
+    assert resumed["total_tokens_used"] == 2 * tokens
+    assert (checkpoint["started"], checkpoint["unmetered"]) == (3, 1)
+    assert [row["outcome"] for row in checkpoint["recent"]] == ["completed", "unconfirmed", "completed"]
+    assert not script.failures
 
 
 @pytest.mark.parametrize("crash_point", ["during", "after", "post-image", "shell-exit", "earlier-effects"])

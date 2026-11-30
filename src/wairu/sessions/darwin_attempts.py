@@ -1,5 +1,6 @@
 """Private, workspace-scoped provider observations for interactive Darwin turns."""
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -11,6 +12,9 @@ from wairu.sessions.usage import nonnegative_usd
 DARWIN_ATTEMPTS = "darwin_usage"
 _ATTEMPT = "provider.observed"
 _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@+\-]{0,255}")
+ATTEMPT_CHECKPOINT_FAILED = "attempt_checkpoint_failed"
+FLY_ATTEMPTS = "darwin_model_attempts"
+_RECENT_ATTEMPTS = 16
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,103 @@ def _attempt_fields(record: dict) -> dict:
     if (cost := nonnegative_usd(record.get("cost"))) is not None:
         fields["cost"] = cost
     return fields
+
+
+def attempt_total_tokens(record: dict) -> int:
+    total = record.get("total_tokens")
+    if type(total) is int and 0 < total < 2**63:
+        return total
+    return sum(value for key in ("prompt_tokens", "completion_tokens")
+               if type(value := record.get(key)) is int and 0 <= value < 2**63)
+
+
+class FlyDarwinAttempts:
+    """Checkpoint each adapter start and its observed usage under the Fly lease."""
+
+    def __init__(self, manager, workspace, session_id, extra=None):
+        self._manager = manager
+        self._lock = asyncio.Lock()
+        self._identity = {"version": 1, "workspace": str(workspace.resolve()), "session": session_id}
+        self._snapshot = {**self._identity, "started": 0, "unmetered": 0, "recent": []}
+        saved = (extra or {}).get(FLY_ATTEMPTS)
+        if saved is None:
+            return
+        if not self._valid(saved):
+            raise ValueError("Invalid Darwin model checkpoint. Resume in the original workspace and session.")
+        self._snapshot = saved
+        if saved["recent"] and saved["recent"][-1]["outcome"] == "started":
+            self._snapshot = {**saved, "recent": [
+                *saved["recent"][:-1], {**saved["recent"][-1], "outcome": "unconfirmed"},
+            ]}
+
+    def _valid(self, saved):
+        if not isinstance(saved, dict) or saved.keys() != self._snapshot.keys():
+            return False
+        if any(saved[key] != value for key, value in self._identity.items()):
+            return False
+        started, unmetered, recent = (saved[key] for key in ("started", "unmetered", "recent"))
+        if (type(started) is not int or type(unmetered) is not int or not 0 <= unmetered <= started < 2**63
+                or not isinstance(recent, list) or len(recent) != min(started, _RECENT_ATTEMPTS)):
+            return False
+        for number, row in enumerate(recent, started - len(recent) + 1):
+            if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] != number:
+                return False
+            outcome = row.get("outcome")
+            fields = _attempt_fields(row)
+            if (outcome == "started" and number == started) or outcome == "unconfirmed":
+                fields["outcome"] = outcome
+            if "outcome" not in fields or row != {"number": number, **fields}:
+                return False
+        return True
+
+    @property
+    def started(self) -> int:
+        return self._snapshot["started"]
+
+    @property
+    def unmetered(self) -> int:
+        return self._snapshot["unmetered"]
+
+    async def begin(self, provider, model, *, instance, phase) -> int:
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        async with self._lock:
+            recent = self._snapshot["recent"]
+            if recent and recent[-1]["outcome"] == "started":
+                raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "A different Darwin model attempt is still active.")
+            number = self.started + 1
+            fields = _attempt_fields({"provider": provider, "model": model, "configured_instance": instance, "phase": phase})
+            row = {"number": number, **fields, "outcome": "started"}
+            recent = [*recent, row][-_RECENT_ATTEMPTS:]
+            await self._save({**self._snapshot, "started": number, "unmetered": self.unmetered + 1, "recent": recent})
+            return number
+
+    async def finish(self, number, record):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        async with self._lock:
+            recent = self._snapshot["recent"]
+            if not recent or recent[-1]["number"] != number or recent[-1]["outcome"] != "started":
+                raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not match the Darwin model attempt to its checkpoint.")
+            fields = _attempt_fields(record)
+            tokens = attempt_total_tokens(record)
+            cost = fields.get("cost")
+            row = {**recent[-1], "outcome": "unconfirmed", **fields}
+            unmetered = self.unmetered - (tokens > 0 or cost is not None)
+            snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}
+            await self._save(snapshot, tokens=tokens, cost=cost or 0.0)
+
+    async def _save(self, snapshot, *, tokens=0, cost=0.0):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        try:
+            await self._manager.checkpoint(
+                session_id=self._identity["session"], extra={"execution_engine": "darwin", FLY_ATTEMPTS: snapshot},
+                tokens_used=tokens, cost_usd=cost,
+            )
+        except Exception as exc:
+            raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not save the Darwin model attempt checkpoint.") from exc
+        self._snapshot = snapshot
 
 
 def read_darwin_attempt_page(journal, workspace, parent, turn_id=None, *, before=None, limit=12):
