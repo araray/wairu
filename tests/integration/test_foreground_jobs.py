@@ -645,6 +645,7 @@ def test_detach_and_foreground_stop_compete_for_the_same_job(tmp_path):
 def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tmp_path, monkeypatch, pipefail):
     from wairu.sessions.local_process import shell_command_argv
     from wairu.sessions.process_jobs import START_GRACE
+    from wairu.sessions.shell_grants import ShellGrantExpired
 
     launched = []
     jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owned")
@@ -661,13 +662,19 @@ def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tm
         jobs.resume_foreground(first, turn, command, allow_launch=False, pipefail=pipefail)
     with pytest.raises(JobError, match="differs from the queued command's shell"):
         jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=not pipefail)
+
+    def expired(_db):
+        raise ShellGrantExpired("The original grant expired")
+
+    with pytest.raises(ShellGrantExpired):
+        jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=pipefail, before_launch=expired)
     assert jobs.stop(first, foreground_turn=turn)["state"] == "cancelled"
     jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=pipefail)
 
     second = jobs.start(argv, foreground_turn=turn)["job_id"]
     assert jobs.begin(second) is not None
     assert jobs.inspect(second)["state"] == "unknown"
-    jobs.resume_foreground(second, turn, command, allow_launch=True, pipefail=not pipefail)
+    jobs.resume_foreground(second, turn, command, allow_launch=True, pipefail=not pipefail, before_launch=expired)
     assert jobs.inspect(second)["state"] == "unknown"
     assert launched == [first, second]
 

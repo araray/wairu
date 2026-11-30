@@ -263,6 +263,19 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         ("Tool permission", _text(getattr(session, "tool_permission", None)) or "ask"),
         ("Turn count", _tokens(info.get("turn_count"))),
     ]
+    if recorded and parent and callable(shell_profile := getattr(session, "remembered_shell_profile", None)):
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.shell_grants import read_shell_grants
+
+        try:
+            grants = await asyncio.to_thread(read_shell_grants, default_journal(), workspace, parent)
+        except (OSError, ValueError, sqlite3.Error):
+            rows.append(("Remembered shell grants", "Unavailable"))
+        else:
+            if grants:
+                policy = shell_profile()
+                active = sum(grant["profile"] == policy for grant in grants)
+                rows.append(("Remembered shell grants", f"{active} active of {len(grants)} stored · /permission shell"))
     if getattr(session, "needs_model_selection", False) is True:
         issue = _text(getattr(session, "startup_route_notice", None))
         rows.append(("Model availability", issue or "Choose a model with /model or check key sources with /auth."))

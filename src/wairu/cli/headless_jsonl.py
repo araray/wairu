@@ -482,7 +482,8 @@ class CodingFrames:
                       **({"request_id": body["request_id"]} if self._headless_review else {}))
         elif kind == "approval.decided":
             self.emit("tool.approval", step=self._step(body, body["call_id"]), call_id=body["call_id"],
-                      approved=body["approved"], **origin)
+                      approved=body["approved"], **origin,
+                      **({"approval_source": body["source"]} if "source" in body else {}))
         elif self._headless_questions and kind in (*QUESTION_REQUEST_EVENTS, *QUESTION_RESOLUTION_EVENTS):
             question_id = body["question_id"]
             fields = {key: body[key] for key in ("question_id", "call_id", "step")}

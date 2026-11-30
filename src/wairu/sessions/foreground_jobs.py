@@ -30,9 +30,9 @@ class ForegroundCommand:
             env=self.env,
         )
 
-    async def recover(self, command, *, allow_launch):
+    async def recover(self, command, *, allow_launch, before_launch=None):
         await self._launch(self.jobs.resume_foreground, self.job_id, self.turn_id, command,
-                           allow_launch=allow_launch, env=self.env, pipefail=self.pipefail)
+                           allow_launch=allow_launch, env=self.env, pipefail=self.pipefail, before_launch=before_launch)
 
     async def _launch(self, operation, *args, **kwargs):
         worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))

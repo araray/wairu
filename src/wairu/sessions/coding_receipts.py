@@ -88,6 +88,13 @@ from wairu.sessions.required_check import (
     valid_checkpoints,
 )
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
+from wairu.sessions.shell_grants import (
+    SHELL_GRANT_SOURCE,
+    ShellGrantExpired,
+    matching_shell_grant,
+    require_current_shell_grant,
+    valid_shell_grant_proof,
+)
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision, mutation_target_path
 from wairu.sessions.patch_undo import single_edit_undo_token
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
@@ -421,6 +428,18 @@ def workspace_edit_review(turn, request) -> bool:
                 or not isinstance(before, str) or (before != "absent" and not _EDIT_REVISION.fullmatch(before))):
             return False
     return True
+
+
+def _shell_grant_review(turn, request, grant) -> bool:
+    if (not turn.interactive or not turn.step_scoped or turn.stream_category != "coding"
+            or turn.planning or request.get("tool") != "run_command" or request.get("file")
+            or any(field in request for field in ("files", "managed_job", "index_job", "swarm_job", "swarm_message"))):
+        return False
+    call = turn._reviewed_call(request)
+    return (
+        call is not None and call["arguments"].keys() == {"command"}
+        and valid_shell_grant_proof(grant, turn.workspace, turn.parent, request["arguments_sha256"])
+    )
 
 
 def reconcile_edit(
@@ -1715,7 +1734,13 @@ class CodingReceipts(JournalWriter):
             if self.opened.get("headless_review") and (request or "request_id" in body):
                 if (not request or key in self.approvals or not self._matches_review_decision(request, body, sequence)):
                     raise ValueError("The recorded approval differs from its reviewed proposal")
-            if "source" in body:
+            if body.get("source") == SHELL_GRANT_SOURCE or "shell_grant" in body:
+                if (body.get("source") != SHELL_GRANT_SOURCE or body.get("approved") is not True
+                        or not request or not _shell_grant_review(self, request, body.get("shell_grant"))
+                        or not self._matches_review_decision(request, body, sequence)
+                        or body.get("reviewed_at") != request["sequence"]):
+                    raise ValueError("Invalid remembered shell approval decision")
+            elif "source" in body:
                 request = self.requests.get(key, {})
                 if (body["source"] != WORKSPACE_EDIT_PERMISSION or body["approved"] is not True
                         or not request or not workspace_edit_review(self, request)
@@ -3226,12 +3251,26 @@ class CodingReceipts(JournalWriter):
         return self.approvals[key]["approved"]
 
     async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
-                                   swarm_job=None, swarm_message=None, workspace_edits=False) -> bool:
+                                   swarm_job=None, swarm_message=None, workspace_edits=False, shell_profile=None) -> bool:
         request, saved = await self._offer_approval(call, step, preview, index_job=index_job, managed_job=managed_job,
                                                     swarm_job=swarm_job, swarm_message=swarm_message)
         key = self.call_key(step, call["id"])
         if key in self.approvals:
             return self.approvals[key]["approved"]
+        if shell_profile is not None and not saved:
+            grant = await asyncio.to_thread(
+                matching_shell_grant, self.journal, self.workspace, self.parent, request["arguments_sha256"], shell_profile,
+            )
+            if grant is not None:
+                try:
+                    await asyncio.to_thread(
+                        decide_interactive_approval, self.journal, self.workspace, self.id, self.parent,
+                        request["request_id"], self.tail, True, source=SHELL_GRANT_SOURCE, shell_grant=grant,
+                    )
+                except (JournalConflict, ShellGrantExpired):
+                    pass
+                if await self.adopt_approval_decision(request):
+                    return self.approvals[key]["approved"]
         permitted = workspace_edits and not saved and workspace_edit_review(self, request)
         if permitted:
             task = asyncio.get_running_loop().create_future()
@@ -3782,12 +3821,15 @@ class RecordedOutputReader:
 
 def decide_interactive_approval(
     journal, workspace, turn_id, parent, request_id, cursor, approved, *, arguments_sha256=None, source=None,
+    shell_grant=None,
 ):
     turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
     turn.load()
     if not turn.interactive or turn.opened["parent_session"] != parent:
         raise ValueError("This approval belongs to a different interactive session")
-    return _decide_recorded_approval(turn, request_id, cursor, approved, arguments_sha256=arguments_sha256, source=source)
+    return _decide_recorded_approval(
+        turn, request_id, cursor, approved, arguments_sha256=arguments_sha256, source=source, shell_grant=shell_grant,
+    )
 
 
 def _review_turn(journal, workspace, turn_id):
@@ -3830,7 +3872,7 @@ def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, ap
                                      arguments_sha256=arguments_sha256)
 
 
-def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_sha256=None, source=None):
+def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_sha256=None, source=None, shell_grant=None):
     journal, workspace, parent = turn.journal, turn.workspace, turn.parent
     match = next(
         ((key, request) for key, request in turn.requests.items() if request["request_id"] == request_id),
@@ -3848,7 +3890,12 @@ def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_s
         if binding in request:
             body[binding] = request[binding]
     body.update(approved=approved, reviewed_at=cursor)
-    if source is not None:
+    if source == SHELL_GRANT_SOURCE or shell_grant is not None:
+        if (source != SHELL_GRANT_SOURCE or approved is not True or cursor != request["sequence"]
+                or not _shell_grant_review(turn, request, shell_grant)):
+            raise ValueError("Invalid remembered shell approval decision")
+        body.update(source=source, shell_grant=shell_grant)
+    elif source is not None:
         if (source != WORKSPACE_EDIT_PERMISSION or approved is not True
                 or cursor != request["sequence"] or not workspace_edit_review(turn, request)):
             raise ValueError("Invalid workspace edit permission decision")
@@ -3871,6 +3918,8 @@ def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_s
             from wairu.sessions.turn_cancellation import require_no_cancel
 
             require_no_cancel(db, workspace, turn.id, "approval.decided")
+            if shell_grant is not None:
+                require_current_shell_grant(db, workspace, parent, shell_grant)
             if verify_budget is not None:
                 verify_budget(db)
 

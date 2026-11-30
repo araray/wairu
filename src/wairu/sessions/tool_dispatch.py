@@ -40,6 +40,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import sqlite3
 import time
 import uuid
@@ -188,6 +189,7 @@ from wairu.sessions.source_read_advice import (
     SOURCE_READ_SUGGESTED,
     source_read_calls,
 )
+from wairu.sessions.shell_grants import ShellGrantExpired, require_current_shell_grant
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
     ShellOutputSpill,
@@ -4941,6 +4943,21 @@ class ToolDispatcher:
             + "\nIf you need the original shell command, propose it again for ordinary approval.",
         )
 
+    def remembered_shell_profile(self, definition=None, source=None):
+        """Identify the current built-in shell for an exact owner grant."""
+        if definition is None:
+            definition, source = self._resolve_tool("run_command", [(tool, None) for tool in self._tools])
+        if (source is not None or not _is_builtin_shell(definition) or definition.execution_target == "remote"
+                or not definition.requires_approval or not self._is_tool_allowed("run_command")
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+            return None
+        shell = definition.handler.__self__
+        return contract_digest({
+            "shell": 1, "platform": os.name, "timeout": shell.timeout, "pipefail": shell.pipefail,
+            "foreground": shell.managed_foreground, "detach_after_seconds": shell.detach_after_seconds,
+            "blocked_commands": shell.blocked_commands,
+        })
+
     def _job_wait_eligible(self, definition, source, receipts):
         if (
             definition is None or definition.name not in JOB_WAIT_TOOLS or source is not None
@@ -5417,12 +5434,15 @@ class ToolDispatcher:
                 shell = definition.handler.__self__
                 has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
                 try:
+                    grant = receipts.approvals.get(key, {}).get("shell_grant")
                     await foreground.recover(
                         # An admitted job carries its earlier guard verdict. Starting a
                         # queued supervisor again is disabled under tool-hook policy.
                         command, allow_launch=not has_tool_hooks and shell.managed_foreground and not any(
                             pattern in command for pattern in shell.blocked_commands
-                        ),
+                        ) and (grant is None or grant["profile"] == self.remembered_shell_profile(definition, source)),
+                        before_launch=(partial(require_current_shell_grant, workspace=receipts.workspace,
+                                               parent=receipts.parent, grant=grant) if grant else None),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
@@ -5981,6 +6001,7 @@ class ToolDispatcher:
                     recorder.tool_event("approval.requested", ref)
                 reviewed = False
                 if receipts and receipts.interactive:
+                    shell_profile = None
                     workspace_edits = (
                         self._workspace_edit_permission is not None
                         and tool_source is None and (batch is not None or (expected_post and local_edit(tool_def)))
@@ -5988,10 +6009,14 @@ class ToolDispatcher:
                         and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
                         and self._workspace_edit_permission(receipts.workspace, receipts.parent)
                     )
+                    if (call["name"] == "run_command" and call["arguments"].keys() == {"command"}
+                            and receipts.step_scoped and not receipts.planning and receipts.stream_category == "coding"
+                            and str(Path.cwd().resolve()) == receipts.workspace):
+                        shell_profile = self.remembered_shell_profile(tool_def, tool_source)
                     approved = await receipts.interactive_approval(
                         call, step, preview,
                         lambda: self._request_approval(tool_def, call["arguments"], context),
-                        workspace_edits=workspace_edits,
+                        workspace_edits=workspace_edits, shell_profile=shell_profile,
                         **review_binding,
                     )
                 elif receipts and receipts.opened.get("headless_review"):
@@ -6282,7 +6307,27 @@ class ToolDispatcher:
                 if batch is not None:
                     token = uuid.uuid4().hex
                     proof = {"patch_files": {"token": token, "files": preview.files}}
-                await receipts.add_call("effect.started", step, call["id"], call_id=call["id"], proof=proof)
+                grant = receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("shell_grant")
+                try:
+                    if grant is not None and (
+                        grant["profile"] != self.remembered_shell_profile(tool_def, tool_source)
+                        or contract_digest(execution_arguments) != grant["arguments_sha256"]
+                        or str(Path.cwd().resolve()) != receipts.workspace
+                    ):
+                        raise ShellGrantExpired("The shell policy or invocation changed. Request fresh approval.")
+                    await receipts.add_call(
+                        "effect.started", step, call["id"], call_id=call["id"], proof=proof,
+                        before_insert=(partial(require_current_shell_grant, workspace=receipts.workspace,
+                                               parent=receipts.parent, grant=grant) if grant else None),
+                    )
+                except ShellGrantExpired as exc:
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    await self._emit_tool_activity(call["name"], {"error_code": "approval_expired"}, "error")
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"], **tool_failure("approval_expired", str(exc)),
+                    })
+                    continue
             if job_wait_until is not None:
                 remaining = min(execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS), job_wait_until - time.time())
                 execution_arguments = {**execution_arguments, "wait_seconds": max(0, remaining)}

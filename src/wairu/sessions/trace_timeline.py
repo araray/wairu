@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
+from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT,
@@ -399,8 +400,8 @@ def _project_tool(entry, body, proposals, effect_starts, requests, decisions):
                 entry["effect_start_sequence"] = effect_starts[identity]
     if kind == "approval.decided" and type(body.get("approved")) is bool:
         entry["outcome"] = "granted" if body["approved"] else "denied"
-        if body["approved"] and body.get("source") == WORKSPACE_EDIT_PERMISSION:
-            entry["approval_source"] = WORKSPACE_EDIT_PERMISSION
+        if body["approved"] and body.get("source") in (WORKSPACE_EDIT_PERMISSION, SHELL_GRANT_SOURCE):
+            entry["approval_source"] = body["source"]
     if kind != "tool.result" or not isinstance(result, dict):
         return
     tool = result.get("tool_name")

@@ -399,7 +399,7 @@ class ProcessJobs:
         else:
             Thread(target=proc.wait, daemon=True).start()
 
-    def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False):
+    def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None):
         """Reissue the supervisor launch for a scoped job that never began."""
         with self._db(write=True) as db:
             row = self._row(db, job_id)
@@ -414,6 +414,8 @@ class ProcessJobs:
                 raise JobError("Current shell policy blocks launching the queued command")
             if admitted != shell_command_argv(command, pipefail=pipefail):
                 raise JobError("Current shell policy differs from the queued command's shell")
+            if before_launch is not None:
+                before_launch(db)
             self._check_start_capacity(db, job_id)
             db.execute(
                 "UPDATE local_jobs SET state='queued', detail=NULL, launch_retry_at=? WHERE id=?",

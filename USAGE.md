@@ -8949,7 +8949,7 @@ message to the agent.
 | `/clear` | `/cls` | Clear the screen |
 | `/history` | | Show conversation history |
 | `/copy` | | Copy the latest completed assistant reply |
-| `/permission [ask\|workspace-edits]` | | Inspect or change approval for recorded workspace edits |
+| `/permission [ask\|workspace-edits\|shell …]` | | Inspect approval mode, allow scoped edits, or manage exact shell grants |
 | `/notices` | | Open recent activity notifications in the AVUI terminal |
 | `/session` | | Show session info |
 | `/save` | | Save the current session |
@@ -8982,12 +8982,31 @@ In an AVUI or classic recorded Lite conversation, `/permission workspace-edits`
 lets native file tools create or replace files in the current checkout when
 Wairu can bind the edit to exact before and after revisions. The journal
 records the permission on each decision and `/diff` shows it with the edit.
-Shell commands, deletions, moves, tools with hooks, and edits to protected
-`.git` or `.wairu` paths still follow their normal review.
+Deletions, moves, tools with hooks, and edits to protected `.git` or
+`.wairu` paths follow their normal review. Shell approval has its own
+scope described below.
 
-`/permission` and `/status` show the current mode. `/permission ask` restores
-per-action review. New conversations and reopened terminals start in
-`ask` mode. Pending approvals and workers keep their original authority.
+`/permission` and `/status` show the current edit mode. Reopened terminals
+start in `ask` for edits. Pending approvals and workers keep their original
+authority.
+
+### Remember an exact shell command
+
+In the owning terminal of a recorded Lite conversation, type
+`/permission shell remember make test` to authorize that exact local
+`run_command` for one hour. Wairu stores the command's argument digest
+with the checkout, conversation and current shell profile. The grant can
+be used again after a restart in that scope. Commands with different
+arguments, including a supplied timeout, go through ordinary review.
+
+`/status` counts remembered shell grants. `/permission shell` shows their
+IDs and expiry times. Use
+`/permission shell revoke ID` to revoke one grant or `/permission ask`
+to revoke all shell grants in this conversation and restore per-edit review.
+Wairu checks the grant at approval and when admitting the shell effect.
+Shell execution uses the current workspace files and the usual process
+environment. A running command follows the existing cancellation and
+recovery controls.
 
 ### Attach images in AVUI
 

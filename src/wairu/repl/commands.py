@@ -753,19 +753,61 @@ class REPLCommandHandler:
                 return True
 
     @command(
-        "permission", options=("ask", "workspace-edits"),
+        "permission", options=("ask", "workspace-edits", "shell"),
         help=(
             "Inspect or change tool approval for this terminal conversation\n"
             "/permission ask                 Review each gated action\n"
             "/permission workspace-edits     Allow new, revision-bound file edits inside this checkout\n"
-            "Shell commands, deletions, moves and extensions still require their normal approval."
+            "/permission shell remember CMD  Approve this exact local command for one hour in this conversation\n"
+            "/permission shell [list]        Show remembered shell grant IDs\n"
+            "/permission shell revoke ID     Revoke one grant"
         ),
     )
     async def _cmd_permission(self, args: str) -> bool:
+        from datetime import datetime, timezone
+
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.shell_grants import (
+            clear_shell_grants,
+            read_shell_grants,
+            remember_shell_grant,
+            revoke_shell_grant,
+        )
+
+        journal = default_journal()
+        workspace, parent = str(Path.cwd().resolve()), self.session.session_id
+        verb, _, rest = args.strip().partition(" ")
         try:
-            if args:
-                self.session.set_tool_permission(args.strip().casefold())
-            console.print(f"Tool permission · {self.session.tool_permission}", markup=False)
+            if verb.casefold() == "shell":
+                action, _, value = rest.lstrip().partition(" ")
+                if action == "remember":
+                    grant = await asyncio.to_thread(
+                        remember_shell_grant, journal, workspace, parent, value.lstrip(), self.session.remembered_shell_profile(),
+                    )
+                    console.print(f"Remembered shell grant {grant['id']} for one hour.", markup=False)
+                elif action == "revoke":
+                    revoked = await asyncio.to_thread(revoke_shell_grant, journal, workspace, parent, value.strip())
+                    console.print("Shell grant revoked." if revoked else "No active shell grant matches that ID.", markup=False)
+                elif action in {"", "list"} and not value:
+                    grants = await asyncio.to_thread(read_shell_grants, journal, workspace, parent)
+                    if not grants:
+                        console.print("No remembered shell grants.", markup=False)
+                    profile = self.session.remembered_shell_profile()
+                    for grant in grants:
+                        expires = datetime.fromtimestamp(grant["expires_at"], timezone.utc).isoformat(timespec="seconds")
+                        state = "active" if grant["profile"] == profile else "different shell profile"
+                        console.print(f"{grant['id']} · {state} · expires {expires}", markup=False)
+                else:
+                    raise ValueError("Use /permission shell [list|remember CMD|revoke ID].")
+            else:
+                if args:
+                    mode = args.strip().casefold()
+                    if mode == "ask":
+                        await asyncio.to_thread(clear_shell_grants, journal, workspace, parent)
+                    self.session.set_tool_permission(mode)
+                grants = await asyncio.to_thread(read_shell_grants, journal, workspace, parent)
+                suffix = f" · {len(grants)} remembered shell grants" if grants else ""
+                console.print(f"Tool permission · {self.session.tool_permission}{suffix}", markup=False)
         except ValueError as exc:
             console.print(Text(str(exc), style="yellow"))
         return True

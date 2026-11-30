@@ -1081,6 +1081,11 @@ class REPLSession:
         else:
             raise ValueError("Use /permission [ask|workspace-edits].")
 
+    def remembered_shell_profile(self) -> str | None:
+        if self.active_engine == "lite" and self._record_coding_turns and self._tool_dispatcher is not None:
+            return self._tool_dispatcher.remembered_shell_profile()
+        return None
+
     def check_conversation_switch(self) -> None:
         if self._pending_attachments:
             raise ValueError("Clear staged images with /image clear before switching conversations.")

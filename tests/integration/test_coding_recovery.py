@@ -226,6 +226,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     shell_pipeline = (workspace / "shell-pipeline").exists()
+    expired_shell_grant = (workspace / "shell-grant-expired").exists()
     reject_compact = (workspace / "reject-compact").exists()
     search_feedback = (workspace / "search-feedback").exists()
     search_full = (workspace / "search-feedback-full").exists()
@@ -944,6 +945,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if reminder_case == "denied":
                     assert "denied" in last.content and not tools
                     return {"message": {"role": "assistant", "content": "Verifier denied."}}
+                if expired_shell_grant:
+                    assert "[approval_expired]" in last.content and "file checked" not in last.content
+                    return {"message": {"role": "assistant", "content": "Remembered approval changed before execution."}}
                 assert "file checked" in last.content
                 if crash == "provider-verifier":
                     reached.set()

@@ -4,6 +4,7 @@ import asyncio
 import json
 import multiprocessing
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -70,6 +71,17 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     from wairu.repl import session
 
     provider = install_coding_provider(root, crash, reached)
+    if crash == "revoke-shell-at-effect":
+        from wairu.sessions.shell_grants import revoke_shell_grant
+
+        add = CodingReceipts.add
+
+        async def revoke_before_effect(self, kind, key, **kwargs):
+            if kind == "effect.started" and (grant := self.approvals.get(key, {}).get("shell_grant")):
+                assert await asyncio.to_thread(revoke_shell_grant, self.journal, self.workspace, self.parent, grant["id"])
+            await add(self, kind, key, **kwargs)
+
+        CodingReceipts.add = revoke_before_effect
     image_case = (root / "queued-image-vision").exists()
     if image_case:
         from llmcore.model_cards.schema import ModelCard
@@ -2977,6 +2989,76 @@ def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_sh
     assert "source" not in settled.approvals[settled.call_key(2, "run_command")]
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+@pytest.mark.parametrize("state", ["active", "revoked", "expired", "different-session", "revoked-before-effect"])
+def test_avui_remembered_shell_grant_reopens_with_exact_scope(workspace, monkeypatch, state):
+    from wairu.sessions import shell_grants
+
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    with terminal("remember-shell.log", "--session", "owner", "--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(f"/permission shell remember {command}\r".encode())
+        peer.terminal(b"Remembered shell grant")
+        [grant] = shell_grants.read_shell_grants(journal, str(workspace), "owner")
+        if state == "revoked":
+            peer.send(f"/permission shell revoke {grant['id']}\r".encode())
+            peer.terminal(b"Shell grant revoked.")
+        peer.kill()
+
+    if state == "expired":
+        from types import SimpleNamespace
+
+        with monkeypatch.context() as clock:
+            clock.setattr(shell_grants, "time", SimpleNamespace(time=lambda: time.time() - 7200))
+            shell_grants.remember_shell_grant(journal, str(workspace), "owner", command, grant["profile"])
+    parent = "other-owner" if state == "different-session" else "owner"
+    raced = state == "revoked-before-effect"
+    if raced:
+        (workspace / "shell-grant-expired").touch()
+    with terminal("remember-shell-reopened.log", "--session", parent, "--record-turns",
+                  fault="revoke-shell-at-effect" if raced else "") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/permission shell\r")
+        peer.terminal(grant["id"].encode() if state == "active" or raced else b"No remembered shell grants.")
+        if state == "active":
+            peer.send(b"/status\r")
+            peer.terminal(b"1 active of 1 stored")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal("patch_file · /allow 1".encode())
+        peer.send(b"/allow 1\r")
+        if state != "active" and not raced:
+            peer.terminal("run_command · /allow 2".encode())
+            assert not (workspace / "checks").exists()
+            peer.send(b"/allow 2\r")
+        peer.terminal(b"Remembered approval changed before execution." if raced else b"Verified the edit.")
+        [row] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), row["id"], parent=parent)
+        deadline = time.monotonic() + 5
+        while True:
+            turn.load()
+            if turn.closed:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    shell_key = turn.call_key(2, "run_command")
+    saved = turn.approvals[shell_key]
+    if state == "active" or raced:
+        assert saved["source"] == shell_grants.SHELL_GRANT_SOURCE and saved["shell_grant"] == grant
+    else:
+        assert "source" not in saved and "shell_grant" not in saved
+    if raced:
+        assert shell_key not in turn.effects and not (workspace / "checks").exists()
+        assert turn.results[shell_key]["result"]["error_code"] == "approval_expired"
+        assert turn.results[shell_key]["executed"] is False
+    else:
+        assert (workspace / "checks").read_text() == "file checked\n"
 
 
 def test_avui_recovery_shows_the_committed_edit_and_failed_verifier(workspace, monkeypatch):
