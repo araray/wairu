@@ -132,3 +132,46 @@ def test_canvas_move_requires_changes_in_both_regions(grader, monkeypatch, origi
         "changed_pixels": {"e2": 2304 if origin_redrawn else 0, "e4": 2304},
         "new_draw_calls": 202,
     }
+
+
+def test_canvas_reports_trusted_pointer_targets_and_redraw_without_a_post(grader, monkeypatch):
+    image = pytest.importorskip("PIL.Image")
+    origin = "http://127.0.0.1:4000/"
+    page = grader._Page(None, origin)
+    page.document_loader = "active"
+    page.canvas_point = {"e2": (120, 189, 0, 102), "e4": (120, 109, 0, 102)}.__getitem__
+    page.call = lambda *args, **kwargs: None
+    page.click_at = lambda *args: None
+    page.screenshot_patch = lambda clip: image.new("RGB", (clip["width"], clip["height"]))
+    draws = iter((277, 301))
+    page.canvas_draws = lambda: next(draws)
+    expressions = []
+
+    def evaluate(expression):
+        expressions.append(expression)
+        if expression == "window.__wairuChessPointer?.events()":
+            return {"e2": {"pointerdown": "canvas", "pointerup": "canvas", "click": "other"},
+                    "e4": {"pointerdown": "canvas", "private": "ignore-me"}}
+
+    page.evaluate = evaluate
+    page.watch_move_requests("fresh-game")
+    page.observe({
+        "method": "Network.requestWillBeSent", "params": {
+            "requestId": "stale-response", "loaderId": "previous",
+            "request": {"url": origin + "api/games/fresh-game/moves", "method": "POST"},
+        },
+    })
+    ticks = iter((0, 1, 5))
+    monkeypatch.setattr(grader, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    with pytest.raises(grader.GradeFailure, match="canvas_move_missing_from_backend"):
+        grader._play_canvas_move(page, lambda: False)
+    assert expressions[1:3] == ['window.__wairuChessPointer?.choose("e2")',
+                                'window.__wairuChessPointer?.choose("e4")']
+    assert page.failure_observations()["canvas_move"] == {
+        "sample_side_px": 48, "server_committed": False, "new_draw_calls": 24,
+        "move_request_count": 0, "move_http_statuses": [],
+        "trusted_events": {
+            "e2": {"pointerdown": "canvas", "pointerup": "canvas", "click": "other"},
+            "e4": {"pointerdown": "canvas", "pointerup": None, "click": None},
+        },
+    }

@@ -85,6 +85,27 @@ _KEYBOARD_OBSERVATION = """
     Object.defineProperty(window, '__wairuChessKeyboard', {value: () => squares});
 })();
 """
+_POINTER_OBSERVATION = """
+(() => {
+    const events = {e2: {}, e4: {}};
+    let square;
+    const canvas = document.querySelector('canvas[data-chess-webgl]');
+    const observe = event => {
+        if (square && event.isTrusted) {
+            events[square][event.type] = event.target === canvas ? 'canvas' : 'other';
+        }
+    };
+    for (const kind of ['pointerdown', 'pointerup', 'click']) {
+        document.addEventListener(kind, observe, true);
+    }
+    Object.defineProperty(window, '__wairuChessPointer', {
+        value: {
+            choose: label => { square = Object.hasOwn(events, label) ? label : null; },
+            events: () => events,
+        },
+    });
+})();
+"""
 
 
 class _Bridge(BaseRequestHandler):
@@ -261,19 +282,28 @@ class _Page:
         if failures:
             result["static_asset_failures"] = failures
         if self.canvas_move is not None:
-            result["canvas_move"] = self.canvas_move
+            result["canvas_move"] = self.canvas_observations()
         if self.keyboard_move is not None:
             result["keyboard_move"] = self.keyboard_observations()
         return result
 
-    def watch_keyboard_move(self, game_id):
+    def watch_move_requests(self, game_id):
         self.move_url = f"{self.game_url}/{game_id}/moves"
+        self.move_requests.clear()
+
+    def watch_keyboard_move(self, game_id):
+        self.watch_move_requests(game_id)
         self.keyboard_move = {"focused_squares": [], "server_state": "unavailable"}
         self.evaluate(_KEYBOARD_OBSERVATION)
 
     def keyboard_observations(self):
-        return {**self.keyboard_move, "move_request_count": len(self.move_requests),
-                "move_http_statuses": list(self.move_requests.values())}
+        return {**self.keyboard_move, **self.move_http_observations()}
+
+    def move_http_observations(self):
+        return {"move_request_count": len(self.move_requests), "move_http_statuses": list(self.move_requests.values())}
+
+    def canvas_observations(self):
+        return {**self.canvas_move, **(self.move_http_observations() if self.move_url else {})}
 
     def screenshot_patch(self, clip):
         from PIL import Image
@@ -368,6 +398,8 @@ def _grade_page(page, client, origin, renderer, *, startup_only=False):
             case = {"passed": False, "reason": "browser_connection_failed", "detail": type(exc).__name__}
             if page.keyboard_move is not None:
                 case["observations"] = {"keyboard_move": page.keyboard_observations()}
+            if page.canvas_move is not None:
+                case["observations"] = {"canvas_move": page.canvas_observations()}
         checks.append({"case": name, "renderer": renderer, "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
                        **case})
         return case["passed"]
@@ -413,6 +445,7 @@ def _grade_page(page, client, origin, renderer, *, startup_only=False):
     def play_legal():
         fresh = open_game(initial["id"])
         if webgl:
+            page.watch_move_requests(fresh["id"])
             observations = _play_canvas_move(page, lambda: _played_e2e4(client.get(fresh)))
         else:
             observations = {"keyboard_move": _play_keyboard_move(page, client, fresh)}
@@ -439,6 +472,7 @@ def _canvas_clips(points):
 
 def _play_canvas_move(page, verify_move):
     from PIL import ImageChops
+    from websocket import WebSocketException
 
     points = {square: page.canvas_point(square) for square in ("e2", "e4")}
     clips = _canvas_clips(points)
@@ -447,8 +481,25 @@ def _play_canvas_move(page, verify_move):
     page.call("Input.dispatchMouseEvent", type="mouseMoved", x=0, y=0)
     before = {square: page.screenshot_patch(clip) for square, clip in clips.items()}
     first_draws = page.canvas_draws()
+    diagnostic_errors = (GradeFailure, OSError, ValueError, http.client.HTTPException, WebSocketException)
+    observe_pointer = page.move_url is not None
+    if observe_pointer:
+        with suppress(*diagnostic_errors):
+            page.evaluate(_POINTER_OBSERVATION)
     for square in points:
+        if observe_pointer:
+            with suppress(*diagnostic_errors):
+                page.evaluate(f"window.__wairuChessPointer?.choose({json.dumps(square)})")
         page.click_at(*page.canvas_point(square)[:2])
+    if observe_pointer:
+        with suppress(*diagnostic_errors):
+            events = page.evaluate("window.__wairuChessPointer?.events()")
+            if isinstance(events, dict) and all(isinstance(events.get(square), dict) for square in points):
+                observation["trusted_events"] = {
+                    square: {kind: target if (target := events[square].get(kind)) in ("canvas", "other") else None
+                             for kind in ("pointerdown", "pointerup", "click")}
+                    for square in points
+                }
     page.call("Input.dispatchMouseEvent", type="mouseMoved", x=0, y=0)
     deadline = time.monotonic() + 4
     server_committed = False
@@ -464,8 +515,12 @@ def _play_canvas_move(page, verify_move):
             }
             observation.update(changed_pixels=changed, new_draw_calls=draws - first_draws)
             if min(changed.values()) >= 6 and verify_move():
-                return observation
+                return page.canvas_observations()
         time.sleep(0.1)
+    if not server_committed:
+        with suppress(*diagnostic_errors):
+            if type(draws := page.canvas_draws()) is int:
+                observation["new_draw_calls"] = max(0, draws - first_draws)
     raise GradeFailure("legal_move_did_not_render_on_canvas" if server_committed else "canvas_move_missing_from_backend")
 
 
