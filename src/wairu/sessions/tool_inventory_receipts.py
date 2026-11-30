@@ -274,6 +274,7 @@ def _local_read_repetition(turn):
     """Match executed results of the same built-in read without publishing their content."""
     comparable = []
     successful = 0
+    batch_ranges = Counter()
     for step, proposal in turn.steps.items():
         for call in proposal["calls"]:
             tool = call["name"]
@@ -289,6 +290,9 @@ def _local_read_repetition(turn):
                 digest = contract_digest({"tool": tool, "arguments": call["arguments"], "result": execution["result"]})
             elif turn.effects.get(key, {}).get("proof") == {"local_read": True}:
                 digest = local_read_round([call], [execution])
+                if tool == "read_file_ranges":
+                    pages = execution["result"].get("results", ())
+                    batch_ranges.update("failed" if "error" in page else "succeeded" for page in pages)
             else:
                 continue
             if digest is not None:
@@ -304,7 +308,8 @@ def _local_read_repetition(turn):
             repeats_by_tool[tool] += 1
             repeats.append({"tool": tool, "previous_result_sequence": previous, "result_sequence": sequence})
     return {"successful": successful, "comparable": len(comparable), "repeated": sum(repeats_by_tool.values()),
-            "repeated_by_tool": dict(repeats_by_tool), "recent_repeats": list(repeats)}
+            "repeated_by_tool": dict(repeats_by_tool), "recent_repeats": list(repeats),
+            **({"batch_ranges": dict(batch_ranges)} if batch_ranges else {})}
 
 
 def recorded_tool_activity_in(db, turn, *, live, stamps):

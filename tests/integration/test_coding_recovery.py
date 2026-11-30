@@ -1136,6 +1136,8 @@ def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
 
 
 def test_native_batch_source_read_reopens_one_result_after_process_loss(workspace):
+    from wairu.sessions.turn_usage import read_turn_usage
+
     (workspace / "batch-read").touch()
     support = workspace / "support.txt"
     support.write_text("first line\noriginal support\n")
@@ -1152,6 +1154,8 @@ def test_native_batch_source_read_reopens_one_result_after_process_loss(workspac
     turn.load()
     assert list(turn.result_sequences.values()) == [original]
     assert not turn.approvals and (workspace / "requests").read_text().count("request\n") == 2
+    reads = read_turn_usage(turn.journal, str(workspace), turn.id)["tool_activity"]["local_reads"]
+    assert reads["successful"] == 1 and reads["batch_ranges"] == {"succeeded": 2}
 
 
 @pytest.mark.parametrize("cut", ["response-saved/0", "tool.result", "response-saved/1"])
