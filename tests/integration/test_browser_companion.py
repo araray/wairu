@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from base64 import b64decode
-from contextlib import closing, contextmanager
+from contextlib import AsyncExitStack, closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -138,18 +138,17 @@ def eventually(check, *, timeout=12):
     pytest.fail("Expected companion state did not appear")
 
 
-def approve_in_chrome(home, link):
-    with chrome_tab(home, link) as evaluate:
-        eventually(lambda: evaluate("document.querySelector('#records')?.innerText.includes('Read the file')"))
-        assert evaluate("location.hash === ''")
-        assert evaluate("document.documentElement.scrollWidth <= innerWidth")
-        eventually(lambda: evaluate("!!document.querySelector('#approval-list button')"))
-        evaluate("document.querySelector('#approval-list button').click()")
-        eventually(lambda: evaluate("document.querySelector('#approval-detail')?.innerText.includes('+value = 2')"))
-        evaluate("[...document.querySelectorAll('#approval-detail button')].find(b => b.textContent.startsWith('Approve')).click()")
-        eventually(lambda: evaluate("document.querySelector('#notice').innerText.includes('Approval recorded')"))
-        evaluate("document.querySelector('[data-view=diff]').click()")
-        eventually(lambda: evaluate("document.querySelector('#inspector')?.innerText.includes('+value = 2')"))
+def approve_in_chrome(evaluate):
+    eventually(lambda: evaluate("document.querySelector('#records')?.innerText.includes('Read the file')"))
+    assert evaluate("location.hash === ''")
+    assert evaluate("document.documentElement.scrollWidth <= innerWidth")
+    eventually(lambda: evaluate("!!document.querySelector('#approval-list button')"))
+    evaluate("document.querySelector('#approval-list button').click()")
+    eventually(lambda: evaluate("document.querySelector('#approval-detail')?.innerText.includes('+value = 2')"))
+    evaluate("[...document.querySelectorAll('#approval-detail button')].find(b => b.textContent.startsWith('Approve')).click()")
+    eventually(lambda: evaluate("document.querySelector('#notice').innerText.includes('Approval recorded')"))
+    evaluate("document.querySelector('[data-view=diff]').click()")
+    eventually(lambda: evaluate("document.querySelector('#inspector')?.innerText.includes('+value = 2')"))
 
 
 @pytest.mark.parametrize("approval_ui", ["http", "chrome"])
@@ -171,7 +170,7 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
     root = workspace.resolve()
     with TemporaryDirectory(prefix="ws-web-") as directory:
         endpoint = Path(directory) / "host.sock"
-        async with ClientSession() as session:
+        async with ClientSession() as session, AsyncExitStack() as browser:
             with local_host(root, root, endpoint) as listener:
                 async with ready_socket(listener, endpoint, root):
                     pass
@@ -204,8 +203,12 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
                                   headers={"Origin": viewer.url.rstrip("/")})
                     await request(session, control, action, method="POST", data={**decision, "at": decision["at"] + 1},
                                   headers=origin, status=409)
+                    evaluate = None
                     if approval_ui == "chrome":
-                        await asyncio.to_thread(approve_in_chrome, root, control)
+                        tab = chrome_tab(root, control)
+                        evaluate = await asyncio.to_thread(tab.__enter__)
+                        browser.push_async_callback(asyncio.to_thread, tab.__exit__, None, None, None)
+                        await asyncio.to_thread(approve_in_chrome, evaluate)
                     committed = await request(session, control, action, method="POST", data=decision, headers=origin)
                     assert committed["approved"] is True
                     assert not (root / "checks").exists()
@@ -214,6 +217,10 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
                     listener.terminate()
                     await asyncio.to_thread(listener.wait, 10)
                     await request(session, viewer, route, status=503)
+                    if evaluate:
+                        await asyncio.to_thread(eventually, lambda: evaluate(
+                            "document.querySelector('#connection').textContent === 'Disconnected'",
+                        ))
 
                     with local_host(root, root, endpoint, "--read-only") as successor:
                         async with ready_socket(successor, endpoint, root) as second:
@@ -223,6 +230,13 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
                             assert (await second.call("interaction.read", turn_id=turn.id,
                                                       request_id=pending["request_id"]))["sequence"] == committed["sequence"]
                             await request(session, control, action, method="POST", data=decision, headers=origin, status=403)
+                            if evaluate:
+                                await asyncio.to_thread(eventually, lambda: evaluate(
+                                    "document.querySelector('#connection').textContent === 'Connected · read-only'",
+                                ))
+                                assert await asyncio.to_thread(evaluate,
+                                    "[...document.querySelectorAll('#records li strong')].filter(n => n.textContent === 'Approved').length === 1",
+                                )
 
                             assert "Verified the edit." in await asyncio.to_thread(
                                 _complete, root, [*profile, "--resume-turn", turn.id],
