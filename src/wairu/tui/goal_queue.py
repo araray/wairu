@@ -13,12 +13,13 @@ from wairu.sessions.journal import JournalConflict
 
 
 class GoalQueue(Stack):
-    def __init__(self, session, entries, close):
+    def __init__(self, session, entries, close, *, read_only=False):
         self.session, self.entries, self.close = session, entries, close
+        self.read_only = read_only
         self.moving = False
         self.editing = None
         self.pending = None
-        self.key_handler = None
+        self.key_handlers = ()
         self.router = None
         self.choices = ListView(WidgetConfig("upcoming-goal-list", tab_index=1))
         self.choices.set_selection_mode(ListSelectionMode.NONE)
@@ -35,12 +36,14 @@ class GoalQueue(Stack):
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
-        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.key_handlers = tuple(self.router.add_handler(self, event, self._key, capture=True)
+                                  for event in ("input.key.pressed", "input.text"))
 
     def on_unmount(self):
-        if self.key_handler is not None:
-            self.router.remove_handler(self.key_handler)
-            self.key_handler = self.router = None
+        for handler in self.key_handlers:
+            self.router.remove_handler(handler)
+        self.key_handlers = ()
+        self.router = None
         super().on_unmount()
 
     def _instructions(self):
@@ -48,6 +51,8 @@ class GoalQueue(Stack):
             text = "Enter saves · Ctrl+J newline · Esc cancels"
         elif self.moving:
             text = "↑/↓ move this goal · Space finishes · Esc closes"
+        elif self.entries and self.read_only:
+            text = "↑/↓ browse · Esc closes"
         elif self.entries:
             text = "↑/↓ browse · Space move · E edit · D remove · Esc closes"
         else:
@@ -78,7 +83,8 @@ class GoalQueue(Stack):
         self._instructions()
 
     def _key(self, context):
-        key = context.event.payload.get("key", "")
+        event = context.event
+        key = event.payload.get("text" if event.type == "input.text" else "key", "")
         if key in {"Esc", "Escape"}:
             if self.pending is None:
                 if self.editing is None:
@@ -86,7 +92,7 @@ class GoalQueue(Stack):
                 else:
                     self.editing = None
                     self._show_editor(False)
-        elif self.editing is not None or not self.entries:
+        elif self.editing is not None or not self.entries or self.read_only:
             return
         elif key in {" ", "Space"}:
             if self.pending is None:

@@ -2949,6 +2949,93 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
     assert len(journal.streams(str(tmp_path), "coding")) == 4
 
 
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_path, monkeypatch):
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.conversation_goals import ConversationGoal
+
+    launcher = Path(sys.executable).with_name("wairu-next")
+    if not launcher.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    objective, edited = "Verify the queue handoff", "Verify the exact companion revision"
+
+    class GoalScript(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "Owner anchor settled."
+            assert len(self.requests) == 2 and edited in body["messages"][-1]["content"]
+            return "Companion objective verified.\nGOAL_READY_FOR_REVIEW"
+
+    with replacement.serve(script := GoalScript()) as base, TemporaryDirectory(prefix="wairu-goal-") as directory:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        home = tmp_path / "home"
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as profile:
+            profile.write("accept_attached_prompts=true\n")
+        journal = SessionJournal(home / ".local/share/wairu/journal")
+        goal = ConversationGoal(journal, str(tmp_path), "owner")
+        endpoint = Path(directory) / "host.sock"
+        owner = [str(launcher), "--config", str(config), "run", "--session", "owner",
+                 "--engine", "lite", "--tui-backend", "avui", "--record-turns"]
+        with Peer(owner, env, tmp_path, 45, tmp_path / "goal-owner.log") as terminal:
+            terminal.terminal(b"Enter sends")
+            terminal.send(b"Establish the owner anchor.\r")
+            terminal.terminal(b"Owner anchor settled.")
+            [opened] = journal.streams(str(tmp_path), "coding")
+            anchor = opened["id"]
+            terminal.send(b"Keep an unfinished owner draft")
+            terminal.terminal(b"Keep an unfinished owner draft")
+
+            with local_host(tmp_path, home, endpoint, command=(str(launcher), "host")) as process:
+                async def inspect():
+                    async with ready_socket(process, endpoint, tmp_path) as client:
+                        return await client.read_goal_queue(anchor)
+
+                empty = asyncio.run(inspect())
+                assert empty["at"] == 0 and empty["goal"] is None
+                attach = [str(launcher), "turn", "attach", anchor, "--socket", str(endpoint), "--conversation"]
+                with Peer(attach, env, tmp_path, 35, tmp_path / "goal-attach.log") as companion:
+                    companion.terminal(b"Shared host connected")
+                    companion.send(f"/goal next {objective}\r".encode())
+                    companion.terminal(b"Upcoming conversation goals")
+                    companion.send(b"/goal next manage\r")
+                    companion.terminal(b"Space move")
+                    companion.send(b"e")
+                    companion.terminal(b"Enter saves")
+                    companion.send(b"\x1b[F" + b"\x7f" * len(objective) + edited.encode() + b"\r")
+                    companion.terminal(b"Space move")
+                    assert asyncio.run(inspect())["entries"][0]["objective"] == edited
+                    companion.send(b"\x1b")
+                    companion.terminal(b"Shared host connected")
+                    companion.send(b"/goal next start\r")
+                    companion.terminal(b"waiting for the owner")
+                    queued = asyncio.run(inspect())
+                    assert queued["start_requested"] and queued["goal"] is None
+                    companion.send(b"/quit\r")
+                    assert companion.process.wait(timeout=8) == 0
+                assert len(script.requests) == 1 and goal.queue_view()["start_requested"]
+            terminal.kill()
+
+        with Peer(owner, env, tmp_path, 35, tmp_path / "goal-reopened.log") as terminal:
+            terminal.terminal(b"Companion objective verified.")
+            terminal.terminal(b"for your review")
+            snapshot = goal.queue_view()
+            assert not snapshot["start_requested"] and snapshot["entries"] == []
+            assert snapshot["goal"]["phase"] == "review" and snapshot["goal"]["id"] == queued["entries"][0]["id"]
+            turn = CodingReceipts(journal, str(tmp_path), snapshot["goal"]["turn"], parent="owner")
+            turn.load()
+            assert turn.opened["goal_round"] == {"goal_id": snapshot["goal"]["id"], "ordinal": 1}
+            terminal.send(b"/quit\r")
+            assert terminal.process.wait(timeout=8) == 0
+    assert not script.failures and len(script.requests) == 2
+
+
 def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_shell(workspace, monkeypatch):
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     monkeypatch.chdir(workspace)

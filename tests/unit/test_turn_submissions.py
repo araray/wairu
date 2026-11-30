@@ -25,6 +25,56 @@ def _anchor(journal, workspace, parent):
     return turn
 
 
+async def test_queued_goal_bind_respects_queue_revision_and_keeps_waiting_prompts(tmp_path):
+    from wairu.sessions.conversation_goals import ConversationGoal
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    parent = "owner"
+    anchor = _anchor(journal, workspace, parent)
+    goal = ConversationGoal(journal, workspace, parent)
+    added = goal.change_attached("add", None, "A queued objective", at=0)
+    requested = goal.change_attached("start", None, None, at=added["at"])
+    stale = goal.next_queued_round()
+    withdrawn = goal.change_attached("withdraw", None, None, at=requested["at"])
+    current = goal.change_attached("start", None, None, at=withdrawn["at"])
+    with pytest.raises(JournalConflict, match="upcoming goals changed"):
+        goal.change_attached("withdraw", None, None, at=requested["at"])
+    with pytest.raises(ValueError, match="Withdraw the pending start"):
+        goal.change_upcoming("edit", added["entries"][0]["id"], "Use a different objective")
+
+    async def open_round(selection):
+        turn = CodingReceipts(journal, workspace, selection.turn_id, parent=parent)
+        await turn.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id=parent)
+        return turn
+
+    with pytest.raises(JournalConflict, match="changed before the round opened"):
+        await open_round(stale)
+    selection = goal.next_queued_round()
+    assert selection.turn_id != stale.turn_id and goal.queue_view() == current
+    service = HostService(journal, workspace)
+    receipt = service.call("turn.submit", {"anchor_turn_id": anchor, "command_id": uuid4().hex,
+                                           "at": 2, "text": "Do this first"})
+    assert goal.next_queued_round() is None
+    with pytest.raises(JournalConflict, match="changed before the round opened"):
+        await open_round(selection)
+    submission = next_submission(journal, workspace, parent)
+    assert receipt["turn_id"] == submission.turn_id and goal.queue_view() == current
+    prompt = CodingReceipts(journal, workspace, submission.turn_id, parent=parent)
+    await prompt.open_interactive(submission=submission, display_prompt=submission.text, llmcore_session_id=parent)
+    assert goal.next_queued_round() is None
+    await prompt.add("turn.closed", "", response="Done first")
+
+    with pytest.raises(RuntimeError, match="lost before admission"):
+        with journal.transaction(write=True) as db:
+            goal.bind(db, selection, selection.turn_id, selection.text)
+            raise RuntimeError("lost before admission")
+    assert goal.queue_view() == current
+    turn = await open_round(selection)
+    assert turn.opened["goal_round"] == {"goal_id": selection.goal_id, "ordinal": 1}
+    assert goal.queue_view() == {"at": current["at"] + 1, "entries": [], "start_requested": False, "goal": goal.read()}
+    assert goal.read()["turn"] == turn.id and goal.next_queued_round() is None
+
+
 async def test_prompt_is_deduplicated_scoped_and_bound_atomically(tmp_path):
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
     anchor = _anchor(journal, workspace, "owner")

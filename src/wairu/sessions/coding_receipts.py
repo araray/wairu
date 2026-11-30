@@ -2713,6 +2713,10 @@ class CodingReceipts(JournalWriter):
                 raise JournalConflict("Conversation was archived. Reopen the parent session.")
             if pin != handoff_pin(db, self.workspace, self.parent, current):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
+            if goal_round is not None:
+                ConversationGoal(self.journal, self.workspace, self.parent).bind(
+                    db, goal_round, self.id, body.get("display_prompt"),
+                )
             bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission,
                             response_schema=body.get("response_schema"))
             if local_followup is not None:
@@ -2723,10 +2727,6 @@ class CodingReceipts(JournalWriter):
                               local_followup, options.get("attachments") or ())
             if followup is not None:
                 bind_background_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), followup)
-            if goal_round is not None:
-                ConversationGoal(self.journal, self.workspace, self.parent).bind(
-                    db, goal_round, self.id, body.get("display_prompt"),
-                )
             owner_steering = body.get("owner_steering") is True
             if body.get("attached_steering") is True or owner_steering:
                 install_steering_inbox(db, owner=owner_steering)

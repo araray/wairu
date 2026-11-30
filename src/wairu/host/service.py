@@ -42,6 +42,7 @@ from wairu.sessions.coding_receipts import (
     decide_interactive_approval,
     pending_interactive_in,
 )
+from wairu.sessions.conversation_goals import ConversationGoal
 from wairu.sessions.conversation_index import conversation_parent, conversation_tail
 from wairu.sessions.journal import (
     CoordinatorBusy,
@@ -110,6 +111,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
          "conversation.history.list", "conversation.history.show", "conversation.history.page",
+         "goal.queue.read", "goal.queue.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
@@ -128,6 +130,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
+            "goal.queue.change",
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.stop.members", "swarm.dispatch.set", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
@@ -384,6 +387,12 @@ class HostService:
             case "conversation.history.page":
                 require_fields(params, ("snapshot_id", "offset"))
                 return self._view_page("conversation history", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "goal.queue.read" | "goal.queue.change":
+                return self._goal_queue(method, params)
+            case "goal.queue.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("goal queue", _stream_id(params["snapshot_id"], "snapshot_id"),
                                        _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "session.transcript.text" | "conversation.transcript.text":
                 conversation = method == "conversation.transcript.text"
@@ -969,6 +978,35 @@ class HostService:
         if parent is None:
             raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
         return parent
+
+    def _goal_queue(self, method, params):
+        if method == "goal.queue.read":
+            require_fields(params, ("anchor_turn_id",))
+        else:
+            require_fields(params, ("anchor_turn_id", "at", "action"), ("identifier", "value"))
+        anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+        store = ConversationGoal(self.journal, self.workspace, self._parent(anchor))
+        if method == "goal.queue.read":
+            view = store.queue_view()
+        else:
+            action = params["action"]
+            extra = {"add": {"value"}, "start": set(), "withdraw": set(), "remove": {"identifier"},
+                     "edit": {"identifier", "value"}, "move": {"identifier", "value"}}
+            if not isinstance(action, str) or action not in extra or params.keys() - {"anchor_turn_id", "at", "action"} != extra[action]:
+                raise HostError("invalid_params", "Supply the fields for a supported goal queue operation")
+            identifier, value = params.get("identifier"), params.get("value")
+            if "identifier" in extra[action] and (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{1,32}", identifier)):
+                raise HostError("invalid_params", "Choose one queued goal ID")
+            if "value" in extra[action] and not isinstance(value, str):
+                raise HostError("invalid_params", "Goal values must be text")
+            at = _number(params["at"], "at", 0)
+            try:
+                view = store.change_attached(action, identifier, value, at=at)
+            except (JournalConflict, CoordinatorBusy):
+                raise
+            except ValueError as exc:
+                raise HostError("rejected", str(exc)) from exc
+        return self._open_view("goal queue", {"anchor_turn_id": anchor, **view})
 
     def _live(self, target, *, conversation):
         with self.journal.transaction() as db:

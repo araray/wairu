@@ -25,6 +25,8 @@ from wairu.host.client import attach_host
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import TRANSCRIPT_WINDOW_LIMIT, HostError
 from wairu.sessions.coding_archive import describe_archive
+from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
+from wairu.sessions.journal import JournalConflict
 from wairu.sessions.tool_outcomes import recorded_reply_notices, shell_exit_label
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import describe_cancellation
@@ -69,6 +71,8 @@ class TurnObserver:
         self.opened_transcript = False
         self.opening_through = None
         self.history_view = None
+        self.goal_queue = None
+        self.goal_view = None
         self.text_view = None
         self.receipt_available = False
         self.receipt_output = None
@@ -304,6 +308,8 @@ class TurnObserver:
                     ) else self.approval_hint
                     if self.conversation and "conversation.usage" in methods:
                         hint = hint.replace("/notices", "/usage · /notices")
+                    if self.conversation and "goal.queue.read" in methods:
+                        hint = hint.replace("/notices", "/goal · /notices")
                     if "turn.attempts" in methods:
                         hint = hint.replace("/notices", "/status attempts · /notices")
                     if "turn.cancel" in methods:
@@ -402,6 +408,8 @@ class TurnObserver:
                 self.client = None
 
     def _interrupt_foreground(self):
+        if self.goal_queue is not None:
+            return True
         if self.text_view is not None:
             asyncio.get_running_loop().call_soon(self._close_text)
             return True
@@ -458,6 +466,8 @@ class TurnObserver:
                 if rest or not self.conversation:
                     raise ValueError("Use /usage when attached with --conversation")
                 await self._show_usage()
+            elif command == "/goal":
+                await self._goal_command(draft.split(maxsplit=2)[1:])
             elif command == "/status" and rest[:1] == ["attempts"]:
                 await self._open_attempts(rest[1:])
             elif command == "/cancel" and not rest:
@@ -528,6 +538,8 @@ class TurnObserver:
                 raise ValueError("Shared host is read-only")
             if method == "turn.submit":
                 raise ValueError("Prompt submission unavailable on this host")
+            if method.startswith("goal.queue."):
+                raise ValueError("Goal queue operations unavailable on this host")
             if method == "turn.cancel":
                 raise ValueError("Cancellation unavailable on this host")
             if method == "turn.pause":
@@ -552,6 +564,60 @@ class TurnObserver:
         report = await self.client.read_conversation_usage(self.turn_id)
         text = format_attached_conversation_usage(report)
         self.model.append_block(TranscriptRole.SYSTEM, text, 0, TranscriptStatus.COMPLETE)
+
+    async def upcoming_goals(self, action="list", identifier=None, value=None, *, expected=None):
+        if action == "list" or self.goal_view is None:
+            self.goal_view = await self._connected("goal.queue.read").read_goal_queue(self.turn_id)
+        if action != "list":
+            view = self.goal_view
+            if expected is not None and view["entries"] != expected:
+                raise JournalConflict("The upcoming goals changed. Review the updated queue and try again.")
+            try:
+                self.goal_view = await self._connected("goal.queue.change").change_goal_queue(
+                    self.turn_id, action, at=view["at"], identifier=identifier, value=value,
+                )
+            except HostError as exc:
+                if exc.error["code"] == "conflict":
+                    self.goal_view = None
+                    raise JournalConflict(str(exc)) from exc
+                raise
+        return self.goal_view["entries"], None
+
+    async def _goal_command(self, words):
+        if not self.conversation:
+            raise ValueError("Use /goal when attached with --conversation")
+        if not words or words == ["status"]:
+            await self.upcoming_goals()
+            text = format_conversation_goal(self.goal_view["goal"], armed=None)
+            if self.goal_view["start_requested"]:
+                text += "\nStart requested · waiting for the owner · /goal next withdraw"
+        elif words[0] == "next":
+            arguments = words[1].strip() if len(words) > 1 else ""
+            entries, _ = await self.upcoming_goals(*parse_upcoming_goal(arguments))
+            if arguments == "manage":
+                from wairu.tui.goal_queue import GoalQueue
+
+                read_only = "goal.queue.change" not in self._connected("goal.queue.read").hello["capabilities"]
+                view = GoalQueue(self, entries, self._close_goal_queue, read_only=read_only)
+                tree = self.surface.tree
+                tree.mount(self.surface, view)
+                self.goal_queue = view
+                self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
+                self.root.set_visibility(Visibility.HIDDEN)
+                tree.focus_manager.request_focus(view.choices, "goal-queue")
+                return
+            text = format_upcoming_goals(entries, start_requested=self.goal_view["start_requested"])
+        else:
+            raise ValueError("Use /goal status or /goal next [list|manage|start|withdraw|OBJECTIVE]")
+        self.model.append_block(TranscriptRole.SYSTEM, text, time_ns() // 1_000_000, TranscriptStatus.COMPLETE)
+
+    def _close_goal_queue(self, view):
+        if self.goal_queue is view and (tree := self.surface.tree) is not None:
+            self.goal_queue = None
+            self.root.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(self.composer, "close-goal-queue")
+            tree.unmount(view.identifier)
+            self.surface.set_tracks([Length.fill(), Length.cells(0)])
 
     async def _show_tool_receipt(self, query):
         from wairu.host.artifact_access import visible_artifact_text

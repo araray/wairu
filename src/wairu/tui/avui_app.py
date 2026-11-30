@@ -5030,15 +5030,10 @@ class WairuAvui:
 
     def goal_idle(self):
         return (
-            not self._closing
-            and (self.turn is None or self.turn.done())
-            and not self._inspection_open()
-            and (self.inspection is None or self.inspection.done())
-            and not self.composer.editor_active
+            self._idle_for_prompt()
             and not self.composer.value.strip()
             and not self._staged_images()
             and not self._ready_followup()
-            and not self._queue_busy()
         )
 
     def _idle_for_prompt(self):
@@ -5066,6 +5061,7 @@ class WairuAvui:
         from wairu.sessions.background_questions import BackgroundFollowup
 
         attempted, attempted_at, last_error = None, 0.0, None
+        attempted_goal, attempted_goal_at, goal_error = None, 0.0, None
         while True:
             if self._idle_for_prompt() and (followup := self._ready_followup()) is not None:
                 self._start_foreground_chat(self._send_followup, followup, predict=True)
@@ -5088,6 +5084,19 @@ class WairuAvui:
                 round_ = await self.session.next_conversation_goal_round()
                 if round_ is not None and self.goal_idle():
                     self._start_foreground_chat(self.session.run_conversation_goal_round, round_)
+            elif getattr(self.session, "accepts_queued_goal_start", False) is True and self.goal_idle():
+                try:
+                    round_ = await self.session.next_queued_goal_round()
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    if str(exc) != goal_error:
+                        self.error(f"Could not read the goal queue: {exc}")
+                        goal_error = str(exc)
+                else:
+                    goal_error = None
+                    now = time.monotonic()
+                    if round_ and self.goal_idle() and (round_ != attempted_goal or now - attempted_goal_at >= 3):
+                        attempted_goal, attempted_goal_at = round_, now
+                        self._start_foreground_chat(self.session.accept_queued_goal_round, round_)
             await asyncio.sleep(0.25)
 
     async def _send_followup(self, request):

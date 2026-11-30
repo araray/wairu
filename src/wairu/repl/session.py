@@ -67,7 +67,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
-from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
     RESERVED_CHECK_FIELDS,
@@ -1298,7 +1298,11 @@ class REPLSession:
     async def upcoming_goal_command(self, arguments):
         from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
 
-        entries, started = await self.upcoming_goals(*parse_upcoming_goal(arguments))
+        action, identifier, value = parse_upcoming_goal(arguments)
+        if action == "list":
+            view = await asyncio.to_thread(self._conversation_goal().queue_view)
+            return format_upcoming_goals(view["entries"], start_requested=view["start_requested"])
+        entries, started = await self.upcoming_goals(action, identifier, value)
         if started is None:
             return format_upcoming_goals(entries)
         return format_conversation_goal(started, armed=True)
@@ -1336,6 +1340,21 @@ class REPLSession:
         finally:
             if not result:
                 self.conversation_goal_armed = None
+
+    @property
+    def accepts_queued_goal_start(self):
+        return self.accepts_attached_prompts and self.response_schema is None and not self.needs_model_selection
+
+    async def next_queued_goal_round(self):
+        return await asyncio.to_thread(self._conversation_goal().next_queued_round)
+
+    async def accept_queued_goal_round(self, selection):
+        if not self.accepts_queued_goal_start:
+            return False
+        result = await self._chat(selection.text, submission=selection)
+        if result:
+            self.conversation_goal_armed = selection.goal_id
+        return result
 
     async def arm_goal(self, arguments):
         from wairu.sessions.foreground_goals import ForegroundGoalDriver
@@ -1898,6 +1917,8 @@ class REPLSession:
             stream=submission.turn_id if submission is not None else None,
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+            if getattr(submission, "queued", False) and submission != await self.next_queued_goal_round():
+                raise JournalConflict("The queued goal changed before the round opened.")
             response_fields = {}
             requested = getattr(submission, "response_schema", None)
             schema = ResponseSchema.from_record(requested) if requested is not None else self.response_schema

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
@@ -25,6 +25,7 @@ class GoalRound:
     goal_id: str
     ordinal: int
     at: int
+    queued: bool = False
 
 
 def _objective(text):
@@ -50,12 +51,14 @@ def parse_upcoming_goal(arguments):
     action = words[0]
     if action == "start" and len(words) == 1:
         return "start", None, None
+    if action == "withdraw" and len(words) == 1:
+        return "withdraw", None, None
     if action == "remove" and len(words) == 2:
         return action, words[1], None
     if action in {"edit", "move"} and len(words) == 3:
         return action, words[1], words[2]
-    if action in {"list", "manage", "start", "remove", "edit", "move"}:
-        raise ValueError("Use /goal next [list|manage|start|remove ID|edit ID TEXT|move ID POSITION].")
+    if action in {"list", "manage", "start", "withdraw", "remove", "edit", "move"}:
+        raise ValueError("Use /goal next [list|manage|start|withdraw|remove ID|edit ID TEXT|move ID POSITION].")
     return "add", None, arguments[2:].lstrip() if action == "--" else arguments
 
 
@@ -94,17 +97,51 @@ class ConversationGoal:
     def upcoming(self):
         try:
             with self.journal.transaction() as db:
-                return (self._snapshot(db, self.queue_stream, _QUEUE) or {}).get("entries", [])
+                return self._queue(db)["entries"]
         except (FileNotFoundError, UninitializedJournal):
             return []
 
-    def _write_queue(self, db, queue, entries, action):
+    def _write_queue(self, db, queue, entries, action, *, start_requested=False):
         revision = queue["at"] if queue else 0
         self.journal.append_in_transaction(
             db, stream=self.queue_stream, workspace=self.workspace, parent=self.parent, category=_QUEUE,
             expected_tail=revision, command=f"{action}/{revision + 1}", kind=f"queue.{action}",
-            body={"version": 1, "entries": entries},
+            body={"version": 1, "entries": entries, **({"start_requested": True} if start_requested else {})},
         )
+
+    def _queue(self, db):
+        return self._snapshot(db, self.queue_stream, _QUEUE) or {"at": 0, "entries": []}
+
+    def _view(self, db):
+        queue = self._queue(db)
+        goal = self._read(db)
+        return {"at": queue["at"], "entries": queue["entries"],
+                "start_requested": queue.get("start_requested", False),
+                "goal": {**goal, "phase": self._phase(goal, self._latest(db, goal))} if goal else None}
+
+    def queue_view(self):
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                return self._view(db)
+        except (FileNotFoundError, UninitializedJournal):
+            return {"at": 0, "entries": [], "start_requested": False, "goal": None}
+
+    def change_attached(self, action, selector, value, *, at):
+        with self.journal.transaction(write=True) as db:
+            queue = self._queue(db)
+            if at != queue["at"]:
+                raise JournalConflict("The upcoming goals changed. Review the updated queue and try again.")
+            if action == "start":
+                if _open(self._read(db)):
+                    raise ValueError("Complete or cancel the current conversation goal first.")
+                if not queue["entries"]:
+                    raise ValueError("There are no queued goals.")
+                if not queue.get("start_requested"):
+                    self._write_queue(db, queue, queue["entries"], "request", start_requested=True)
+            else:
+                self._change_upcoming(db, queue, action, selector, value, can_start=False)
+            return self._view(db)
 
     def _promote(self, db, previous, queue, entries):
         first, *waiting = entries
@@ -114,42 +151,52 @@ class ConversationGoal:
 
     def change_upcoming(self, action, selector=None, value=None, *, can_start=True, expected=None):
         with self.journal.transaction(write=True) as db:
-            previous = self._read(db)
-            queue = self._snapshot(db, self.queue_stream, _QUEUE)
-            entries = queue["entries"] if queue else []
-            if expected is not None and entries != expected:
+            queue = self._queue(db)
+            if expected is not None and queue["entries"] != expected:
                 raise JournalConflict("The upcoming goals changed. Review the updated queue and try again.")
-            if action in {"add", "start"}:
-                idle = (can_start and not _open(previous)
-                        and not pending_interactive_in(db, self.workspace, self.parent))
-                if action == "start":
-                    if not entries:
-                        raise ValueError("There are no queued goals.")
-                    if not idle:
-                        raise ValueError("Settle the current goal or turn and use an ordinary text conversation first.")
-                    return self._promote(db, previous, queue, entries)
-                if len(entries) >= MAX_UPCOMING_GOALS:
-                    raise ValueError(f"Queue up to {MAX_UPCOMING_GOALS} goals.")
-                entries.append({"id": uuid4().hex, "objective": _objective(value)})
-                if idle and (previous is None or previous["state"] == "completed"):
-                    return self._promote(db, previous, queue, entries)
-            else:
-                matches = [index for index, entry in enumerate(entries) if selector and entry["id"].startswith(selector)]
-                if len(matches) != 1:
-                    raise ValueError("Choose one queued goal ID from /goal next list.")
-                index = matches[0]
-                if action == "edit":
-                    entries[index] = {**entries[index], "objective": _objective(value)}
-                elif action == "move":
-                    if not value.isascii() or not value.isdecimal() or len(value) > 2 or not 1 <= int(value) <= len(entries):
-                        raise ValueError(f"Choose a position from 1 to {len(entries)}.")
-                    entries.insert(int(value) - 1, entries.pop(index))
-                elif action == "remove":
-                    entries.pop(index)
-                else:
-                    raise ValueError("Unknown upcoming goal action")
+            return self._change_upcoming(db, queue, action, selector, value, can_start=can_start)
+
+    def _change_upcoming(self, db, queue, action, selector, value, *, can_start):
+        entries = queue["entries"]
+        if queue.get("start_requested"):
+            if action != "withdraw":
+                raise ValueError("Withdraw the pending start with /goal next withdraw before changing the queue.")
             self._write_queue(db, queue, entries, action)
             return entries, None
+        if action == "withdraw":
+            raise ValueError("There is no pending goal start to withdraw.")
+        if action in {"add", "start"}:
+            previous = self._read(db)
+            idle = (can_start and not _open(previous)
+                    and not pending_interactive_in(db, self.workspace, self.parent))
+            if action == "start":
+                if not entries:
+                    raise ValueError("There are no queued goals.")
+                if not idle:
+                    raise ValueError("Settle the current goal or turn and use an ordinary text conversation first.")
+                return self._promote(db, previous, queue, entries)
+            if len(entries) >= MAX_UPCOMING_GOALS:
+                raise ValueError(f"Queue up to {MAX_UPCOMING_GOALS} goals.")
+            entries.append({"id": uuid4().hex, "objective": _objective(value)})
+            if idle and (previous is None or previous["state"] == "completed"):
+                return self._promote(db, previous, queue, entries)
+        else:
+            matches = [index for index, entry in enumerate(entries) if selector and entry["id"].startswith(selector)]
+            if len(matches) != 1:
+                raise ValueError("Choose one queued goal ID from /goal next list.")
+            index = matches[0]
+            if action == "edit":
+                entries[index] = {**entries[index], "objective": _objective(value)}
+            elif action == "move":
+                if not value.isascii() or not value.isdecimal() or len(value) > 2 or not 1 <= int(value) <= len(entries):
+                    raise ValueError(f"Choose a position from 1 to {len(entries)}.")
+                entries.insert(int(value) - 1, entries.pop(index))
+            elif action == "remove":
+                entries.pop(index)
+            else:
+                raise ValueError("Unknown upcoming goal action")
+        self._write_queue(db, queue, entries, action)
+        return entries, None
 
     def _latest(self, db, goal):
         if goal["turn"] is None:
@@ -195,6 +242,8 @@ class ConversationGoal:
             if action == "start":
                 if _open(previous):
                     raise ValueError("Complete or cancel the current conversation goal first.")
+                if self._queue(db).get("start_requested"):
+                    raise ValueError("Withdraw the pending start with /goal next withdraw before opening another goal.")
                 return self._write(db, previous, action, **_new_goal(uuid4().hex, _objective(objective)))
             if not _open(previous):
                 raise ValueError("There is no open conversation goal.")
@@ -247,10 +296,39 @@ class ConversationGoal:
                 return self._next(db, goal)
         return None
 
+    def _queued_round(self, db, queue, previous):
+        from wairu.sessions.turn_submissions import queued_submission_in
+
+        if (not queue.get("start_requested") or _open(previous)
+                or queued_submission_in(db, self.workspace, self.parent)):
+            return None
+        first = queue["entries"][0]
+        goal = {**_new_goal(first["id"], first["objective"]), "at": queue["at"]}
+        turn_id = uuid5(NAMESPACE_URL, f"wairu:queued-goal-round:{first['id']}:{queue['at']}").hex
+        return replace(self._next(db, goal), turn_id=turn_id, queued=True)
+
+    def next_queued_round(self):
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                queue = self._queue(db)
+                if queue.get("start_requested") and not pending_interactive_in(db, self.workspace, self.parent):
+                    return self._queued_round(db, queue, self._read(db))
+        except (FileNotFoundError, UninitializedJournal):
+            return None
+        return None
+
     def bind(self, db, round_, turn_id, display_prompt):
         goal = self._read(db)
-        if self._next(db, goal) != round_ or (round_.turn_id, round_.text) != (turn_id, display_prompt):
+        if round_.queued:
+            queue = self._queue(db)
+            candidate = self._queued_round(db, queue, goal)
+        else:
+            candidate = self._next(db, goal)
+        if candidate != round_ or (round_.turn_id, round_.text) != (turn_id, display_prompt):
             raise JournalConflict("The conversation goal changed before the round opened.")
+        if round_.queued:
+            _, goal = self._promote(db, goal, queue, queue["entries"])
         body = {key: value for key, value in goal.items() if key != "at"}
         self._write(db, goal, "round", **{**body, "rounds": round_.ordinal, "turn": turn_id})
 
@@ -260,7 +338,7 @@ def format_conversation_goal(goal, *, armed):
         return "No conversation goal."
     phase = goal.get("phase", goal["state"])
     label = {
-        "active": "running" if armed else "ready to resume",
+        "active": "active" if armed is None else "running" if armed else "ready to resume",
         "pending": "round open",
         "review": "ready for your review",
         "stopped": "stopped after an interrupted round",
@@ -270,12 +348,15 @@ def format_conversation_goal(goal, *, armed):
     return f"Conversation goal · {label} · {goal['rounds']}/{goal['limit']} rounds\n{objective}"
 
 
-def format_upcoming_goals(entries):
+def format_upcoming_goals(entries, *, start_requested=False):
     if not entries:
         return "No queued goals. Use /goal next OBJECTIVE."
     lines = ["Upcoming conversation goals"]
     for index, entry in enumerate(entries, 1):
         objective = "".join(char if char.isprintable() else " " for char in entry["objective"])
         lines.append(f"{index}. {entry['id'][:8]} · {objective}")
-    lines.append("/goal next edit ID TEXT · move ID POSITION · remove ID · start")
+    if start_requested:
+        lines.append("Start requested · waiting for the owner · /goal next withdraw")
+    else:
+        lines.append("/goal next edit ID TEXT · move ID POSITION · remove ID · start")
     return "\n".join(lines)

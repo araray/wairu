@@ -9409,6 +9409,14 @@ Use `/goal next list` to see the queue and its IDs. `/goal next edit ID TEXT`,
 start at 1. In AVUI, `/goal next manage` opens the keyboard manager. Use Space
 and the arrow keys to reorder goals, E to edit, and D to remove the selected goal.
 
+In an AVUI companion attached with `--conversation`, the same commands show
+and edit the owner's queue. Adding a goal from an attachment saves it for
+later. Use `/goal next start` to request the head of the queue and `/goal next
+withdraw` to withdraw the request before admission. An AVUI owner on the same
+recorded Lite session with `accept_attached_prompts = true` starts it once the
+conversation is idle. A read-only companion can browse the queue and use
+`/goal status`.
+
 ### Other command forms
 
 ```

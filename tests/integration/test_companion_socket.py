@@ -653,6 +653,54 @@ async def test_read_only_swarm_terminal_copies_exact_council_drafts(tmp_path):
     assert not (observer_home / ".local/share/wairu/journal").exists()
 
 
+async def test_goal_queue_socket_pages_exact_revisions_and_preserves_read_only_scope(tmp_path):
+    workspace, home = tmp_path / "project", tmp_path / "home"
+    workspace.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+
+    def anchor(root, parent):
+        turn = uuid4().hex
+        journal.append(stream=turn, workspace=str(root), parent=parent, category="coding", expected_tail=0,
+                       command="open", kind="turn.opened", body={"parent_session": parent})
+        return turn
+
+    owner, sibling, foreign = anchor(workspace, "owner"), anchor(workspace, "sibling"), anchor(tmp_path, "owner")
+    # Escaped control characters make this exceed a single snapshot page.
+    payload = "x" + "\x01" * 4094 + "y"
+    with TemporaryDirectory(prefix="wairu-goal-view-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint) as process:
+            async with ready_socket(process, endpoint, workspace) as client, attach_host(endpoint) as observer:
+                empty = await observer.read_goal_queue(owner)
+                view = empty
+                for number in range(12):
+                    view = await client.change_goal_queue(owner, "add", at=view["at"], value=str(number) + payload[:-2])
+                assert observer.hello["workspace"] == str(workspace)
+                assert view == await observer.read_goal_queue(owner)
+                assert view["entries"][-1]["objective"] == "11" + payload[:-2]
+                first = view["entries"][0]["id"]
+                moved = await client.change_goal_queue(owner, "move", at=view["at"], identifier=first, value="2")
+                restored = await client.change_goal_queue(owner, "move", at=moved["at"], identifier=first, value="1")
+                assert restored["entries"] == view["entries"]
+                with pytest.raises(HostError) as stale:
+                    await observer.change_goal_queue(owner, "start", at=view["at"])
+                assert stale.value.error["code"] == "conflict"
+                queued = await client.change_goal_queue(owner, "start", at=restored["at"])
+                assert queued["start_requested"] and queued["goal"] is None
+                assert await observer.read_goal_queue(sibling) == {**empty, "anchor_turn_id": sibling}
+                with pytest.raises(HostError) as outside:
+                    await observer.read_goal_queue(foreign)
+                assert outside.value.error["code"] == "not_found"
+
+        with local_host(workspace, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                assert await client.read_goal_queue(owner) == queued
+                assert "goal.queue.change" not in client.hello["capabilities"]
+                with pytest.raises(HostError) as forbidden:
+                    await client.change_goal_queue(owner, "withdraw", at=queued["at"])
+                assert forbidden.value.error["code"] == "forbidden"
+
+
 async def test_attachment_pages_older_history_without_replaying_live_controls(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))

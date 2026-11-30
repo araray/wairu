@@ -39,6 +39,7 @@ from wairu.host.protocol import (
     VIEW_CHUNK,
     HostError,
 )
+from wairu.sessions.conversation_goals import MAX_OBJECTIVE_BYTES, MAX_UPCOMING_GOALS
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.live_response import valid_mcp_progress
@@ -772,6 +773,36 @@ class HostClient:
         """Read the durable prompt submission receipt without affecting execution."""
         reply = await self.call("turn.submit.status", anchor_turn_id=anchor_turn_id, command_id=command_id)
         return _submission_reply(reply, command_id)
+
+    async def read_goal_queue(self, anchor_turn_id: str) -> dict[str, Any]:
+        return await self._goal_queue("goal.queue.read", anchor_turn_id)
+
+    async def change_goal_queue(self, anchor_turn_id: str, action: str, *, at: int,
+                                identifier: str | None = None, value: str | None = None) -> dict[str, Any]:
+        fields = {key: item for key, item in (("identifier", identifier), ("value", value)) if item is not None}
+        return await self._goal_queue("goal.queue.change", anchor_turn_id, action=action, at=at, **fields)
+
+    async def _goal_queue(self, method, anchor, **params):
+        view = await self._read_view(method, "goal.queue.page", anchor_turn_id=anchor, **params)
+        entries, goal = view.get("entries"), view.get("goal")
+
+        def valid_entry(entry):
+            return (isinstance(entry, dict) and isinstance(entry.get("id"), str) and _HANDLE.fullmatch(entry["id"])
+                    and isinstance(entry.get("objective"), str)
+                    and 1 <= len(entry["objective"].encode("utf-8", errors="replace")) <= MAX_OBJECTIVE_BYTES)
+
+        if (
+            view.get("anchor_turn_id") != anchor or type(view.get("at")) is not int or view["at"] < 0
+            or not isinstance(entries, list) or len(entries) > MAX_UPCOMING_GOALS
+            or not all(valid_entry(entry) for entry in entries) or len({entry["id"] for entry in entries}) != len(entries)
+            or type(view.get("start_requested")) is not bool or (view["start_requested"] and not entries)
+            or "goal" not in view or (goal is not None and (
+                not valid_entry(goal) or any(type(goal.get(key)) is not int or goal[key] < 0 for key in ("at", "rounds", "limit"))
+                or not isinstance(goal.get("state"), str) or not isinstance(goal.get("phase"), str)
+            ))
+        ):
+            raise HostConnectionError("Invalid conversation goal queue snapshot")
+        return view
 
     async def cancellation_target(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
         """Read the active turn and exact reviewed sequence for cancellation."""

@@ -158,19 +158,24 @@ def submission_status(journal, workspace, parent, command_id):
         return None
 
 
+def queued_submission_in(db, workspace, parent):
+    if _schema_exists(db):
+        row = db.execute(
+            "SELECT command_id,at,turn_id,text FROM coding_turn_submissions "
+            "WHERE workspace=? AND parent=? AND state='queued'",
+            (workspace, parent),
+        ).fetchone()
+        if row and row["at"] == conversation_tail(db, workspace, parent):
+            return row
+    return None
+
+
 def next_submission(journal, workspace, parent):
     """Read the one ready prompt. Native admission performs the claim."""
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            if not _schema_exists(db):
-                return None
-            row = db.execute(
-                "SELECT command_id,at,turn_id,text FROM coding_turn_submissions "
-                "WHERE workspace=? AND parent=? AND state='queued'",
-                (workspace, parent),
-            ).fetchone()
-            if row and row["at"] == conversation_tail(db, workspace, parent):
+            if row := queued_submission_in(db, workspace, parent):
                 schema = _saved_schema(db, row["turn_id"])
                 return TurnSubmission(**dict(row), response_schema=_schema_record(schema))
     except (FileNotFoundError, UninitializedJournal):
