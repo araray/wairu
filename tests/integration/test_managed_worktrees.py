@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from wairu.cli.commands import worktree as commands
 from wairu.cli.main import app
+from wairu.sessions import worktrees
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 from wairu.sessions.swarm_view import _summary
 from wairu.sessions.swarm_worktrees import WorkerCheckout, reserve_worktrees, worktree_progress
@@ -55,6 +56,23 @@ def command(*args):
     result = call(*args)
     assert result.exit_code == 0, result.output
     return json.loads(result.output)
+
+
+def test_worktree_reports_missing_nul_listing_support_before_reservation(workspace, tmp_path, monkeypatch):
+    origin, journal = workspace
+    real_git = worktrees._git
+
+    def old_git(cwd, *args, **kwargs):
+        if args == ("worktree", "list", "--porcelain", "-z"):
+            return subprocess.CompletedProcess(args, 129, b"", b"error: unknown switch")
+        return real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(worktrees, "_git", old_git)
+    destination = tmp_path / "writer"
+    result = call("create", destination, "--target", "main")
+    assert result.exit_code == 2 and "Select a Git on PATH" in result.output
+    assert not destination.exists() and not journal.path.exists()
+    assert not git(origin, "for-each-ref", "refs/wairu", "refs/heads/wairu")
 
 
 def test_two_assignments_keep_the_dirty_origin_and_each_others_files(workspace, tmp_path, monkeypatch):

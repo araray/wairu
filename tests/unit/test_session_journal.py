@@ -4,10 +4,11 @@ import multiprocessing
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal
+from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, default_journal
 
 
 def append(journal, **updates):
@@ -36,6 +37,20 @@ def contender(directory, ordinal, ready, start, results):
         results.put("conflict")
     else:
         results.put("committed")
+
+
+def test_default_journal_isolates_data_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "trial data"))
+    isolated = default_journal()
+    assert isolated.path == tmp_path / "trial data" / "wairu" / "journal" / "sessions.sqlite3"
+    assert append(isolated) == 1
+    assert not home.exists()
+    monkeypatch.setenv("XDG_DATA_HOME", "relative/data")
+    assert default_journal().path == home / ".local" / "share" / "wairu" / "journal" / "sessions.sqlite3"
+    monkeypatch.delenv("XDG_DATA_HOME")
+    assert default_journal().path == home / ".local" / "share" / "wairu" / "journal" / "sessions.sqlite3"
 
 
 def test_first_reader_is_inert_and_duplicate_commands_return_original_receipt(tmp_path):

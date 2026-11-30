@@ -264,7 +264,10 @@ class SessionJournal:
 
 
 def default_journal() -> SessionJournal:
-    return SessionJournal(Path.home() / ".local" / "share" / "wairu" / "journal")
+    data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not data_home.is_absolute():
+        data_home = Path.home() / ".local" / "share"
+    return SessionJournal(data_home / "wairu" / "journal")
 
 
 class JournalWriter:

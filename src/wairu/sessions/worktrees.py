@@ -352,9 +352,11 @@ class Worktrees:
         )
 
     def _registered(self) -> list[dict[str, bytes]]:
-        raw = _git(self.origin, "worktree", "list", "--porcelain", "-z").stdout
+        result = _git(self.origin, "worktree", "list", "--porcelain", "-z", allowed=(0, 129))
+        if result.returncode:
+            raise ValueError("Select a Git on PATH that supports 'git worktree list --porcelain -z'")
         rows = []
-        for entry in raw.removesuffix(b"\0\0").split(b"\0\0"):
+        for entry in result.stdout.removesuffix(b"\0\0").split(b"\0\0"):
             fields = {}
             for field in entry.split(b"\0"):
                 key, _, value = field.partition(b" ")

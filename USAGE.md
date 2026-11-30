@@ -1277,8 +1277,11 @@ repeated ID. Two calls with the same ID in one response are always rejected
 by the coding loop before either runs. This build also reads and resumes older
 version 1 recordings under their original ID rules.
 
-The private SQLite journal lives under `~/.local/share/wairu/journal`. The llmcore
-session store must also persist the conversation across processes. Use
+The private SQLite journal lives under `$XDG_DATA_HOME/wairu/journal` when
+`XDG_DATA_HOME` is an absolute path. Otherwise it uses
+`~/.local/share/wairu/journal`. Set the same data directory in every process
+that launches, resumes, or inspects an isolated run. The llmcore session store
+must also persist the conversation across processes. Use
 `wairu turn show TURN_ID --events` to read the complete local event payloads,
 including prompts and tool output. Add `--trace-file NEW_FILE` to the original
 run or a resume to capture metadata privately. In a recorded turn, `wairu trace show
@@ -7854,7 +7857,8 @@ An existing `WAIRU.md` is never overwritten, even with `--force`.
 
 Use `wairu worktree` from a Git checkout or any linked worktree of the same
 repository. It uses local Git and the Wairu session journal. The commands
-return JSON and run without a model.
+return JSON and run without a model. The Git executable on `PATH` must
+support `git worktree list --porcelain -z` so Wairu can identify exact paths.
 
 ```sh
 wairu worktree create ../fix-parser --target main --owns src/parser
