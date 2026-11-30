@@ -108,7 +108,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "conversation.plan", "turn.diff", "coding.view.page",
          "transcript.window", "transcript.window.page", "conversation.transcript.text",
          "job.list", "job.read", "job.completions", "job.review-completions",
-         "artifact.list", "artifact.open", "artifact.find", "artifact.transfer", "artifact.transfer.page",
+         "artifact.catalogs", "artifact.list", "artifact.open", "artifact.find", "artifact.transfer", "artifact.transfer.page",
          "workflow.list", "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
@@ -959,6 +959,15 @@ class HostService:
                 expected = _digest(params["expected"], "expected")
                 command_id = _stream_id(params["command_id"], "command_id")
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
+            case "artifact.catalogs":
+                from wairu.sessions.produced_artifacts import PRODUCED_KINDS, produced_catalog_page
+
+                require_fields(params, optional=("kind", "before"))
+                kind = params.get("kind")
+                if "kind" in params and kind not in PRODUCED_KINDS:
+                    raise HostError("invalid_params", "Choose decision, media, or research")
+                before = _number(params["before"], "before", 1) if "before" in params else None
+                return produced_catalog_page(self.journal, self.workspace, kind=kind, before=before)
             case "artifact.list" | "artifact.open" | "artifact.find" | "artifact.transfer":
                 return self._artifact(method, params)
             case "artifact.transfer.page":

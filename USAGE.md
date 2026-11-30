@@ -10911,6 +10911,14 @@ Open a worker roster or a swarm or council timeline from its admitted step.
 Use **Artifacts** for the run's published deliverables. The address bar retains
 the selected turn or workflow ID when you reload the tab.
 
+Use **Deliverables** to find retained generated media, research reports and
+council memos across the local workspace. Select a producer to filter the
+catalog. Open an artifact to preview supported images, audio and Markdown.
+**View verified bytes** opens the original text or hex ranges. **Download**
+saves the complete retained bytes after checking their digest. Use
+`--retain-artifacts` when running research or exporting a council memo.
+For generated media, set `retain_artifacts = true` in `[wairu.plugins.media]`.
+
 To approve or deny a reviewed proposal from the browser, start the bridge
 with `--control` and use a writable host. Decisions go to the same journal
 the terminal follows. The original turn or workflow runs the approved work.

@@ -13,21 +13,26 @@ from uuid import UUID
 
 from aiohttp import web
 
+from wairu.host.artifact_access import ArtifactAccess
+from wairu.host.artifact_document import MARKDOWN_PREVIEW_BYTES, MARKDOWN_TYPE, markdown_document
 from wairu.host.browser_grants import BrowserGrant, BrowserGrants, share_address
 from wairu.host.client import HostConnectionError, attach_host, interaction_arguments
 from wairu.host.protocol import HostError, require_fields
+from wairu.sessions.produced_artifacts import PRODUCED_KINDS
+from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
 
 _LOCAL = "127.0.0.1"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _GRANT = web.RequestKey("grant", BrowserGrant) if hasattr(web, "RequestKey") else "wairu_browser_grant"
 _WORKFLOW_DECIDE = "workflow.approval.decide"
+_MEDIA_PREVIEW_BYTES = 20 * 1024 * 1024
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/styles.css": ("styles.css", "text/css")}
 _HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        "img-src blob:; media-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
     ),
     "Cross-Origin-Resource-Policy": "same-origin",
     "Referrer-Policy": "no-referrer",
@@ -60,6 +65,11 @@ def _digest(value):
 
 
 def _artifact_scope(request):
+    if "catalog" in request.match_info:
+        kind = request.match_info["kind"]
+        if kind not in PRODUCED_KINDS:
+            raise HostError("not_found", "Unknown artifact producer")
+        return kind, request.match_info["catalog"]
     if "run" in request.match_info:
         return "workflow", request.match_info["run"]
     return "turn", request.match_info["turn"]
@@ -76,6 +86,7 @@ class BrowserCompanion:
         self.authority = ""
         self.share = share_address(share_origin) if share_origin is not None else None
         self.grants = BrowserGrants()
+        self.artifact_slots = asyncio.Semaphore(4)
 
     @staticmethod
     def revoked():
@@ -103,7 +114,7 @@ class BrowserCompanion:
             if not self.grants.active(grant):
                 return self.revoked()
             raise
-        return response if self.grants.active(grant) else self.revoked()
+        return response if response.prepared or self.grants.active(grant) else self.revoked()
 
     async def guard(self, request, handler, remote):
         expected_origin, authority = self.share if remote else (self.origin, self.authority)
@@ -152,19 +163,25 @@ class BrowserCompanion:
         step = workflow + "/steps/{step}"
         for path, handler in (
             (turn, self.transcript), (turn + "/text/{seq}", self.transcript_text), (turn + "/diff", self.diff),
-            (turn + "/artifacts", self.artifacts), (turn + "/artifacts/{artifact}", self.artifact),
             (turn + "/approvals/{approval}", self.approval),
             (workflow, self.workflow),
-            (workflow + "/artifacts", self.artifacts), (workflow + "/artifacts/{artifact}", self.artifact),
             (step + "/approvals/{approval}", self.workflow_approval), (step + "/children/{child}", self.workflow_timeline),
         ):
             app.router.add_get(path, handler, allow_head=False)
         app.router.add_post(turn + "/approvals/{approval}", self.decide)
         app.router.add_post(step + "/approvals/{approval}", self.decide_workflow)
+        catalogs = (turn, workflow) if remote else (turn, workflow, "/api/deliverables/{kind}/{catalog}")
+        for scope in catalogs:
+            path = scope + "/artifacts"
+            app.router.add_get(path, self.artifacts, allow_head=False)
+            app.router.add_get(path + "/{artifact}", self.artifact, allow_head=False)
+            app.router.add_get(path + "/{artifact}/content", self.artifact_content, allow_head=False)
+            app.router.add_get(path + "/{artifact}/document", self.artifact_document, allow_head=False)
         if not remote:
             for path, handler in (
                 ("/api/turns", self.turns), ("/api/workflows", self.workflows), (turn + "/plan", self.plan),
                 (turn + "/jobs", self.jobs), (turn + "/jobs/{job}", self.job),
+                ("/api/deliverables", self.artifact_catalogs),
             ):
                 app.router.add_get(path, handler, allow_head=False)
             if self.share:
@@ -273,6 +290,11 @@ class BrowserCompanion:
         async with self.attach() as host:
             return web.json_response(await host.artifacts(*_artifact_scope(request), after=after, through=through))
 
+    async def artifact_catalogs(self, request):
+        before = _integer(request.query["before"], 1) if "before" in request.query else None
+        async with self.attach() as host:
+            return web.json_response(await host.artifact_catalogs(kind=request.query.get("kind"), before=before))
+
     async def artifact(self, request):
         expected = _digest(request.query.get("expected"))
         offset = _integer(request.query.get("offset", "0"))
@@ -280,6 +302,61 @@ class BrowserCompanion:
             view, _ = await host.open_artifact(*_artifact_scope(request), request.match_info["artifact"],
                                                offset=offset, limit=8192, expected=expected)
             return web.json_response(view)
+
+    def artifact_access(self, request):
+        return ArtifactAccess(self.workspace, *_artifact_scope(request), socket_path=self.socket_path)
+
+    async def artifact_document(self, request):
+        expected = _digest(request.query.get("expected"))
+        access = self.artifact_access(request)
+        async with self.artifact_slots, access.transfer(request.match_info["artifact"], expected=expected) as (record, chunks):
+            if record.get("media_type") != MARKDOWN_TYPE:
+                raise web.HTTPUnsupportedMediaType(reason="Document preview requires retained Markdown")
+            if record["retained_bytes"] > MARKDOWN_PREVIEW_BYTES:
+                raise web.HTTPRequestEntityTooLarge(max_size=MARKDOWN_PREVIEW_BYTES, actual_size=record["retained_bytes"])
+            data = b"".join([part async for part in chunks])
+            elements = await asyncio.to_thread(markdown_document, data)
+        return web.json_response({"sha256": record["sha256"], "elements": elements})
+
+    async def artifact_content(self, request):
+        expected = _digest(request.query.get("expected"))
+        preview = request.query.get("preview") == "1"
+        grant = request.get(_GRANT)
+        access = self.artifact_access(request)
+        async with self.artifact_slots, access.transfer(request.match_info["artifact"], expected=expected) as (record, chunks):
+            size = record["retained_bytes"]
+            if preview and size > _MEDIA_PREVIEW_BYTES:
+                raise web.HTTPRequestEntityTooLarge(max_size=_MEDIA_PREVIEW_BYTES, actual_size=size)
+            if grant is not None and not self.grants.active(grant):
+                return self.revoked()
+            first = await anext(chunks, b"")
+            headers = {**_HEADERS, "Content-Disposition": "attachment", "Content-Type": "application/octet-stream",
+                       "Content-Length": str(size), "X-Wairu-Artifact-SHA256": record["sha256"]}
+            if preview:
+                declared = record.get("media_type")
+                observed = image_output_type(first) or speech_output_type(first, "mp3" if declared == "audio/mpeg" else None)
+                if observed == "application/octet-stream" or declared != observed:
+                    raise web.HTTPUnsupportedMediaType(reason="Retained bytes do not match a supported media preview")
+                headers["X-Wairu-Preview-Type"] = observed
+            if grant is not None and not self.grants.active(grant):
+                return self.revoked()
+            reply = web.StreamResponse(headers=headers)
+            await reply.prepare(request)
+            try:
+                while first:
+                    if grant is not None and not self.grants.active(grant):
+                        raise ConnectionAbortedError("Artifact grant ended")
+                    async with asyncio.timeout(15):
+                        await reply.write(first)
+                    first = await anext(chunks, b"")
+                await reply.write_eof()
+            except (OSError, HostError):
+                # A prepared response can only be interrupted. Its declared
+                # length and the client's final digest reject a partial transfer.
+                reply.force_close()
+                if transport := request.transport:
+                    transport.abort()
+            return reply
 
     def review_tag(self, request, *coordinates):
         grant = request.get(_GRANT)

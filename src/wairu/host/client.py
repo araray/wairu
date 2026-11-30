@@ -45,6 +45,7 @@ from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.live_response import valid_mcp_progress
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
 from wairu.sessions.process_usage import valid_resource_usage
+from wairu.sessions.produced_artifacts import PRODUCED_CATALOG_PAGE_SIZE, PRODUCED_KINDS
 from wairu.sessions.swarm_job_notices import valid_review_completion
 from wairu.sessions.swarm_usage import SWARM_USAGE, valid_swarm_provider_requests
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT, artifact_search_needle
@@ -692,6 +693,24 @@ class HostClient:
                 or not valid_mcp_progress({key: value for key, value in progress.items() if key != "effect_at"})
             ):
                 raise HostConnectionError("Invalid live tool progress snapshot")
+        return reply
+
+    async def artifact_catalogs(self, *, kind=None, before=None):
+        params = {key: value for key, value in (("kind", kind), ("before", before)) if value is not None}
+        reply = await self.call("artifact.catalogs", **params)
+        rows, next_before = reply.get("catalogs"), reply.get("next_before")
+        if (
+            not isinstance(rows, list) or len(rows) > PRODUCED_CATALOG_PAGE_SIZE
+            or not all(isinstance(row, dict) and isinstance(row.get("catalog_id"), str) and _HANDLE.fullmatch(row["catalog_id"])
+                       and row.get("kind") in PRODUCED_KINDS and (kind is None or row["kind"] == kind)
+                       and isinstance(row.get("label"), str) and isinstance(row.get("published_at"), str)
+                       and type(row.get("count")) is int and row["count"] > 0
+                       and type(row.get("cursor")) is int and 0 < row["cursor"] and (before is None or row["cursor"] < before)
+                       for row in rows)
+            or any(a["cursor"] <= b["cursor"] for a, b in pairwise(rows))
+            or (next_before is not None and (len(rows) != PRODUCED_CATALOG_PAGE_SIZE or next_before != rows[-1]["cursor"]))
+        ):
+            raise HostConnectionError("Invalid artifact catalog discovery page")
         return reply
 
     async def artifacts(self, kind, stream_id, *, after=0, through=None, limit=CATALOG_LIMIT):

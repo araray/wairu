@@ -94,7 +94,7 @@ async def request(session, link, route, *, method="GET", data=None, headers=None
 
 
 @contextmanager
-def chrome_tab(home, link, *flags):
+def chrome_tab(home, link, *flags, downloads=None):
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     websocket = pytest.importorskip("websocket")
     if chrome is None:
@@ -136,6 +136,8 @@ def chrome_tab(home, link, *flags):
                     assert "exceptionDetails" not in reply
                     return reply["result"].get("value")
 
+                if downloads is not None:
+                    call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
                 call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
                 call("Page.navigate", url=link.geturl())
                 yield evaluate
@@ -167,8 +169,8 @@ def approve_in_chrome(evaluate):
     eventually(lambda: evaluate("document.querySelector('#inspector')?.innerText.includes('+value = 2')"))
 
 
-async def open_browser(stack, root, link, *flags):
-    tab = chrome_tab(root, link, *flags)
+async def open_browser(stack, root, link, *flags, downloads=None):
+    tab = chrome_tab(root, link, *flags, downloads=downloads)
     evaluate = await asyncio.to_thread(tab.__enter__)
     stack.push_async_callback(asyncio.to_thread, tab.__exit__, None, None, None)
     return evaluate
@@ -403,6 +405,6 @@ async def test_browser_reviews_and_follows_workflow_steps_and_artifacts(tmp_path
                     await asyncio.to_thread(evaluate, "document.querySelector('#workflow-views [data-view=artifacts]').click()")
                     await browser_expect(evaluate, "document.querySelector('#inspector').innerText.includes('Delivered report')")
                     await asyncio.to_thread(evaluate, "document.querySelector('#inspector li button').click()")
-                    await browser_expect(evaluate, "document.querySelector('#inspector pre').innerText.includes('Reviewed bytes')")
+                    await browser_expect(evaluate, "document.querySelector('.artifact-view').innerText.includes('Reviewed bytes')")
                     assert source.read_bytes() == b"Reviewed bytes\n"
                     assert await asyncio.to_thread(evaluate, "location.search.startsWith('?workflow=') && location.hash === ''")

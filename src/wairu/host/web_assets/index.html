@@ -21,8 +21,19 @@
       <div id="scopes" class="row scope-switch" role="group" aria-label="Workspace views">
         <button type="button" data-scope="turns" aria-pressed="true">Coding turns</button>
         <button type="button" data-scope="workflows" aria-pressed="false">Workflows</button>
+        <button type="button" data-scope="deliverables" aria-pressed="false">Deliverables</button>
       </div>
       <h2 id="turn-heading">Recorded turns</h2>
+      <div id="catalog-controls" hidden>
+        <label for="catalog-kind">Producer</label>
+        <select id="catalog-kind">
+          <option value="">All producers</option>
+          <option value="decision">Decision</option>
+          <option value="media">Media</option>
+          <option value="research">Research</option>
+        </select>
+        <div id="catalog-pages" class="row"></div>
+      </div>
       <form id="open-turn">
         <label for="turn-id" id="record-label">Open by turn ID</label>
         <div class="row">

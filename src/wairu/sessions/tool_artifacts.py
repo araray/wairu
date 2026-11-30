@@ -77,6 +77,19 @@ def image_output_type(payload: bytes) -> str | None:
     return None
 
 
+def speech_output_type(data: bytes, codec: str | None) -> str:
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if data.startswith(b"fLaC"):
+        return "audio/flac"
+    mp3_frame = len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE6 == 0xE2
+    if codec == "mp3" and (data.startswith(b"ID3") or mp3_frame):
+        return "audio/mpeg"
+    return "application/octet-stream"
+
+
 def _output_files(directory: Path) -> list[tuple[Path, os.stat_result]]:
     _private_directory(directory)
     files = []

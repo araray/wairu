@@ -102,6 +102,16 @@ class ArtifactAccess:
             return record, buffer.getvalue()
 
     async def _receive(self, artifact_id, sink_context, *, expected, max_bytes=None):
+        async with self.transfer(artifact_id, expected=expected, max_bytes=max_bytes) as (record, chunks):
+            with sink_context as sink:
+                async for data in chunks:
+                    if sink.write(data) != len(data):
+                        raise OSError("Short write to artifact destination")
+        return record
+
+    @asynccontextmanager
+    async def transfer(self, artifact_id, *, expected, max_bytes=None):
+        """Read a scoped retained transfer on one host connection."""
         identifier = UUID(artifact_id).hex
         params = {"expected": expected} if expected is not None else {}
         async with self._connection() as call:
@@ -111,14 +121,16 @@ class ArtifactAccess:
             size = record["retained_bytes"]
             if max_bytes is not None and size > max_bytes:
                 raise ValueError("The retained artifact exceeds the read byte limit")
-            digest = hashlib.sha256()
-            with sink_context as sink:
+            async def chunks():
+                digest = hashlib.sha256()
+                if size == 0 and digest.hexdigest() != record["sha256"]:
+                    raise HostConnectionError("Transferred artifact digest differs from its receipt")
                 for offset in range(0, size, TRANSFER_CHUNK):
                     page = await call("artifact.transfer.page", transfer_id=transfer, offset=offset)
                     data = decode_artifact_transfer_page(page, transfer, offset, size)
                     digest.update(data)
-                    if sink.write(data) != len(data):
-                        raise OSError("Short write to artifact destination")
-                if digest.hexdigest() != record["sha256"]:
-                    raise HostConnectionError("Transferred artifact digest differs from its receipt")
-        return record
+                    if offset + len(data) == size and digest.hexdigest() != record["sha256"]:
+                        raise HostConnectionError("Transferred artifact digest differs from its receipt")
+                    yield data
+
+            yield record, chunks()

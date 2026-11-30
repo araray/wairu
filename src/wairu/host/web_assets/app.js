@@ -43,19 +43,23 @@ function button(label, action) {
   return node;
 }
 
-async function api(path, data, method = data === undefined ? "GET" : "POST") {
+async function responseFor(path, data, method = data === undefined ? "GET" : "POST", timeout = 15000) {
   if (!token) throw Error("Open the companion link printed by Wairu.");
   const headers = {Authorization: "Bearer " + token};
-  const options = {headers, method, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000)};
+  const options = {headers, method, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(timeout)};
   if (data !== undefined) {
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(data);
   }
   const response = await fetch("/api/" + path, options);
+  if (response.ok) return response;
   const reply = await response.json();
   if (response.status === 401 && token) endAccess(reply.error.message);
-  if (!response.ok) throw Error(reply.error.message);
-  return reply;
+  throw Error(reply.error.message);
+}
+
+async function api(path, data, method) {
+  return (await responseFor(path, data, method)).json();
 }
 
 const turnPath = turn => "turns/" + turn;
@@ -64,6 +68,8 @@ const stepPath = (run, step) => runPath(run) + "/steps/" + encodeURIComponent(st
 const bytes = raw => Uint8Array.from(atob(raw), char => char.charCodeAt(0));
 const code = (id, suffix) => turnPath(id) + "/" + suffix;
 const pretty = value => String(value).replaceAll("_", " ");
+const catalogPath = (kind, id) => "deliverables/" + kind + "/" + id;
+const producerKinds = new Set(["decision", "media", "research"]);
 
 function status(text) {
   if (!token && text !== "Access ended" && text !== "Link required") return;
@@ -129,6 +135,7 @@ function eventRow(row, turn) {
 }
 
 async function listWorkspace() {
+  if (state.scope === "deliverables") return listDeliverables();
   const {scope, generation} = state;
   const result = await api(scope);
   if (state.scope !== scope) return;
@@ -243,13 +250,14 @@ async function earlier() {
 
 function markSelection() {
   for (const node of byId("turns").querySelectorAll("button")) {
-    node.setAttribute("aria-current", String(node.dataset.turn === (state.turn || state.run)));
+    node.setAttribute("aria-current", String(node.dataset.turn === (state.turn || state.run || state.catalog?.id)));
   }
 }
 
 function selectRecord(id) {
   const workflow = state.scope === "workflows";
-  Object.assign(state, {turn: workflow ? null : id, run: workflow ? id : null, cursor: null, start: null,
+  const deliverable = state.scope === "deliverables";
+  Object.assign(state, {turn: workflow || deliverable ? null : id, run: workflow ? id : null, catalog: null, cursor: null, start: null,
     generation: state.generation + 1});
   byId("records").replaceChildren();
   const list = byId("workflow-steps");
@@ -262,7 +270,7 @@ function selectRecord(id) {
   byId("turn-state").textContent = "";
   byId("views").hidden = workflow || !id;
   byId("workflow-views").hidden = !workflow || !id;
-  byId("selection").textContent = id || (workflow ? "Select a workflow" : "Select a recorded turn");
+  byId("selection").textContent = id || (deliverable ? "Select a deliverable catalog" : workflow ? "Select a workflow" : "Select a recorded turn");
   const search = id ? "?" + (workflow ? "workflow" : "turn") + "=" + id : "";
   history.replaceState(null, "", location.pathname + search);
   markSelection();
@@ -277,6 +285,12 @@ function selectRecord(id) {
 async function openRecord(value) {
   const id = value.toLowerCase().replaceAll("-", "");
   if (!/^[0-9a-f]{32}$/.test(id)) throw Error("Enter a recorded ID.");
+  if (state.scope === "deliverables") {
+    const kind = byId("catalog-kind").value;
+    if (!kind) throw Error("Select a producer for this catalog ID.");
+    await openCatalog(kind, id);
+    return;
+  }
   selectRecord(id);
   await pollSelection();
 }
@@ -287,12 +301,60 @@ function selectScope(scope) {
     node.setAttribute("aria-pressed", String(node.dataset.scope === scope));
   }
   const workflow = scope === "workflows";
-  byId("turn-heading").textContent = workflow ? "Recent workflows" : "Recorded turns";
-  byId("record-label").textContent = workflow ? "Open by workflow ID" : "Open by turn ID";
+  const deliverable = scope === "deliverables";
+  byId("turn-heading").textContent = deliverable ? "Retained catalogs" : workflow ? "Recent workflows" : "Recorded turns";
+  byId("record-label").textContent = deliverable ? "Open by catalog ID" : workflow ? "Open by workflow ID" : "Open by turn ID";
+  byId("catalog-controls").hidden = !deliverable;
+  state.catalogBefore = null;
   byId("turn-id").value = "";
   byId("turns").replaceChildren();
   delete byId("turns").dataset.key;
   selectRecord(null);
+}
+
+async function openCatalog(kind, id, label) {
+  selectRecord(null);
+  state.catalog = {kind, id};
+  state.control = false;
+  markSelection();
+  byId("selection").textContent = safe(label || kind + " deliverables");
+  byId("turn-state").textContent = id;
+  history.replaceState(null, "", location.pathname + "?catalog=" + kind + ":" + id);
+  await showView("artifacts");
+}
+
+async function listDeliverables(before = state.catalogBefore) {
+  const kind = byId("catalog-kind").value;
+  const {generation} = state;
+  const params = new URLSearchParams();
+  if (kind) params.set("kind", kind);
+  if (before) params.set("before", before);
+  const result = await api("deliverables?" + params);
+  if (state.scope !== "deliverables" || kind !== byId("catalog-kind").value) return;
+  state.catalogBefore = before;
+  state.control = false;
+  const list = byId("turns");
+  const key = JSON.stringify([before, kind, result]);
+  if (list.dataset.key !== key) {
+    list.replaceChildren(...result.catalogs.map(row => {
+      const entry = element("li");
+      const select = button(row.label || row.kind, () => openCatalog(row.kind, row.catalog_id, row.label));
+      select.dataset.turn = row.catalog_id;
+      select.append(element("small", row.kind + " · " + row.count + (row.count === 1 ? " artifact" : " artifacts")));
+      entry.append(select);
+      return entry;
+    }));
+    const pages = byId("catalog-pages");
+    pages.replaceChildren();
+    if (before) pages.append(button("Most recent", () => listDeliverables(null)));
+    if (result.next_before != null) pages.append(button("Older catalogs", () => listDeliverables(result.next_before)));
+    list.dataset.key = key;
+  }
+  markSelection();
+  if (!state.catalog && generation === state.generation && result.catalogs.length) {
+    const first = result.catalogs[0];
+    await openCatalog(first.kind, first.catalog_id, first.label);
+  }
 }
 
 function renderLive(snapshot) {
@@ -471,7 +533,135 @@ async function showJobs(panel, turn) {
   panel.replaceChildren(jobs.length ? list : element("p", "No recorded jobs."), output);
 }
 
+const mediaExtensions = new Map([
+  ["image/png", ".png"], ["image/jpeg", ".jpg"], ["image/gif", ".gif"], ["image/webp", ".webp"],
+  ["audio/wav", ".wav"], ["audio/mpeg", ".mp3"], ["audio/ogg", ".ogg"], ["audio/flac", ".flac"],
+]);
+const documentTags = new Set([
+  "p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "ul", "ol", "li", "table", "thead", "tbody",
+  "tr", "th", "td", "strong", "em", "a", "pre", "code", "br", "hr",
+]);
+let mediaPreviewUrl;
+
+function clearMediaPreview() {
+  if (mediaPreviewUrl) URL.revokeObjectURL(mediaPreviewUrl);
+  mediaPreviewUrl = null;
+}
+
+function renderMarkdown(container, nodes) {
+  const article = element("article", undefined, "artifact-document");
+  const stack = [article];
+  for (const item of nodes) {
+    if (item.nesting === -1) {
+      if (stack.length > 1 && stack.at(-1).localName === item.tag) stack.pop();
+    } else if (documentTags.has(item.tag)) {
+      const node = element(item.tag, item.text);
+      if (node.localName === "a" && item.href) {
+        try {
+          const href = new URL(item.href);
+          if (["http:", "https:"].includes(href.protocol) && !href.username && !href.password) {
+            node.href = href.href;
+            node.rel = "noopener noreferrer";
+            node.target = "_blank";
+          }
+        } catch (_) {
+          // Unrecognized links retain their text.
+        }
+      }
+      if (node.localName === "ol" && Number.isSafeInteger(item.start)) node.start = item.start;
+      stack.at(-1).append(node);
+      if (item.nesting === 1) stack.push(node);
+    } else if (item.text !== undefined) {
+      stack.at(-1).append(document.createTextNode(safe(item.text)));
+    }
+  }
+  if (!article.hasChildNodes()) article.append(element("p", "Empty artifact."));
+  container.replaceChildren(article);
+}
+
+async function artifactBlob(path, record, preview = false) {
+  const response = await responseFor(path + "/content?expected=" + record.sha256 + (preview ? "&preview=1" : ""),
+    undefined, "GET", 300000);
+  if (response.headers.get("X-Wairu-Artifact-SHA256") !== record.sha256
+      || response.headers.get("Content-Length") !== String(record.retained_bytes)) {
+    throw Error("The retained artifact differs from its catalog receipt.");
+  }
+  const type = preview ? response.headers.get("X-Wairu-Preview-Type") : "application/octet-stream";
+  if (preview && (type !== record.media_type || !mediaExtensions.has(type))) throw Error("This media preview could not be verified.");
+  const data = await response.arrayBuffer();
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  const digest = Array.from(hash, value => value.toString(16).padStart(2, "0")).join("");
+  if (digest !== record.sha256 || data.byteLength !== record.retained_bytes) throw Error("Artifact transfer failed its final digest check.");
+  return new Blob([data], {type});
+}
+
+function downloadArtifact(blob, record) {
+  const extension = mediaExtensions.get(record.media_type) || ({"text/markdown": ".md", "text/plain": ".txt",
+    "application/json": ".json", "application/pdf": ".pdf"})[record.media_type] || ".bin";
+  const name = (record.label || "").replace(/[^\p{L}\p{N} ._-]+/gu, "-").trim().replace(/^[.]+|[.]+$/g, "").slice(0, 100);
+  const base = name || "artifact-" + record.artifact_id.slice(0, 12);
+  const link = element("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = base.toLowerCase().endsWith(extension) ? base : base + extension;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
+async function inspectArtifact(output, path, record, name) {
+  clearMediaPreview();
+  const controls = element("div", undefined, "row");
+  const view = element("div", undefined, "artifact-view");
+  output.replaceChildren(element("h3", name), controls, view);
+  let revision = 0;
+  const openBytes = () => {
+    revision++;
+    clearMediaPreview();
+    return rangeReader(view, offset => api(path + "?expected=" + record.sha256 + "&offset=" + offset),
+      {binary: !/^(text\/|application\/(json|xml))/.test(record.media_type || "")});
+  };
+  const markdown = record.media_type === "text/markdown" && record.retained_bytes <= 128 * 1024;
+  const media = mediaExtensions.has(record.media_type) && record.retained_bytes <= 20 * 1024 * 1024;
+  const preview = async () => {
+    const loading = ++revision;
+    clearMediaPreview();
+    view.replaceChildren(element("p", "Verifying artifact"));
+    try {
+      if (markdown) {
+        const document = await api(path + "/document?expected=" + record.sha256);
+        if (document.sha256 !== record.sha256) throw Error("The document differs from its reviewed digest.");
+        if (view.isConnected && loading === revision) renderMarkdown(view, document.elements);
+      } else {
+        const blob = await artifactBlob(path, record, true);
+        if (!view.isConnected || loading !== revision) return;
+        const mediaNode = element(blob.type.startsWith("image/") ? "img" : "audio");
+        if (mediaNode.localName === "img") mediaNode.alt = name;
+        else mediaNode.controls = true;
+        mediaNode.addEventListener("error", () => {
+          if (!mediaNode.isConnected) return;
+          clearMediaPreview();
+          view.replaceChildren(element("p", "Your browser could not decode this media. Open the verified bytes or download it."));
+        });
+        mediaPreviewUrl = URL.createObjectURL(blob);
+        mediaNode.src = mediaPreviewUrl;
+        view.replaceChildren(mediaNode);
+      }
+    } catch (error) {
+      if (view.isConnected && loading === revision) view.replaceChildren(element("p", error.message));
+    }
+  };
+  if (markdown || media) controls.append(button("Preview", preview));
+  controls.append(button("View verified bytes", openBytes), button("Download", async () => {
+    const blob = await artifactBlob(path, record);
+    if (token && view.isConnected) downloadArtifact(blob, record);
+  }));
+  if (markdown || media) await preview();
+  else await openBytes();
+}
+
 async function showArtifacts(panel, scopePath, after = 0, through) {
+  clearMediaPreview();
   const query = "?after=" + after + (through ? "&through=" + through : "");
   const path = scopePath + "/artifacts";
   const page = await api(path + query);
@@ -480,13 +670,7 @@ async function showArtifacts(panel, scopePath, after = 0, through) {
   for (const record of page.artifacts) {
     const line = element("li", undefined, "row");
     const name = record.label || record.artifact_id.slice(0, 12);
-    const open = button(name, async () => {
-      const range = element("div");
-      output.replaceChildren(element("h3", name), range);
-      const artifact = path + "/" + record.artifact_id + "?expected=" + record.sha256;
-      const binary = !/^(text\/|application\/(json|xml))/.test(record.media_type || "");
-      await rangeReader(range, offset => api(artifact + "&offset=" + offset), {binary});
-    });
+    const open = button(name, () => inspectArtifact(output, path + "/" + record.artifact_id, record, name));
     open.disabled = record.state !== "available";
     line.append(open, element("small", record.retained_bytes + " bytes · " + record.state));
     list.append(line);
@@ -500,6 +684,7 @@ async function showArtifacts(panel, scopePath, after = 0, through) {
 }
 
 async function showView(view) {
+  clearMediaPreview();
   for (const node of document.querySelectorAll("#views button, #workflow-views button")) {
     node.setAttribute("aria-pressed", String(node.dataset.view === view));
   }
@@ -530,7 +715,10 @@ async function showView(view) {
     }
     if (view === "diff") await showDiff(panel, turn);
     if (view === "jobs") await showJobs(panel, turn);
-    if (view === "artifacts") await showArtifacts(panel, state.run ? runPath(state.run) : turnPath(turn));
+    if (view === "artifacts") {
+      const scopePath = state.catalog ? catalogPath(state.catalog.kind, state.catalog.id) : state.run ? runPath(state.run) : turnPath(turn);
+      await showArtifacts(panel, scopePath);
+    }
   } catch (error) {
     panel.replaceChildren(element("p", error.message));
   }
@@ -553,6 +741,10 @@ for (const id of ["views", "workflow-views"]) {
   });
 }
 byId("earlier").addEventListener("click", () => earlier().catch(error => notice(error.message)));
+byId("catalog-kind").addEventListener("change", () => {
+  selectRecord(null);
+  listDeliverables(null).catch(error => notice(error.message));
+});
 
 function updateShareTarget() {
   const selected = state.turn || state.run;
@@ -665,9 +857,15 @@ async function follow() {
   }
 }
 const params = new URLSearchParams(location.search);
-if (params.has("workflow")) selectScope("workflows");
-const fromLink = params.get(state.scope === "workflows" ? "workflow" : "turn");
-if (fromLink && /^[0-9a-f]{32}$/.test(fromLink)) selectRecord(fromLink);
+const [kind, catalog] = (params.get("catalog") || "").split(":");
+if (token && producerKinds.has(kind) && /^[0-9a-f]{32}$/.test(catalog) && !params.has("workflow")) {
+  selectScope("deliverables");
+  openCatalog(kind, catalog).catch(error => notice(error.message));
+} else {
+  if (params.has("workflow")) selectScope("workflows");
+  const fromLink = params.get(state.scope === "workflows" ? "workflow" : "turn");
+  if (fromLink && /^[0-9a-f]{32}$/.test(fromLink)) selectRecord(fromLink);
+}
 if (!token) {
   status("Link required");
   notice("Open a Wairu companion link.");

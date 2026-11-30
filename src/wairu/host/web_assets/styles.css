@@ -88,6 +88,18 @@ pre {
 }
 #inspector .list button { margin: .3rem 0; }
 #inspector .row { margin-bottom: .55rem; }
+#catalog-controls { margin-top: .65rem; }
+#catalog-pages { margin-top: .4rem; }
+.artifact-view img { display: block; width: auto; max-width: 100%; max-height: 65dvh; object-fit: contain; }
+.artifact-view audio { width: min(100%, 36rem); }
+.artifact-document { max-width: 74ch; overflow: auto; overflow-wrap: anywhere; }
+.artifact-document p, .artifact-document pre, .artifact-document table { margin-block: .7rem; }
+.artifact-document h1 { font-size: 1.5rem; }
+.artifact-document h2 { font-size: 1.2rem; }
+.artifact-document blockquote { border-left: .2rem solid var(--line); margin-inline: 0; padding-inline: 1rem; }
+.artifact-document table { border-collapse: collapse; }
+.artifact-document td, .artifact-document th { padding: .35rem .6rem; border: 1px solid var(--line); }
+.artifact-document a { color: var(--accent); }
 @media (max-width: 690px) {
   main { grid-template-columns: minmax(0, 1fr); }
   .rail { border-right: 0; border-bottom: 1px solid var(--line); }

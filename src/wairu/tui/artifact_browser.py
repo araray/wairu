@@ -24,6 +24,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 
 from wairu.host.artifact_access import format_artifact_page, is_text_artifact, visible_artifact_text
+from wairu.host.artifact_document import MARKDOWN_PREVIEW_BYTES, MARKDOWN_TYPE
 from wairu.repl.artifact_commands import catalog_label
 from wairu.tui.artifact_images import (
     IMAGE_FORMATS,
@@ -33,8 +34,6 @@ from wairu.tui.artifact_images import (
 )
 from wairu.tui.trace_browser import TraceEntryList
 
-MARKDOWN_TYPE = "text/markdown"
-MARKDOWN_PREVIEW_BYTES = 128 * 1024
 MARKDOWN_PREVIEW_LINES = 8_000
 
 
