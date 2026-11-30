@@ -2821,8 +2821,8 @@ class REPLCommandHandler:
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 
-    @command("settings", options=("--disk",),
-             help="Inspect session route sources and file settings. /settings [--disk] [KEY]")
+    @command("settings", options=("--disk", "--diff"),
+             help="Inspect session route and effective settings. /settings [--disk|--diff] [KEY]")
     async def _cmd_settings(self, args: str) -> bool:
         from rich.text import Text
 

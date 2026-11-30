@@ -29,7 +29,7 @@ class SettingsView(Stack):
 
     def _show_keys(self, query):
         matched = [{"id": key, "label": label} for key, label in self.entries if query in key.casefold()]
-        self.selection.model.replace_all([{"id": 0, "label": "Active route and file layers"}, *matched])
+        self.selection.model.replace_all([{"id": 0, "label": self.inspection.overview_label}, *matched])
         self.selection.move_cursor_edge(False)
         if query and matched:
             self.selection.move_cursor(1)

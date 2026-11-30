@@ -7003,6 +7003,15 @@ Launch configuration, saved routes and selections made in chat appear
 alongside the loaded file layers. Sensitive settings and credential URLs
 appear masked. Use `/mcp` for the live MCP inventory.
 
+Use `/settings --diff [KEY]` to compare the running session with the current
+files and inherited environment. For example, `/settings --diff wairu.project`
+shows changed workspace preferences. `/settings --diff llmcore-runtime.providers`
+shows changes in llmcore's effective provider configuration. The preview
+shows which reload path applies and flags a changed session store before
+reopening the conversation. Secret values stay masked, and URLs show their
+origin when it can be displayed safely. Inspection uses local configuration
+and keeps the session as it is.
+
 Use `/reload` between turns to apply profile edits in the current terminal.
 It reopens the same saved conversation and starts a new runtime tally. The
 conversation must keep its existing session store. `/config reload` applies

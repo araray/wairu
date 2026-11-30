@@ -35,8 +35,13 @@ def check_conversation_reload(session) -> None:
     client = session._llmcore
     if client is None:
         return
-    active = client.config.get("storage.session", {})
-    if not active.get("type") or active.get("path") == ":memory:" or active.get("type") == "memory":
+    require_same_session_store(client.config.get("storage.session", {}), proposed)
+
+
+def require_same_session_store(active, proposed) -> None:
+    """Check whether a profile can reopen this conversation's model history."""
+    if (not isinstance(active, dict) or not active.get("type") or active.get("path") == ":memory:"
+            or active.get("type") == "memory"):
         raise ValueError("This conversation has no persistent model history. Export it before reopening.")
     if not _same_value(active, proposed):
         raise ValueError("The conversation store changed. Restore its settings before reloading this conversation.")

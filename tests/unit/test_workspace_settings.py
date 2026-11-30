@@ -1,6 +1,8 @@
 """Verify the file layer, allowlist, and diagnostics for project preferences."""
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
@@ -97,3 +99,55 @@ def test_workspace_file_rejects_links_and_oversized_input(tmp_path):
     snapshot = resolve_config(owner, workspace=root)
     assert snapshot.layers[1].state == "too large"
     assert snapshot.values["wairu"]["interactive"]["tui"] is False
+
+
+async def test_settings_diff_masks_changes_and_distinguishes_reload_boundaries(tmp_path, monkeypatch):
+    from llmcore.api import LLMCore
+
+    from wairu.plugins.mcp_bridge import load_mcp_server_configs
+    from wairu.repl.settings import inspect_settings
+
+    profile = tmp_path / "profile.toml"
+    first = ('[wairu.mcp.servers.local]\ncommand="local-mcp"\nallow=["read", "list"]\n'
+             '[providers."team.gateway"]\napi_key="old-secret-value"\n'
+             'base_url="https://gateway.example/old-private-path"\n')
+    profile.write_text(first)
+    loaded = resolve_config(profile, scope="runtime", track_provenance=True, include_mcp=True)
+    old_store = {"type": "json", "path": str(tmp_path / "history")}
+    runtime = {"storage": {"session": old_store}, "wairu": loaded.values["wairu"],
+               "providers": loaded.values["providers"]}
+    proposed = {**runtime}
+    reads = []
+
+    def load(_cls, path, *, load_dotenv_file):
+        reads.append((path, load_dotenv_file))
+        return SimpleNamespace(as_dict=lambda: proposed)
+
+    monkeypatch.setattr(LLMCore, "load_config", classmethod(load))
+    session = SimpleNamespace(config_path=profile, _config_snapshot=loaded, _config_reload_lock=asyncio.Lock(),
+                              get_session_info=lambda: {"provider": "team.gateway", "model": "inside-route"},
+                              _llmcore=SimpleNamespace(get_runtime_config=lambda: runtime),
+                              _mcp_server_configs=load_mcp_server_configs(loaded.mcp))
+
+    changed_mcp = first.replace('["read", "list"]', '["write", "list"]')
+    profile.write_text(changed_mcp)
+    diff, _ = await inspect_settings(session, "--diff")
+    assert "/config reload" in diff.overview() and "Use /reload" not in diff.overview()
+    assert 'Loaded = ["read", "list"]' in diff.detail("wairu.mcp.servers.local.allow")
+    assert 'Now = ["write", "list"]' in diff.detail("wairu.mcp.servers.local.allow")
+
+    changed_file = changed_mcp.replace("old-secret-value", "new-secret-value").replace("old-private-path", "new-private-path")
+    profile.write_text(changed_file)
+    proposed["storage"] = {"session": {"type": "json", "path": str(tmp_path / "other")}}
+    proposed["providers"] = resolve_config(profile, scope="runtime").values["providers"]
+    diff, key = await inspect_settings(session, '--diff llmcore-runtime.providers."team.gateway"')
+    detail = diff.detail(key)
+    assert "The conversation store changed" in diff.overview()
+    assert "Use /reload" not in diff.overview()
+    assert "Values differ in details hidden" in detail and "https://gateway.example" in detail
+    assert not any(marker in detail for marker in ("old-secret-value", "new-secret-value", "old-private-path", "new-private-path"))
+    assert session._config_snapshot is loaded and runtime["storage"]["session"] == old_store
+    profile.write_text('[valid = "broken"')
+    diff, _ = await inspect_settings(session, "--diff")
+    assert "cli layer (unreadable)" in diff.overview() and not list(diff.entries())
+    assert reads == [(str(profile), False), (str(profile), False)]

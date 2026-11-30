@@ -26,12 +26,14 @@ def test_settings_inspector_distinguishes_loaded_and_edited_values(tmp_path, mon
     env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
     profile = tmp_path / "wairu.toml"
     opaque = "opaque-fixture-header-value"
+    updated_opaque = "new-opaque-fixture-header-value"
     with profile.open("a") as stream:
         stream.write('\n[wairu.project]\nworkspace_settings = true\n'
                      f'["fixture.settings".headers]\nAuthorization = "{opaque}"\n')
     launch = [str(Path(sys.executable).with_name("wairu")), "--config", str(profile), "run", "--engine", "lite",
               "--provider", "deepseek", "--model", fixture.MODEL]
     log = tmp_path / "settings.log"
+    launch_profile = profile.read_text()
 
     with Peer([*launch, "--tui-backend", "avui"], env, workspace, 40, log) as peer:
         peer.terminal(b"Enter sends")
@@ -61,19 +63,38 @@ def test_settings_inspector_distinguishes_loaded_and_edited_values(tmp_path, mon
         peer.terminal(b"wairu.project.max_chars = 654")
         peer.send(b"\x1b")
         peer.terminal(b"Ctrl+G edits")
+        profile.write_text(launch_profile.replace(opaque, updated_opaque)
+                           .replace(f'default_model="{fixture.MODEL}"', 'default_model="edited-default"')
+                           .replace(str(tmp_path / "sessions"), str(tmp_path / "other-store")))
+        peer.send(b"/settings --diff wairu.project.max_chars\r")
+        peer.terminal(b"Settings changes")
+        peer.terminal(b"Loaded = 321")
+        peer.terminal(b"Now = 654")
+        peer.send(b"\x1b")
+        peer.terminal(b"Ctrl+G edits")
+        peer.send(b"/settings --diff llmcore-runtime.providers.deepseek.default_model\r")
+        peer.terminal(b'Now = "edited-default"')
+        peer.send(b"\x1b")
+        peer.terminal(b"Ctrl+G edits")
+        peer.send(b"/settings --diff\r")
+        peer.terminal(b"The conversation store changed")
+        assert not (tmp_path / "other-store").exists()
+        peer.send(b"\x1b")
+        peer.terminal(b"Ctrl+G edits")
         peer.send(b'/settings "fixture.settings".headers.Authorization\r')
         peer.terminal(b'"fixture.settings".headers = "<redacted>"')
         peer.send(b"\x1b")
         peer.terminal(b"Ctrl+G edits")
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
-    assert fixture.KEY.encode() not in log.read_bytes() and opaque.encode() not in log.read_bytes()
+    assert all(secret.encode() not in log.read_bytes() for secret in (fixture.KEY, opaque, updated_opaque))
 
+    profile.write_text(launch_profile)
     classic = subprocess.run(
         [*launch, "--no-tui"],
         input=(
             '/settings "fixture.settings".headers\n/settings wairu.project.max_chars\n/settings providers.deepseek\n'
-            '/model alternate-model\n/effort default\n/settings\n/quit\n'
+            '/model alternate-model\n/effort default\n/settings\n/settings --diff wairu.project.max_chars\n/quit\n'
         ),
         cwd=workspace, env=env, capture_output=True, text=True, timeout=25,
     )
@@ -85,6 +106,7 @@ def test_settings_inspector_distinguishes_loaded_and_edited_values(tmp_path, mon
     assert "Provider source  launch option" in classic.stdout
     assert "Model source  chat selection" in classic.stdout
     assert "Effort source  chat selection" in classic.stdout
+    assert "No comparable changes under wairu.project.max_chars" in classic.stdout
     assert fixture.KEY not in classic.stdout and opaque not in classic.stdout
 
 
