@@ -87,6 +87,7 @@ from wairu.sessions.required_check import (
     valid_check_command,
     valid_check_tail_lines,
     valid_checkpoints,
+    valid_required_check_evidence,
 )
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
 from wairu.sessions.shell_grants import (
@@ -654,8 +655,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded required-check output preview")
             if {"required_check_evidence", "required_check_tail_lines"} & body.keys() and (
                 version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
-                or type(evidence_version := body.get("required_check_evidence")) is not int
-                or evidence_version != required_check_evidence_version(body)
+                or not valid_required_check_evidence(body)
             ):
                 raise ValueError("Unsupported recorded required check evidence policy")
             limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
@@ -2664,7 +2664,6 @@ class CodingReceipts(JournalWriter):
             raise ValueError("A reserved check round requires an exact verifier")
         if "required_check" in body:
             body["required_check_profile_version"] = version
-            body["required_check_evidence"] = required_check_evidence_version(body)
             if reserve_check_round:
                 if "checkpoints" in body:
                     version = (INTERACTIVE_READY_CHECKPOINTS_TURN_VERSION
@@ -2680,6 +2679,7 @@ class CodingReceipts(JournalWriter):
                     version = RESERVED_INTERACTIVE_CHECK_TURN_VERSION
             else:
                 version = INTERACTIVE_REQUIRED_CHECK_TURN_VERSION
+            body["required_check_evidence"] = required_check_evidence_version(version)
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         local_followup = submission if isinstance(submission, Followup) else None

@@ -266,7 +266,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     repeat_read_case = repeat_read.read_text() if repeat_read.exists() else None
     text_reads = workspace / "text-reads"
     text_read_case = text_reads.read_text() if text_reads.exists() else None
-    if text_read_case == "substitute":
+    if text_read_case == "substitute" or check_followup == "text-substitute":
         from wairu.plugins.builtin.shell import ShellPlugin
 
         get_tools = ShellPlugin.get_tools
@@ -850,7 +850,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 2", "new_string": "value = 3"}
             elif check_followup and (names[-2:-1] == ["run_command"] or (declined_checkpoint and len(names) == 3)):
                 if not reserved_recheck:
-                    assert names[-1] == ("patch_file" if check_followup == "edit" else "read_file_lines")
+                    followup_tool = "read_file" if check_followup.startswith("text") else "read_file_lines"
+                    assert names[-1] == ("patch_file" if check_followup == "edit" else followup_tool)
                     assert '"replaced": 1' in last.content if check_followup == "edit" else "value = 2" in last.content
                     return {"message": {"role": "assistant", "content": "Verified the edit."}}
                 assert names[-1] == "patch_file" and '"replaced": 1' in last.content
@@ -987,7 +988,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         assert "metric summary: one failure" in last.content
                         assert last.content.count("chars omitted") == 2
                     return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
-                expected_exit = 7 if check_followup == "reserved-failed-edit" else 0
+                expected_exit = 7 if check_followup in ("reserved-failed-edit", "text-failed") else 0
                 assert f"Exit code: {expected_exit}" in last.content
                 if finish_case == "inconsistent":
                     assert tools and "1 failed in" in last.content
@@ -1015,7 +1016,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         assert "enum" not in shell.parameters["properties"]["command"]
                         assert ("One ordinary tool round remains" in context[-1].content) is not legacy_checkpoint
                 elif check_followup:
-                    name, args = "read_file_lines", {"path": "answer.py"}
+                    name = "read_file" if check_followup.startswith("text") else "read_file_lines"
+                    args = {"path": "answer.py"}
                 elif not reader_case:
                     final = '{"finding":42}' if schema_case.exists() else "Verified the edit."
                     return {"message": {"role": "assistant", "content": final}}
@@ -1147,7 +1149,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
-    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "second-check-result"}:
+    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "second-check-result", "check-text-read"}:
         original_add = CodingReceipts.add
 
         async def stop_after_check_boundary(self, kind, *args, **kwargs):
@@ -1155,6 +1157,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
             if ((crash == "check-reminder" and kind == "check.reminder")
                     or (crash == "check-checkpoint" and kind == "check.checkpoint")
                     or (crash == "check-finish" and kind == "check.finish")
+                    or (crash == "check-text-read" and kind == "tool.result" and kwargs["result"].get("local_text_read"))
                     or (kind == "tool.result" and "shell_completion" in kwargs
                         and (crash == "check-result" or (crash == "second-check-result" and kwargs["step"] == 2)))):
                 reached.set()
@@ -1165,6 +1168,10 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         from wairu.cli.commands import print_cmd
 
         print_cmd.REQUIRED_CHECK_TURN_VERSION = 27
+    if (workspace / "legacy-check-read-evidence").exists():
+        from wairu.cli.commands import print_cmd
+
+        print_cmd.required_check_evidence_version = lambda _: 1
     if (workspace / "legacy-checkpoint").exists():
         from wairu.cli.commands import print_cmd
 
@@ -2630,20 +2637,39 @@ def test_required_shell_check_controls_the_headless_exit(workspace, case):
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
-@pytest.mark.parametrize("followup", ["read", "edit", "legacy"])
+@pytest.mark.parametrize("followup", ["read", "edit", "legacy", "text", "text-failed", "text-substitute", "text-prior"])
 def test_required_shell_check_distinguishes_later_reads_and_edits(workspace, followup):
     from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
 
     (workspace / "after-check").write_text(followup)
     if followup == "legacy":
         (workspace / "legacy-check-profile").touch()
+    if followup == "text-prior":
+        (workspace / "legacy-check-read-evidence").touch()
+    if followup == "text-failed":
+        with (workspace / "verify.py").open("a") as verifier:
+            verifier.write("raise SystemExit(7)\n")
     verifier = f"{shlex.quote(sys.executable)} verify.py"
-    code, result, stderr = run_host(workspace, ["--require-check", verifier, "-p", PROMPT])
-    expected = "passed" if followup == "read" else "superseded"
+    flags = ["--require-check", verifier]
+    if followup == "text-failed":
+        flags.extend(["--reserve-check-round", "--max-tool-rounds", "5"])
+    if followup in ("text", "text-failed"):
+        turn = interrupted(workspace, "check-text-read", launch_options=flags)
+        assert list(turn.results.values())[-1]["result"]["local_text_read"] is True
+        verdict = turn.status()["required_check"]
+        assert verdict["status"] == ("failed" if followup == "text-failed" else "passed")
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+        assert result["required_check"]["result_sequence"] == verdict["result_sequence"]
+        turn.load()
+        assert turn.check_reminder_step is None
+    else:
+        code, result, stderr = run_host(workspace, [*flags, "-p", PROMPT])
+    expected = {"read": "passed", "text": "passed", "text-failed": "failed"}.get(followup, "superseded")
     assert code == (0 if expected == "passed" else EXIT_REQUIRED_CHECK_FAILED), (result, stderr)
     assert result["required_check"]["status"] == expected
     assert (workspace / "answer.py").read_text() == f"value = {3 if followup == 'edit' else 2}\n"
     (workspace / "legacy-check-profile").unlink(missing_ok=True)
+    (workspace / "legacy-check-read-evidence").unlink(missing_ok=True)
     assert run_host(workspace, ["--resume-turn", result["turn_id"]])[:2] == (code, result)
     assert (workspace / "checks").read_text() == "file checked\n"
 

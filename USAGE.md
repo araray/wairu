@@ -6106,6 +6106,8 @@ keeps its admitted command and round limit.
 also show the latest recorded verifier outcome during
 a turn, including a failed check while the model is working on a repair.
 A passing check becomes superseded if a later tool may change the workspace.
+An ordinary built-in `read_file` preserves the recorded verdict once its
+read-only result settles. This applies to passing and failing checks.
 
 #### Generate workspace instructions
 

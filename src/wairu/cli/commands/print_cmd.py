@@ -1037,7 +1037,7 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
             version = REQUIRED_CHECK_TURN_VERSION
         opening.update(
             required_check_profile_version=opening["version"],
-            required_check_evidence=required_check_evidence_version(opening),
+            required_check_evidence=required_check_evidence_version(version),
             version=version,
         )
     before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None

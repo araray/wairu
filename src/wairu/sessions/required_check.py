@@ -11,7 +11,10 @@ from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES
 EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_EVIDENCE_VERSION = 1
 REQUIRED_CHECK_TAIL_EVIDENCE_VERSION = 2
-REQUIRED_CHECK_EVIDENCE_VERSIONS = (REQUIRED_CHECK_EVIDENCE_VERSION, REQUIRED_CHECK_TAIL_EVIDENCE_VERSION)
+REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION = 3
+REQUIRED_CHECK_EVIDENCE_VERSIONS = (
+    REQUIRED_CHECK_EVIDENCE_VERSION, REQUIRED_CHECK_TAIL_EVIDENCE_VERSION, REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION,
+)
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -96,10 +99,20 @@ def valid_check_tail_lines(value: object) -> bool:
     return type(value) is int and 1 <= value <= MAX_OUTPUT_TAIL_LINES
 
 
-def required_check_evidence_version(opening: dict) -> int:
-    if "required_check_tail_lines" in opening:
-        return REQUIRED_CHECK_TAIL_EVIDENCE_VERSION
+def required_check_evidence_version(turn_version: int) -> int:
+    if turn_version in CHECK_REMINDER_VERSIONS:
+        return REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
     return REQUIRED_CHECK_EVIDENCE_VERSION
+
+
+def valid_required_check_evidence(opening: dict) -> bool:
+    policy = opening.get("required_check_evidence")
+    if type(policy) is not int:
+        return False
+    if policy == REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION:
+        return opening.get("version") in CHECK_REMINDER_VERSIONS
+    expected = REQUIRED_CHECK_TAIL_EVIDENCE_VERSION if "required_check_tail_lines" in opening else REQUIRED_CHECK_EVIDENCE_VERSION
+    return policy == expected
 
 
 def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
@@ -241,8 +254,19 @@ def required_check_summary(report: dict) -> str:
 
 def _later_effect(turn, sequence: int) -> bool:
     allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
+    allow_text_reads = turn.opened.get("required_check_evidence") == REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
+
+    def proven_read(key):
+        if not allow_local_reads:
+            return False
+        if turn.effects.get(key, {}).get("proof") == {"local_read": True}:
+            return True
+        if allow_text_reads and (result := turn.results.get(key)):
+            return result["result"].get("local_text_read") is True
+        return False
+
     return any(
-        seq > sequence and not (allow_local_reads and turn.effects.get(key, {}).get("proof") == {"local_read": True})
+        seq > sequence and not proven_read(key)
         for key, seq in turn.effect_sequences.items()
     )
 
