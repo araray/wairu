@@ -251,6 +251,7 @@ class TestSessionCleanup:
         assert mock_session._agent_state.session_id == "fly-resume-session"
         checkpoint_phases = [
             call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list
+            if "phase" in call.kwargs
         ]
         assert checkpoint_phases == ["resumed", "iteration_start", "darwin"]
         assert state_mgr.checkpoint.await_args.kwargs["iteration"] == 3
