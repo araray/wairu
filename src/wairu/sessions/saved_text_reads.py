@@ -42,14 +42,12 @@ def _verified_result(turn, step, call_id):
     return None
 
 
-def match_saved_text_reads(turn, covered):
-    """Bind covered native result messages to the original assistant and host receipt."""
+def covered_tool_results(turn, covered, tool_name):
+    """Link native feedback to the exact assistant occurrence and call arguments."""
     from llmcore.context.tool_feedback import response_tool_calls
 
-    from wairu.sessions.tool_dispatch import format_tool_result_content
-
     by_assistant = {body["request_id"]: (step, body) for step, body in turn.steps.items() if body.get("request_id")}
-    matched, active = {}, {}
+    active = {}
     for message in covered:
         if message.role == "assistant":
             active = {}
@@ -62,24 +60,32 @@ def match_saved_text_reads(turn, covered):
             calls = {call["id"]: call for call in declared}
             for call in proposal["calls"]:
                 call_id = call["id"]
-                if call["name"] != "read_file" or not (execution := _verified_result(turn, step, call_id)):
-                    continue
                 function = calls.get(call_id, {}).get("function", {})
-                if function.get("name") != "read_file" or json.loads(function["arguments"]) != call["arguments"]:
-                    continue
-                sequence = turn.result_sequences[turn.call_key(step, call_id)]
-                active[call_id] = (step, sequence, message.id, format_tool_result_content(execution))
+                if call["name"] == function.get("name") == tool_name and json.loads(function["arguments"]) == call["arguments"]:
+                    active[call_id] = (message.id, step, call)
         elif message.role == "tool":
             call_id = message.tool_call_id or message.metadata.get("tool_call_id")
-            if (entry := active.pop(call_id, None)) is not None and message.content == entry[3]:
-                step, sequence, assistant, _ = entry
-                matched[message.id] = {
-                    "ref": _selector(turn, message.id, sequence), "source": message.id,
-                    "assistant": assistant, "step": step, "call_id": call_id, "receipt": sequence,
-                    "sha256": sha256(message.content.encode()).hexdigest(),
-                }
+            if entry := active.pop(call_id, None):
+                yield message, *entry
         else:
             active = {}
+
+
+def match_saved_text_reads(turn, covered):
+    """Bind covered native result messages to the original assistant and host receipt."""
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    matched = {}
+    for message, assistant, step, call in covered_tool_results(turn, covered, "read_file"):
+        call_id = call["id"]
+        execution = _verified_result(turn, step, call_id)
+        if execution and message.content == format_tool_result_content(execution):
+            sequence = turn.result_sequences[turn.call_key(step, call_id)]
+            matched[message.id] = {
+                "ref": _selector(turn, message.id, sequence), "source": message.id,
+                "assistant": assistant, "step": step, "call_id": call_id, "receipt": sequence,
+                "sha256": sha256(message.content.encode()).hexdigest(),
+            }
     return matched
 
 
@@ -116,14 +122,9 @@ def valid_saved_text_roster(turn, cut):
     return rendered == [(entry["source"], entry["ref"]) for entry in roster]
 
 
-def _text_page(execution, entry, offset, limit):
-    from wairu.sessions.tool_dispatch import format_tool_result_content
-
+def saved_text_page(text, offset, limit):
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
         raise ValueError("Invalid saved text page offset or size")
-    text = format_tool_result_content(execution).encode()
-    if sha256(text).hexdigest() != entry["sha256"]:
-        raise ValueError("Saved text differs from its recorded feedback")
     if offset > len(text):
         raise ValueError("Saved text page offset exceeds the available range")
     data = text[offset:offset + limit]
@@ -132,9 +133,18 @@ def _text_page(execution, entry, offset, limit):
     except UnicodeDecodeError:
         content, encoding = b64encode(data).decode("ascii"), "base64"
     end = offset + len(data)
-    return {"ref": entry["ref"], "scope": "historical read_file feedback", "encoding": encoding, "data": content,
+    return {"encoding": encoding, "data": content,
             "start": offset, "end": end, "next_offset": end if end < len(text) else None,
             "available_bytes": len(text)}
+
+
+def _text_page(execution, entry, offset, limit):
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    text = format_tool_result_content(execution).encode()
+    if sha256(text).hexdigest() != entry["sha256"]:
+        raise ValueError("Saved text differs from its recorded feedback")
+    return {"ref": entry["ref"], "scope": "historical read_file feedback", **saved_text_page(text, offset, limit)}
 
 
 def observe_saved_text_page(turn, body, sequence):

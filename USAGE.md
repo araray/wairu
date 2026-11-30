@@ -856,6 +856,15 @@ is available. Use `/context --recovery`, `/usage last`, or `wairu turn watch ID`
 to see the local projection estimates. The serialized Chat Completions estimate,
 HTTP byte count and provider-reported token usage are separate observations.
 
+Set `interactive_reopen_shell_commands = true` to publish references to up
+to 16 covered local shell completions. The model can use
+`read_saved_command` to page the exact command or its recorded feedback,
+with the original working directory and shell exit. This requires an active
+rolling watermark, the native shell and current tool grants without hooks.
+The reader withholds text that matches known secret patterns or active
+provider credentials. Each reference is scoped to the projected cut. Use
+the live workspace and an independent verifier to check the current result.
+
 Add `reactive = true` under the same section to allow one context retry per
 recorded turn after a definitive native Kimi or DeepSeek chat completions
 rejection. This requires an llmcore build with native context recovery. Wairu
@@ -9403,6 +9412,10 @@ JSONL and `turn watch` show the number of references without their contents.
 source results. In the JSON output each recent page links the original
 result, the cut, and the page's own result receipt. `turn tools` shows the
 same link for the model attempt that requested the range.
+
+Set `headless_reopen_shell_commands = true` for the same receipt-backed
+shell reader in recorded headless turns. If using an explicit tool
+allowlist, include `run_command` and `read_saved_command`.
 
 ### Keep large shell logs out of the model prompt
 

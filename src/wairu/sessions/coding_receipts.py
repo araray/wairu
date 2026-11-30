@@ -40,6 +40,7 @@ from wairu.sessions.headless_compaction import (
 from wairu.sessions.saved_text_reads import (
     observe_saved_text_page, saved_text_reads_enabled, valid_saved_text_roster, valid_saved_text_source,
 )
+from wairu.sessions.saved_commands import saved_commands_enabled, valid_saved_command_roster
 from wairu.sessions.headless_prompt import (
     HEADLESS_COMPACT_PROMPT_VERSIONS,
     HEADLESS_PROMPT_EVENT,
@@ -1436,7 +1437,8 @@ class CodingReceipts(JournalWriter):
                 if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
                         or (interactive and (not prior.get("history") or body["history"] != prior["history"]
                                              or body["task_id"] in body["source_ids"]))
-                        or (not worker and saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))):
+                        or (not worker and saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))
+                        or (not worker and saved_commands_enabled(policy) and not valid_saved_command_roster(self, body))):
                     raise ValueError("Invalid rolling context compaction receipt")
                 self.rolling_cut = {**body, "sequence": sequence}
         elif kind == "feedback.offloaded":
@@ -2053,6 +2055,13 @@ class CodingReceipts(JournalWriter):
                 "shell_completion" not in body or foreground_job or not valid_resource_usage(body["resource_usage"])
             ):
                 raise ValueError("Invalid recorded shell resource usage")
+            if "local_shell_workspace" in body and (
+                body["local_shell_workspace"] != self.workspace or "shell_completion" not in body
+                or self.stream_category != "coding" or not saved_commands_enabled(self.coding_rolling_policy)
+                or "recovery" in result or not ("local_shell" in proof or foreground_job)
+                or (foreground_job and result["result"].get("job_id") != foreground_job)
+            ):
+                raise ValueError("Invalid recorded local shell workspace")
             if target := body.get("file_instruction_target"):
                 if (
                     not self.tracks_file_instructions or not isinstance(target, str)

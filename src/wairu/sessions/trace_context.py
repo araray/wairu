@@ -8,7 +8,8 @@ from collections import Counter, defaultdict, deque
 # Catalog extensions may carry local or service-specific names.
 PUBLIC_TOOLS = frozenset({
     "read_file", "read_file_lines", "write_file", "patch_file", "patch_files", "edit_file", "list_dir", "glob", "grep",
-    "run_command", "search_code", "index_code", "get_context", "task", "batch_task", "agent_swarm", "delegate_review",
+    "run_command", "read_saved_command", "search_code", "index_code", "get_context", "task", "batch_task", "agent_swarm",
+    "delegate_review",
     "start_terminal", "send_terminal", "signal_terminal",
     "start_managed_job", "read_managed_job", "wait_managed_job", "stop_managed_job",
     "read_managed_source", "list_managed_artifacts", "read_managed_artifact",
@@ -82,6 +83,7 @@ def context_pressure_fields(body):
                                   "before_bytes", "after_bytes", "watermark_bytes")
            if _count(value := body.get(key))},
         **({"saved_text_read_count": len(reads)} if isinstance(reads := body.get("saved_text_reads"), list) else {}),
+        **({"saved_command_count": len(commands)} if isinstance(commands := body.get("saved_commands"), list) else {}),
     }
 
 

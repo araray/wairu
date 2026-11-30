@@ -1543,7 +1543,7 @@ class REPLSession:
                 and isinstance(compaction := settings.get("compaction"), dict)):
             wairu = dict(settings)
             admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes",
-                        "interactive_reopen_text_reads", "keep_recent"}
+                        "interactive_reopen_text_reads", "interactive_reopen_shell_commands", "keep_recent"}
             other = {key: value for key, value in compaction.items() if key not in admitted}
             if other:
                 wairu["compaction"] = other

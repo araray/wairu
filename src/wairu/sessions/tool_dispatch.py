@@ -97,6 +97,9 @@ from wairu.sessions.context_window import (
     elision_marker,
 )
 from wairu.sessions.deferred_tools import EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, tool_schema_budget_from_config
+from wairu.sessions.saved_commands import (
+    SAVED_COMMAND_TOOL, SavedCommandReader, saved_commands_enabled, shell_evidence_allowed, shell_receipt_allowed,
+)
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, SavedTextReader, saved_text_reads_enabled
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
 from wairu.sessions.editor_line_reader import (
@@ -2247,6 +2250,26 @@ class ToolDispatcher:
             raise UnsettledTurn("saved_text_reader_unavailable", "The saved and live file readers require the active persona grant")
         return SavedTextReader(receipts, allowed)
 
+    def _saved_command_reader(self, receipts, entries):
+        if not receipts or not saved_commands_enabled(receipts.coding_rolling_policy):
+            return None
+        shell, source = self._resolve_tool("run_command", entries)
+        if (source is not None or not _is_builtin_shell(shell) or shell.execution_target == "remote"
+                or not self._retains_tool_requests() or not self._supports_required_feedback()
+                or any(tool.name == SAVED_COMMAND_TOOL for tool, _ in entries)):
+            raise UnsettledTurn("saved_command_reader_unavailable", "Saved commands require the direct native local shell")
+        session, workspace = self._session_id, Path(receipts.workspace)
+
+        def allowed():
+            return (self._session_id == session and Path.cwd().resolve() == workspace
+                    and self._is_tool_allowed("run_command") and self._is_tool_allowed(SAVED_COMMAND_TOOL)
+                    and next((tool for tool in self._tools if tool.name == "run_command"), None) is shell
+                    and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)))
+
+        if not allowed():
+            raise UnsettledTurn("saved_command_reader_unavailable", "Saved commands require the active shell grant without hooks")
+        return SavedCommandReader(receipts, allowed, lambda text: shell_evidence_allowed(self._llmcore, text))
+
     def _mcp_output_sources(self, entries):
         if not self._is_tool_allowed(READ_MCP_OUTPUT) or any(td.name == READ_MCP_OUTPUT for td, _ in entries):
             return {}
@@ -2824,6 +2847,8 @@ class ToolDispatcher:
             tool_entries.append((output_reader.definition(), None))
         if saved_reader := self._saved_text_reader(receipts, tool_entries):
             tool_entries.append((saved_reader.definition(), None))
+        if not planning and (command_reader := self._saved_command_reader(receipts, tool_entries)):
+            tool_entries.append((command_reader.definition(), None))
         mcp_reader = None
         if receipts and not planning and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION:
             mcp_sources = self._mcp_output_sources(tool_entries)
@@ -5205,13 +5230,16 @@ class ToolDispatcher:
                 **instruction_target,
             }
             required = receipts.opened.get("required_check")
-            if (required is not None and call["name"] == "run_command" and call["arguments"].get("command") == required
-                    and (receipts.effects.get(key, {}).get("proof") or {}).get("foreground_job")
-                    and result.get("success") is True):
+            recover_command = saved_commands_enabled(receipts.coding_rolling_policy)
+            if ((recover_command or (required is not None and call["arguments"].get("command") == required))
+                    and call["name"] == "run_command" and result.get("success") is True
+                    and (receipts.effects.get(key, {}).get("proof") or {}).get("foreground_job")):
                 from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES
 
                 if result["result"].get("status") in FOREGROUND_EXIT_STATES:
                     body["shell_completion"] = receipts.effect_sequences[key]
+                    if recover_command and shell_receipt_allowed(self._llmcore, call["arguments"]["command"], result):
+                        body["local_shell_workspace"] = receipts.workspace
             try:
                 await receipts.add_call("tool.result", step, call_id, **body)
             except JournalConflict:
@@ -6291,8 +6319,10 @@ class ToolDispatcher:
         *, step: int, call_id: str,
     ) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import (
-            shell_exit_receipt, shell_output_excerpt, shell_output_sink, shell_process_sample, shell_resource_usage,
+            shell_execution_cwd, shell_exit_receipt, shell_output_excerpt, shell_output_sink, shell_process_sample,
+            shell_resource_usage,
         )
+        from wairu.sessions.shell_recovery import local_shell_proof
 
         if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
@@ -6311,17 +6341,26 @@ class ToolDispatcher:
             if preview is not None:
                 preview.finish(resource_usage)
             result = self._with_shell_outputs({"success": True, "result": payload})
+            result = {"tool_name": "run_command", "call_id": call_id, **result}
+            recover_command = cwd is not None and shell_receipt_allowed(self._llmcore, arguments["command"], result)
             await receipts.add_call(
                 "tool.result", step, call_id,
-                result={"tool_name": "run_command", "call_id": call_id, **result}, executed=True,
+                result=result, executed=True,
                 pending=None, shell_completion=receipts.effect_sequences[key],
                 **({"resource_usage": resource_usage} if resource_usage is not None else {}),
+                **({"local_shell_workspace": str(cwd)} if recover_command else {}),
             )
 
         eligible = (
             receipts.step_scoped and getattr(tool, "execution_target", None) != "remote"
             and receipts.approvals.get(key, {}).get("approved") is True
         )
+        cwd = None
+        if (eligible and saved_commands_enabled(receipts.coding_rolling_policy)
+                and str(Path.cwd().resolve()) == receipts.workspace
+                and (proof := receipts.effects.get(key, {}).get("proof"))
+                and proof == local_shell_proof({"name": "run_command", "id": call_id, "arguments": arguments})):
+            cwd = Path(receipts.workspace)
         minimum = MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None
         quota = WorkspaceOutputQuota(receipts.journal, receipts.workspace)
         async with ShellOutputSpill(receipts.output_directory, minimum=minimum, quota=quota).open() as spill:
@@ -6330,6 +6369,7 @@ class ToolDispatcher:
                 if preview is not None:
                     spill.observe = preview.append
             token = shell_output_sink.set(spill)
+            cwd_token = shell_execution_cwd.set(cwd)
             exit_token = shell_exit_receipt.set(record_exit if eligible else None)
             excerpt_token = shell_output_excerpt.set(receipts.shell_output_excerpt)
             usage_token = shell_resource_usage.set(observe_usage if eligible else None)
@@ -6341,6 +6381,7 @@ class ToolDispatcher:
                 shell_resource_usage.reset(usage_token)
                 shell_output_excerpt.reset(excerpt_token)
                 shell_exit_receipt.reset(exit_token)
+                shell_execution_cwd.reset(cwd_token)
                 shell_output_sink.reset(token)
                 if preview is not None:
                     preview.finish()

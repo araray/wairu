@@ -51,6 +51,7 @@ shell_exit_receipt: ContextVar[Callable[[dict[str, Any]], Awaitable[None]] | Non
     "shell_exit_receipt", default=None,
 )
 shell_output_excerpt: ContextVar[bool] = ContextVar("shell_output_excerpt", default=False)
+shell_execution_cwd: ContextVar[Path | None] = ContextVar("shell_execution_cwd", default=None)
 shell_resource_usage: ContextVar[Callable[[dict], None] | None] = ContextVar("shell_resource_usage", default=None)
 shell_process_sample: ContextVar[Callable[[dict], None] | None] = ContextVar("shell_process_sample", default=None)
 
@@ -159,7 +160,7 @@ class ShellPlugin(WairuPlugin):
         try:
             result = await run_local_command(
                 command, timeout_seconds=effective_timeout, output_limit=self.max_output,
-                output_excerpt=shell_output_excerpt.get(), env=self.command_environment(),
+                output_excerpt=shell_output_excerpt.get(), cwd=shell_execution_cwd.get(), env=self.command_environment(),
                 on_usage=shell_resource_usage.get(), on_process_sample=shell_process_sample.get(),
             )
         except Exception as e:
