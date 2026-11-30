@@ -49,6 +49,27 @@ def get_user_data_dir() -> Path:
     return data_home / "wairu"
 
 
+def read_fly_config(config_path: Path | None) -> dict:
+    """Read Fly's selected profile without initializing its runtime."""
+    from wairu.config.resolver import read_toml
+
+    path = config_path if config_path is not None and config_path.exists() else get_user_config_path()
+    try:
+        return read_toml(path)
+    except (OSError, ValueError):
+        return {}
+
+
+def fly_checkpoint_path(config_path: Path | None) -> Path:
+    config = read_fly_config(config_path)
+    autonomous = config.get("autonomous")
+    state = autonomous.get("state") if isinstance(autonomous, dict) else None
+    path = state.get("path") if isinstance(state, dict) else None
+    if path is None:
+        path = get_user_data_dir() / "state" / "fly_state.json"
+    return Path(os.path.expandvars(os.path.expanduser(str(path)))).resolve()
+
+
 def llmcore_config_path(explicit: str | Path | None) -> str | None:
     """Select the Wairu layer above llmcore's own user configuration."""
     if explicit is not None:

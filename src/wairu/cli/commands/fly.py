@@ -19,7 +19,6 @@ Features:
 import asyncio
 import json
 import logging
-import os
 import re
 import signal
 from contextlib import ExitStack, aclosing
@@ -33,7 +32,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from rich.table import Table
 from rich.text import Text
 
-from wairu.config import get_user_data_dir
+from wairu.config import fly_checkpoint_path, read_fly_config
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
@@ -353,7 +352,7 @@ async def _run_autonomous(
     # F5: smart-route the goal to a model tier at intake. Config-gated
     # ([wairu.router] enabled=false by default); --model auto opts in for
     # this run; an explicit --provider/--model always wins (never routed).
-    cfg = early_config if early_config is not None else _load_early_config(config)
+    cfg = early_config if early_config is not None else read_fly_config(config)
     from wairu.router import is_auto_model
 
     explicit_pin = provider is not None or (model is not None and not is_auto_model(model))
@@ -390,6 +389,9 @@ async def _run_autonomous(
             if not prev_state.is_empty:
                 previous_extra = getattr(prev_state, "extra", {}) or {}
                 if resume:
+                    saved_workspace = previous_extra.get("checkpoint_workspace")
+                    if saved_workspace is not None and saved_workspace != str(Path.cwd().resolve()):
+                        raise ValueError("Resume this Fly checkpoint in its original workspace.")
                     resume_state = prev_state
                     if not engine:
                         execution_engine = previous_extra.get("execution_engine") or execution_engine
@@ -512,7 +514,7 @@ async def _run_autonomous(
                 strategy = "hybrid"
                 solver_config: dict[str, Any] = {}
                 try:
-                    cfg = early_config if early_config is not None else _load_early_config(config)
+                    cfg = early_config if early_config is not None else read_fly_config(config)
                     strategy, solver_config = _solver_setup_from_config(cfg)
                 except Exception:
                     pass
@@ -985,7 +987,7 @@ def _resolve_execution_engine(
     if engine:
         return engine
 
-    cfg = early_config if early_config is not None else _load_early_config(config_path)
+    cfg = early_config if early_config is not None else read_fly_config(config_path)
     wairu_cfg = cfg.get("wairu", {}) if isinstance(cfg, dict) else {}
     autonomous_cfg = wairu_cfg.get("autonomous", {}) if isinstance(wairu_cfg, dict) else {}
     return autonomous_cfg.get("execution_engine", "lite")
@@ -1000,7 +1002,7 @@ def _resolve_warm_up(
     if warm_up is not None:
         return bool(warm_up)
 
-    cfg = early_config if early_config is not None else _load_early_config(config_path)
+    cfg = early_config if early_config is not None else read_fly_config(config_path)
     wairu_cfg = cfg.get("wairu", {}) if isinstance(cfg, dict) else {}
     autonomous_cfg = wairu_cfg.get("autonomous", {}) if isinstance(wairu_cfg, dict) else {}
     return bool(autonomous_cfg.get("warm_up", False))
@@ -1588,18 +1590,6 @@ def _display_completion(
             console.print(f"[dim]{line}[/dim]")
 
 
-def _load_early_config(config_path: Optional[Path]) -> dict:
-    """Read the active file for direct callers of fly's launch helpers."""
-    from wairu.config import get_user_config_path
-    from wairu.config.resolver import read_toml
-
-    path = config_path if config_path is not None and config_path.exists() else get_user_config_path()
-    try:
-        return read_toml(path)
-    except (OSError, ValueError):
-        return {}
-
-
 def _create_heartbeat(
     session: Any,
     config_path: Optional[Path],
@@ -1628,7 +1618,7 @@ def _create_heartbeat(
         try:
             from llmcore.config.autonomous_config import HeartbeatConfig
 
-            cfg = _load_early_config(config_path)
+            cfg = read_fly_config(config_path)
             hb_section = cfg.get("autonomous", {}).get("heartbeat", {})
             if hb_section:
                 heartbeat_config = HeartbeatConfig(**hb_section)
@@ -1692,27 +1682,18 @@ def _create_state_manager(
         from llmcore.autonomous.state import AutonomousState, StateManager
         from wairu.sessions.darwin_effects import save_fly_checkpoint
 
+        workspace = str(Path.cwd().resolve())
+
         class FlyStateManager(StateManager):
             def start_fresh(self) -> None:
                 # Replace the old snapshot only once the new run checkpoints.
                 self._state = AutonomousState()
 
             async def save(self) -> None:
+                self.state.extra["checkpoint_workspace"] = workspace
                 save_fly_checkpoint(self.path, self.state.to_dict())
 
-        # Try to read state path from config
-        state_path = None
-        try:
-            cfg = _load_early_config(config_path)
-            state_path = cfg.get("autonomous", {}).get("state", {}).get("path")
-        except Exception:
-            pass
-
-        if state_path is None:
-            state_path = get_user_data_dir() / "state" / "fly_state.json"
-
-        path = Path(os.path.expandvars(os.path.expanduser(str(state_path)))).resolve()
-        return FlyStateManager(state_path=path)
+        return FlyStateManager(state_path=fly_checkpoint_path(config_path))
 
     except ImportError:
         logger.debug("StateManager not available (llmcore.autonomous.state)")

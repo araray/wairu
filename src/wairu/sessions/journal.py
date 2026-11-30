@@ -292,7 +292,8 @@ class JournalWriter:
         path = self.journal.path.parent / f"{self.id}.lease"
         if not path.is_file():
             return False
-        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", timeout=0, isolation_level=None)) as lock:
+        uri = path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as lock:
             try:
                 lock.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
             except sqlite3.OperationalError as exc:

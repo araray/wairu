@@ -29,9 +29,13 @@ def claim_fly_checkpoint(state_manager):
     path = getattr(state_manager, "path", None)
     if not isinstance(path, Path):
         return nullcontext()
+    return fly_checkpoint_lease(path).claim()
+
+
+def fly_checkpoint_lease(path: Path) -> JournalWriter:
     path = path.resolve()
     owner = uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:fly-state:{path}").hex
-    return JournalWriter(SessionJournal(path.parent), str(path.parent), path.name, "fly-state", owner).claim()
+    return JournalWriter(SessionJournal(path.parent), str(path.parent), path.name, "fly-state", owner)
 
 
 def save_fly_checkpoint(path: Path, data: dict) -> None:
@@ -65,7 +69,8 @@ class DarwinEffectCheckpoint:
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
 
-    async def restore(self, extra: dict, skip: str | None = None) -> str:
+    def read_receipts(self, extra: dict) -> tuple[dict | None, list[dict], list[dict]]:
+        """Read the current, archived and previously recovered receipts."""
         recorded = extra.get("darwin_effect")
         recovered = extra.get("darwin_recovered_effects", [])
         history = extra.get("darwin_effect_history", [])
@@ -76,6 +81,10 @@ class DarwinEffectCheckpoint:
             self._validate(receipt)
         if any(receipt["state"] in ("started", "unknown") for receipt in earlier):
             raise ValueError("Invalid recovered Darwin effect checkpoint.")
+        return recorded, history, recovered
+
+    async def restore(self, extra: dict, skip: str | None = None) -> str:
+        recorded, history, recovered = self.read_receipts(extra)
         if recorded is not None and recorded["state"] in ("started", "unknown"):
             if skip == recorded["id"]:
                 recorded = {**recorded, "state": "skipped"}
@@ -85,7 +94,7 @@ class DarwinEffectCheckpoint:
                 raise ValueError(self.review_message(recorded))
         elif skip is not None:
             raise ValueError("No unresolved Darwin invocation matches --skip-unknown-effect.")
-        self._recovered = {receipt["signature"]: receipt for receipt in earlier}
+        self._recovered = {receipt["signature"]: receipt for receipt in [*recovered, *history]}
         if recorded is not None:
             self._recovered.pop(recorded["signature"], None)
             self._recovered[recorded["signature"]] = recorded

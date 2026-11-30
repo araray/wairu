@@ -1313,7 +1313,8 @@ def status(
     account: str | None = typer.Option(None, "--account", metavar="INSTANCE",
                                       help="Query one provider for its balance or API key limits"),
     workspace: bool = typer.Option(False, "--workspace", help="Show recorded conversations and pending work in this checkout"),
-    as_json: bool = typer.Option(False, "--json", help="Print provider, account, or workspace status as JSON"),
+    fly: bool = typer.Option(False, "--fly", help="Inspect the saved Fly checkpoint without contacting a provider"),
+    as_json: bool = typer.Option(False, "--json", help="Print provider, account, workspace, or Fly status as JSON"),
 ) -> None:
     """
     Show system status.
@@ -1330,6 +1331,7 @@ def status(
         wairu status --verbose
         wairu status --provider openai --json
         wairu status --account openrouter --json
+        wairu status --fly --json
     """
     import asyncio
     import json
@@ -1339,6 +1341,16 @@ def status(
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     try:
+        if fly:
+            if any((providers, provider is not None, verbose, workspace, account is not None,
+                    check_provider is not None, check_chat, check_tools, check_effort is not None)):
+                raise ValueError("Use --fly with optional --json.")
+            from wairu.sessions.fly_status import fly_checkpoint_rows, read_fly_checkpoint_report
+
+            report = read_fly_checkpoint_report(config_path)
+            typer.echo(json.dumps(report, allow_nan=False) if as_json else
+                       "\n".join(f"{label} · {value}" for label, value in fly_checkpoint_rows(report)))
+            return
         if account is not None:
             if any((providers, provider is not None, verbose, workspace, check_provider is not None,
                     check_chat, check_tools, check_effort is not None)):
@@ -1365,7 +1377,7 @@ def status(
         status_command(config=config_path, verbose=verbose, providers_only=providers, provider=provider,
                        as_json=as_json, workspace_only=workspace)
     except ValueError as exc:
-        hint = ("--account" if account is not None else "--check-provider" if check_provider is not None
+        hint = ("--fly" if fly else "--account" if account is not None else "--check-provider" if check_provider is not None
                 else "--workspace" if workspace else "--provider")
         raise typer.BadParameter(str(exc), param_hint=hint) from exc
 

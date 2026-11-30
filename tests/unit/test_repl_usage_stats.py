@@ -11,6 +11,47 @@ from wairu.sessions.recorded_provider import _record, conversation_provider_atte
 from wairu.sessions.usage import UsageRoute, UsageTally
 
 
+async def test_fly_status_uses_the_selected_checkpoint_without_opening_a_session(tmp_path, monkeypatch):
+    from wairu.repl.usage_stats import status_title
+
+    monkeypatch.chdir(tmp_path)
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[autonomous.state]\npath = "fly.json"\n')
+    state = tmp_path / "fly.json"
+    session = SimpleNamespace(config_path=str(profile))
+    assert status_title("fly") == "Fly Checkpoint"
+    assert dict(await status_rows(session, "fly")) == {"Fly": "No Fly checkpoint yet", "Checkpoint writer": "idle"}
+    assert {path.name for path in tmp_path.iterdir()} == {"profile.toml"}
+    state.write_text("null")
+    assert dict(await status_rows(session, "fly"))["Fly"] == "Could not validate the Fly checkpoint"
+    state.write_text(json.dumps({"session_id": "old-session", "iteration": 7, "goal_snapshot": {"description": "Private"}}))
+    assert dict(await status_rows(session, "fly")) == {
+        "Fly": "Legacy checkpoint without a verified workspace", "Checkpoint writer": "idle",
+    }
+    state.write_text(json.dumps({
+        "session_id": "old-session", "iteration": 7, "phase": "stopped", "total_cost_usd": 0.02,
+        "extra": {
+            "execution_engine": "darwin", "stop_reason": "cost_limit",
+            "darwin_model_attempts": {
+                "version": 1, "workspace": str(tmp_path.resolve()), "session": "old-session",
+                "started": 2, "unmetered": 1, "recent": [
+                    {"number": 1, "outcome": "completed", "cost": 0.001, "reported_cost_usd": 0.02},
+                    {"number": 2, "outcome": "started", "provider": "openrouter", "model": "team/model"},
+                ],
+            },
+        },
+    }))
+    before = state.read_bytes()
+    rows = dict(await status_rows(session, "fly"))
+    assert rows["Latest model attempt"] == "#2 · unconfirmed · openrouter:team/model"
+    assert rows["Saved budget usage"] == "$0.020000000 USD"
+    assert rows["Recent provider fees"] == "$0.020000 USD · 1/2 reported"
+    assert rows["Recent catalog estimates"] == "$0.001000 USD · 1/2 priced"
+    assert state.read_bytes() == before
+    with pytest.raises(ValueError, match="Use /status fly"):
+        await status_rows(session, "fly extra")
+
+
 async def test_route_status_hides_provider_errors_and_only_resets_one_idle_key():
     from unittest.mock import AsyncMock
 

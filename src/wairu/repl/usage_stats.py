@@ -203,6 +203,14 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     recorded = getattr(session, "_record_coding_turns", False) is True
     if args.strip():
         action = args.split(maxsplit=1)[0].casefold()
+        if action == "fly":
+            from wairu.sessions.fly_status import fly_checkpoint_rows, read_fly_checkpoint_report
+
+            if len(args.split()) != 1:
+                raise ValueError("Use /status fly.")
+            config_path = getattr(session, "config_path", None)
+            report = await asyncio.to_thread(read_fly_checkpoint_report, Path(config_path) if config_path else None)
+            return fly_checkpoint_rows(report)
         if action == "workspace":
             from wairu.sessions.journal import default_journal
             from wairu.sessions.session_history import workspace_conversation_rows, workspace_conversation_status
@@ -427,6 +435,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
 
 def status_title(args: str) -> str:
     fields = args.split(maxsplit=1)
+    if fields and fields[0].casefold() == "fly":
+        return "Fly Checkpoint"
     if fields and fields[0].casefold() == "attempts":
         return "Provider Attempt History"
     if fields and fields[0].casefold() == "latency":

@@ -65,6 +65,31 @@ def attempt_total_tokens(record: dict) -> int:
                if type(value := record.get(key)) is int and 0 <= value < 2**63)
 
 
+def read_fly_attempts(extra: dict, workspace: str, session_id: str) -> dict | None:
+    """Validate the saved attempt window without changing its observed outcomes."""
+    saved = extra.get(FLY_ATTEMPTS)
+    if saved is None:
+        return None
+    error = "Invalid Darwin model checkpoint. Resume in the original workspace and session."
+    if (not isinstance(saved, dict) or saved.keys() != {"version", "workspace", "session", "started", "unmetered", "recent"}
+            or (saved["version"], saved["workspace"], saved["session"]) != (1, workspace, session_id)):
+        raise ValueError(error)
+    started, unmetered, recent = (saved[key] for key in ("started", "unmetered", "recent"))
+    if (type(started) is not int or type(unmetered) is not int or not 0 <= unmetered <= started < 2**63
+            or not isinstance(recent, list) or len(recent) != min(started, _RECENT_ATTEMPTS)):
+        raise ValueError(error)
+    for number, row in enumerate(recent, started - len(recent) + 1):
+        if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] != number:
+            raise ValueError(error)
+        outcome = row.get("outcome")
+        fields = _attempt_fields(row)
+        if (outcome == "started" and number == started) or outcome == "unconfirmed":
+            fields["outcome"] = outcome
+        if "outcome" not in fields or row != {"number": number, **fields}:
+            raise ValueError(error)
+    return saved
+
+
 class FlyDarwinAttempts:
     """Checkpoint each adapter start and its observed usage under the Fly lease."""
 
@@ -73,36 +98,14 @@ class FlyDarwinAttempts:
         self._lock = asyncio.Lock()
         self._identity = {"version": 1, "workspace": str(workspace.resolve()), "session": session_id}
         self._snapshot = {**self._identity, "started": 0, "unmetered": 0, "recent": []}
-        saved = (extra or {}).get(FLY_ATTEMPTS)
+        saved = read_fly_attempts(extra or {}, self._identity["workspace"], session_id)
         if saved is None:
             return
-        if not self._valid(saved):
-            raise ValueError("Invalid Darwin model checkpoint. Resume in the original workspace and session.")
         self._snapshot = saved
         if saved["recent"] and saved["recent"][-1]["outcome"] == "started":
             self._snapshot = {**saved, "recent": [
                 *saved["recent"][:-1], {**saved["recent"][-1], "outcome": "unconfirmed"},
             ]}
-
-    def _valid(self, saved):
-        if not isinstance(saved, dict) or saved.keys() != self._snapshot.keys():
-            return False
-        if any(saved[key] != value for key, value in self._identity.items()):
-            return False
-        started, unmetered, recent = (saved[key] for key in ("started", "unmetered", "recent"))
-        if (type(started) is not int or type(unmetered) is not int or not 0 <= unmetered <= started < 2**63
-                or not isinstance(recent, list) or len(recent) != min(started, _RECENT_ATTEMPTS)):
-            return False
-        for number, row in enumerate(recent, started - len(recent) + 1):
-            if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] != number:
-                return False
-            outcome = row.get("outcome")
-            fields = _attempt_fields(row)
-            if (outcome == "started" and number == started) or outcome == "unconfirmed":
-                fields["outcome"] = outcome
-            if "outcome" not in fields or row != {"number": number, **fields}:
-                return False
-        return True
 
     @property
     def started(self) -> int:

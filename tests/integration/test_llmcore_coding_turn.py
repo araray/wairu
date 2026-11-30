@@ -1300,10 +1300,23 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
         command = [str(entry), "--config", str(profile), "fly", "Private fixture prompt. Inspect the source.",
                    "--engine", "darwin", "--provider", provider, "--model", model,
                    "--max-iterations", "3", "--no-warm-up"]
+
+        def inspect_checkpoint(workspace=tmp_path):
+            before = state.read_bytes()
+            result = subprocess.run([*command[:3], "status", "--fly", "--json"], cwd=workspace, env=env,
+                                    capture_output=True, text=True, timeout=12)
+            assert result.returncode == 0, result.stderr
+            assert "Private" not in result.stdout and state.read_bytes() == before
+            assert len(script.requests) == 2
+            return json.loads(result.stdout)
+
         with subprocess.Popen([*command, "--max-cost", "1"], cwd=tmp_path, env=env, start_new_session=True,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as owner:
             try:
                 assert started.wait(18) and owner.poll() is None
+                running = inspect_checkpoint()
+                assert running["owner"] == "active" and running["status"] == "saved"
+                assert running["model_attempts"]["recent"][-1]["outcome"] == "started"
                 owner.kill()
                 owner.communicate(timeout=8)
             finally:
@@ -1325,6 +1338,23 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
             assert first["cost"] > 0 and first["cost"] != fee
         assert "Private fixture prompt" not in json.dumps(checkpoint)
         assert "Private unfinished provider reply" not in saved_text
+
+        stopped = inspect_checkpoint()
+        assert stopped["owner"] == "idle" and stopped["status"] == "saved"
+        assert stopped["iteration"] == 0 and stopped["total_tokens_used"] == tokens
+        assert stopped["budget_cost_usd"] == observed_cost
+        assert stopped["model_attempts"]["without_usage"] == 1
+        first_reported, last_reported = stopped["model_attempts"]["recent"]
+        assert last_reported["outcome"] == "unconfirmed"
+        assert first_reported["estimated_cost_usd"] == first["cost"]
+        assert first_reported.get("reported_cost_usd") == fee
+        foreign = tmp_path / "other"
+        foreign.mkdir()
+        wrong_workspace = inspect_checkpoint(foreign)
+        assert wrong_workspace == {"schema": "wairu.fly.status.v1", "status": "other_workspace", "owner": "idle"}
+        refused = subprocess.run([*command, "--resume"], cwd=foreign, env=env, capture_output=True, text=True, timeout=12)
+        assert refused.returncode != 0 and "original workspace" in refused.stdout + refused.stderr
+        assert len(script.requests) == 2 and state.read_text() == saved_text
 
         def resume(limit):
             result = subprocess.run([*command, "--resume", "--max-cost", str(limit)], cwd=tmp_path, env=env,
@@ -1455,6 +1485,15 @@ asyncio.run(main())
                "--provider", "fixture", "--model", "review-model", "--max-iterations", "6" if earlier else "3",
                "--no-warm-up"]
     unresolved = crash_point in {"during", "earlier-effects"}
+    before = state.read_bytes()
+    status = CliRunner().invoke(app, [*command[:2], "status", "--fly", "--json"])
+    assert status.exit_code == 0, status.output
+    evidence = json.loads(status.output)["effects"]
+    assert evidence["current"]["id"] == marker["id"] and evidence["current"]["state"] == marker["state"]
+    assert evidence["archived_count"] == len(archived)
+    assert marker["signature"] not in status.output and "file_edit" not in status.output
+    assert state.read_bytes() == before
+    provider.chat_completion.assert_not_awaited()
     if unresolved:
         for flags in ([], ["--resume"], ["--resume", "--skip-unknown-effect", "e" * 32]):
             refused = CliRunner().invoke(app, [*command, *flags])

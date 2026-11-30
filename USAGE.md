@@ -10901,6 +10901,16 @@ when the provider supplies a fee, separately from `estimated_cost_usd`.
 `budget_cost_usd` shows the basis used for the Fly limit. `/usage darwin`,
 `/usage session`, and the workspace report can reopen reported fees.
 
+Use `wairu status --fly`, `wairu status --fly --json`, or `/status fly` in the
+original workspace to inspect the saved Fly run offline. The view uses the
+same `[autonomous.state].path` setting as `fly`. It shows the saved phase,
+iteration, tokens and budget usage, up to 16 recent model attempts, and the
+latest tool effect with its receipt ID. The text view shows recent reported
+fees and catalog estimates separately. A model attempt with a saved start
+and no observed checkpoint writer is shown as unconfirmed when the lease is
+idle. The writer observation is a snapshot and resume still checks the lease.
+Older snapshots without workspace evidence show a status without run details.
+
 In the REPL and `wairu -p`, Wairu can switch to Lite automatically if Darwin
 setup fails. Once the cycle starts, a stop without an answer ends the turn.
 Check for effects from the interrupted turn before retrying. Headless Darwin
