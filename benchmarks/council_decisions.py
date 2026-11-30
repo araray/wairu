@@ -12,7 +12,7 @@ import sys
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
@@ -136,12 +136,12 @@ def evaluate(memo, evidence, grants, verified):
             "participants": participants}, cards
 
 
-def run_arm(args, case, evidence, verified, commit, directory, method, routes, cli):
+def prepare_arm(args, case, evidence, commit, method, routes, cli):
     row = {"method": method, "state": "setup_failed"}
     budget, command = cli("budget", "create", "--usd", args.usd, "--max-output-tokens", str(args.output_tokens))
     row["budget_command"] = command
     if not budget or command["exit_code"] != 0:
-        return row, []
+        return row, None
     identifier = budget["budget_id"]
     options = ["council", "run", "--method", method, "--budget", identifier,
                "--question", case.question + QUESTION_SUFFIX, "--source-ref", commit]
@@ -157,27 +157,64 @@ def run_arm(args, case, evidence, verified, commit, directory, method, routes, c
     preview, command = cli(*options, "--preview-roster")
     row.update(budget_id=identifier, preview_command=command)
     if not preview or command["exit_code"] != 0:
-        return row, []
+        return row, None
     roster, sources = preview["roster_preview"], preview["evidence_preview"]
+    row.update(roster_sha256=roster["sha256"], evidence_preview_sha256=sources["sha256"],
+               planned_requests=roster["max_model_calls"], available_nusd=roster["available_nusd"],
+               one_attempt_total_nusd=roster["one_attempt_total_nusd"],
+               effective_output_token_limit=roster["output_token_limit"])
+    ceilings = [seat["attempt_ceiling_nusd"] for seat in roster["seats"]]
+    if any(ceiling is None for ceiling in ceilings):
+        row["preview_error"] = "missing_attempt_quote"
+        return row, None
+    if max(ceilings) > roster["available_nusd"]:
+        row["preview_error"] = "attempt_exceeds_budget"
+        return row, None
+    row["state"] = "ready"
+    return row, (options, sources["sources"]["seats"])
+
+
+def run_arm(row, plan, evidence, verified, directory, cli):
+    options, grants = plan
+    method = row["method"]
     capture = directory / f"{method}.trace.jsonl"
-    memo, command = cli(*options, "--expect-roster", roster["sha256"], "--expect-evidence", sources["sha256"],
+    memo, command = cli(*options, "--expect-roster", row["roster_sha256"], "--expect-evidence", row["evidence_preview_sha256"],
                         "--trace-file", str(capture))
     row.update(state="timeout" if command["timed_out"] else "run_failed", run_command=command,
-               roster_sha256=roster["sha256"], evidence_preview_sha256=sources["sha256"],
-               planned_requests=roster["max_model_calls"], trace=capture.name if capture.exists() else None)
-    ledger, ledger_command = cli("budget", "show", identifier, "--attempts")
+               trace=capture.name if capture.exists() else None)
+    ledger, ledger_command = cli("budget", "show", row["budget_id"], "--attempts")
     row["ledger_command"] = ledger_command
     if ledger:
         row["ledger"] = {key: ledger[key] for key in ("settled", "held", "available") if key in ledger}
         row["ledger"]["attempt_states"] = dict(Counter(item["state"] for item in ledger["attempts"]))
     if not memo or "rounds" not in memo:
-        return row, []
-    result, cards = evaluate(memo, evidence, sources["sources"]["seats"], verified)
+        return []
+    result, cards = evaluate(memo, evidence, grants, verified)
     row.update(result, council_id=memo["council_id"], stage=memo["decision_stage"])
-    return row, cards
+    return cards
 
 
-def run_case(args, case, routes, seed):
+def command_failure(exit_code, timed_out, payload, stderr):
+    if timed_out:
+        return "timeout"
+    if payload is not None:
+        return None
+    if exit_code:
+        # Keep actionable classes and discard raw CLI output, which can include
+        # configuration details or a provider response.
+        detail = b" ".join(stderr.lower().split())
+        if b"lacks guarded transport" in detail:
+            return "guarded_transport_unavailable"
+        if b"guarded streams require a native chat completions adapter" in detail:
+            return "guarded_stream_unavailable"
+        if b"no supported usd text tariff" in detail:
+            return "missing_text_tariff"
+        return "cli_refused"
+    return "invalid_json"
+
+
+@contextmanager
+def prepare_case(args, case, routes, seed):
     directory = args.output / case.name
     directory.mkdir()
     workspace = directory / "checkout"
@@ -190,49 +227,38 @@ def run_case(args, case, routes, seed):
     random.Random(seed).shuffle(order)
     report = {"case": case.name, "commit": commit, "evidence_sha256": sha256(evidence).hexdigest(),
               "verifier": verified, "arm_order": order, "arms": []}
-    cards = []
     with replacement.serve(fixture) if fixture else nullcontext() as endpoint:
         if fixture:
             env, _ = replacement.configure("wairu", directory, endpoint)
             config = directory / "wairu.toml"
         else:
-            config, env = args.config, dict(os.environ)
-            for name in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
-                location = directory / name.lower()
-                location.mkdir()
-                env[name] = str(location)
-            env.update(PYTHONDONTWRITEBYTECODE="1", NO_COLOR="1")
+            config = args.config
+            env = {**os.environ, **replacement.isolated_environment(directory)}
 
         def cli(*command):
             started = perf_counter()
-            exit_code, timed_out, stdout, _ = replacement.invoke(
+            exit_code, timed_out, stdout, stderr = replacement.invoke(
                 args.wairu, ["--config", str(config), *command], env, workspace, args.timeout,
             )
             try:
                 payload = json.loads(stdout)
             except (ValueError, UnicodeError):
                 payload = None
-            return payload if isinstance(payload, dict) else None, {
+            payload = payload if isinstance(payload, dict) else None
+            metrics = {
                 "exit_code": exit_code, "timed_out": timed_out, "wall_s": round(perf_counter() - started, 3),
             }
+            if failure := command_failure(exit_code, timed_out, payload, stderr):
+                metrics["failure"] = failure
+            return payload, metrics
 
+        plans = []
         for method in order:
-            row, reviews = run_arm(args, case, evidence, verified, commit, directory, method, routes, cli)
+            row, plan = prepare_arm(args, case, evidence, commit, method, routes, cli)
             report["arms"].append(row)
-            cards.extend((row, {"case": case.name, **review}) for review in reviews)
+            plans.append(plan)
             write_json(directory / "progress.json", report)
-            print(f"{case.name} · {method} · {row['state']}", file=sys.stderr, flush=True)
-        arms = [row for row in report["arms"] if "council_id" in row]
-        if len(arms) >= 2:
-            comparison, command = cli("council", "compare", *(row["council_id"] for row in arms), "--json")
-            report["comparison_command"] = command
-            if comparison:
-                report["matching_basis"] = comparison["matching_basis"]
-                for row, run in zip(arms, comparison["runs"], strict=True):
-                    row.update(usage=run["usage"], elapsed_to_seal_us=run["elapsed_to_seal_us"], spend=run["spend"])
-                    row["ledger_matches_seal"] = bool(run["spend"] and row.get("ledger") and all(
-                        run["spend"][key] == row["ledger"].get(key) for key in ("settled", "held")
-                    ))
+        yield report, plans, evidence, directory, cli
         if fixture:
             report["fixture_requests"] = len(fixture.requests)
             report["fixture_failures"] = len(fixture.failures)
@@ -241,7 +267,38 @@ def run_case(args, case, routes, seed):
             ) == len(fixture.requests)
     report["workspace_preserved"] = original == (replacement.snapshot(workspace), replacement.git_state(workspace))
     write_json(directory / "report.json", report)
+
+
+def finish_case(report, plans, evidence, directory, cli, *, dispatch, refusal=None):
+    cards = []
+    for row, plan in zip(report["arms"], plans, strict=True):
+        if plan and dispatch:
+            reviews = run_arm(row, plan, evidence, report["verifier"], directory, cli)
+            cards.extend((row, {"case": report["case"], **review}) for review in reviews)
+        elif plan and refusal:
+            row.update(state="not_started", preview_error=refusal)
+        write_json(directory / "progress.json", report)
+        reason = (row.get("preview_error") or row.get("preview_command", {}).get("failure")
+                  or row["budget_command"].get("failure"))
+        message = f"{report['case']} · {row['method']} · {row['state']}"
+        print(f"{message} · {reason}" if reason else message, file=sys.stderr, flush=True)
+    arms = [row for row in report["arms"] if "council_id" in row]
+    if len(arms) >= 2:
+        comparison, command = cli("council", "compare", *(row["council_id"] for row in arms), "--json")
+        report["comparison_command"] = command
+        if comparison:
+            report["matching_basis"] = comparison["matching_basis"]
+            for row, run in zip(arms, comparison["runs"], strict=True):
+                row.update(usage=run["usage"], elapsed_to_seal_us=run["elapsed_to_seal_us"], spend=run["spend"])
+                row["ledger_matches_seal"] = bool(run["spend"] and row.get("ledger") and all(
+                    run["spend"][key] == row["ledger"].get(key) for key in ("settled", "held")
+                ))
     return report, cards
+
+
+def run_scripted_case(args, case, routes, seed):
+    with prepare_case(args, case, routes, seed) as prepared:
+        return finish_case(*prepared, dispatch=not args.preflight)
 
 
 def main():
@@ -255,6 +312,7 @@ def main():
     parser.add_argument("--usd", help="Equal per-arm ceiling in USD. The full trial has twelve arms.")
     parser.add_argument("--output-tokens", type=int, default=512)
     parser.add_argument("--guarded-stream", action="store_true")
+    parser.add_argument("--preflight", action="store_true", help="Review guarded routes and budgets without requesting votes.")
     parser.add_argument("--timeout", type=float, default=90, help="Timeout in seconds for each CLI process.")
     parser.add_argument("--seed", type=int, default=1101)
     args = parser.parse_args()
@@ -280,12 +338,24 @@ def main():
         parser.error("Choose a positive per-arm amount for --usd.")
     args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
     reports, cards = [], []
-    with ThreadPoolExecutor(max_workers=1 if args.config else len(CASES)) as executor:
-        jobs = [executor.submit(run_case, args, case, routes, args.seed + index) for index, case in enumerate(CASES)]
-        for job in jobs:
-            report, review = job.result()
-            reports.append(report)
-            cards.extend(review)
+    if args.config:
+        with ExitStack() as stack:
+            prepared = [stack.enter_context(prepare_case(args, case, routes, args.seed + index))
+                        for index, case in enumerate(CASES)]
+            can_dispatch = all(plan is not None for _, plans, *_ in prepared for plan in plans)
+            for case in prepared:
+                report, review = finish_case(*case, dispatch=can_dispatch and not args.preflight,
+                                             refusal=None if can_dispatch else "trial_preflight_failed")
+                reports.append(report)
+                cards.extend(review)
+    else:
+        with ThreadPoolExecutor(max_workers=len(CASES)) as executor:
+            jobs = [executor.submit(run_scripted_case, args, case, routes, args.seed + index)
+                    for index, case in enumerate(CASES)]
+            for job in jobs:
+                report, review = job.result()
+                reports.append(report)
+                cards.extend(review)
     random.Random(args.seed).shuffle(cards)
     anonymous = []
     for index, (row, card) in enumerate(cards, 1):
@@ -299,19 +369,23 @@ def main():
                     and case.get("matching_basis") and all(case["matching_basis"].values())
                     and all(row.get("ledger_matches_seal") and not row["unverified_citations"]
                             for row in case["arms"]) for case in reports)
+    preflight_passed = all(row["state"] not in {"setup_failed", "not_started"}
+                           for case in reports for row in case["arms"])
     report = {"schema": "wairu.council.benchmark.v1", "mode": "configured-provider" if args.config else "scripted",
               "seed": args.seed, "routes": dict(zip(("primary", "critic", "facilitator"), routes, strict=True)),
               "wairu": str(args.wairu), "runner_sha256": sha256(Path(__file__).read_bytes()).hexdigest(),
               "case_source_sha256": sha256(Path(__file__).with_name("council_decision_cases.py").read_bytes()).hexdigest(),
               "usd_per_arm": args.usd, "total_ledger_ceiling_usd": str(usd * len(CASES) * len(METHOD_SEATS)),
               "output_tokens": args.output_tokens, "guarded_stream": args.guarded_stream,
+              "preflight_only": args.preflight, "preflight_passed": preflight_passed,
               "matched_and_verified": qualified, "methods": counts, "cases": reports}
     write_json(args.output / "blind-review.json", {"criteria": ["correctness", "unsupported assertions",
                                                                "evidence relevance", "verification"], "cards": anonymous})
     write_json(args.output / "report.json", report)
     print(json.dumps({"report": str(args.output / "report.json"), "matched_and_verified": qualified,
+                      "preflight_passed": preflight_passed,
                       "methods": counts}, indent=2))
-    return 0 if qualified else 2
+    return 0 if (preflight_passed if args.preflight else qualified) else 2
 
 
 if __name__ == "__main__":

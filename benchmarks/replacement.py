@@ -418,18 +418,23 @@ def serve(script, *, responses=None, messages=None):
             thread.join()
 
 
-def configure(arm, root, base):
+def isolated_environment(root):
     home = root / "home"
     scratch = root / "tmp"
     home.mkdir()
     scratch.mkdir()
-    env = {
+    return {
         "PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(scratch),
         "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
         "XDG_STATE_HOME": str(home / ".local/state"), "XDG_CACHE_HOME": str(home / ".cache"),
         "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
     }
+
+
+def configure(arm, root, base):
+    env = isolated_environment(root)
+    home = root / "home"
     if arm == "wairu":
         if cache := os.environ.get("TIKTOKEN_CACHE_DIR"):
             env["TIKTOKEN_CACHE_DIR"] = cache

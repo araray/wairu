@@ -22,6 +22,69 @@ CRITIC = "deepseek-reasoner"
 FACILITATOR = "deepseek-v4-pro"
 
 
+@pytest.mark.parametrize("preflight_only", [False, True])
+def test_benchmark_keeps_configured_preflight_separate_from_dispatch(tmp_path, monkeypatch, preflight_only):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import council_decisions as benchmark
+
+    host_home = tmp_path / "operator-home"
+    host_home.mkdir()
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("BENCHMARK_PROVIDER_TOKEN", "fixture-credential")
+    output = tmp_path / "reports"
+    profile = tmp_path / "explicit.toml"
+    profile.touch()
+    cases = benchmark.CASES[:2]
+    monkeypatch.setattr(benchmark, "CASES", cases)
+    argv = [
+        "council_decisions.py", "--config", str(profile), "--output", str(output), "--wairu", sys.executable,
+        "--primary", f"deepseek/{PRIMARY}", "--critic", f"deepseek/{CRITIC}",
+        "--facilitator", "openrouter/vendor/model", "--usd", "1",
+    ]
+    if preflight_only:
+        argv.append("--preflight")
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def invoke(_entry, flags, env, workspace, _timeout):
+        assert flags[:2] == ["--config", str(profile)]
+        assert env["HOME"] == str(workspace.parent / "home")
+        assert Path(env["TMPDIR"]).parent == workspace.parent
+        assert env["BENCHMARK_PROVIDER_TOKEN"] == "fixture-credential"
+        if flags[2:4] == ["budget", "create"]:
+            return 0, False, b'{"budget_id":"budget-fixture"}', b""
+        assert flags[2:4] == ["council", "run"] and flags[-1] == "--preview-roster"
+        method = flags[flags.index("--method") + 1]
+        if not preflight_only and workspace.parent.name == cases[-1].name and method == "facilitated":
+            return 2, False, b"", b"Provider openrouter lacks guarded transport (fixture-credential)"
+        preview = {
+            "roster_preview": {
+                "sha256": "roster", "max_model_calls": 1, "available_nusd": 100,
+                "one_attempt_total_nusd": 90, "output_token_limit": 512, "seats": [{"attempt_ceiling_nusd": 90}],
+            },
+            "evidence_preview": {"sha256": "evidence", "sources": {"seats": {}}},
+        }
+        return 0, False, json.dumps(preview).encode(), b""
+
+    monkeypatch.setattr(benchmark.replacement, "invoke", invoke)
+    assert benchmark.main() == (0 if preflight_only else 2)
+    saved = (output / "report.json").read_text()
+    assert "fixture-credential" not in saved
+    assert not any(host_home.iterdir())
+    report = json.loads(saved)
+    assert report["preflight_passed"] is preflight_only
+    assert report["preflight_only"] is preflight_only
+    assert not report["matched_and_verified"]
+    arms = [arm for case in report["cases"] for arm in case["arms"]]
+    assert len(arms) == 8 and all("run_command" not in row for row in arms)
+    if preflight_only:
+        assert all(row["state"] == "ready" and row["effective_output_token_limit"] == 512 for row in arms)
+    else:
+        [refused] = [arm for arm in arms if arm["state"] == "setup_failed"]
+        assert refused["method"] == "facilitated"
+        assert refused["preview_command"]["failure"] == "guarded_transport_unavailable"
+        assert sum(row["state"] == "not_started" for row in arms) == 7
+
+
 class Script:
     def __init__(self):
         self.lock = Lock()
