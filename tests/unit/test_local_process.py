@@ -3,6 +3,7 @@
 import asyncio
 import os
 import shlex
+import subprocess
 import sys
 
 import pytest
@@ -10,6 +11,31 @@ import pytest
 from wairu.sessions.local_process import run_local_command
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux wait accounting")
+
+
+@pytest.mark.parametrize("accounted", [False, True])
+def test_shell_cannot_change_owner_terminal_input(accounted):
+    import pty
+
+    child = "import os; os.set_blocking(0, True); print(os.isatty(0)); print(os.read(0, 1))"
+    owner = f"""
+import asyncio, os, shlex, sys
+from wairu.sessions.local_process import run_local_command
+
+command = shlex.join([sys.executable, '-B', '-c', {child!r}])
+options = {{'on_usage': lambda usage: None}} if {accounted!r} else {{}}
+result = asyncio.run(run_local_command(command, timeout_seconds=0.5, output_limit=200, **options))
+assert not os.get_blocking(0), result
+assert result == {{'returncode': 0, 'stdout': "False\\nb''\\n", 'stderr': '', 'timed_out': False}}, result
+"""
+    master, slave = pty.openpty()
+    try:
+        os.set_blocking(slave, False)
+        completed = subprocess.run([sys.executable, "-B", "-c", owner], stdin=slave, capture_output=True, timeout=8)
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert completed.returncode == 0, completed.stderr.decode()
 
 
 async def test_accounted_shell_keeps_concurrent_child_usage_separate():

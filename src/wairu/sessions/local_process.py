@@ -269,22 +269,21 @@ async def run_local_command(
     on_usage: Callable[[dict], None] | None = None,
     on_process_sample: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
-    """Run shell text or exact argv with bounded output and process-group cancellation."""
+    """Run a command with isolated input, bounded output and process-group cancellation."""
     capture = _CommandCapture(output_limit, excerpt=output_excerpt)
     loop = asyncio.get_running_loop()
     options = {
         "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
         "start_new_session": os.name == "posix",
+        "stdin": asyncio.subprocess.DEVNULL if stdin_data is None else asyncio.subprocess.PIPE,
     }
     if (sys.platform == "linux" and on_usage is not None and isinstance(command, str)
             and stdin_data is None and on_started is None and not termination_grace):
         return await _run_accounted_shell(command, capture, options, timeout_seconds, on_usage, on_process_sample)
-    stdin = asyncio.subprocess.PIPE if stdin_data is not None else None
     if isinstance(command, str):
-        pending = loop.subprocess_shell(lambda: capture, command, stdin=stdin, **options)
+        pending = loop.subprocess_shell(lambda: capture, command, **options)
     else:
-        pending = loop.subprocess_exec(lambda: capture, *command,
-                                       stdin=asyncio.subprocess.DEVNULL if stdin is None else stdin, **options)
+        pending = loop.subprocess_exec(lambda: capture, *command, **options)
     spawn = asyncio.create_task(pending)
     try:
         transport, _ = await asyncio.shield(spawn)

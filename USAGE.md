@@ -3783,6 +3783,9 @@ from the child process environment. Build variables and tools on `PATH`
 remain available. Operator-started `wairu jobs start` commands inherit the
 environment you supply.
 
+`run_command` starts with closed stdin. For a command that needs terminal
+input, use a PTY job or an interactive shell.
+
 #### Run a shell command from chat
 
 Type `!git status --short` or `/shell git status --short` in local Wairu.
