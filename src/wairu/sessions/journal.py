@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wairu.config import get_user_data_dir
 from wairu.sessions.conversation_index import install_conversation_index
 
 _VERSION = 1
@@ -264,10 +265,7 @@ class SessionJournal:
 
 
 def default_journal() -> SessionJournal:
-    data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
-    if not data_home.is_absolute():
-        data_home = Path.home() / ".local" / "share"
-    return SessionJournal(data_home / "wairu" / "journal")
+    return SessionJournal(get_user_data_dir() / "journal")
 
 
 class JournalWriter:

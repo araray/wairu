@@ -5990,8 +5990,9 @@ These apply to the top-level `wairu` invocation (before any subcommand):
 > `-m` means `--model`. The global `--provider` / `--model` (used with
 > `--print`) have **no** short form.
 
-All logs are always written to `~/.local/share/wairu/logs/wairu.log`;
-`--verbose` / `--debug` additionally mirror them to the console.
+The CLI writes `wairu/logs/wairu.log` under the absolute `XDG_DATA_HOME`, which
+defaults to `~/.local/share`. The journal uses the same data home. Use
+`--verbose` or `--debug` to mirror logs to the console.
 
 ## Commands
 
@@ -11555,7 +11556,7 @@ start fresh with `wairu run`.
 
 ```bash
 wairu --debug run
-# All runs also log to ~/.local/share/wairu/logs/wairu.log
+# Default log file is ~/.local/share/wairu/logs/wairu.log
 ```
 
 ### Getting help

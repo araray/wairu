@@ -7,6 +7,7 @@ Configuration is loaded via llmcore's confy integration.
 """
 
 import importlib.resources
+import os
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,14 @@ def get_user_config_path() -> Path:
         Path to ~/.config/wairu/config.toml
     """
     return Path.home() / ".config" / "wairu" / "config.toml"
+
+
+def get_user_data_dir() -> Path:
+    """Locate Wairu's data under an absolute XDG data home or the default."""
+    data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not data_home.is_absolute():
+        data_home = Path.home() / ".local" / "share"
+    return data_home / "wairu"
 
 
 def llmcore_config_path(explicit: str | Path | None) -> str | None:

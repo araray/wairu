@@ -41,6 +41,7 @@ from wairu.cli.commands.swarm import app as swarm_app
 from wairu.cli.commands.turn import app as turn_app
 from wairu.cli.commands.workflow import app as workflow_app
 from wairu.cli.commands.worktree import app as worktree_app
+from wairu.config import get_user_data_dir
 from wairu.exceptions import WairuError
 
 
@@ -135,8 +136,8 @@ def configure_logging(
     """
     Configure logging based on CLI flags and config file.
 
-    All log messages are written to a rotating log file at
-    ``~/.local/share/wairu/logs/wairu.log``.  Console output is
+    All log messages are written to ``wairu/logs/wairu.log`` under the
+    effective XDG data home. Console output is
     suppressed by default; ``--verbose`` adds INFO-level console
     output and ``--debug`` adds DEBUG-level.
 
@@ -171,7 +172,7 @@ def configure_logging(
             level = level_names.get(level_str.upper(), level)
 
     # ── File handler (always active) ─────────────────────────────
-    log_dir = Path.home() / ".local" / "share" / "wairu" / "logs"
+    log_dir = get_user_data_dir() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "wairu.log"
 
