@@ -10900,14 +10900,21 @@ address bar and keeps it in tab storage. Stop the bridge with Ctrl+C to end
 access. Use `--port PORT` for a fixed loopback port.
 
 Select a recorded turn or enter its full ID. The transcript follows committed
-events and can page back. The other views open the saved conversation plan,
-reviewed file diffs, job output and verified artifact ranges. Pending tool
-requests include the recorded arguments and any saved patch.
+events and can page back. Live model output and MCP tool progress appear below
+the saved transcript while the corresponding work is active. The other views
+open the saved conversation plan, reviewed file diffs, job output and verified
+artifact ranges. Pending tool requests include the recorded arguments and any
+saved patch.
+
+Switch to **Workflows** to follow a run's steps, dependencies and mapped work.
+Open a worker roster or a swarm or council timeline from its admitted step.
+Use **Artifacts** for the run's published deliverables. The address bar retains
+the selected turn or workflow ID when you reload the tab.
 
 To approve or deny a reviewed proposal from the browser, start the bridge
 with `--control` and use a writable host. Decisions go to the same journal
-the terminal follows. The original turn runs the approved work. If the host
-disconnects, the browser keeps its transcript cursor and reconnects for
+the terminal follows. The original turn or workflow runs the approved work.
+If the host disconnects, the browser keeps its transcript cursor and reconnects for
 reads. Check the transcript for a decision or reopen a still-pending proposal
 before acting again.
 

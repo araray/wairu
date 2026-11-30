@@ -5,10 +5,10 @@ const tokenKey = "wairu.companion";
 const fragment = location.hash.slice(1);
 if (/^[0-9a-f]{64}$/.test(fragment)) {
   sessionStorage.setItem(tokenKey, fragment);
-  history.replaceState(null, "", location.pathname);
+  history.replaceState(null, "", location.pathname + location.search);
 }
 const token = sessionStorage.getItem(tokenKey);
-const state = {turn: null, view: "transcript", cursor: null, start: null, pending: [], control: false};
+const state = {scope: "turns", turn: null, run: null, cursor: null, start: null, control: false, generation: 0};
 
 function safe(value) {
   return String(value).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
@@ -58,9 +58,17 @@ async function api(path, data) {
 }
 
 const turnPath = turn => "turns/" + turn;
+const runPath = run => "workflows/" + run;
+const stepPath = (run, step) => runPath(run) + "/steps/" + encodeURIComponent(step);
 const bytes = raw => Uint8Array.from(atob(raw), char => char.charCodeAt(0));
-const status = text => byId("connection").textContent = text;
 const code = (id, suffix) => turnPath(id) + "/" + suffix;
+const pretty = value => String(value).replaceAll("_", " ");
+
+function status(text) {
+  byId("connection").textContent = text;
+  document.body.classList.toggle("offline", text === "Disconnected");
+  if (text === "Disconnected") renderLive(null);
+}
 
 function rangeReader(container, load, {binary = false, more = page => page.next_offset} = {}) {
   const pre = element("pre");
@@ -105,16 +113,18 @@ function eventRow(row, turn) {
   return card;
 }
 
-async function listTurns() {
-  const result = await api("turns");
+async function listWorkspace() {
+  const {scope, generation} = state;
+  const result = await api(scope);
+  if (state.scope !== scope) return;
   state.control = result.control;
   byId("workspace").textContent = result.workspace;
   const list = byId("turns");
-  const key = JSON.stringify(result.streams.map(row => [row.id, row.created]));
+  const key = JSON.stringify([scope, result.streams.map(row => [row.id, row.created, row.ritual])]);
   if (key !== list.dataset.key) {
     list.replaceChildren(...result.streams.map(row => {
       const item = element("li");
-      const open = button(row.id.slice(0, 12), () => openTurn(row.id));
+      const open = button(row.ritual || row.id.slice(0, 12), () => openRecord(row.id));
       open.dataset.turn = row.id;
       open.title = row.id;
       const date = new Date(row.created);
@@ -124,78 +134,86 @@ async function listTurns() {
     }));
     list.dataset.key = key;
   }
-  for (const node of list.querySelectorAll("button")) node.setAttribute("aria-current", String(node.dataset.turn === state.turn));
+  markSelection();
   status(state.control ? "Connected · approval control" : "Connected · read-only");
-  if (!state.turn && result.streams.length) await openTurn(result.streams[0].id);
+  if (!state.turn && !state.run && generation === state.generation && result.streams.length) {
+    await openRecord(result.streams[0].id);
+  }
 }
 
-function approvals(pending, turn) {
+function approvals(pending) {
   const target = byId("approval-list");
-  const key = JSON.stringify([turn, state.control, pending.map(row => row.request_id)]);
+  const key = JSON.stringify([state.generation, state.control, pending.map(row => row.path)]);
   byId("approvals").hidden = pending.length === 0;
   if (target.dataset.key === key) return;
   target.dataset.key = key;
-  target.replaceChildren(...pending.map(row =>
-    button(row.tool + " · #" + row.seq, () => reviewApproval(turn, row.request_id))));
+  target.replaceChildren(...pending.map(row => button(row.label, () => reviewApproval(row.path))));
   byId("approval-detail").replaceChildren();
 }
 
-async function reviewApproval(turn, id) {
+async function reviewApproval(path) {
+  const {generation} = state;
   const target = byId("approval-detail");
   const marker = element("p", "Opening approval");
   target.replaceChildren(marker);
-  const path = code(turn, "approvals/" + id);
   const offer = await api(path);
-  if (state.turn !== turn || !marker.isConnected) return;
+  if (!marker.isConnected) return;
   const card = element("div");
   target.replaceChildren(card);
   if (offer.state !== "pending") {
     card.append(element("p", "This request is " + offer.state + "."));
     return;
   }
-  card.append(element("pre", JSON.stringify(offer.arguments, null, 2)));
-  if (offer.diff) card.append(element("pre", offer.diff));
+  if (offer.approval_expires_at) {
+    const expiry = new Date(offer.approval_expires_at * 1000);
+    card.append(element("p", "Offer expires " + expiry.toLocaleString()));
+  }
+  const {diff, ...request} = offer.request || {};
+  card.append(element("pre", JSON.stringify(offer.arguments ?? request, null, 2)));
+  if (offer.diff || diff) card.append(element("pre", offer.diff || diff));
   if (!offer.review) return;
-  const choices = element("div", undefined, "row");
+  const choices = element("div", undefined, "row approval-actions");
   for (const approved of [true, false]) {
     choices.append(button(approved ? "Approve this proposal" : "Deny this proposal", async () => {
       choices.replaceChildren(element("p", "Recording decision"));
       try {
         const receipt = await api(path, {...offer.review, approved});
-        if (turn === state.turn) notice(receipt.approved ? "Approval recorded." : "Denial recorded.");
+        if (generation === state.generation) notice((receipt.approved ?? receipt.state === "approved")
+          ? "Approval recorded." : "Denial recorded.");
       } catch (error) {
-        if (turn === state.turn) notice(error.message + " Check the transcript or reopen a pending approval.");
+        if (generation === state.generation) notice(error.message + " Check the saved state before deciding again.");
       } finally {
         choices.remove();
       }
-      if (turn === state.turn) await pollTurn().catch(() => status("Disconnected"));
+      if (generation === state.generation) await pollSelection().catch(() => status("Disconnected"));
     }));
   }
   card.append(choices);
 }
 
 async function pollTurn() {
-  const {turn, cursor} = state;
+  const {turn, cursor, generation} = state;
   if (!turn) return;
   const page = await api(turnPath(turn) + (cursor === null ? "" : "?after=" + cursor));
-  if (state.turn !== turn || state.cursor !== cursor) return;
+  if (state.generation !== generation || state.cursor !== cursor) return;
   state.start ??= page.after;
   state.cursor = page.next_after;
   byId("earlier").hidden = state.start === 0;
   byId("turn-state").textContent = safe(page.turn_state + " · through #" + page.through_seq);
   byId("records").append(...page.records.map(row => eventRow(row, turn)));
-  approvals(page.pending, turn);
+  approvals(page.pending.map(row => ({label: row.tool + " · #" + row.seq, path: code(turn, "approvals/" + row.request_id)})));
+  renderLive(page.live);
 }
 
 async function earlier() {
-  const {turn, start} = state;
+  const {turn, start, generation} = state;
   if (!start) return;
   const first = Math.max(0, start - 60);
   const rows = [];
   let next = first;
   while (next < start) {
     const page = await api(turnPath(turn) + "?after=" + next + "&through=" + start);
-    if (state.turn !== turn || state.start !== start) return;
+    if (state.generation !== generation || state.start !== start) return;
     rows.push(...page.records.map(row => eventRow(row, turn)));
     if (page.next_after <= next) throw Error("Transcript cursor did not advance.");
     next = page.next_after;
@@ -205,20 +223,185 @@ async function earlier() {
   byId("earlier").hidden = first === 0;
 }
 
-async function openTurn(value) {
-  const turn = value.toLowerCase().replaceAll("-", "");
-  if (!/^[0-9a-f]{32}$/.test(turn)) throw Error("Enter a recorded turn ID.");
-  Object.assign(state, {turn, cursor: null, start: null});
+function markSelection() {
+  for (const node of byId("turns").querySelectorAll("button")) {
+    node.setAttribute("aria-current", String(node.dataset.turn === (state.turn || state.run)));
+  }
+}
+
+function selectRecord(id) {
+  const workflow = state.scope === "workflows";
+  Object.assign(state, {turn: workflow ? null : id, run: workflow ? id : null, cursor: null, start: null,
+    generation: state.generation + 1});
   byId("records").replaceChildren();
+  const list = byId("workflow-steps");
+  list.replaceChildren();
+  delete list.dataset.key;
+  byId("workflow-source").replaceChildren();
+  byId("workflow-timeline").replaceChildren();
+  byId("workflow-timeline").hidden = true;
   byId("earlier").hidden = true;
   byId("turn-state").textContent = "";
-  byId("views").hidden = false;
-  byId("selection").textContent = turn;
-  for (const node of byId("turns").querySelectorAll("button")) node.setAttribute("aria-current", String(node.dataset.turn === turn));
+  byId("views").hidden = workflow || !id;
+  byId("workflow-views").hidden = !workflow || !id;
+  byId("selection").textContent = id || (workflow ? "Select a workflow" : "Select a recorded turn");
+  const search = id ? "?" + (workflow ? "workflow" : "turn") + "=" + id : "";
+  history.replaceState(null, "", location.pathname + search);
+  markSelection();
   notice();
-  approvals([], turn);
-  showView("transcript");
-  await pollTurn();
+  approvals([]);
+  renderLive(null);
+  showView(id ? workflow ? "steps" : "transcript" : null);
+}
+
+async function openRecord(value) {
+  const id = value.toLowerCase().replaceAll("-", "");
+  if (!/^[0-9a-f]{32}$/.test(id)) throw Error("Enter a recorded ID.");
+  selectRecord(id);
+  await pollSelection();
+}
+
+function selectScope(scope) {
+  state.scope = scope;
+  for (const node of byId("scopes").querySelectorAll("button")) {
+    node.setAttribute("aria-pressed", String(node.dataset.scope === scope));
+  }
+  const workflow = scope === "workflows";
+  byId("turn-heading").textContent = workflow ? "Recent workflows" : "Recorded turns";
+  byId("record-label").textContent = workflow ? "Open by workflow ID" : "Open by turn ID";
+  byId("turn-id").value = "";
+  byId("turns").replaceChildren();
+  delete byId("turns").dataset.key;
+  selectRecord(null);
+}
+
+function renderLive(snapshot) {
+  const live = byId("live");
+  const progress = snapshot?.tool_progress;
+  const active = snapshot?.state === "streaming" || snapshot?.state === "unavailable";
+  live.hidden = !active && !progress;
+  const heading = byId("live-heading");
+  const offset = byId("live-offset");
+  const text = byId("live-text");
+  offset.hidden = !active || !snapshot.offset;
+  offset.textContent = offset.hidden ? "" : "Showing live text from byte " + snapshot.offset;
+  if (progress) {
+    const value = progress.total == null ? progress.progress : progress.progress + " / " + progress.total;
+    heading.textContent = safe(progress.name + " · " + value);
+  } else if (active) {
+    heading.textContent = snapshot.state === "streaming" && snapshot.text
+      ? "Live model output · request #" + snapshot.attempt_seq : "Waiting for model output · request #" + snapshot.attempt_seq;
+  } else {
+    heading.textContent = "";
+  }
+  const visible = active && snapshot.text ? safe(snapshot.text) : "";
+  if (text.textContent !== visible) text.textContent = visible;
+  text.hidden = !visible;
+}
+
+async function pollSelection() {
+  if (state.scope === "workflows") await pollWorkflow();
+  else await pollTurn();
+}
+
+function structuredDetails(label, value) {
+  const block = element("details");
+  block.append(element("summary", label), element("pre", JSON.stringify(value, null, 2)));
+  return block;
+}
+
+async function pollWorkflow() {
+  const {run, generation} = state;
+  if (!run) return;
+  const graph = await api(runPath(run));
+  if (generation !== state.generation) return;
+  state.control = graph.control;
+  byId("selection").textContent = safe(graph.plan.ritual);
+  byId("turn-state").textContent = safe(pretty(graph.state) + " · through #" + graph.through_seq);
+  const source = byId("workflow-source");
+  if (!source.firstChild) {
+    source.append(element("small", run + " · concurrency " + graph.plan.jobs));
+    if (graph.coding_turn) source.append(button("Open originating turn", async () => {
+      selectScope("turns");
+      await openRecord(graph.coding_turn.id);
+      await listWorkspace();
+    }));
+  }
+  const pending = graph.plan.steps.filter(item => graph.steps[item.id].state === "awaiting_approval")
+    .map(item => ({label: item.id + " · " + item.tool,
+      path: stepPath(run, item.id) + "/approvals/" + graph.steps[item.id].approval}));
+  approvals(pending);
+  const list = byId("workflow-steps");
+  const key = JSON.stringify([graph.plan.sha256, graph.steps]);
+  if (key === list.dataset.key) return;
+  const expanded = new Set([...list.querySelectorAll("[open][data-detail]")].map(node => node.dataset.detail));
+  list.replaceChildren(...graph.plan.steps.map(spec => {
+    const row = workflowStep(run, spec, graph.steps[spec.id]);
+    for (const detail of row.querySelectorAll("[data-detail]")) detail.open = expanded.has(detail.dataset.detail);
+    return row;
+  }));
+  list.dataset.key = key;
+}
+
+function workflowStep(run, spec, record) {
+  const parent = record.map_step || record.program_step;
+  const row = element("li", undefined, parent ? "event child-step" : "event");
+  const header = element("header");
+  header.append(element("strong", spec.id), element("span", pretty(record.state)), element("small", spec.tool));
+  row.append(header);
+  if (spec.needs.length) row.append(element("p", "Depends on " + spec.needs.join(", ")));
+  if (parent) row.append(element("p", "Child of " + parent + (record.path ? " · " + record.path : "")));
+  if (record.reason) row.append(element("p", record.reason));
+  if (record.artifact) row.append(element("p", record.artifact.label + " · " + record.artifact.retained_bytes + " bytes"));
+  if (record.export_names) row.append(element("small", "Exports " + record.export_names.join(", ")));
+  if (record.model_activity) {
+    const model = structuredDetails("Model activity", record.model_activity);
+    model.dataset.detail = spec.id + "/model";
+    row.append(model);
+  }
+  const members = record.live_roster?.members || record.service?.members;
+  if (members?.length) {
+    const list = element("ul");
+    for (const worker of members) {
+      const workerStatus = ["#" + worker.ordinal, worker.item, pretty(worker.state), worker.confirmed_reads + " reads"];
+      const item = element("li", workerStatus.join(" · "));
+      if (worker.summary) item.append(element("p", worker.summary));
+      list.append(item);
+    }
+    const roster = element("details");
+    roster.dataset.detail = spec.id + "/roster";
+    roster.append(element("summary", "Workers · " + members.length), list);
+    row.append(roster);
+  }
+  const council = spec.tool === "council.review";
+  if ((council || spec.tool === "swarm.review") && record.call_id
+      && (record.service || record.live_roster || record.state === "running")) {
+    const actions = element("div", undefined, "row");
+    actions.append(button(council ? "Council timeline" : "Swarm timeline",
+      () => showWorkflowTimeline(run, spec.id, record.call_id)));
+    row.append(actions);
+  }
+  return row;
+}
+
+async function showWorkflowTimeline(run, step, child) {
+  const target = byId("workflow-timeline");
+  const panel = element("div", undefined, "panel");
+  target.replaceChildren(panel);
+  target.hidden = false;
+  panel.append(element("h3", step + " timeline"), element("p", "Loading"));
+  const timeline = await api(stepPath(run, step) + "/children/" + child);
+  if (!panel.isConnected) return;
+  const header = element("div", undefined, "row");
+  header.append(element("h3", step + " timeline"), button("Refresh timeline", () => showWorkflowTimeline(run, step, child)),
+    button("Close timeline", () => { target.hidden = true; target.replaceChildren(); }));
+  const raw = timeline.report;
+  panel.replaceChildren(header, element("p", "Committed through #" + raw.journal_tail));
+  for (const [label, items] of [["Council events", raw.events], ["Batch events", raw.batch_events],
+                               ["Worker events", raw.worker_events], ["Board events", raw.tower_events]]) {
+    if (items?.length) panel.append(structuredDetails(label + " · " + items.length, items));
+  }
+  target.scrollIntoView({block: "nearest"});
 }
 
 async function showDiff(panel, turn, operation, page = 1) {
@@ -267,9 +450,10 @@ async function showJobs(panel, turn) {
   panel.replaceChildren(jobs.length ? list : element("p", "No recorded jobs."), output);
 }
 
-async function showArtifacts(panel, turn, after = 0, through) {
+async function showArtifacts(panel, scopePath, after = 0, through) {
   const query = "?after=" + after + (through ? "&through=" + through : "");
-  const page = await api(code(turn, "artifacts") + query);
+  const path = scopePath + "/artifacts";
+  const page = await api(path + query);
   const list = element("ul", undefined, "list");
   const output = element("div");
   for (const record of page.artifacts) {
@@ -278,9 +462,9 @@ async function showArtifacts(panel, turn, after = 0, through) {
     const open = button(name, async () => {
       const range = element("div");
       output.replaceChildren(element("h3", name), range);
-      const path = code(turn, "artifacts/" + record.artifact_id) + "?expected=" + record.sha256;
+      const artifact = path + "/" + record.artifact_id + "?expected=" + record.sha256;
       const binary = !/^(text\/|application\/(json|xml))/.test(record.media_type || "");
-      await rangeReader(range, offset => api(path + "&offset=" + offset), {binary});
+      await rangeReader(range, offset => api(artifact + "&offset=" + offset), {binary});
     });
     open.disabled = record.state !== "available";
     line.append(open, element("small", record.retained_bytes + " bytes · " + record.state));
@@ -288,19 +472,21 @@ async function showArtifacts(panel, turn, after = 0, through) {
   }
   panel.replaceChildren(page.artifacts.length ? list : element("p", "No retained artifacts."));
   const actions = element("div", undefined, "row");
-  if (after) actions.append(button("First page", () => showArtifacts(panel, turn, 0, page.through_seq)));
+  if (after) actions.append(button("First page", () => showArtifacts(panel, scopePath, 0, page.through_seq)));
   if (page.next_after != null) actions.append(button("Next artifacts",
-    () => showArtifacts(panel, turn, page.next_after, page.through_seq)));
+    () => showArtifacts(panel, scopePath, page.next_after, page.through_seq)));
   panel.append(actions, output);
 }
 
 async function showView(view) {
-  state.view = view;
-  for (const node of byId("views").querySelectorAll("button")) node.setAttribute("aria-pressed", String(node.dataset.view === view));
+  for (const node of document.querySelectorAll("#views button, #workflow-views button")) {
+    node.setAttribute("aria-pressed", String(node.dataset.view === view));
+  }
   byId("transcript").hidden = view !== "transcript";
+  byId("workflow").hidden = view !== "steps";
   const inspector = byId("inspector");
-  inspector.hidden = view === "transcript";
-  if (view === "transcript") {
+  inspector.hidden = !view || view === "transcript" || view === "steps";
+  if (inspector.hidden) {
     inspector.replaceChildren();
     return;
   }
@@ -323,7 +509,7 @@ async function showView(view) {
     }
     if (view === "diff") await showDiff(panel, turn);
     if (view === "jobs") await showJobs(panel, turn);
-    if (view === "artifacts") await showArtifacts(panel, turn);
+    if (view === "artifacts") await showArtifacts(panel, state.run ? runPath(state.run) : turnPath(turn));
   } catch (error) {
     panel.replaceChildren(element("p", error.message));
   }
@@ -331,19 +517,28 @@ async function showView(view) {
 
 byId("open-turn").addEventListener("submit", event => {
   event.preventDefault();
-  openTurn(byId("turn-id").value.trim()).catch(error => notice(error.message));
+  openRecord(byId("turn-id").value.trim()).catch(error => notice(error.message));
 });
-byId("views").addEventListener("click", event => {
-  if (event.target.dataset.view) showView(event.target.dataset.view);
+byId("scopes").addEventListener("click", event => {
+  const scope = event.target.dataset.scope;
+  if (scope && scope !== state.scope) {
+    selectScope(scope);
+    listWorkspace().catch(error => notice(error.message));
+  }
 });
+for (const id of ["views", "workflow-views"]) {
+  byId(id).addEventListener("click", event => {
+    if (event.target.dataset.view) showView(event.target.dataset.view);
+  });
+}
 byId("earlier").addEventListener("click", () => earlier().catch(error => notice(error.message)));
 
 async function follow() {
   let ticks = 0;
   while (true) {
     try {
-      if (ticks % 5 === 0) await listTurns();
-      await pollTurn();
+      if (ticks % 5 === 0) await listWorkspace();
+      await pollSelection();
       status(state.control ? "Connected · approval control" : "Connected · read-only");
       ticks++;
     } catch (error) {
@@ -354,5 +549,9 @@ async function follow() {
     await new Promise(resolve => setTimeout(resolve, 1500));
   }
 }
+const params = new URLSearchParams(location.search);
+if (params.has("workflow")) selectScope("workflows");
+const fromLink = params.get(state.scope === "workflows" ? "workflow" : "turn");
+if (fromLink && /^[0-9a-f]{32}$/.test(fromLink)) selectRecord(fromLink);
 if (!token) notice("Open the companion link printed by Wairu.");
 follow();

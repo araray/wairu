@@ -1186,6 +1186,20 @@ class HostClient:
             raise ValueError("Unknown task board view")
         return await self._read_view(f"swarm.board.{view}", "swarm.board.page", **scope)
 
+    async def workflow_catalog(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List workflows without opening their plans or inputs."""
+        reply = await self.call("workflow.list", limit=limit)
+        rows = reply.get("streams")
+        if (
+            not isinstance(rows, list) or len(rows) > limit
+            or not all(isinstance(row, dict) and isinstance(row.get("id"), str) and _HANDLE.fullmatch(row["id"])
+                       and isinstance(row.get("ritual"), str) and isinstance(row.get("created"), str)
+                       and type(row.get("tail")) is int and row["tail"] >= 1 for row in rows)
+            or len({row["id"] for row in rows}) != len(rows)
+        ):
+            raise HostConnectionError("Invalid workflow catalog")
+        return rows
+
     async def workflow_view(self, run_id: str) -> dict[str, Any]:
         """Read the committed graph and current admitted child progress."""
         run = UUID(run_id).hex

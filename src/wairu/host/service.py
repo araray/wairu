@@ -109,7 +109,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "transcript.window", "transcript.window.page", "conversation.transcript.text",
          "job.list", "job.read", "job.completions", "job.review-completions",
          "artifact.list", "artifact.open", "artifact.find", "artifact.transfer", "artifact.transfer.page",
-         "workflow.view", "workflow.view.page",
+         "workflow.list", "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
          "conversation.history.list", "conversation.history.show", "conversation.history.page",
@@ -965,6 +965,12 @@ class HostService:
                 return self._artifact_transfer_page(params)
             case "job.list" | "job.read" | "job.completions" | "job.review-completions" | "job.stop" | "job.detach":
                 return self._job(method, params)
+            case "workflow.list":
+                from wairu.sessions.workflow_views import workflow_catalog
+
+                require_fields(params, optional=("limit",))
+                limit = _number(params.get("limit", 50), "limit", 1, 100)
+                return {"streams": workflow_catalog(self.journal, self.workspace, limit)}
             case "workflow.view" | "workflow.approval.read" | "workflow.approval.status" | "workflow.approval.decide" | "workflow.timeline":
                 return self._workflow(method, params)
         raise HostError("unknown_method", "The negotiated host does not provide that method")

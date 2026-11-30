@@ -3,16 +3,25 @@
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 from base64 import b64decode
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from aiohttp import ClientSession
 
+from tests.integration.test_browser_companion import (
+    browser_bridge,
+    browser_expect,
+    open_browser,
+    request,
+)
 from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.unit.test_avui_app import run_terminal_case
 from tests.unit.test_workflows import plan, step
@@ -55,7 +64,7 @@ def shared_workspace(tmp_path):
 
 
 def companion_child(root, home, run_id, step_id, child_id, *, sibling):
-    """Inspect a real provider fixture's admitted lineage over a separate host."""
+    """Inspect an admitted child through both the native and browser protocols."""
     async def inspect():
         with TemporaryDirectory(prefix="wairu-sock-") as directory:
             endpoint = Path(directory) / "host.sock"
@@ -66,6 +75,24 @@ def companion_child(root, home, run_id, step_id, child_id, *, sibling):
                     with pytest.raises(HostError) as wrong:
                         await host.workflow_timeline(run_id, sibling, child_id)
                     assert wrong.value.error["code"] == "not_found"
+                    with browser_bridge(root, endpoint) as viewer:
+                        async with ClientSession() as session, AsyncExitStack() as browser:
+                            workflow = f"api/workflows/{run_id}/steps/"
+                            shared = await request(session, viewer, f"{workflow}{step_id}/children/{child_id}")
+                            assert shared["step"] == step_id and shared["child_id"] == child_id
+                            assert shared["kind"] == timeline["kind"]
+                            scope = "parent" if shared["kind"] == "review" else "workflow"
+                            assert shared["report"][scope] == timeline["report"][scope]
+                            await request(session, viewer, f"{workflow}{sibling}/children/{child_id}", status=404)
+                            if find_spec("websocket") and (shutil.which("google-chrome") or shutil.which("chromium")):
+                                profile = Path(browser.enter_context(TemporaryDirectory(prefix="browser-", dir=root)))
+                                link = viewer._replace(url=f"{viewer.url}?workflow={run_id}")
+                                evaluate = await open_browser(browser, profile, link)
+                                caption = "Swarm timeline" if shared["kind"] == "review" else "Council timeline"
+                                select = f"[...document.querySelectorAll('#workflow-steps button')].find(n => n.textContent === {json.dumps(caption)})"
+                                await browser_expect(evaluate, "!!" + select)
+                                await asyncio.to_thread(evaluate, select + ".click()")
+                                await browser_expect(evaluate, "document.querySelector('#workflow-timeline').innerText.includes('Committed through #')")
                     return graph["steps"][step_id], timeline
 
     return asyncio.run(inspect())

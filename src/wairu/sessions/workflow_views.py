@@ -1,7 +1,7 @@
 """Read workflow progress and child receipts without driving the coordinator."""
 
 from wairu.sessions.coding_program_contract import require_live_program
-from wairu.sessions.journal import JournalConflict
+from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
 from wairu.sessions.trace_catalog import workflow_model_captures_in
@@ -14,9 +14,23 @@ from wairu.sessions.workflow_model_observation import (
     workflow_model_scope_in,
 )
 from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
-from wairu.sessions.workflows import ACTIVE_STATES
+from wairu.sessions.workflows import ACTIVE_STATES, CATEGORY
 
 WORKFLOW_VIEW_SCHEMA = "wairu.workflow.view.v1"
+
+
+def workflow_catalog(journal, workspace, limit):
+    """List run identities and names without reopening each run or exposing its inputs."""
+    try:
+        with journal.transaction() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT s.id, s.created, s.tail, json_extract(e.body,'$.plan.ritual') AS ritual
+                   FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='workflow.opened'
+                   WHERE s.workspace=? AND s.category=? ORDER BY s.created DESC, s.id LIMIT ?""",
+                (workspace, CATEGORY, limit),
+            )]
+    except (FileNotFoundError, UninitializedJournal):
+        return []
 
 
 def observed_workflow(store, run_id):

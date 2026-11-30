@@ -26,6 +26,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+.offline .approval-actions { display: none; }
 body { margin: 0; background: var(--background); color: var(--ink); font: 15px/1.55 system-ui, sans-serif; }
 h1, h2, h3, p { margin: 0; overflow-wrap: anywhere; }
 h1 { font-size: 1.65rem; letter-spacing: -.04em; }
@@ -41,6 +42,13 @@ main { display: grid; grid-template-columns: minmax(14rem, 18rem) minmax(0, 1fr)
 .rail { padding: 1.15rem; border-right: 1px solid var(--line); }
 .rail form { margin: 1rem 0; }
 .rail label { color: var(--muted); font-size: .8rem; }
+.scope-switch { margin-bottom: .85rem; }
+.live { border-left: .25rem solid var(--accent); }
+#live-offset { color: var(--muted); font: .8rem/1.5 var(--mono); }
+#workflow-source { margin-bottom: .7rem; }
+.child-step { margin-left: clamp(.35rem, 2vw, 1.35rem); }
+.event details { margin-block: .45rem; }
+.event .row { margin-top: .45rem; }
 .detail { min-width: 0; padding: 1.25rem clamp(1rem, 3vw, 2.2rem) 2.5rem; }
 .detail-header, .row { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem .65rem; }
 .detail-header { justify-content: space-between; }

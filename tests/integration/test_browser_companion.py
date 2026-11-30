@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urldefrag
 from urllib.request import urlopen
+from uuid import uuid4
 
 import pytest
 from aiohttp import ClientSession
@@ -32,8 +33,17 @@ from tests.integration.test_interactive_coding import (
     _start,
     _stop,
 )
+from tests.unit.test_workflows import plan, step
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.live_response import (
+    publish_live_response,
+    publish_mcp_progress,
+    record_live_text,
+)
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.session_plans import change_plan
+from wairu.sessions.workflow_plan import PATCH, PRESENT
+from wairu.sessions.workflows import Workflows, WorkflowTools
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 workspace = coding_workspace
@@ -151,6 +161,17 @@ def approve_in_chrome(evaluate):
     eventually(lambda: evaluate("document.querySelector('#inspector')?.innerText.includes('+value = 2')"))
 
 
+async def open_browser(stack, root, link):
+    tab = chrome_tab(root, link)
+    evaluate = await asyncio.to_thread(tab.__enter__)
+    stack.push_async_callback(asyncio.to_thread, tab.__exit__, None, None, None)
+    return evaluate
+
+
+async def browser_expect(evaluate, expression):
+    await asyncio.to_thread(eventually, lambda: evaluate(expression))
+
+
 @pytest.mark.parametrize("approval_ui", ["http", "chrome"])
 async def test_browser_companion_observes_exact_receipts_and_survives_host_restart(workspace, approval_ui):
     if approval_ui == "chrome" and not (shutil.which("google-chrome") or shutil.which("chromium")):
@@ -205,9 +226,7 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
                                   headers=origin, status=409)
                     evaluate = None
                     if approval_ui == "chrome":
-                        tab = chrome_tab(root, control)
-                        evaluate = await asyncio.to_thread(tab.__enter__)
-                        browser.push_async_callback(asyncio.to_thread, tab.__exit__, None, None, None)
+                        evaluate = await open_browser(browser, root, control)
                         await asyncio.to_thread(approve_in_chrome, evaluate)
                     committed = await request(session, control, action, method="POST", data=decision, headers=origin)
                     assert committed["approved"] is True
@@ -263,3 +282,121 @@ async def test_browser_companion_observes_exact_receipts_and_survives_host_resta
                             assert any(row["id"] == job and row["label"] == "Fixture job" for row in rows)
                             job_output = await request(session, viewer, route + "/jobs/" + job)
                             assert b64decode(job_output["base64"]) == b"companions can read job output"
+
+
+async def test_browser_keeps_unsettled_text_and_mcp_progress_outside_the_journal(tmp_path):
+    turn = uuid4().hex
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+
+    def append(sequence, kind, body):
+        journal.append(
+            stream=turn, workspace=str(tmp_path), parent="owner", category="coding",
+            expected_tail=sequence - 1, command=str(sequence), kind=kind, body=body,
+        )
+
+    append(1, "turn.opened", {"parent_session": "owner", "display_prompt": "Saved opening."})
+    append(2, "attempt.started", {"completion": {"stream": True}})
+    route = "api/turns/" + turn
+    with TemporaryDirectory(prefix="ws-live-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(tmp_path, tmp_path, endpoint, "--read-only") as listener:
+            async with ready_socket(listener, endpoint, tmp_path), ClientSession() as session, AsyncExitStack() as browser:
+                with browser_bridge(tmp_path, endpoint) as link:
+                    evaluate = await open_browser(browser, tmp_path, link)
+                    await browser_expect(evaluate, "document.querySelector('#live-heading').innerText.includes('Waiting')")
+                    async with publish_live_response(journal.path, turn, 2):
+                        record_live_text("<think>hidden chain</think>Visible <script>literal</script> draft")
+                        await browser_expect(evaluate, "document.querySelector('#live-text').innerText.includes('Visible')")
+                        assert await asyncio.to_thread(evaluate,
+                            "document.querySelector('#live-text').textContent === 'Visible <script>literal</script> draft' "
+                            "&& document.querySelector('#live-text').childElementCount === 0 "
+                            "&& !document.querySelector('#records').innerText.includes('draft')",
+                        )
+                        page = await request(session, link, route)
+                        assert page["live"]["attempt_seq"] == 2
+                        assert "hidden chain" not in json.dumps(page)
+                        assert "live" not in await request(session, link, route + "?after=0&through=1")
+                        append(3, "attempt.settled", {})
+                        await browser_expect(evaluate, "document.querySelector('#live').hidden")
+                    append(4, "effect.started", {"step": 0, "call_id": "call", "proof": {"mcp_contract": "contract"}})
+                    async with publish_mcp_progress(journal.path, turn, 4, "index.search") as update:
+                        assert update is not None
+                        update(2, 4)
+                        await browser_expect(evaluate, "document.querySelector('#live-heading').innerText === 'index.search · 2 / 4'")
+                        update(3, 4)
+                        await browser_expect(evaluate, "document.querySelector('#live-heading').innerText === 'index.search · 3 / 4'")
+                        append(5, "turn.closed", {"response": "Saved final response."})
+                        await browser_expect(evaluate,
+                            "document.querySelector('#live').hidden && document.querySelector('#records').innerText.includes('Saved final response.')",
+                        )
+                    assert [event["kind"] for event in journal.replay(str(tmp_path), "coding", turn)] == [
+                        "turn.opened", "attempt.started", "attempt.settled", "effect.started", "turn.closed",
+                    ]
+
+
+async def test_browser_reviews_and_follows_workflow_steps_and_artifacts(tmp_path):
+    source = tmp_path / "report.md"
+    source.write_text("Draft\n")
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    store = Workflows(journal, tmp_path)
+    tools = await WorkflowTools.load(tmp_path, {})
+    records = [
+        step("edit", PATCH, {"path": "report.md", "old_string": "Draft", "new_string": "Reviewed bytes"}),
+        step("deliver", PRESENT, {"path": "report.md", "label": "Delivered report"}, needs=["edit"]),
+    ]
+    workflow = store.open(plan(tools, records))["id"]
+    first = (await store.run(workflow, tools))["steps"]["edit"]
+    foreign = tmp_path / "another"
+    foreign.mkdir()
+    foreign_tools = await WorkflowTools.load(foreign, {})
+    unrelated = Workflows(journal, foreign).open(plan(foreign_tools, [records[0]]))["id"]
+
+    route = "api/workflows/" + workflow
+    approval = route + "/steps/edit/approvals/" + first["approval"]
+    with TemporaryDirectory(prefix="ws-flow-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(tmp_path, tmp_path, endpoint) as listener:
+            async with ready_socket(listener, endpoint, tmp_path) as observer, ClientSession() as session, AsyncExitStack() as browser:
+                with browser_bridge(tmp_path, endpoint) as viewer, browser_bridge(tmp_path, endpoint, "--control") as controller:
+                    listing = await request(session, viewer, "api/workflows")
+                    assert [row["id"] for row in listing["streams"]] == [workflow]
+                    await request(session, viewer, "api/workflows/" + unrelated, status=404)
+                    graph = await request(session, viewer, route)
+                    assert graph["plan"]["steps"][1]["needs"] == ["edit"]
+                    assert "request" not in graph["steps"]["edit"]
+                    assert "review" not in await request(session, viewer, approval)
+                    offer = await request(session, controller, approval)
+                    assert offer["request"] == first["request"]
+                    decision = {**offer["review"], "approved": True}
+                    with_viewer = {"Origin": viewer.url.rstrip("/")}
+                    with_control = {"Origin": controller.url.rstrip("/")}
+                    await request(session, viewer, approval, method="POST", data=decision, headers=with_viewer, status=403)
+                    wrong = approval.replace("/steps/edit/", "/steps/deliver/")
+                    await request(session, controller, wrong, method="POST", data=decision, headers=with_control, status=409)
+                    evaluate = await open_browser(browser, tmp_path, controller)
+                    await browser_expect(evaluate, "!!document.querySelector('[data-scope=workflows]')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('[data-scope=workflows]').click()")
+                    await browser_expect(evaluate, "document.querySelector('#workflow-steps').innerText.includes('Depends on edit')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('#approval-list button').click()")
+                    await browser_expect(evaluate, "document.querySelector('#approval-detail').innerText.includes('+Reviewed bytes')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('.approval-actions button').click()")
+                    await browser_expect(evaluate, "document.querySelector('#notice').innerText.includes('Approval recorded')")
+                    receipt = await observer.workflow_approval(workflow, "edit", first["approval"])
+                    assert receipt["state"] == "approved" and source.read_text() == "Draft\n"
+                    assert await request(session, controller, approval, method="POST", data=decision, headers=with_control) == receipt
+
+                    next_offer = (await store.run(workflow, tools))["steps"]["deliver"]
+                    await browser_expect(evaluate, "document.querySelector('#approval-list').innerText.includes('deliver')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('#approval-list button').click()")
+                    await browser_expect(evaluate, "!!document.querySelector('.approval-actions button')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('.approval-actions button').click()")
+                    await browser_expect(evaluate, "document.querySelector('#approval-list').childElementCount === 0")
+                    assert (await observer.workflow_approval(workflow, "deliver", next_offer["approval"]))["state"] == "approved"
+                    assert (await store.run(workflow, tools))["state"] == "completed"
+                    await browser_expect(evaluate, "document.querySelector('#turn-state').innerText.includes('completed')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('#workflow-views [data-view=artifacts]').click()")
+                    await browser_expect(evaluate, "document.querySelector('#inspector').innerText.includes('Delivered report')")
+                    await asyncio.to_thread(evaluate, "document.querySelector('#inspector li button').click()")
+                    await browser_expect(evaluate, "document.querySelector('#inspector pre').innerText.includes('Reviewed bytes')")
+                    assert source.read_bytes() == b"Reviewed bytes\n"
+                    assert await asyncio.to_thread(evaluate, "location.search.startsWith('?workflow=') && location.hash === ''")
