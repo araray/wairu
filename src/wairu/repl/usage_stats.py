@@ -1478,7 +1478,9 @@ def _checkpoints(report):
 
 def _checkpoint_row(checkpoint):
     summary = f"after {checkpoint['after_rounds']} tool rounds"
-    if "ready_command_sha256" in checkpoint:
+    if (step := checkpoint.get("step")) is not None and step > checkpoint["after_rounds"]:
+        summary = f"at step {step}, deferred from round {checkpoint['after_rounds']}"
+    elif "ready_command_sha256" in checkpoint:
         if ready := checkpoint.get("ready_result_sequence"):
             summary = f"at step {checkpoint['step']} following readiness result #{ready}"
         elif "step" in checkpoint:

@@ -12,8 +12,10 @@ EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_EVIDENCE_VERSION = 1
 REQUIRED_CHECK_TAIL_EVIDENCE_VERSION = 2
 REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION = 3
+DEFERRED_CHECKPOINT_EVIDENCE_VERSION = 4
 REQUIRED_CHECK_EVIDENCE_VERSIONS = (
     REQUIRED_CHECK_EVIDENCE_VERSION, REQUIRED_CHECK_TAIL_EVIDENCE_VERSION, REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION,
+    DEFERRED_CHECKPOINT_EVIDENCE_VERSION,
 )
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
@@ -41,6 +43,7 @@ CHECKPOINT_REPAIR_VERSIONS = (
     HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION, *CHECK_FINISH_TURN_VERSIONS,
     *SMOKE_CHECK_TURN_VERSIONS, *CHECKPOINTS_TURN_VERSIONS,
 )
+EARLY_CHECK_TURN_VERSIONS = (*CHECKPOINT_TURN_VERSIONS, *CHECK_FINISH_TURN_VERSIONS, *CHECKPOINTS_TURN_VERSIONS)
 RESERVED_CHECK_TURN_VERSIONS = (
     RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_TURN_VERSIONS,
     *CHECK_FINISH_TURN_VERSIONS, *CHECKPOINTS_TURN_VERSIONS,
@@ -100,6 +103,8 @@ def valid_check_tail_lines(value: object) -> bool:
 
 
 def required_check_evidence_version(turn_version: int) -> int:
+    if turn_version in EARLY_CHECK_TURN_VERSIONS:
+        return DEFERRED_CHECKPOINT_EVIDENCE_VERSION
     if turn_version in CHECK_REMINDER_VERSIONS:
         return REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
     return REQUIRED_CHECK_EVIDENCE_VERSION
@@ -109,6 +114,8 @@ def valid_required_check_evidence(opening: dict) -> bool:
     policy = opening.get("required_check_evidence")
     if type(policy) is not int:
         return False
+    if policy == DEFERRED_CHECKPOINT_EVIDENCE_VERSION:
+        return opening.get("version") in EARLY_CHECK_TURN_VERSIONS
     if policy == REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION:
         return opening.get("version") in CHECK_REMINDER_VERSIONS
     expected = REQUIRED_CHECK_TAIL_EVIDENCE_VERSION if "required_check_tail_lines" in opening else REQUIRED_CHECK_EVIDENCE_VERSION
@@ -254,7 +261,9 @@ def required_check_summary(report: dict) -> str:
 
 def _later_effect(turn, sequence: int) -> bool:
     allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
-    allow_text_reads = turn.opened.get("required_check_evidence") == REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
+    allow_text_reads = turn.opened.get("required_check_evidence") in (
+        REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION, DEFERRED_CHECKPOINT_EVIDENCE_VERSION,
+    )
 
     def proven_read(key):
         if not allow_local_reads:
@@ -374,10 +383,13 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     if required_check_report(turn, pending=True)["status"] == "passed":
         return None
     remaining = turn.ordinary_tool_round_limit - step
-    remaining -= sum(
-        row["after_rounds"] > step and row["after_rounds"] not in turn.checkpoint_allocations
+    deferred = (turn.opened.get("required_check_evidence") == DEFERRED_CHECKPOINT_EVIDENCE_VERSION
+                and valid_check_after_rounds(step, turn.tool_round_limit))
+    pending = sum(
+        (deferred or row["after_rounds"] > step) and row["after_rounds"] not in turn.checkpoint_allocations
         for row in turn.opened.get("checkpoints", ())
     )
+    remaining -= min(pending, remaining - 1) if deferred else pending
     budget = ("One ordinary tool round remains" if remaining == 1 else
               f"{remaining} ordinary tool rounds remain")
     return (

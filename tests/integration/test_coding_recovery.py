@@ -820,6 +820,22 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 value = 1 if step == 1 else 3 if step == 5 else 2
                 name, args = "patch_file", {"path": "answer.py", "old_string": f"value = {value}",
                                              "new_string": f"value = {value + 1}"}
+        elif early_case in {"deferred-smoke", "deferred-single", "deferred-limit", "deferred-legacy"}:
+            request = len((workspace / "requests").read_text().splitlines()) - 1
+            if request in (0, 1):
+                if request == 1:
+                    assert "Your last native tool proposal was rejected" in context[-1].content
+                name, args = "patch_file", {
+                    "path": 42 if request == 0 else "answer.py",
+                    "old_string": "value = 1", "new_string": "value = 2",
+                }
+            elif len(tools or ()) == 1 and tools[0].name == "run_command":
+                [command] = tools[0].parameters["properties"]["command"]["enum"]
+                allowed = "smoke.py" if request == 2 else "verify.py"
+                assert command == f"{shlex.quote(sys.executable)} {allowed}"
+                name, args = "run_command", {"command": command}
+            else:
+                return {"message": {"role": "assistant", "content": "Verify the saved repair."}}
         elif early_case == "staged-smoke":
             step = len(feedback)
             shell_commands = {0: "startup.py", 2: "play.py", 4: "verify.py"}
@@ -1208,6 +1224,11 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         from wairu.cli.commands import print_cmd
 
         print_cmd.required_check_evidence_version = lambda _: 1
+    early_check = workspace / "early-check"
+    if early_check.exists() and early_check.read_text() == "deferred-legacy":
+        from wairu.cli.commands import print_cmd
+
+        print_cmd.required_check_evidence_version = lambda _: 3
     if (workspace / "legacy-checkpoint").exists():
         from wairu.cli.commands import print_cmd
 
@@ -3113,6 +3134,60 @@ def test_headless_resumes_readiness_checkpoint_at_its_admitted_step(workspace, t
     assert turn.status()["checkpoints"][0]["result"]["status"] == "passed"
     assert (workspace / "startup-effects").read_text() == "once\n"
     assert (workspace / "readiness-effects").read_text() == "once\nonce\n"
+
+
+@pytest.mark.parametrize("mode", ["deferred-smoke", "deferred-single", "deferred-limit", "deferred-legacy"])
+def test_due_checkpoint_survives_one_rejected_proposal(workspace, mode):
+    from llmcore import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_validation", False):
+        pytest.skip("requires saved tool rejection feedback")
+    (workspace / "early-check").write_text(mode)
+    (workspace / "smoke.py").write_text(
+        'from pathlib import Path\n'
+        'assert Path("answer.py").read_text() == "value = 2\\n"\n'
+        'with Path("smoke-ran").open("a") as out: out.write("once\\n")\n'
+    )
+    config = workspace / "fixture.toml"
+    standard = config.read_text()
+    python = shlex.quote(sys.executable)
+    smoke = json.dumps(f"{python} smoke.py")
+    schedule = (f"check_after_rounds=1\ncheck_checkpoint_command={smoke}" if mode == "deferred-single"
+                else f"checkpoints=[{{after_rounds=1, command={smoke}}}]")
+    config.write_text(standard + f"\n[wairu.protocol]\n{schedule}\nfinish_after_check=true\n")
+    options = ["--require-check", f"{python} verify.py", "--reserve-check-round", "--max-tool-rounds",
+               "4" if mode == "deferred-limit" else "6"]
+    catch_up = mode in {"deferred-smoke", "deferred-single"}
+    if catch_up:
+        turn = interrupted(workspace, "check-checkpoint", launch_options=options)
+        assert turn.checkpoint_allocations == {1: {"step": 2, "after_rounds": 1}}
+        assert not (workspace / "smoke-ran").exists()
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
+        config.write_text(standard)
+        flags = ["--resume-turn", turn.id]
+    else:
+        flags = ["--record-turn", "-p", PROMPT, *options]
+    code, result, diagnostics = run_host(workspace, flags)
+    assert code == 0 and result["required_check"]["status"] == "passed", (result, diagnostics)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+    turn.load()
+    assert turn.steps[0]["tool_rejection"]["repair"] and not turn.steps[0]["calls"]
+    assert turn.steps[1]["calls"][0]["name"] == "patch_file"
+    status = turn.checkpoint_status_fields()
+    checkpoint = status["check_checkpoint"] if mode == "deferred-single" else status["checkpoints"][0]
+    assert checkpoint["after_rounds"] == 1
+    if catch_up:
+        assert checkpoint["step"] == 2 and checkpoint["result"]["status"] == "passed"
+        assert (workspace / "smoke-ran").read_text() == "once\n"
+        assert result["required_check"]["step"] > checkpoint["step"]
+        from wairu.repl.usage_stats import _checkpoint_row
+
+        assert "at step 2, deferred from round 1" in _checkpoint_row(checkpoint)[1]
+    else:
+        assert checkpoint["result"]["status"] == "missing" and not (workspace / "smoke-ran").exists()
+        assert result["required_check"]["step"] == 3
+    assert (workspace / "checks").read_text() == "file checked\n"
 
 
 def test_headless_replays_two_distinct_smoke_checks_after_process_loss(workspace):

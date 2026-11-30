@@ -65,6 +65,7 @@ from wairu.sessions.required_check import (
     CHECK_REMINDER_VERSIONS,
     CHECKPOINT_TURN_VERSIONS,
     CHECKPOINTS_TURN_VERSIONS,
+    DEFERRED_CHECKPOINT_EVIDENCE_VERSION,
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
@@ -2911,8 +2912,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def check_checkpoint_step(self) -> int | None:
-        step = self.opened.get("check_after_rounds")
-        return step if step in self.checkpoints else None
+        deadline = self.opened.get("check_after_rounds")
+        return self.checkpoint_allocations.get(deadline, {}).get("step")
 
     @property
     def check_checkpoint(self) -> dict[str, int] | None:
@@ -2921,7 +2922,7 @@ class CodingReceipts(JournalWriter):
         return None
 
     def checkpoint_command(self, step: int) -> str | None:
-        if step == self.opened.get("check_after_rounds"):
+        if step == self.check_checkpoint_step:
             return self.opened.get("check_checkpoint_command") or self.opened["required_check"]
         return next((row["command"] for row in self.opened.get("checkpoints", ())
                      if self.checkpoint_allocations.get(row["after_rounds"], {}).get("step") == step), None)
@@ -2929,7 +2930,7 @@ class CodingReceipts(JournalWriter):
     def check_checkpoint_status(self) -> dict[str, Any] | None:
         if (rounds := self.opened.get("check_after_rounds")) is not None:
             command = self.opened.get("check_checkpoint_command")
-            result = smoke_check_report(self, rounds, command) if command else None
+            result = smoke_check_report(self, self.check_checkpoint_step, command) if command else None
             return {"after_rounds": rounds, **(self.check_checkpoint or {}), **({"result": result} if result else {})}
         return None
 
@@ -2960,9 +2961,16 @@ class CodingReceipts(JournalWriter):
             return None
         if step and not self._settled_tool_group(step - 1):
             return None
+        deferred = self.opened.get("required_check_evidence") == DEFERRED_CHECKPOINT_EVIDENCE_VERSION
+        if deferred and not valid_check_after_rounds(step, self.tool_round_limit):
+            return None
         if (schedule := self.opened.get("checkpoints")) is None:
-            return {"step": step} if step == self.opened.get("check_after_rounds") and check_reminder_needed(self) else None
-        row = next((row for row in schedule if row["after_rounds"] >= step
+            deadline = self.opened.get("check_after_rounds")
+            if (deadline is None or deadline in self.checkpoint_allocations
+                    or not (step == deadline or (deferred and deadline < step)) or not check_reminder_needed(self)):
+                return None
+            return {"step": step, **({"after_rounds": deadline} if step != deadline else {})}
+        row = next((row for row in schedule if (deferred or row["after_rounds"] >= step)
                     and row["after_rounds"] not in self.checkpoint_allocations), None)
         if row is None:
             return None
@@ -2975,8 +2983,10 @@ class CodingReceipts(JournalWriter):
                     return None
                 candidate["ready_result_sequence"] = ready
             candidate["after_rounds"] = deadline
-        elif step != deadline:
+        elif step < deadline:
             return None
+        elif step > deadline:
+            candidate["after_rounds"] = deadline
         check = required_check_report(self)
         return candidate if check is not None and check["status"] != "passed" else None
 
