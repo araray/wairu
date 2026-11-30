@@ -2626,6 +2626,7 @@ class ToolDispatcher:
             CHECKPOINT_NO_RESULT_PROMPT,
             CHECKPOINT_PROMPT,
             check_reminder_needed,
+            checkpoint_repair_prompt,
         )
 
         check_reminder_enabled = bool(
@@ -3596,6 +3597,8 @@ class ToolDispatcher:
                     llmcore_tools = [tool for tool in ordinary_tools or () if self._is_tool_allowed(tool.name)] or None
                     exclusive = ordinary_exclusive
                     request_text, request_options = CHECKPOINT_NO_RESULT_PROMPT, {}
+                    if repair_guidance := checkpoint_repair_prompt(receipts, _round + 1):
+                        request_text += f"\n\n{repair_guidance}"
                     continue
                 if needs_check:
                     if check_step is None:
@@ -3817,6 +3820,8 @@ class ToolDispatcher:
                 continuation = TOOL_LIMIT_SYNTHESIS
                 if worker_signal:
                     continuation = f"{continuation} {worker_signal}"
+            elif reserves_check and (repair_guidance := checkpoint_repair_prompt(receipts, _round + 1)):
+                continuation = repair_guidance
             results_text = format_tool_results_as_message(
                 round_results, continuation=continuation, include_error_code=include_error_code,
             )

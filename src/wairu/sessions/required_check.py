@@ -12,18 +12,19 @@ REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
 RESERVED_INTERACTIVE_CHECK_TURN_VERSION = 35
-HEADLESS_CHECKPOINT_TURN_VERSION = 36
-INTERACTIVE_CHECKPOINT_TURN_VERSION = 37
-CHECKPOINT_TURN_VERSIONS = (HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION)
+HEADLESS_CHECKPOINT_TURN_VERSION = 38
+INTERACTIVE_CHECKPOINT_TURN_VERSION = 39
+CHECKPOINT_REPAIR_VERSIONS = (HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION)
+CHECKPOINT_TURN_VERSIONS = (36, 37, *CHECKPOINT_REPAIR_VERSIONS)
 RESERVED_CHECK_TURN_VERSIONS = (
     RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_TURN_VERSIONS,
 )
 HEADLESS_CHECK_TURN_VERSIONS = (
-    27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, HEADLESS_CHECKPOINT_TURN_VERSION,
+    27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, 36, HEADLESS_CHECKPOINT_TURN_VERSION,
 )
 INTERACTIVE_CHECK_TURN_VERSIONS = (
     28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
-    INTERACTIVE_CHECKPOINT_TURN_VERSION,
+    37, INTERACTIVE_CHECKPOINT_TURN_VERSION,
 )
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
@@ -193,6 +194,22 @@ def check_reminder_needed(turn) -> bool:
     return report is not None and (
         report["status"] in {"missing", "superseded"}
         or (report["status"] == "failed" and _later_effect(turn, report["result_sequence"]))
+    )
+
+
+def checkpoint_repair_prompt(turn, step: int) -> str | None:
+    if (turn.opened.get("version") not in CHECKPOINT_REPAIR_VERSIONS or turn.check_checkpoint_step is None
+            or not turn.check_checkpoint_step < step < turn.ordinary_tool_round_limit):
+        return None
+    if required_check_report(turn, pending=True)["status"] == "passed":
+        return None
+    remaining = turn.ordinary_tool_round_limit - step
+    budget = ("One ordinary tool round remains" if remaining == 1 else
+              f"{remaining} ordinary tool rounds remain")
+    return (
+        f"{budget} before the reserved verification round, which can only run the exact check. "
+        "If the available evidence identifies a repair, apply it now. "
+        "Use the remaining ordinary rounds for changes or essential diagnostics. Report any unresolved blocker."
     )
 
 

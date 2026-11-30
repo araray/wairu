@@ -210,6 +210,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reserved_recheck = check_followup in ("reserved-edit", "reserved-failed-edit")
     early_check = workspace / "early-check"
     declined_checkpoint = early_check.exists() and early_check.read_text() == "decline"
+    legacy_checkpoint = (workspace / "legacy-checkpoint").exists()
     reminder = workspace / "check-reminder"
     reminder_case = reminder.read_text() if reminder.exists() else None
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
@@ -655,6 +656,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert "Exit code: 0" in last.content and not tools
                 return {"message": {"role": "assistant", "content": "Verified the revised edit."}}
             if declined_checkpoint and context[-1].content.startswith("The early verification checkpoint produced no shell result."):
+                assert "One ordinary tool round remains" in context[-1].content
                 assert next(tool for tool in tools if tool.name == "patch_file")
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 2", "new_string": "value = 3"}
             elif check_followup and (names[-2:-1] == ["run_command"] or (declined_checkpoint and len(names) == 3)):
@@ -778,6 +780,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     if early_check.exists():
                         shell = next(tool for tool in tools if tool.name == "run_command")
                         assert "enum" not in shell.parameters["properties"]["command"]
+                        assert ("One ordinary tool round remains" in context[-1].content) is not legacy_checkpoint
                 elif check_followup:
                     name, args = "read_file_lines", {"path": "answer.py"}
                 elif not reader_case:
@@ -927,6 +930,10 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         from wairu.cli.commands import print_cmd
 
         print_cmd.REQUIRED_CHECK_TURN_VERSION = 27
+    if (workspace / "legacy-checkpoint").exists():
+        from wairu.cli.commands import print_cmd
+
+        print_cmd.HEADLESS_CHECKPOINT_TURN_VERSION = 36
     allowed = "run_command,patch_file"
     if (workspace / "historic-search").exists():
         allowed += ",glob,grep"
@@ -2403,8 +2410,13 @@ def test_reserved_headless_round_rechecks_after_a_later_edit(workspace, first_ex
     assert (workspace / "checks").read_text() == "file checked\nfile checked\n"
 
 
-@pytest.mark.parametrize(("cut", "decline"), [(None, False), ("check-checkpoint", False), ("check-result", False), (None, True)])
-def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, cut, decline):
+@pytest.mark.parametrize(("cut", "mode"), [
+    (None, "run"), ("check-checkpoint", "run"), ("check-result", "run"), (None, "decline"), ("check-result", "legacy"),
+])
+def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, cut, mode):
+    decline = mode == "decline"
+    if mode == "legacy":
+        (workspace / "legacy-checkpoint").touch()
     (workspace / "early-check").write_text("decline" if decline else "run")
     (workspace / "after-check").write_text("reserved-failed-edit")
     (workspace / "verify.py").write_text(
@@ -2432,6 +2444,7 @@ def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, c
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     turn = CodingReceipts(journal, str(workspace), result["turn_id"])
     turn.load()
+    assert turn.opened["version"] == (36 if mode == "legacy" else 38)
     assert turn.status()["check_checkpoint"] == {"after_rounds": 2, **turn.check_checkpoint}
     assert (turn.check_checkpoint_step, turn.check_reminder_step, turn.tool_round_limit) == (2, 4, 5)
     assert [step["calls"][0]["name"] if step["calls"] else "answer" for step in turn.steps.values()] == [
@@ -2519,6 +2532,7 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
             elif step == 2:
                 assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]
                 assert "Exit code: 7" in fixture.native_feedback(messages, "step-1")[-1][1]
+                assert "One ordinary tool round remains" in messages[-1]["content"]
                 reply = ("step-2", "edit_file", self.steps[1][1])
             else:
                 assert step == 4 and not tools
