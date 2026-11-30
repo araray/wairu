@@ -449,7 +449,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.send(b"/context --track An unrelated draft.\r")
             peer.terminal(b"Draft tracked for the next matching prompt")
             peer.send(draft.encode() + b"\x1b[17~")  # F6
-            peer.terminal(b"Choose a provider")
+            peer.terminal(b"Filter providers")
             peer.send(b"preview-local\r")
             peer.terminal(b"team/default")
             peer.send(b"=team/draft\r")
