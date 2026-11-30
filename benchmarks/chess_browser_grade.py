@@ -260,7 +260,7 @@ def _square(square):
     return f'[data-chess-square="{square}"]'
 
 
-def _grade_page(page, client, origin, renderer):
+def _grade_page(page, client, origin, renderer, *, startup_only=False):
     from websocket import WebSocketException
 
     checks = []
@@ -348,7 +348,7 @@ def _grade_page(page, client, origin, renderer):
         _require(verify_move(fresh), "rendered_move_missing_from_backend")
         _unchanged(client.get(initial), initial, "illegal_browser_move_changed_game")
 
-    if check("start_local_game", start):
+    if check("start_local_game", start) and not startup_only:
         check("reject_illegal_square", reject_illegal)
         check("play_move_on_canvas" if webgl else "play_move_by_keyboard", play_legal)
     return checks
@@ -417,7 +417,7 @@ def _connect_chrome(profile, process):
     raise GradeFailure("chrome_protocol_timeout")
 
 
-def _inside_sandbox(chrome, address, renderer):
+def _inside_sandbox(chrome, address, renderer, *, startup_only=False):
     with ThreadingTCPServer(("127.0.0.1", 0), _Bridge) as proxy:
         proxy.daemon_threads = True
         proxy.upstream = address
@@ -436,7 +436,8 @@ def _inside_sandbox(chrome, address, renderer):
                     connection = _connect_chrome(profile, process)
                     try:
                         origin = f"http://127.0.0.1:{proxy.server_address[1]}/"
-                        return _grade_page(_Page(connection, origin), _GameClient(address), origin, renderer)
+                        return _grade_page(_Page(connection, origin), _GameClient(address), origin, renderer,
+                                           startup_only=startup_only)
                     finally:
                         connection.close()
                 finally:
@@ -446,8 +447,9 @@ def _inside_sandbox(chrome, address, renderer):
             thread.join()
 
 
-def grade_chess_browser(workspace, sandbox, scratch_parent):
-    schema = {"schema": "wairu.chess.browser.v2", "renderers": list(_RENDERERS)}
+def grade_chess_browser(workspace, sandbox, scratch_parent, *, startup_only=False):
+    schema = {"schema": "wairu.chess.browser_startup.v1" if startup_only else "wairu.chess.browser.v2",
+              "renderers": list(_RENDERERS)}
     if not (chrome := shutil.which("google-chrome") or shutil.which("chromium")):
         return {**schema, "status": "browser_unavailable", "cases": []}
 
@@ -459,6 +461,8 @@ def grade_chess_browser(workspace, sandbox, scratch_parent):
                        "--ro-bind", str(source / "chess_api_grade.py"), "/grade/chess_api_grade.py",
                        "--ro-bind", str(Path(client.address).parent), "/api", "--chdir", "/tmp", "--",
                        sys.executable, "-B", "/grade/browser.py", chrome, "/api/chess.sock", renderer]
+            if startup_only:
+                command.append("--startup-only")
             try:
                 completed = subprocess.run(command, check=True, capture_output=True, timeout=30,
                                            env={"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8",
@@ -470,13 +474,20 @@ def grade_chess_browser(workspace, sandbox, scratch_parent):
     def grade(client):
         return [case for renderer in _RENDERERS for case in grade_renderer(client, renderer)]
 
-    return {**schema, **exercise_chess_app(workspace, sandbox, scratch_parent, grade, timeout=75)}
+    result = exercise_chess_app(workspace, sandbox, scratch_parent, grade, timeout=75)
+    if startup_only and result["status"] == "passed" and [
+        (case["case"], case["renderer"]) for case in result["cases"]
+    ] != [("start_local_game", renderer) for renderer in _RENDERERS]:
+        result["status"] = "incomplete"
+    return {**schema, **result}
 
 
 if __name__ == "__main__":
+    startup_only = sys.argv[-1] == "--startup-only"
+    args = sys.argv[1:-1] if startup_only else sys.argv[1:]
     try:
-        cases = _inside_sandbox(*sys.argv[1:])
+        cases = _inside_sandbox(*args, startup_only=startup_only)
     except (GradeFailure, ImportError, OSError) as exc:
         reason = str(exc) if isinstance(exc, GradeFailure) else type(exc).__name__
-        cases = [{"case": "open_browser", "renderer": sys.argv[-1], "passed": False, "reason": reason}]
+        cases = [{"case": "open_browser", "renderer": args[-1], "passed": False, "reason": reason}]
     print(json.dumps(cases))
