@@ -3509,6 +3509,12 @@ returns the failed replacement and asks for unique surrounding text.
 When the file can be previewed, that rejection happens before any
 approval prompt. A valid batch shows the complete diff for review.
 
+When the turn can use the built-in `read_file_lines`, the rejection can
+include short read requests for the duplicate matches or a surviving
+line from a missing multiline match. These reads carry the original
+file revision. If the file changes, read the current version before
+proposing a new batch.
+
 ### Review several file edits together
 
 When a tool needs approval in AVUI, press **Alt+R** to open its review panel.

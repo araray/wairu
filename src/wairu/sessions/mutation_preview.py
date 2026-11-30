@@ -28,10 +28,12 @@ from typing import Any, Optional
 
 from wairu.plugins.patch_files import PreparedFile
 from wairu.plugins.text_edits import (
+    EditReadLocation,
     apply_text_edits,
     byte_revision,
     decode_editable,
     rejected_edit_batch,
+    rejected_edit_locations,
     replace_unique_text,
 )
 from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
@@ -74,6 +76,25 @@ class MutationPreview:
     proposed_text: str | None = field(default=None, repr=False, compare=False)
     image_bytes: int | None = field(default=None, repr=False, compare=False)
     rejected_batch: bool = False
+    edit_locations: tuple[EditReadLocation, ...] = ()
+
+
+def edit_rejection_feedback(preview: MutationPreview, path: str) -> str:
+    """Give an authorized reader bounded coordinates, never file contents."""
+    reads = [
+        {
+            "edit": location.edit, "basis": location.basis, "line": location.line, "column": location.column,
+            "next_read": {
+                "path": path, "offset": location.line, "column_offset": max(0, location.column - 80),
+                "limit": 6, "max_chars": 2048, "expected_revision": preview.revision,
+            },
+        }
+        for location in preview.edit_locations
+    ]
+    return (
+        f"{preview.error}\nRead these candidate locations with read_file_lines. "
+        f"They are pinned to the file before the rejected batch.\n{json.dumps(reads, ensure_ascii=True)}"
+    )
 
 
 def mutation_target_path(
@@ -227,12 +248,14 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
                 revision=revision,
                 error="edits require an existing file and a non-empty list",
             )
-        proposed, applied, errors = apply_text_edits(current, edits)
+        rejected_anchors = [] if arguments.get("atomic") is True else None
+        proposed, applied, errors = apply_text_edits(current, edits, rejected_anchors=rejected_anchors)
         failed_edits = len(errors)
-        if errors and arguments.get("atomic") is True:
+        if errors and rejected_anchors is not None:
             return MutationPreview(
                 path=str(target), revision=revision, error=rejected_edit_batch(errors),
                 failed_edits=failed_edits, rejected_batch=True,
+                edit_locations=rejected_edit_locations(current, rejected_anchors),
             )
         error = None if applied else "no edit applies cleanly (tool will fail)"
     else:

@@ -14,6 +14,7 @@ from threading import Event
 
 _BLOCK_BYTES = 64 * 1024
 _LINE_ENDS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+LINE_BREAK_RE = re.compile(r"\r\n|[" + re.escape(_LINE_ENDS) + "]")
 _CHANGED = "File changed during read. Start a new read to inspect the current file."
 _COLUMN_ERROR = "Column offset is outside the starting line."
 COMPACT_LINE_PAGE_CHARS = 512

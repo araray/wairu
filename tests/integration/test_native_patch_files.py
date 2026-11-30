@@ -51,12 +51,22 @@ def test_avui_rejects_a_partial_edit_then_recovers_the_corrected_approval(tmp_pa
                 _, feedback = fixture.native_feedback(messages, "invalid-batch")
                 assert "No edits were applied" in feedback[1] and "not unique" in feedback[1]
                 assert target.read_bytes() == original
+                locations = json.loads(feedback[1].splitlines()[-1])
+                assert [(item["edit"], item["line"]) for item in locations] == [(1, 2), (1, 3)]
+                read = locations[0]["next_read"]
+                assert read["expected_revision"] == byte_revision(original)
+                return "anchor-read", "read_file_lines", read
+            if current == 2:
+                _, feedback = fixture.native_feedback(messages, "anchor-read")
+                observed = json.loads(feedback[1])
+                assert observed["lines"] == ["2|x=one", "3|x=two"]
+                assert observed["revision"] == byte_revision(original)
                 return "corrected-batch", "edit_file", {**arguments, "edits": [
                     {"old": "name=old", "new": "name=middle"},
                     {"old": "name=middle", "new": "name=new"},
                     {"old": "x=one", "new": "x=fixed"},
                 ]}
-            assert current == 2
+            assert current == 3
             _, feedback = fixture.native_feedback(messages, "corrected-batch")
             result = json.loads(feedback[1])
             assert result["applied"] == 3 and result["failed"] == 0
@@ -98,9 +108,10 @@ def test_avui_rejects_a_partial_edit_then_recovers_the_corrected_approval(tmp_pa
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     turn.load()
-    assert len(turn.approvals) == len(turn.effects) == 1
+    assert len(turn.approvals) == 1 and len(turn.effects) == 2
+    assert turn.call_key(0, "invalid-batch") not in turn.effects
     assert target.read_bytes() == expected and target.stat().st_mode & 0o777 == 0o640
-    assert script.step == 3 and not script.failures
+    assert script.step == 4 and not script.failures
 
 
 @pytest.mark.parametrize("tool", ["write_file", "patch_file", "edit_file"])

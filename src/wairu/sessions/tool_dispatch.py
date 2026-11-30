@@ -136,6 +136,7 @@ from wairu.sessions.mutation_preview import (
     MutationPreview,
     bind_mutation_revision,
     compute_mutation_preview,
+    edit_rejection_feedback,
     mutation_preview_is_current,
     mutation_target_path,
 )
@@ -4802,6 +4803,18 @@ class ToolDispatcher:
             )))
         )
 
+    def _edit_rejection(self, preview, tool, arguments, entries, advertised_names, receipts):
+        name = "read_file_lines"
+        if (not preview.edit_locations or not self._is_tool_allowed(name)
+                or (advertised_names is not None and name not in advertised_names)):
+            return preview.error
+        reader, source = self._resolve_tool(name, entries)
+        if (not _is_builtin_file_reader(reader) or not self._local_read_eligible(reader, source, receipts)
+                or reader.handler.__self__ is not tool.handler.__self__
+                or not {"expected_revision", "column_offset", "max_chars"} <= reader.parameters.keys()):
+            return preview.error
+        return edit_rejection_feedback(preview, arguments["path"])
+
     def _job_wait_eligible(self, definition, source, receipts):
         if (
             definition is None or definition.name not in JOB_WAIT_TOOLS or source is not None
@@ -5803,7 +5816,7 @@ class ToolDispatcher:
                         })
                         continue
                     expected_post = preview.proposed_revision
-                if preview is not None and preview.rejected_batch:
+                if preview is not None and preview.rejected_batch and tool_source is None and local_edit(tool_def):
                     key = receipts.call_key(step, call["id"]) if receipts else None
                     if not receipts or (key not in receipts.requests and key not in receipts.approvals):
                         if recorder:
@@ -5811,7 +5824,9 @@ class ToolDispatcher:
                         await self._emit_tool_activity(call["name"], call["arguments"], "error")
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"],
-                            **tool_failure("invalid_args", preview.error),
+                            **tool_failure("invalid_args", self._edit_rejection(
+                                preview, tool_def, call["arguments"], tool_entries, advertised_names, receipts,
+                            )),
                         })
                         continue
                 if recorder:

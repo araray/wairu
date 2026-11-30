@@ -173,6 +173,28 @@ class TestComputeMutationPreview:
         assert not preview.diff and preview.proposed_revision is None
         assert target.read_text() == "unique\nduplicate\nduplicate\n"
 
+    def test_atomic_rejection_reads_point_to_the_original_lines(self, tmp_path):
+        from wairu.sessions.mutation_preview import edit_rejection_feedback
+
+        target = tmp_path / "mixed.txt"
+        content = "before\r\nπwrap\u2028hit anchor\r\nother\r\nprefix hit anchor\r\nkept long anchor\r\n"
+        target.write_bytes(content.encode())
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [
+                {"old": "before", "new": "before\ninserted"},
+                {"old": "hit anchor", "new": "done"},
+                {"old": "kept long anchor\nmissing second", "new": "new block"},
+            ],
+        })
+        assert preview.rejected_batch
+        assert [(item.edit, item.line, item.column, item.basis) for item in preview.edit_locations] == [
+            (1, 3, 0, "exact_anchor"), (1, 5, 7, "exact_anchor"), (2, 6, 0, "surviving_anchor_line"),
+        ]
+        feedback = edit_rejection_feedback(preview, target.name)
+        assert "kept long anchor" not in feedback and "hit anchor" not in feedback
+        assert target.read_bytes() == content.encode()
+
     def test_target_path_expansion(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         resolved = mutation_target_path("write_file", {"path": "rel.txt"})
