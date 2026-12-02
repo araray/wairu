@@ -1,4 +1,5 @@
 import importlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +10,41 @@ import pytest
 def grader(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     return importlib.import_module("chess_browser_grade")
+
+
+def test_chess_browser_uses_a_fresh_app_after_a_renderer_crashes(grader, monkeypatch, tmp_path):
+    started = []
+    checked = []
+
+    def exercise(workspace, sandbox, scratch_parent, grade, *, timeout):
+        renderer = tuple(grader._RENDERERS)[len(started)]
+        address = tmp_path / renderer / "chess.sock"
+        started.append(address)
+        cases = grade(SimpleNamespace(address=address))
+        if renderer == "webgl_disabled":
+            return {"status": "failed", "cases": cases, "server_exit_code": 134}
+        return {"status": "passed", "cases": cases}
+
+    def run(command, **kwargs):
+        renderer = command[-1]
+        checked.append((renderer, command[command.index("/api") - 1]))
+        cases = [{"case": "start_local_game", "renderer": renderer, "passed": True},
+                 {"case": "play_move", "renderer": renderer, "passed": renderer == "webgl"}]
+        return SimpleNamespace(stdout=json.dumps(cases))
+
+    monkeypatch.setattr(grader.shutil, "which", lambda name: "/test/chrome")
+    monkeypatch.setattr(grader, "exercise_chess_app", exercise)
+    monkeypatch.setattr(grader.subprocess, "run", run)
+
+    result = grader.grade_chess_browser(tmp_path, [], tmp_path)
+
+    assert checked == [("webgl_disabled", str(started[0].parent)), ("webgl", str(started[1].parent))]
+    assert result["status"] == "failed"
+    assert result["renderer_outcomes"] == {
+        "webgl_disabled": {"status": "failed", "server_exit_code": 134},
+        "webgl": {"status": "passed"},
+    }
+    assert [case["passed"] for case in result["cases"]] == [True, False, True, True]
 
 
 def test_chess_browser_reports_scoped_asset_failures_without_a_dom_snapshot(grader):

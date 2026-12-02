@@ -430,10 +430,14 @@ def exercise_chess_app(workspace, sandbox, scratch_parent, grade, *, launch_cli=
             if (problem := _wait_for_server(process, address)) is not None:
                 return {**report, **problem}
             cases = grade(_GameClient(address))
+            server_exit = process.poll()
         finally:
             guard.cancel()
             guard.join()
             stop()
             process.wait()
     status = "timeout" if expired.is_set() else "passed" if all(row["passed"] for row in cases) else "failed"
-    return {**report, "status": status, "cases": cases}
+    result = {"status": status, "cases": cases}
+    if server_exit is not None and not expired.is_set():
+        result["server_exit_code"] = server_exit
+    return result

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from base64 import b64decode
 from contextlib import suppress
+from functools import partial
 import http.client
 from io import BytesIO
 import json
@@ -597,15 +598,28 @@ def grade_chess_browser(workspace, sandbox, scratch_parent, *, startup_only=Fals
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 return [{"case": "open_browser", "renderer": renderer, "passed": False, "reason": type(exc).__name__}]
 
-    def grade(client):
-        return [case for renderer in _RENDERERS for case in grade_renderer(client, renderer)]
-
-    result = exercise_chess_app(workspace, sandbox, scratch_parent, grade, timeout=75)
-    if startup_only and result["status"] == "passed" and [
-        (case["case"], case["renderer"]) for case in result["cases"]
+    runs = {
+        renderer: exercise_chess_app(
+            workspace, sandbox, scratch_parent, partial(grade_renderer, renderer=renderer), timeout=38,
+        )
+        for renderer in _RENDERERS
+    }
+    cases = [case for run in runs.values() for case in run["cases"]]
+    outcomes = {renderer: {key: value for key, value in run.items() if key != "cases"}
+                for renderer, run in runs.items()}
+    statuses = {run["status"] for run in runs.values()}
+    if len(statuses) == 1:
+        status = next(iter(statuses))
+    else:
+        status = "timeout" if "timeout" in statuses else "failed"
+    if startup_only and status == "passed" and [
+        (case["case"], case["renderer"]) for case in cases
     ] != [("start_local_game", renderer) for renderer in _RENDERERS]:
-        result["status"] = "incomplete"
-    return {**schema, **result}
+        status = "incomplete"
+    common = next(iter(outcomes.values()))
+    if not cases and all(outcome == common for outcome in outcomes.values()):
+        return {**schema, **common, "status": status, "cases": cases}
+    return {**schema, "status": status, "cases": cases, "renderer_outcomes": outcomes}
 
 
 if __name__ == "__main__":
