@@ -65,6 +65,30 @@ def test_budget_quote_can_check_one_endpoint_without_admitting_spend(managed):
     assert json.loads(status.output)["attempts"] == [] and len(requests) == 4
 
 
+def test_budget_quote_uses_the_selected_openrouter_instances_native_tool_endpoint(tmp_path, managed):
+    requests, _, endpoint = managed
+    config = tmp_path / "quote.toml"
+    config.write_text(f'[providers.router-fixture]\ntype="openrouter"\nguarded_endpoint="{ENDPOINT}"\n')
+    runner = CliRunner()
+    created = runner.invoke(app, ["budget", "create", "--usd", "0.01", "--max-output-tokens", "16"])
+    budget = json.loads(created.output)["budget_id"]
+    command = ["--config", str(config), "budget", "quote", budget]
+    endpoint["supported_parameters"].append("tools")
+    for selector in (f"router-fixture:{MODEL}", f"router-fixture/{MODEL}"):
+        result = runner.invoke(app, [*command, selector])
+        assert result.exit_code == 0, result.output
+        quote = json.loads(result.stdout)["quote"]
+        assert (quote["configured_instance"], quote["model"], quote["endpoint"]) == ("router-fixture", MODEL, ENDPOINT)
+        assert quote["local_tools"] is True
+
+    endpoint["supported_parameters"].remove("tools")
+    rejected = runner.invoke(app, [*command, f"router-fixture:{MODEL}"])
+    assert rejected.exit_code == 2
+    assert "does not advertise local function tools" in " ".join(rejected.output.replace("│", "").split())
+    status = runner.invoke(app, ["budget", "show", budget, "--attempts"])
+    assert json.loads(status.stdout)["attempts"] == [] and len(requests) == 6
+
+
 async def test_managed_generation_settlement_reopens_the_bound_attempt(tmp_path, managed):
     from llmcore.providers.openrouter_endpoint_prices import read_endpoint_prices
     from llmcore.providers.openrouter_spending import OpenRouterTextQuote

@@ -5,11 +5,14 @@ import json
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import typer
 
+from wairu.credentials import CredentialError, _load_provider_config, _provider_entries, provider_instance_name
 from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger, usd_limit
+from wairu.sessions.swarm_routes import canonical_worker_route, split_route
 
 app = typer.Typer(help="Manage shared USD budgets in this workspace.")
 
@@ -79,7 +82,7 @@ def quote(
     ctx: typer.Context, budget_id: str, route: str,
     endpoint: str | None = typer.Option(None, "--endpoint", help="Preview one public OpenRouter endpoint tariff."),
 ) -> None:
-    """Price a guarded route, or quote each member with pool:NAME."""
+    """Price an INSTANCE:MODEL route or quote each member with pool:NAME."""
     try:
         from llmcore.model_cards import get_model_card_registry
         from llmcore.routing.reservations import SpendQuote
@@ -95,18 +98,28 @@ def quote(
             config = ctx.obj.get("config_path") if ctx.obj else None
             typer.echo(json.dumps(asyncio.run(_quote_pool(config, route.removeprefix("pool:"), balance))))
             return
-        if route.startswith("openrouter:") and endpoint is not None:
-            route = "openrouter/" + route.removeprefix("openrouter:")
-        provider, delimiter, model = route.partition("/")
-        if not provider or not delimiter or not model:
-            raise ValueError("Use PROVIDER/MODEL")
+        provider, model = split_route(canonical_worker_route(route))
+        provider = provider_instance_name(provider)
+        if provider is None:
+            raise ValueError("Use INSTANCE:MODEL")
+        config_path = (ctx.obj or {}).get("config_path")
+        config = _load_provider_config(SimpleNamespace(config_path=config_path), load_dotenv_file=False)
+        settings = _provider_entries(config).get(provider, {})
+        adapter = settings.get("type", provider)
+        catalog_only = endpoint is not None
+        if adapter == "openrouter" and not catalog_only:
+            endpoint = settings.get("guarded_endpoint")
+            if not isinstance(endpoint, str) or not endpoint:
+                raise ValueError("Set guarded_endpoint for this OpenRouter instance or select --endpoint.")
         if endpoint is None:
             card = get_model_card_registry().get(provider, model)
             tariff = SpendQuote.from_card(provider, model, card, balance["output_token_limit"])
         else:
-            if provider != "openrouter":
+            if adapter != "openrouter":
                 raise ValueError("Use --endpoint with an exact OpenRouter model")
-            tariff = asyncio.run(_quote_openrouter(model, endpoint, balance["output_token_limit"]))
+            tariff = asyncio.run(_quote_openrouter(
+                model, endpoint, balance["output_token_limit"], instance=provider, local_tools=not catalog_only,
+            ))
         typer.echo(
             json.dumps(
                 {
@@ -121,11 +134,11 @@ def quote(
                 }
             )
         )
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (CredentialError, ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 
-async def _quote_openrouter(model, endpoint, output_limit):
+async def _quote_openrouter(model, endpoint, output_limit, *, instance, local_tools):
     from llmcore.exceptions import ProviderError
 
     try:
@@ -138,7 +151,10 @@ async def _quote_openrouter(model, endpoint, output_limit):
         catalog = await read_endpoint_prices(model)
     except ProviderError as exc:
         raise ValueError(exc.message) from None
-    return OpenRouterTextQuote.from_catalog(catalog, model, endpoint, output_limit, canonical_model=canonical)
+    return OpenRouterTextQuote.from_catalog(
+        catalog, model, endpoint, output_limit, configured_instance=instance, canonical_model=canonical,
+        local_tools=local_tools,
+    )
 
 
 async def _quote_pool(config, name, balance):
