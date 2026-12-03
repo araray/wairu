@@ -204,6 +204,7 @@ def test_council_picker_sets_up_a_provider_from_an_unconfigured_chat(tmp_path, c
     east, west = profile.read_text().split("[providers.ab-deep]")
     profile.write_text(east + "[providers.ab-deep]" + west.replace("WAIRU_TEST_LOCAL_KEY", "WAIRU_COUNCIL_MISSING_KEY"))
     command = [sys.executable, "-B", "-c", (
+        f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r}); "
         "from tests.unit.test_provider_credentials import FakeKeyring; "
         "from wairu import credentials; from wairu.cli.main import main; "
         "vault = FakeKeyring(); credentials.SecretServiceKeyring = lambda: vault; main()"
