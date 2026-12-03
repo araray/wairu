@@ -791,6 +791,43 @@ async def test_byte_watermark_can_fit_a_long_cut_with_shorter_excerpts():
     assert latest.id not in cut["source_ids"]
 
 
+@pytest.mark.parametrize(("watermark", "head_size", "fits"), [
+    (7500, 96, True), (6200, 32, True), (5300, 8, True), (1000, 96, False),
+], ids=["rich", "shorter", "minimal", "unreachable"])
+async def test_byte_watermark_tries_shorter_excerpts_before_sending_an_oversized_cut(watermark, head_size, fits):
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    instruction = "Preserve this exact operator instruction."
+    messages = [Message(role="user", content=task)]
+    for number in range(8):
+        call_id = f"past-{number}"
+        call = _call(call_id, "run_command", {"command": "echo settled"})
+        messages.extend((
+            Message(role="user", content=instruction),
+            Message(role="assistant", content="Inspecting.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Saved output. " * 80, tool_call_id=call_id),
+        ))
+    call = _call("current", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="Verifier passed.", tool_call_id="current")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": watermark, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["before_bytes"] > watermark
+    assert (cut["after_bytes"] < watermark) is fits
+    excerpts = [json.loads(line) for line in cut["text"].splitlines() if line.startswith("{")]
+    assert [len(row["head"]) for row in excerpts if row["role"] == "tool"] == [head_size] * 7
+    assert [row["text"] for row in excerpts if row["role"] == "user"] == [instruction] * 8
+    assert [row["result_for"] for row in excerpts if row["role"] == "tool"] == [f"past-{n}" for n in range(7)]
+    assert task not in cut["text"] and latest.id not in cut["source_ids"]
+
+
 def _invoke(config, args, *, expected=0):
     from wairu.cli.main import app
 

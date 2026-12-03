@@ -367,8 +367,10 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         if receipts is not None and any(tool.name == SAVED_COMMAND_TOOL for tool in options.get("tools") or ()):
             commands = await asyncio.to_thread(saved_command_roster, receipts, sources, digest)
     line_formats = (True, False) if "rolling_read_evidence" in policy else (False,)
-    excerpt_sizes = ((96, 192), (32, 64)) if "bytes" in watermarks else ((96, 192),)
+    byte_policy = "bytes" in watermarks
+    excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
     declined = "compaction_unavailable"
+    first_reduction = None
     for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
         text_roster = [matched_reads[msg.id] for msg in sources
                        if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
@@ -398,9 +400,16 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             continue
         after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
         if _reduces_pressure(before, after, watermarks):
-            return {**cut, "outcome": "compacted", **observation,
-                    **{f"after_{unit}": count for unit, count in after.items()}}
+            decision = {**cut, "outcome": "compacted", **observation,
+                        **{f"after_{unit}": count for unit, count in after.items()}}
+            if not byte_policy or all(after[unit] < bound for unit, bound in watermarks.items()):
+                return decision
+            # Keep the richer reduction if shorter excerpts cannot reach the watermarks.
+            if first_reduction is None:
+                first_reduction = decision
         declined = "no_reduction"
+    if first_reduction is not None:
+        return first_reduction
     return {"outcome": declined, **observation} if diagnose_skip else None
 
 
