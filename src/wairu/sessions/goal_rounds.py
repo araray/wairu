@@ -331,10 +331,11 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
         or contract_digest(opened.get("worktree_catalog")) != authority["catalog_sha256"]
         or opened.get("goal_worktree_handoff") != expected.get("handoff")
         or opened.get("goal_worktree_baseline") != (expected.get("baseline_input") or {}).get("checkpoint")
+        or opened.get("worker_compaction") != authority.get("compaction")
         or opened.get("goal_deadline") != run.get("deadline")
         or ("deadline" in run and opened["generation_deadline"] > run["deadline"])
         or [source["source_id"] for source in opened.get("continuations", [])] != ([expected["source"]] if expected["source"] else [])
-        or any(key in opened for key in ("fork", "steering", "nested_binding", "peer_group", "peer_messages", "worker_compaction"))
+        or any(key in opened for key in ("fork", "steering", "nested_binding", "peer_group", "peer_messages"))
     ):
         raise ValueError("The worker request differs from the admitted goal worktree, policy or instructions")
     return expected

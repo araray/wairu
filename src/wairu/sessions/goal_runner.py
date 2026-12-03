@@ -26,6 +26,7 @@ from wairu.sessions.goal_rounds import (
 from wairu.sessions.goal_run_requests import next_goal_run
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_compaction import admit_worker_compaction, worker_compaction_policy
 from wairu.sessions.swarm_parent import recorded_swarm_result
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
@@ -118,6 +119,8 @@ async def _drive_round(swarm, journal, workspace, session, goal, arguments):
         ) else {}
         if baseline := execution["round"].get("baseline_input"):
             fresh["_goal_baseline"] = baseline["checkpoint"]
+        if compaction := execution["authority"].get("compaction"):
+            fresh["_goal_compaction"] = compaction
         outcome = await swarm.run(**arguments, _parent_effect=effect, _goal_at=goal["at"],
                                   **fresh)
     else:
@@ -167,11 +170,17 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
             baseline = await asyncio.to_thread(baseline_input, worktrees, binding, goal)
         instance, model, _ = split_worker_route(route)
         async with client_factory(instance, model) as client:
-            catalog = (goal.get("execution") or {}).get("authority", {}).get("catalog_sha256")
+            saved_authority = (goal.get("execution") or {}).get("authority")
+            catalog = saved_authority.get("catalog_sha256") if saved_authority else None
             swarm, authority = await _runtime(
                 client, journal, workspace, session, goal["assignment"], route, budget, config,
                 worktree_catalog_digest=catalog, worker_capture=worker_capture,
             )
+            if saved_authority is not None:
+                if "compaction" in saved_authority:
+                    authority["compaction"] = saved_authority["compaction"]
+            elif policy := worker_compaction_policy(config.get("wairu", {}).get("swarm_compaction", {})):
+                authority["compaction"] = await asyncio.to_thread(admit_worker_compaction, client, lease, policy)
             arguments = None
             while True:
                 if local_idle is not None and (changed := await _while_busy(journal, workspace, session, at, local_idle, submission)):

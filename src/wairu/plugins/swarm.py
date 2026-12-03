@@ -1218,6 +1218,7 @@ class LocalSwarm:
         _goal_handoff: dict | None = None,
         _goal_baseline: dict | None = None,
         _goal_deadline: float | None = None,
+        _goal_compaction: dict | None = None,
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
         _operator_submission: OperatorSubmission | None = None,
@@ -1234,7 +1235,7 @@ class LocalSwarm:
             member_timeout_seconds = self.member_timeout_seconds
         workflow_review = (_parent_effect or {}).get("review")
         goal_round = (_parent_effect or {}).get("goal")
-        if not goal_round and any(value is not None for value in (_goal_handoff, _goal_baseline, _goal_deadline)):
+        if not goal_round and any(value is not None for value in (_goal_handoff, _goal_baseline, _goal_deadline, _goal_compaction)):
             raise ValueError("Goal worktree options require a recorded goal round")
         tower_launch = _operator_submission is not None and _operator_submission.tower_plan is not None
         compare_models = _operator_submission is not None and _operator_submission.compare_models
@@ -1588,6 +1589,8 @@ class LocalSwarm:
                     compaction = await asyncio.to_thread(
                         wake_compaction, self.journal, receipt.workspace, receipt.parent, _wake_request,
                     )
+                elif goal_round:
+                    compaction = _goal_compaction
                 elif compaction_policy and (_parent_effect or guarded or worker_checkpoint):
                     from wairu.sessions.swarm_compaction import admit_worker_compaction
 

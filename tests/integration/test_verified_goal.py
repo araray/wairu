@@ -59,7 +59,12 @@ def candidate(plan_host, request):
     git(workspace, "config", "user.name", "Goal Fixture")
     git(workspace, "config", "user.email", "goal@example.invalid")
     (workspace / "check.py").write_text(_VERIFIER)
-    git(workspace, "add", "answer.py", "check.py")
+    mode = getattr(request, "param", None)
+    tracked = ["answer.py", "check.py"]
+    if mode == "compaction":
+        (workspace / "reference.txt").write_text("Reference details for compaction. " * 550 + "\n")
+        tracked.append("reference.txt")
+    git(workspace, "add", "--", *tracked)
     git(workspace, "commit", "-qm", "base")
 
     state, entered = workspace.parent / "state", workspace.parent / "entered"
@@ -69,7 +74,6 @@ def candidate(plan_host, request):
         ("syntax", [sys.executable, "-c", "compile(open('answer.py').read(), 'answer.py', 'exec')"]),
         ("behavior", [sys.executable, "check.py", str(state), str(entered)]),
     ]
-    mode = getattr(request, "param", None)
     if mode == "independent-check":
         gate = workspace.parent / "smoke-state"
         gate.write_text("pass")
@@ -77,8 +81,9 @@ def candidate(plan_host, request):
                                  "from pathlib import Path; import sys; assert Path(sys.argv[1]).read_text() == 'pass'", str(gate)]))
     profile.write_text("version = 1\n" + "".join(
         f'\n[[checks]]\nname = "{name}"\nargv = {json.dumps(argv)}\ntimeout_seconds = 30\n'
-        + ('report = "counters-v1"\ngoal_feedback = "diagnostics"\n' if mode in ("diagnostics", "baseline") and name == "behavior" else "")
-        + ('goal_baseline = true\n' if mode == "baseline" and name == "behavior" else "")
+        + ('report = "counters-v1"\ngoal_feedback = "diagnostics"\n'
+           if mode in ("diagnostics", "baseline", "compaction") and name == "behavior" else "")
+        + ('goal_baseline = true\n' if mode in ("baseline", "compaction") and name == "behavior" else "")
         for name, argv in checks
     ))
 
@@ -758,6 +763,92 @@ app()
     assert timeline["captures"][0]["worker"]["batch"] == round_["batch"]
     verification = result["goal"]["execution"]["round"]["verification"]
     assert timeline["parent"]["candidate_verification"]["id"] == verification["id"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="cuts a coordinator after a worktree history checkpoint")
+@pytest.mark.parametrize("candidate", ["compaction"], indirect=True)
+async def test_verified_goal_recovers_compacted_owned_evidence(plan_host, candidate):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, entered = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    config = Path(command[-1])
+    original_config = config.read_text()
+    config.write_text(original_config + '\n[wairu.swarm_compaction]\nauto = "literal"\nkeep_recent = 2\n'
+                      'rolling_threshold_tokens = 950\ncontinuation_threshold_tokens = 3000\n')
+    requests = []
+    recovered = []
+
+    def answer(body):
+        messages = body["messages"]
+        contents = "\n".join(row.get("content") or "" for row in messages)
+        assert "Accepted plan:" in contents and "Recorded goal baseline:" in contents
+        assert "Expected value 2, authorization: Bearer [REDACTED]" in contents
+        step = len(requests)
+        requests.append(len(json.dumps(body)))
+        if step < 3:
+            path = ("reference.txt", "answer.py", "check.py")[step]
+            return path, "read_file_lines", {"path": path, "limit": 1}
+        if step == 3:
+            assert transport.native_feedback(messages, "check.py")
+            assert not transport.native_feedback(messages, "reference.txt")
+            assert not transport.native_feedback(messages, "answer.py")
+            [handoff] = [row["content"] for row in messages if (row.get("content") or "").startswith(
+                "Handoff from settled conversation history",
+            )]
+            recovered.append(handoff)
+            rows = [json.loads(line) for line in handoff.splitlines() if line.startswith("{")]
+            [page] = [row["numbered_read"] for row in rows if row.get("result_for") == "answer.py"]
+            assert page["lines"] == ["1|value = 1"]
+            return "patch", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2",
+                                           "expected_revision": page["revision"]}
+        assert transport.native_feedback(messages, "patch")
+        return "Repaired the candidate. GOAL_COMPLETE"
+
+    model.answer = answer
+    cut = """\
+import os
+from wairu.cli.main import app
+from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_compaction(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == WORKER_COMPACTION_EVENT and kwargs['step'] == 3:
+        os._exit(74)
+RecordedWorkerTurn.add = stop_after_compaction
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"],
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 35)
+        assert child.returncode == 74, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert len(requests) == 3 and entered.read_text().splitlines() == ["checked"]
+    pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    batch = pending["execution"]["round"]["batch"]
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [turn] = journal.streams(str(workspace), "swarm-turn")
+    [saved] = [row for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
+               if row["kind"] == "context.worker_compacted" and row["body"]["step"] == 3]
+    config.write_text(original_config)
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
+    assert result["outcome"] == "ready_for_review" and len(requests) == 5
+    assert recovered == [saved["body"]["text"]] and requests[3] < requests[1]
+    assert entered.read_text().splitlines() == ["checked", "checked"]
+    assert (checkout / "answer.py").read_text() == "value = 2\n"
+    timeline = await asyncio.to_thread(cli, "swarm", "timeline", batch)
+    [entry] = [row for row in timeline["worker_events"]
+               if row["kind"] == "context.worker_compacted" and row["sequence"] == saved["seq"]]
+    assert entry["exact_read_pages"] == 1 and entry["after_tokens"] < entry["before_tokens"]
 
 
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):

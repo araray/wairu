@@ -65,12 +65,15 @@ def _goal_in(db, workspace, session):
 
 
 def _version(body):
-    if "baseline" in body.get("execution", {}):
+    execution = body.get("execution", {})
+    if "compaction" in execution.get("authority", {}):
+        return 7
+    if "baseline" in execution:
         return 6
     if "plan_criteria" in body:
         return 5
     if "execution" in body:
-        return 4 if body["execution"].get("verify_rounds") is True else 3
+        return 4 if execution.get("verify_rounds") is True else 3
     return 2 if "waiver_signing" in body else 1
 
 
@@ -514,6 +517,13 @@ def format_verified_goal(goal):
         if execution.get("fresh_rounds") == 1:
             deadline = datetime.fromtimestamp(execution["deadline"], timezone.utc).isoformat(timespec="seconds")
             lines.append(f"Fresh goal workers · deadline {deadline}")
+        if compaction := execution["authority"].get("compaction"):
+            policy = compaction["policy"]
+            details = [policy["auto"]]
+            for key, label in (("rolling_threshold_tokens", "rolling"), ("continuation_threshold_tokens", "continuation")):
+                if key in policy:
+                    details.append(f"{policy[key]:,} estimated tokens for {label}")
+            lines.append("Worker compaction · " + " · ".join(details))
         if stop := execution.get("stop"):
             lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")
         if baseline := execution.get("baseline"):

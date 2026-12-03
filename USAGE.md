@@ -620,6 +620,25 @@ and shows the goal's baseline and candidate check receipts when available.
 The capture's existing `trace` commands open the supporting model and tool
 evidence.
 
+##### Compact longer verified goal runs
+
+Verified goals honor `[wairu.swarm_compaction]` from the first run. This
+example compacts older settled exchanges while preserving the newest tool
+feedback and the full accepted assignment.
+
+```toml
+[wairu.swarm_compaction]
+auto = "literal"
+keep_recent = 2
+rolling_threshold_tokens = 2600
+continuation_threshold_tokens = 6000
+```
+
+The goal records its policy for all remaining rounds. Resuming uses that
+policy and any saved cuts. `swarm timeline` shows the measured pressure and
+the exact read pages kept by each cut. `swarm receipt` can still open the
+original tool result. [Worker compaction options](#compact-recorded-swarm-worker-history)
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the
