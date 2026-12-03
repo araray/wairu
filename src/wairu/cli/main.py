@@ -616,10 +616,11 @@ def lsp_command(
 
 @app.command(name="trace")
 def trace(
+    ctx: typer.Context,
     action: str,
     path: Path | None = typer.Argument(None, exists=True, dir_okay=False),
     left: str | None = typer.Argument(None, help="Attempt selector, effect journal sequence, or second timeline capture."),
-    right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, or note claim."),
+    right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, generation instance, or note claim."),
     more: list[Path] = typer.Argument(None, help="Additional capture paths for find, timeline or metrics."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     sources: bool = typer.Option(False, "--sources", help="Resolve grants and blind findings in the workspace journal."),
@@ -645,6 +646,7 @@ def trace(
     evidence: list[str] = typer.Option(None, "--evidence", help="Additional attempt cited by a trace note. Repeat as needed."),
 ) -> None:
     """Follow, inspect, compare, or export native trace evidence."""
+    import asyncio
     import json
     import sqlite3
 
@@ -821,6 +823,16 @@ def trace(
                 raise ValueError(WIRE_RESPONSE_USAGE)
             response = inspect_wire_response(path, left, host=host_step)
             typer.echo(format_wire_response(response) if tree else json.dumps(response, indent=2))
+        elif action == "generation":
+            from wairu.sessions.trace_generation import GENERATION_USAGE, format_generation, inspect_generation, lookup_generation
+
+            if left is None:
+                raise ValueError(GENERATION_USAGE)
+            if right is None:
+                report = inspect_generation(path, left)
+            else:
+                report = asyncio.run(lookup_generation(path, left, right, config_path=(ctx.obj or {}).get("config_path")))
+            typer.echo(format_generation(report) if tree else json.dumps(report, indent=2))
         elif action == "context" and left is None and right is None:
             from wairu.sessions.trace_context import format_context_progression
 
@@ -861,7 +873,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, follow, context, find, wire-response, or timeline.")
+            raise ValueError("Choose a trace action such as show, follow, context, find, wire-response, generation, or timeline.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

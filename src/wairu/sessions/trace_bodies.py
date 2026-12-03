@@ -454,7 +454,7 @@ def _read_direction(directory, name, direction, observed):
 
 
 def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False,
-                    require_transport=False, include_host=False, include_response_timing=False):
+                    require_transport=False, include_host=False, include_response_timing=False, include_route=False):
     starts = {}
     if include_host:
         from wairu.sessions.trace_links import model_start_link
@@ -475,6 +475,10 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
     result = {"attempt": number, "exchange": exchange, "direction": direction, "expires_at": policy["expires_at"]}
     if include_run:
         result["run"] = trace["run"]
+    if include_route:
+        result["provider"] = attempt.get("provider")
+        result["instance"] = attempt.get("configured_instance")
+        result["route_outcome"] = attempt["outcome"]
 
     def unavailable(state):
         return {**result, "state": state}, None
@@ -485,6 +489,8 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
     if http.get("status") == "unsupported":
         return unavailable("unsupported")
     observed = next((row for row in http.get("exchanges", ()) if row["exchange"] == exchange), None)
+    if include_route and observed:
+        result["endpoint"] = observed["request"].get("endpoint")
     if direction == "response" and observed:
         result.update({key: observed["response"][key] for key in ("status_code", "content_encoding", "response_mode")
                        if key in observed["response"]})

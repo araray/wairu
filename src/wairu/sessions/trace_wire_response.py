@@ -172,8 +172,12 @@ def _sse_events(text, counters):
         yield None, None
 
 
+def _is_sse(text):
+    return bool(re.search(r"(?:\A|\r|\n)data(?=[:\r\n]|\Z)", text))
+
+
 def _project(text, *, prefix=False, marks, bom=0):
-    streamed = bool(re.search(r"(?:\A|\r|\n)data(?=[:\r\n]|\Z)", text))
+    streamed = _is_sse(text)
     if prefix and not streamed:
         return {"state": "prefix"}
     counters = {"comments": 0}

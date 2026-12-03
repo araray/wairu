@@ -2091,7 +2091,7 @@ class REPLCommandHandler:
 
     @command(
         "trace", options=("ancestry", "body", "capture", "capture on", "capture http", "capture context", "capture off", "capture default",
-                          "checkpoint", "context", "context latest", "diff", "effect", "explain", "find", "http", "http latest", "inputs",
+                          "checkpoint", "context", "context latest", "diff", "effect", "explain", "find", "generation", "http", "http latest", "inputs",
                           "latest", "loops", "metrics", "metrics --recent", "note", "notes", "open", "queries", "recent", "retention",
                           "timeline", "timing", "tools", "wire-diff", "wire-response", "wire-size", "wire-tools"),
         help=("Inspect private or shareable traces\n"
@@ -2108,6 +2108,7 @@ class REPLCommandHandler:
               "/trace diff FILE LEFT RIGHT [--against OTHER_FILE]    Compare prepared inputs\n"
               "/trace wire-diff FILE ATTEMPT.EXCHANGE ATTEMPT.EXCHANGE [--against OTHER_FILE]    Compare retained requests\n"
               "/trace wire-response FILE ATTEMPT.EXCHANGE [--host]    Inspect the reply and linked host attempt\n"
+              "/trace generation FILE ATTEMPT.EXCHANGE    Inspect retained OpenRouter generation evidence\n"
               "/trace wire-size FILE ATTEMPT.EXCHANGE    Measure the retained request by component\n"
               "/trace wire-tools FILE ATTEMPT.EXCHANGE    Inspect the retained catalog and tool pairs\n"
               "/trace retention FILE [ATTEMPT]    Audit private HTTP body retention\n"

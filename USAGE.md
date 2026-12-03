@@ -4814,6 +4814,21 @@ the assembled arguments form a JSON object. An SSE finish reason and a
 `[DONE]` marker are separate observations. The report describes the
 provider's response.
 
+For a private OpenRouter Chat Completions capture, check whether one HTTP
+exchange has a verified generation ID before querying its accounting record.
+
+```sh
+wairu trace generation capture.jsonl 2.1 --tree
+wairu --config PROFILE trace generation capture.jsonl 2.1 openrouter --tree
+```
+
+`/trace generation FILE ATTEMPT.EXCHANGE` is also available locally in AVUI
+and the plain REPL. Adding the recorded provider instance in the shell runs
+one explicit lookup at the official OpenRouter API with the selected
+profile's credential. The report keeps the provider fee and native tokens
+separate from the local attempt outcome. An unsealed or expired response, or
+one with no complete frame carrying an ID, produces no accounting request.
+
 The response view counts leading JSON whitespace and SSE comment lines.
 When the retained body matches cumulative HTTP observations, the view
 brackets arrival relative to the HTTP request. Buffered replies show the
