@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
@@ -403,10 +403,13 @@ class BudgetLedger:
         return {"turns": len(turns), "attempts": totals.attempts, **totals.report(),
                 "budgets": {budget: subtotal.report() for budget, subtotal in sorted(budgets.items())}}
 
-    def bind(self, budget: str, owner: str, *, attempt_limit: int | None = None) -> BudgetGuard:
+    def bind(
+        self, budget: str, owner: str, *, attempt_limit: int | None = None,
+        check_admission: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> BudgetGuard:
         with self.journal.transaction() as db:
             output = self._budget(db, budget)["output_limit"]
-        return BudgetGuard(self, budget, owner, output, attempt_limit=attempt_limit)
+        return BudgetGuard(self, budget, owner, output, attempt_limit=attempt_limit, check_admission=check_admission)
 
     def attempt_state(self, budget: str, owner: str, attempt: str) -> str | None:
         """Read one admission from a consistent workspace budget snapshot."""
@@ -429,7 +432,7 @@ class BudgetLedger:
             (budget, *attempts),
         ).fetchone() is not None
 
-    def reserve(self, budget, owner, attempt, quote, *, dispatch=False):
+    def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None):
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
             raise ValueError("Invalid USD reservation")
@@ -446,6 +449,8 @@ class BudgetLedger:
         if self.owner_limit is not None and not owner.startswith(self.owner_limit[0]):
             raise ValueError("Spending attempt falls outside this operation")
         with self.journal.transaction(write=True) as db:
+            if check_admission is not None:
+                check_admission(db)
             row = self._budget(db, budget)
             previous = db.execute(
                 "SELECT * FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt)
@@ -573,7 +578,8 @@ class BudgetLedger:
         with self.journal.transaction() as db:
             self.check_settled(db, budget, owner, attempt, model, usage, quote=quote, generation_sha256=generation_sha256)
 
-    def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None):
+    def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None,
+                      reported_fee_usd=None):
         """Verify within the caller's transaction, including approval writes."""
         if any(type(count) is not int or count < 0 for count in usage.values()):
             raise ValueError("Invalid saved provider usage")
@@ -586,14 +592,18 @@ class BudgetLedger:
             raise ValueError("The saved provider reply has no matching within-budget settlement")
         actual = json.loads(row["quote"])
         record = json.loads(row["receipt"] or "null")
-        if "charge_basis" in actual:
+        managed = "charge_basis" in actual
+        if managed:
             if (quote is None or not generation_sha256 or not record or record.get("charge_basis") != actual["charge_basis"]
                     or record.get("openrouter_generation_sha256") != generation_sha256
-                    or record.get("model") != model or record.get("usage") != usage or "reported_fee_usd" not in record):
+                    or record.get("model") != model or record.get("usage") != usage or "reported_fee_usd" not in record
+                    or (reported_fee_usd is not None and record["reported_fee_usd"] != reported_fee_usd)):
                 raise ValueError("The saved provider reply has no matching managed generation settlement")
-        elif generation_sha256 is not None or record != {"model": model, "usage": usage}:
+        elif generation_sha256 is not None or reported_fee_usd is not None or record != {"model": model, "usage": usage}:
             raise ValueError("The saved provider reply has no matching within-budget settlement")
         if quote is not None:
+            if managed and actual != quote:
+                raise ValueError("The charge differs from the exact managed endpoint quote")
             limit = actual.pop("output_limit", None)
             expected = {key: value for key, value in quote.items() if key != "output_limit"}
             if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:
@@ -601,13 +611,14 @@ class BudgetLedger:
 
 
 class BudgetGuard:
-    def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None):
+    def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None, check_admission=None):
         self.ledger = ledger
         self.budget = budget
         self.owner = owner
         self.output_limit = output_limit
         self.admissions = 0
         self.attempt_limit = attempt_limit
+        self._check_admission = check_admission
         self._slots_taken = 0
 
     @staticmethod
@@ -623,7 +634,8 @@ class BudgetGuard:
             raise ValueError("This operation reached its spending attempt limit")
         self._slots_taken += 1
         reservation = asyncio.create_task(asyncio.to_thread(
-            self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True
+            self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True,
+            **({"check_admission": self._check_admission} if self._check_admission is not None else {}),
         ))
         # A successor can use the absence of a reservation after taking the
         # lease. Drain the SQLite writer before cancellation releases that lease.

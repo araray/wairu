@@ -1,0 +1,215 @@
+"""Qualify a guarded council from roster preview to the exact OpenRouter account charge."""
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from tests.integration.test_repl_account_balance import intercept_requests
+from wairu.cli.main import app
+
+MODEL = "vendor/model"
+CRITIC = "vendor/critic"
+FACILITATOR = "vendor/facilitator"
+ENDPOINT = "upstream/fp4"
+PROVIDER = "Upstream FP4"
+
+
+@pytest.fixture
+def managed_council(tmp_path, monkeypatch):
+    pytest.importorskip("llmcore.providers.openrouter_spending")
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+
+    if not hasattr(OpenRouterProvider, "prepare_managed_text_quote"):
+        pytest.skip("Requires the managed OpenRouter transport")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("WAIRU_FIXTURE_MANAGED_KEY", "fixture-council-key")
+    profile = tmp_path / "council.toml"
+    profile.write_text(
+        '[llmcore]\ndefault_provider="router-fixture"\n'
+        '[providers.router-fixture]\ntype="openrouter"\napi_key_env_var="WAIRU_FIXTURE_MANAGED_KEY"\n'
+        'default_model="vendor/model"\nguarded_endpoint="upstream/fp4"\n'
+        '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+    )
+    calls = []
+    prices = {"prompt": "0.0000000356", "completion": "0.0000000815"}
+    billing = {"is_byok": False, "total_cost": 0.0000003564}
+    completion = {"provider": PROVIDER, "http_status": 200}
+    generations = {}
+
+    def respond(request):
+        calls.append((request.method, request.url.path))
+        assert request.url.host == "openrouter.ai"
+        if request.url.path.endswith("/endpoints"):
+            model = request.url.path.removeprefix("/api/v1/models/").removesuffix("/endpoints")
+            assert model in {MODEL, CRITIC, FACILITATOR}
+            assert request.method == "GET" and "Authorization" not in request.headers
+            if after_catalog_read := completion.get("on_catalog"):
+                after_catalog_read()
+            return 200, {"data": {"id": model, "endpoints": [{
+                "model_id": model, "tag": ENDPOINT, "provider_name": PROVIDER, "context_length": 4096,
+                "max_completion_tokens": 512, "supported_parameters": ["max_tokens"], "pricing": prices,
+            }]}}
+        assert request.headers["Authorization"] == "Bearer fixture-council-key"
+        if request.url.path == "/api/v1/chat/completions":
+            assert request.method == "POST"
+            body = json.loads(request.content)
+            assert set(body) == {"model", "messages", "stream", "max_tokens", "provider", "transforms", "plugins"}
+            model = body["model"]
+            assert model in {MODEL, CRITIC, FACILITATOR} and body["stream"] is False and body["max_tokens"] == 64
+            assert body["provider"] == {"only": [ENDPOINT], "allow_fallbacks": False, "require_parameters": True,
+                                        "max_price": {"prompt": "0.036", "completion": "0.082", "request": "0"}}
+            assert body["transforms"] == body["plugins"] == []
+            if completion["http_status"] != 200:
+                return completion["http_status"], {"error": {"message": "private provider diagnostic"}}
+            brief = json.loads(body["messages"][-1]["content"])
+            if model == FACILITATOR:
+                ballot = {"challenges": [{"source": "critic", "target": "voter", "field": "strongest_objection",
+                                          "question": "Where is the rollback?"}]}
+            else:
+                if model == MODEL and brief.get("decision_stage", {}).get("phase") == "facilitated_vote":
+                    assert brief["facilitator_question"]["source_text"] == "Needs rollback"
+                ballot = {"choice": "A", "rationale": "Verified scope", "strongest_objection": "Needs rollback",
+                          "verification": "Check the rollback fixture"}
+            generation = f"gen-council-fixture-{len(generations) + 1}"
+            generations[generation] = model
+            return 200, {"id": generation, "object": "chat.completion", "created": 0,
+                         "provider": completion["provider"], "model": completion.get("model", model), "choices": [{"index": 0,
+                         "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(ballot)}}],
+                         "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}}
+        assert (request.method, request.url.path) == ("GET", "/api/v1/generation")
+        generation = request.url.params["id"]
+        return 200, {"data": {"id": generation, "model": generations[generation], "provider_name": PROVIDER,
+                             "cancelled": False, "native_tokens_prompt": 90, "native_tokens_completion": 20, **billing}}
+
+    intercept_requests(monkeypatch, respond)
+    runner = CliRunner()
+
+    def invoke(*command):
+        return runner.invoke(app, ["--config", str(profile), *command])
+
+    created = invoke("budget", "create", "--usd", "0.001", "--max-output-tokens", "64")
+    assert created.exit_code == 0, created.output
+    budget = json.loads(created.output)["budget_id"]
+    command = ("council", "run", "--method", "single", "--budget", budget, "--seat", f"voter=router-fixture:{MODEL}",
+               "--question", "How should we migrate?", "--option", "A", "--option", "B")
+    return invoke, command, budget, calls, prices, billing, completion
+
+
+def test_managed_roster_rejects_a_repriced_endpoint_then_publishes_its_exact_charge(managed_council):
+    invoke, command, budget, calls, prices, _, _ = managed_council
+    preview = invoke(*command, "--preview-roster")
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.output)["roster_preview"]
+    [seat] = roster["seats"]
+    assert seat["openrouter_quote"]["endpoint"] == ENDPOINT and seat["attempt_ceiling_nusd"] == 152704
+    prices["prompt"] = "0.00000005"
+    rejected = invoke(*command, "--expect-roster", roster["sha256"])
+    assert rejected.exit_code == 2 and all(method == "GET" for method, _ in calls)
+    assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
+
+    prices["prompt"] = "0.0000000356"
+    result = invoke(*command, "--expect-roster", roster["sha256"])
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.output)
+    assert (memo["status"], memo["recommendation"]) == ("advisory", "A")
+    [ballot] = memo["seats"]
+    assert ballot["usage"]["prompt_tokens"] == 90 and ballot["usage"]["completion_tokens"] == 20
+    assert ballot["openrouter_spend"]["reported_fee_usd"] == "0.0000003564"
+    account = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    [attempt] = account["attempts"]
+    assert attempt["settled"] == 357 and attempt["state"] == "settled"
+    assert attempt["receipt"]["openrouter_generation_sha256"] == ballot["openrouter_spend"]["openrouter_generation_sha256"]
+    assert [(method, path) for method, path in calls if "endpoints" not in path] == [
+        ("POST", "/api/v1/chat/completions"), ("GET", "/api/v1/generation"),
+    ]
+    assert "gen-council-fixture" not in json.dumps(memo)
+
+
+@pytest.mark.parametrize("fault", ["unmatched_upstream", "changed_model", "byok", "overrun", "rate_limit"])
+def test_unverified_managed_response_keeps_a_hold_or_overrun_without_a_vote(managed_council, fault):
+    invoke, command, budget, calls, _, billing, completion = managed_council
+    if fault == "unmatched_upstream":
+        completion["provider"] = "Different provider"
+    elif fault == "changed_model":
+        completion["model"] = MODEL + "-dated"
+    elif fault == "byok":
+        billing["is_byok"] = True
+    elif fault == "overrun":
+        billing["total_cost"] = 0.0005
+    else:
+        completion["http_status"] = 429
+    result = invoke(*command)
+    assert result.exit_code == 1, result.output
+    memo = json.loads(result.output)
+    assert memo["recommendation"] is None and memo["seats"][0]["status"] == "budget_unconfirmed"
+    balance = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    [attempt] = balance["attempts"]
+    assert attempt["state"] == ("overrun" if fault == "overrun" else "unknown")
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert calls.count(("GET", "/api/v1/generation")) == (1 if fault in {"byok", "overrun"} else 0)
+
+
+def test_managed_facilitator_and_both_voters_settle_before_reopening_the_memo(managed_council):
+    invoke, command, budget, calls, *_ = managed_council
+    command = (
+        *("facilitated" if value == "single" else value for value in command),
+        "--seat", f"critic=router-fixture:{CRITIC}", "--facilitator", f"router-fixture:{FACILITATOR}",
+    )
+    result = invoke(*command)
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.output)
+    assert memo["recommendation"] == "A"
+    assert memo["facilitation"]["challenges"][0]["source_text"] == "Needs rollback"
+    assert memo["facilitation"]["openrouter_spend"]["reported_fee_usd"] == "0.0000003564"
+    assert memo["support"]["A"]["distinct_model_identities"] == 2
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 5
+    assert calls.count(("GET", "/api/v1/generation")) == 5
+    balance = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    assert len(balance["attempts"]) == 5 and balance["settled"] == 5 * 357 and balance["held"] == 0
+    before_reopen = list(calls)
+    reopened = invoke("council", "show", memo["council_id"])
+    assert reopened.exit_code == 0, reopened.output
+    assert json.loads(reopened.output) == memo and calls == before_reopen
+
+
+def test_pause_during_catalog_recheck_fences_spend_admission(managed_council):
+    from wairu.cli.commands.council import recorded_councils
+    from wairu.sessions.council_review import pause_council
+    from wairu.sessions.journal import JournalWriter, default_journal
+
+    invoke, command, budget, calls, _, _, completion = managed_council
+
+    def pause_open_council():
+        if len(calls) == 2:
+            [active] = recorded_councils()
+            writer = JournalWriter(default_journal(), str(Path.cwd()), "local-cli", "council", active["id"])
+            pause_council(writer, 1, 1, 0)
+
+    completion["on_catalog"] = pause_open_council
+    result = invoke(*command)
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.output)
+    assert memo["status"] == "paused"
+    assert not any(event["kind"] == "round.sealed" for event in memo["events"])
+    assert len(calls) == 2 and all(method == "GET" for method, _ in calls)
+    assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
+
+
+def test_endpoint_repricing_between_roster_and_dispatch_never_reserves(managed_council):
+    invoke, command, budget, calls, prices, _, completion = managed_council
+
+    def reprice():
+        if len(calls) == 2:
+            prices["prompt"] = "0.00000005"
+
+    completion["on_catalog"] = reprice
+    result = invoke(*command)
+    assert result.exit_code == 1, result.output
+    memo = json.loads(result.output)
+    assert memo["recommendation"] is None and memo["seats"][0]["status"] == "budget_denied"
+    assert len(calls) == 2 and all(method == "GET" for method, _ in calls)
+    assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []

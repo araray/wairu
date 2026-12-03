@@ -86,6 +86,7 @@ FACILITATOR_ORDER_VERSION = 20
 FINDING_COUNCIL_VERSION = 21
 FINDING_POOL_COUNCIL_VERSION = 22
 QUORUM_COUNCIL_VERSION = 23
+MANAGED_OPENROUTER_VERSION = 24
 _FINDING_VERSIONS = {FINDING_COUNCIL_VERSION, FINDING_POOL_COUNCIL_VERSION}
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
@@ -97,7 +98,7 @@ _STREAM_TRANSPORTS = {
     FINDING_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
     FINDING_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, QUORUM_COUNCIL_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, MANAGED_OPENROUTER_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -169,7 +170,8 @@ class CouncilReview:
             quorum = opened.get("quorum")
             voting_version = opened.get("voting_version")
             if (
-                type(voting_version) is not int or not LIVE_VERSION <= voting_version < QUORUM_COUNCIL_VERSION
+                type(voting_version) is not int or (not LIVE_VERSION <= voting_version < QUORUM_COUNCIL_VERSION
+                                                   and voting_version != MANAGED_OPENROUTER_VERSION)
                 or type(opened.get("pause_between_rounds")) is not bool
                 or quorum != council_quorum(quorum, [seat["name"] for seat in opened["pinned_seats"]])
                 or roster.get("quorum") != quorum
@@ -221,7 +223,7 @@ class CouncilReview:
             if (
                 type(base) is not int
                 or (base != LIVE_VERSION and not SCHEDULED_STREAM_VERSION <= base <= WORKFLOW_POOL_COUNCIL_VERSION
-                    and base not in _FINDING_VERSIONS)
+                    and base not in _FINDING_VERSIONS and base != MANAGED_OPENROUTER_VERSION)
                 or opened.get("order") != order or type(opened.get("pause_between_rounds")) is not bool
                 or opened.get("knowledge") != knowledge or knowledge not in (None, "latest")
                 or (by_facilitator and (not opened.get("pinned_facilitator") or opened["round_limit"] < 2))
@@ -265,6 +267,29 @@ class CouncilReview:
                 raise ValueError("Recorded council has an invalid guarded stream roster")
         elif "transport" in self.opened:
             raise ValueError("Recorded council uses an unsupported transport contract")
+        if self.managed_openrouter:
+            from wairu.sessions.council import Seat
+
+            opened = self.opened
+            roster = opened.get("roster_preview") or {}
+            pins = [*opened["pinned_seats"]]
+            if opened.get("pinned_facilitator"):
+                pins.append(opened["pinned_facilitator"])
+            seats = [Seat.from_record(pin) for pin in pins]
+            rows = roster.get("seats", ())
+            if (not opened.get("budget_id") or roster.get("budget_id") != opened["budget_id"]
+                    or type(opened.get("pause_between_rounds")) is not bool or not any(seat.openrouter_quote for seat in seats)
+                    or len(rows) != len(pins)
+                    or any({key: row.get(key) for key in pin} != pin for pin, row in zip(pins, rows, strict=True))
+                    or any(seat.openrouter_quote and (
+                        not seat.destination_revision or seat.instance != seat.openrouter_quote["configured_instance"]
+                        or seat.adapter not in {seat.instance, seat.openrouter_quote["provider"]}
+                        or seat.openrouter_quote["output_limit"] != roster.get("output_token_limit")
+                    ) for seat in seats)
+                    or roster.get("sha256") != contract_digest({
+                        key: val for key, val in roster.items() if key not in {"sha256", "ballot_instructions"}
+                    })):
+                raise ValueError("Recorded managed OpenRouter council has an invalid quote roster")
         if self.profiled_worktree:
             from wairu.sessions.worktree_advice import (
                 WORKTREE_REVIEW_OPTIONS, WORKTREE_REVIEW_QUESTION, WORKTREE_REVIEW_SCHEMA, pinned_council_id,
@@ -373,6 +398,10 @@ class CouncilReview:
         return self.stream_transport == POOLED_STREAM_TRANSPORT
 
     @property
+    def managed_openrouter(self) -> bool:
+        return self.base_version == MANAGED_OPENROUTER_VERSION
+
+    @property
     def profiled_worktree(self) -> bool:
         return self.base_version in {PROFILED_WORKTREE_VERSION, PROFILED_POOL_WORKTREE_VERSION}
 
@@ -387,7 +416,7 @@ class CouncilReview:
     @property
     def automatic(self) -> bool:
         return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
-            (self.pooled or self.ordered or "evidence_requests" in self.opened or "blind_swarm" in self.opened
+            (self.pooled or self.managed_openrouter or self.ordered or "evidence_requests" in self.opened or "blind_swarm" in self.opened
              or "quorum" in self.opened)
             and not self.opened["pause_between_rounds"]
         )
@@ -513,7 +542,7 @@ class CouncilReview:
                 "interrupted_round": {
                     **boundary, "unconfirmed": pending, "through_seq": writer.tail,
                     **self.paused_slots(),
-                    **({"charges": self._pending_charges()} if self.pooled else {}),
+                    **({"charges": self._pending_charges()} if self.pooled or self.managed_openrouter else {}),
                 },
             }
         retry = request.get("retry_unknown_at")
@@ -624,7 +653,7 @@ class CouncilReview:
             report["knowledge"] = self.knowledge
         if transport := self.stream_transport:
             report.update(transport=transport, budget_id=self.opened["budget_id"])
-        if self.pooled and self.writer:
+        if (self.pooled or self.managed_openrouter) and self.writer:
             report["pending_round_charges"] = self._pending_charges()
         if pause:
             report["pause"] = self.pause_receipt(pause)

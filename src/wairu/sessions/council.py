@@ -48,6 +48,7 @@ from wairu.sessions.council_review import (
     FINDING_POOL_COUNCIL_VERSION,
     LATEST_KNOWLEDGE_VERSION,
     LIVE_VERSION,
+    MANAGED_OPENROUTER_VERSION,
     ORDERED_VERSION,
     POOLED_STREAM_TRANSPORT,
     POOLED_STREAM_VERSION,
@@ -94,12 +95,19 @@ class Seat:
     destination_revision: str | None = None
     effort: str | None = None
     listed_effort: bool = False
+    openrouter_quote: dict | None = None
 
     def __post_init__(self):
         if self.effort is not None and (self.pool_name or self.effort not in EFFORTS):
             raise ValueError("Reasoning effort requires a direct council route and a supported level")
         if type(self.listed_effort) is not bool or (self.listed_effort and not (self.effort and self.instance and self.adapter)):
             raise ValueError("Listed council effort requires a pinned OpenRouter route")
+        if self.openrouter_quote is not None:
+            from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+            quote = OpenRouterTextQuote.from_record(self.openrouter_quote)
+            if self.pool_name or self.effort is not None or (self.provider, self.model) != (quote.configured_instance, quote.model):
+                raise ValueError("Managed OpenRouter spending requires its exact configured route without an effort override")
 
     @property
     def target(self) -> str:
@@ -133,6 +141,8 @@ class Seat:
             record.pop("effort")
         if not self.listed_effort:
             record.pop("listed_effort")
+        if self.openrouter_quote is None:
+            record.pop("openrouter_quote")
         return record
 
     @classmethod
@@ -164,7 +174,8 @@ class Seat:
             raise ValueError("Configured council presets require llmcore target preview")
         try:
             resolved = preview(
-                f"{self.provider}:{self.model}#{self.provider}", guarded_output_tokens=output_limit,
+                f"{self.provider}:{self.model}#{self.provider}",
+                guarded_output_tokens=None if self.openrouter_quote else output_limit,
                 **({"guarded_stream": True} if guarded_stream else {}),
             )
         except ConfigError as exc:
@@ -184,7 +195,12 @@ class Seat:
             if self.effort not in choices:
                 raise ValueError(f"Choose an effort supported by {resolved.instance}:{self.model} ({', '.join(choices)}).")
         revision = None
-        if bind_destinations is None:
+        if self.openrouter_quote:
+            if (guarded_stream or resolved.instance != self.openrouter_quote["configured_instance"]
+                or self.openrouter_quote["output_limit"] != output_limit):
+                raise ValueError("Managed OpenRouter requires its buffered council budget and quoted output limit")
+            revision = checked_destination(llm, resolved.spec())
+        elif bind_destinations is None:
             # A mixed unbudgeted roster can still use adapters without revisions.
             destination = llm.preview_chat_destination(resolved.spec())
             revision = destination.revision if destination.status == "resolved" else None
@@ -213,6 +229,31 @@ class Seat:
             else:
                 return cls(name, provider, model, effort=effort)
         raise ValueError("Use NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each council seat.")
+
+
+async def prepare_managed_council(llm, seats, facilitator, output_limit):
+    """Read configured endpoint tariffs before committing a buffered council roster."""
+    get_provider = getattr(llm, "get_provider", None)
+    if output_limit is None or not callable(get_provider):
+        return seats, facilitator
+
+    from llmcore.exceptions import ConfigError
+
+    async def prepare(seat):
+        if seat is None or seat.pool_name:
+            return seat
+        try:
+            provider = get_provider(seat.provider)
+        except ConfigError:
+            return seat  # The usual roster resolution reports unavailable routes.
+        operation = getattr(provider, "prepare_managed_text_quote", None)
+        if not callable(operation):
+            return seat
+        quote = await operation(seat.model, output_limit)
+        return replace(seat, openrouter_quote=asdict(quote))
+
+    quotes = await asyncio.gather(*(prepare(seat) for seat in [*seats, facilitator]))
+    return quotes[:-1], quotes[-1]
 
 
 def parse_seats(specs: list[str], *, minimum: int = 2) -> list[Seat]:
@@ -319,10 +360,15 @@ def council_roster(
             card = get_card(seat.adapter, seat.model) if get_card else None
         if card and card.model_type not in TEXT_COUNCIL_TYPES:
             raise ValueError(f"{seat.target} has a {card.model_type} card and cannot join a text council")
-        try:
-            quote = SpendQuote.from_card(card.provider if card else seat.adapter, seat.model, card, output_limit or 1200)
-        except SpendError:
-            quote = None
+        if seat.openrouter_quote:
+            from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+            quote = OpenRouterTextQuote.from_record(seat.openrouter_quote)
+        else:
+            try:
+                quote = SpendQuote.from_card(card.provider if card else seat.adapter, seat.model, card, output_limit or 1200)
+            except SpendError:
+                quote = None
         rows.append({
             **seat.record(),
             "role": role,
@@ -480,7 +526,7 @@ async def _ask(
     provider_capture=None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
-    if guarded_stream:
+    if guarded_stream or seat.openrouter_quote:
         record["budget_owner"] = guard.owner
     if seat.pool:
         try:
@@ -503,6 +549,12 @@ async def _ask(
                 # llmcore's dispatch binding requires a spending guard.
                 for target, revision in destinations.items():
                     _check_direct_destination(llm, target, revision)
+            if seat.openrouter_quote:
+                from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+                output_options = {"openrouter_quote": OpenRouterTextQuote.from_record(seat.openrouter_quote)}
+            else:
+                output_options = {_output_cap_parameter(llm, seat): 1200}
             request = chat(
                 brief,
                 system_message=system,
@@ -510,7 +562,7 @@ async def _ask(
                 save_session=False,
                 enable_rag=False,
                 tools=None,
-                **{_output_cap_parameter(llm, seat): 1200},
+                **output_options,
                 **({"spend_guard": guard} if guard else {}),
                 **({"stream": True} if guarded_stream else {}),
                 **({"request_schedule": schedule} if schedule else {}),
@@ -524,7 +576,7 @@ async def _ask(
                     record["provider_diagnostics"] = summary
     except asyncio.TimeoutError as exc:
         _record_provider_failure(record, exc, observed_failure=True)
-        if guarded_stream and guard.admissions:
+        if guard and (guarded_stream or seat.openrouter_quote) and guard.admissions:
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
     except Exception as exc:
@@ -578,6 +630,12 @@ async def _ask(
         elif getattr(usage, "destination_revision", None) != expected:
             return {**record, "status": "route_mismatch"}
         record["destination_revision"] = expected
+    if seat.openrouter_quote:
+        proof = getattr(usage, "openrouter_spend", None)
+        if not proof or reported != seat.model or (provider, model, instance) != (seat.adapter, seat.model, seat.instance):
+            return {**record, "status": "budget_unconfirmed"}
+        record["openrouter_spend"] = proof
+        record["usage"]["token_source"] = "provider"
     if seat.pool:
         try:
             charge = getattr(usage, "spend_attempt_id", None)
@@ -713,7 +771,7 @@ async def _facilitate(
         if choose_order:
             receipt["voting_order"] = _voting_order(ordinals, "no_source_ballots")
         return {**receipt, "status": "no_source_ballots", "challenges": []}
-    if guarded_stream:
+    if guarded_stream or facilitator.openrouter_quote:
         receipt["budget_owner"] = guard.owner
     opening = dict(receipt)
     if source_seal_sequence is not None:
@@ -868,7 +926,8 @@ async def deliberate(
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (
-            previous.pooled or previous.ordered or evidence_requests or blind_swarm is not None or quorum is not None
+            previous.pooled or previous.managed_openrouter or previous.ordered
+            or evidence_requests or blind_swarm is not None or quorum is not None
         )
         else review_between_rounds
     )
@@ -924,6 +983,14 @@ async def deliberate(
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
+    if previous is None and not guarded_stream:
+        seats, facilitator = await prepare_managed_council(llm, seats, facilitator, output_limit)
+    managed = any(seat.openrouter_quote for seat in seats) or bool(facilitator and facilitator.openrouter_quote)
+    if managed:
+        if writer is None or not budget_id or guarded_stream:
+            raise ValueError("Managed OpenRouter spending requires a recorded buffered council and --budget")
+        owner_review = True
+        sort_brief_keys = True
     replay_only = previous is not None and previous.needs_no_provider()
     preview = previous.opened.get("roster_preview") if previous else None
     review_seats = (
@@ -939,7 +1006,7 @@ async def deliberate(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
-        if expected_roster is not None or ((guarded_stream or ordered or has_effort or quorum) and previous is None):
+        if expected_roster is not None or ((managed or guarded_stream or ordered or has_effort or quorum) and previous is None):
             try:
                 live_efforts = await council_effort_catalogs(llm, seats, facilitator)
                 binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
@@ -1084,6 +1151,7 @@ async def deliberate(
     ordinals = {seat.name: pos for pos, seat in enumerate(seats, 1)}
     source_seal_sequence = previous.seals[-1]["seq"] if previous and previous.seals else None
     voting_pools = {seat.name: seat.pool for seat in seats if seat.pool}
+    voting_seats = {seat.name: seat for seat in seats}
     live = owner_review and (previous is None or previous.live)
     pause_seq = None
     publication = asyncio.Lock()
@@ -1102,6 +1170,29 @@ async def deliberate(
             )
         except ValueError as exc:
             raise CouncilChargeChanged(str(exc)) from exc
+
+    def check_managed_charge(db, record, seat):
+        if seat is None or not seat.openrouter_quote:
+            return
+        proof = record.get("openrouter_spend")
+        if proof is None and record["status"] not in {
+            "voted", "abstained", "published", "invalid_ballot", "invalid_challenges", "returned",
+        }:
+            return
+        try:
+            if (not isinstance(proof, dict) or proof.get("charge_basis") != seat.openrouter_quote["charge_basis"]
+                    or record["reported_model"] != seat.model or record["configured_instance"] != seat.instance
+                    or record["resolved"] != f"{seat.adapter}:{seat.model}"
+                    or record["destination_revision"] != seat.destination_revision):
+                raise ValueError("The recorded council reply lacks its managed charge")
+            ledger.check_settled(
+                db, budget_id, record["budget_owner"], proof["attempt"], seat.model,
+                {key: record["usage"][key] for key in ("prompt_tokens", "completion_tokens")},
+                quote=seat.openrouter_quote, generation_sha256=proof["openrouter_generation_sha256"],
+                reported_fee_usd=proof["reported_fee_usd"],
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CouncilChargeChanged("The recorded managed charge no longer confirms this council reply") from exc
 
     if poll:
         require_poll_voters(poll, seats)
@@ -1133,14 +1224,22 @@ async def deliberate(
                 pool = voting_pools.get(record.get("seat")) if kind == "seat.returned" else facilitator.pool
                 if pool and "pool_spend" in record:
                     before_insert = partial(check_pool_charge, record=record, pool=pool)
-            if pooled and kind == "round.sealed":
+            if managed and kind in {"seat.returned", "facilitator.returned"}:
+                record = body.get("record", body)
+                seat = voting_seats[record["seat"]] if kind == "seat.returned" else facilitator
+                before_insert = partial(check_managed_charge, record=record, seat=seat)
+            if (pooled or managed) and kind == "round.sealed":
                 def check_seal(db):
                     for record in body["decision"]["seats"]:
                         if "pool_spend" in record:
                             check_pool_charge(db, record, voting_pools[record["seat"]])
+                        if managed:
+                            check_managed_charge(db, record, voting_seats[record["seat"]])
                     agenda = body["decision"].get("facilitation")
                     if agenda and "pool_spend" in agenda:
                         check_pool_charge(db, agenda, facilitator.pool)
+                    if agenda and managed:
+                        check_managed_charge(db, agenda, facilitator)
                 before_insert = check_seal
             if live and kind not in {"council.opened", "council.closed"}:
                 async with publication:
@@ -1221,7 +1320,9 @@ async def deliberate(
             review_version = 9
         if source_packet and source_packet["schema"] == WORKSPACE_SCHEMA:
             review_version = WORKSPACE_SOURCE_PROTOCOL
-        if workflow_owned:
+        if managed:
+            base_version = MANAGED_OPENROUTER_VERSION
+        elif workflow_owned:
             base_version = WORKFLOW_POOL_COUNCIL_VERSION if pooled else WORKFLOW_COUNCIL_VERSION
         elif finding_owned:
             base_version = FINDING_POOL_COUNCIL_VERSION if pooled else FINDING_COUNCIL_VERSION
@@ -1263,7 +1364,7 @@ async def deliberate(
                         "pinned_seats": [s.record() for s in seats],
                         "pinned_facilitator": facilitator.record() if facilitator else None,
                         **({"pause_between_rounds": pause_between_rounds}
-                           if pooled or ordered or evidence_requests or blind_swarm is not None or quorum else {}),
+                           if managed or pooled or ordered or evidence_requests or blind_swarm is not None or quorum else {}),
                     }
                     if owner_review
                     else {}
@@ -1296,7 +1397,7 @@ async def deliberate(
     limit = asyncio.Semaphore(3)
     owner_prefix = f"revision/{revision}/" if owner_review else ""
     scheduler = None
-    if scheduled and not replay_only and review_seats:
+    if (scheduled or managed) and not replay_only and review_seats:
         scheduler = RouteScheduler(writer.journal, writer.workspace)
         generation = writer.tail + 1
         # The caller holds the invocation's journal lease. This is also
@@ -1323,7 +1424,8 @@ async def deliberate(
     async def guard_for(owner: str) -> BudgetGuard | None:
         if budget_id:
             return await asyncio.to_thread(
-                ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}"
+                ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}",
+                **({"check_admission": check_council_admission} if managed and live else {}),
             )
         return None
 
@@ -1366,7 +1468,7 @@ async def deliberate(
                         "brief_sha256": brief_digest,
                         **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
                         **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
-                        **({"budget_owner": guard.owner} if guarded_stream else {}),
+                        **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote else {}),
                         **({"source_entries": source_ids} if source_packet else {}),
                     },
                 )

@@ -3293,8 +3293,38 @@ wairu budget quote BUDGET_ID openrouter:z-ai/glm-5.3-flash --endpoint relace/fp4
 This compares a full-window text reservation and the budget's output cap
 against the current balance. Each token rate rounds up to a billionth of a
 dollar before multiplication. The report identifies the public catalog as
-its source and records no spending attempt. The guarded OpenRouter send
-path requires separate qualification.
+its source and records no spending attempt.
+
+For a buffered OpenRouter council, set one exact endpoint tag per configured
+provider instance. For example, add this to the profile used for the review.
+
+```toml
+[providers.router-review]
+type = "openrouter"
+api_key_env_var = "OPENROUTER_API_KEY"
+guarded_endpoint = "relace/fp4"
+```
+
+Preview the roster and compare its full reservation with the available
+balance. Use an exact model ID that agrees with both the gateway response
+and generation accounting. When you are ready to spend, rerun with
+`--expect-roster DIGEST` in place of `--preview-roster`. The digest covers
+the endpoint, price revision, configured route and token cap.
+
+```sh
+wairu council run --method single --budget BUDGET_ID --question-file migration.md \
+    --option expand-first --option cutover \
+    --seat reviewer=router-review:AUTHOR/MODEL --preview-roster
+wairu budget show BUDGET_ID --attempts
+```
+
+Use the same buffered route syntax for a nonvoting facilitator, or use
+`--record` for a council without a named decision method. Wairu reserves
+spend before each send and publishes a ballot or challenge after its
+OpenRouter-managed charge is verified. It shows a held attempt after an
+ambiguous reply. A confirmed charge over the quote freezes new admissions
+on that budget. This transport accepts plain text and uses the quoted
+output cap.
 
 Enter `/swarm on --budget BUDGET_ID` in the lite REPL. Add `--fork` to allow
 parent-history forks. The budget covers child model requests, including tool

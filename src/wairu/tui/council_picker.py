@@ -1168,9 +1168,11 @@ class CouncilPicker:
                 tariff = row["attempt_ceiling_nusd"]
                 price = "unknown" if tariff is None else format_usd(tariff)
                 effort = f" · effort {row['effort']}" if row.get("effort") else ""
+                quote = row.get("openrouter_quote")
+                endpoint = f" · endpoint {quote['endpoint']}" if quote else ""
                 lines.append(
                     f"{row['name']} ({row['role']}) · {row['instance']}:{row['model']}{effort}"
-                    f" · adapter {row['adapter']} · {price}/attempt"
+                    f" · adapter {row['adapter']}{endpoint} · {price}/attempt"
                 )
             ceiling = report["one_attempt_total_nusd"]
             lines.extend(
@@ -1190,6 +1192,8 @@ class CouncilPicker:
                          if budget else "No shared spending limit")
             if guarded_stream:
                 lines.append("Transport · guarded text stream · shared route queue")
+            elif any(row.get("openrouter_quote") for row in report["seats"]):
+                lines.append("Transport · buffered text · verified OpenRouter charges")
             if pause_rounds:
                 lines.append("Return to owner after each nonfinal round")
             for name, role in report.get("voter_roles", {}).items():
