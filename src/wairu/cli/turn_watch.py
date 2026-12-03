@@ -372,6 +372,8 @@ def format_watch_record(record):
             label += f" · {error}"
         if count := event.get("ready_files_observed"):
             label += f" · observed {count} readiness files"
+        if event.get("independent") is True:
+            label += " · independent checkpoint"
         if event["type"] == "tools.stalled":
             label += " · " + event["reason"].replace("_", " ")
             if rounds := event["rounds"]:

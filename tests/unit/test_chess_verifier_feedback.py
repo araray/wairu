@@ -88,8 +88,11 @@ def test_verification_observer_distinguishes_exact_calls_from_recorded_shell_wra
 def test_chess_observer_retains_readiness_cursor_and_checkpoint_deadline():
     frames = []
     projector = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
-    projector.receipt("check.checkpoint", {"step": 3, "after_rounds": 5, "ready_result_sequence": 18}, 19, replayed=True)
+    projector.receipt(
+        "check.checkpoint", {"step": 3, "after_rounds": 5, "ready_result_sequence": 18, "independent": True},
+        19, replayed=True,
+    )
     assert report_activity(frames)["verification_steps"] == [{
         "kind": "check.checkpoint", "step": 3, "after_rounds": 5, "ready_result_sequence": 18,
-        "sequence": 19, "request_sequences": [], "calls": [],
+        "sequence": 19, "request_sequences": [], "calls": [], "independent": True,
     }]

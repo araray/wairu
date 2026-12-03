@@ -10436,6 +10436,12 @@ and reporting. If readiness never arrives in time for a repair round, the
 final verifier retains its reserved slot. `wairu turn usage ID --json`
 reports `require_ready` and the evidence from any admitted check.
 
+Set `independent = true` for a checkpoint with its own prerequisites. For
+example, an engine check can use `ready_files` for the engine binary and
+run while a browser check is still waiting. Wairu checks the first pending entry, then
+considers later independent entries in schedule order. Usage and trace
+events show which checks ran under the independent setting.
+
 When the selected verifier covers the whole task, set
 `finish_after_check = true` under `[wairu.protocol]` and reserve the final
 round. An early checkpoint still leaves ordinary tools available. A later

@@ -271,8 +271,11 @@ def project_coding_timeline(rows, needed=()):
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
             entry["result_sequence"] = source
-        if kind == "check.checkpoint" and isinstance(files := body.get("ready_files"), list):
-            entry["ready_files_observed"] = len(files)
+        if kind == "check.checkpoint":
+            if isinstance(files := body.get("ready_files"), list):
+                entry["ready_files_observed"] = len(files)
+            if body.get("independent") is True:
+                entry["independent"] = True
         if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
             if body.get("stream_finish_reason") == "length":
                 entry["outcome"] = "output limit reached"
@@ -889,6 +892,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Recovery · {entry['recovery_state'].replace('_', ' ')}")
     if "approval_source" in entry:
         lines.append(f"  Permission · {entry['approval_source']}")
+    if entry.get("independent") is True:
+        lines.append("  Independent checkpoint")
     if "receipt_elapsed_us" in entry:
         label = "Approval wait" if entry["kind"] == "approval.decided" else "Invocation to result"
         lines.append(f"  {label} · {format_elapsed_us(entry['receipt_elapsed_us'])}")

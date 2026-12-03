@@ -882,13 +882,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
-        if early_case in {"files-created", "files-opening", "files-deadline"}:
+        if early_case in {"files-created", "files-opening", "files-deadline", "files-independent"}:
             step = len(feedback)
-            checkpoint = {"files-created": 2, "files-opening": 0, "files-deadline": 3}[early_case]
+            checkpoint = {"files-created": 2, "files-opening": 0, "files-deadline": 3, "files-independent": 2}[early_case]
+            independent = early_case == "files-independent"
+            repair = checkpoint + 1 + independent
             python = shlex.quote(sys.executable)
             if step < checkpoint:
                 assert any(tool.name == "patch_file" for tool in tools)
-                if early_case == "files-created":
+                if early_case in {"files-created", "files-independent"}:
                     command = f"{python} stamp.py" if step == 0 else (workspace / "compile-command").read_text()
                 else:
                     command = f"{python} -c {shlex.quote(f'print({step})')}"
@@ -899,13 +901,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert check.name == "run_command" and check.parameters["properties"]["command"]["enum"] == [command]
                 assert any("Run the early verification checkpoint now." in (row.content or "") for row in context)
                 name, args = "run_command", {"command": command}
-            elif step == checkpoint + 1:
+            elif independent and step == checkpoint + 1:
+                [check] = tools
+                command = f"{python} browser.py"
+                assert check.name == "run_command" and check.parameters["properties"]["command"]["enum"] == [command]
+                name, args = "run_command", {"command": command}
+            elif step == repair:
                 assert "Exit code: 0" in feedback[-1].content
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
-            elif step == checkpoint + 2:
+            elif step == repair + 1:
                 name, args = "run_command", {"command": f"{python} verify.py"}
             else:
-                assert step == checkpoint + 3 and not tools
+                assert step == repair + 2 and not tools
                 assert "Exit code: 0" in feedback[-1].content
                 return {"message": {"role": "assistant", "content": "The file-triggered checkpoint passed."}}
         elif terminal_check_case is not None:
@@ -3509,11 +3516,14 @@ def test_headless_resumes_readiness_checkpoint_at_its_admitted_step(workspace, t
     assert (workspace / "readiness-effects").read_text() == "once\nonce\n"
 
 
-@pytest.mark.parametrize(("trigger", "step", "target", "gated"), [
-    ("files-created", 2, 3, False), ("files-opening", 0, 3, False), ("files-deadline", 3, 3, False),
-    ("files-created", 2, 1, True),
+@pytest.mark.parametrize(("trigger", "step", "target", "gated", "independent"), [
+    ("files-created", 2, 3, False, False), ("files-opening", 0, 3, False, False),
+    ("files-deadline", 3, 3, False, False), ("files-created", 2, 1, True, False),
+    ("files-independent", 2, 5, True, True),
 ])
-def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(workspace, trigger, step, target, gated):
+def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(
+    workspace, trigger, step, target, gated, independent,
+):
     import shutil
 
     from wairu.cli.headless_jsonl import CodingFrames
@@ -3524,7 +3534,7 @@ def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(works
     names = ["build/chess-engine", "build/engine.version"]
     binary, marker = (workspace / name for name in names)
     startup = 'from pathlib import Path\n'
-    if trigger == "files-created":
+    if trigger in {"files-created", "files-independent"}:
         if (compiler := shutil.which("g++")) is None:
             pytest.skip("Requires a C++20 compiler")
         (workspace / "perft.cpp").write_text('#include <iostream>\nint main() { std::cout << 8902; }\n')
@@ -3543,15 +3553,32 @@ def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(works
     python = shlex.quote(sys.executable)
     smoke = f"{python} startup.py"
     require_ready = ", require_ready=true" if gated else ""
+    earlier = ""
+    if independent:
+        (workspace / "browser.py").write_text(
+            'from pathlib import Path\n'
+            'assert Path("startup-effects").read_text() == "once\\n"\n'
+            'assert Path("build/browser.ready").is_file()\n'
+            'with Path("browser-effects").open("a") as out: out.write("once\\n")\n'
+        )
+        earlier = (
+            f'{{after_rounds=1, command={json.dumps(f"{python} browser.py")}, '
+            'ready_files=["build/browser.ready"], require_ready=true}, '
+        )
+    independent_field = ", independent=true" if independent else ""
     config.write_text(
-        standard + '\n[wairu.protocol]\nfinish_after_check=true\ncheckpoints=['
-        + f'{{after_rounds={target}, command={json.dumps(smoke)}, ready_files={json.dumps(names)}{require_ready}}}]\n'
+        standard + '\n[wairu.protocol]\nfinish_after_check=true\ncheckpoints=[' + earlier
+        + f'{{after_rounds={target}, command={json.dumps(smoke)}, ready_files={json.dumps(names)}'
+          f'{require_ready}{independent_field}}}]\n'
     )
     options = ["--require-check", f"{python} verify.py", "--reserve-check-round", "--max-tool-rounds", "8"]
     turn = interrupted(workspace, "check-checkpoint", launch_options=options)
     assert turn.opened["version"] == 46 and list(turn.checkpoints) == [step]
     assert turn.checkpoint_command(step) == smoke and step not in turn.steps
     receipt = turn.checkpoint_allocations[target]
+    assert receipt.get("independent", False) is independent
+    if independent:
+        assert turn.opened["required_check_evidence"] == 9 and 1 not in turn.checkpoint_allocations
     observed = step < target or gated
     if observed:
         assert receipt["ready_files"] == [
@@ -3561,30 +3588,41 @@ def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(works
     else:
         assert "ready_files" not in receipt
     assert not (workspace / "startup-effects").exists()
-    [checkpoint] = turn.status()["checkpoints"]
+    checkpoint = turn.status()["checkpoints"][-1]
     assert (checkpoint["after_rounds"], checkpoint["step"], checkpoint["ready_files_count"]) == (target, step, 2)
     assert checkpoint.get("require_ready", False) is gated
+    assert checkpoint.get("independent", False) is independent
     assert checkpoint.get("ready_files_observed") == (2 if observed else None)
     assert all(name not in json.dumps(checkpoint) for name in names)
 
     marker.unlink()
+    if independent:
+        (workspace / "build/browser.ready").touch()
     config.write_text(standard)
     code, result, error = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "The file-triggered checkpoint passed.", (result, error)
     turn.load()
     assert turn.checkpoint_allocations[target] == receipt
-    [checkpoint] = turn.status()["checkpoints"]
+    checkpoint = turn.status()["checkpoints"][-1]
     assert checkpoint["result"]["status"] == "passed"
     assert ("observing 2 readiness files" if observed else "at round deadline 3") in _checkpoint_row(checkpoint)[1]
-    assert result["required_check"]["status"] == "passed" and result["required_check"]["step"] == step + 2
+    assert result["required_check"]["status"] == "passed" and result["required_check"]["step"] == step + 2 + independent
     assert (workspace / "startup-effects").read_text() == "once\n"
     assert (workspace / "checks").read_text() == "file checked\n"
+    if independent:
+        earlier_check, _ = turn.status()["checkpoints"]
+        assert earlier_check["result"]["status"] == "passed" and earlier_check["step"] == 3
+        assert (workspace / "browser-effects").read_text() == "once\n"
+        assert "independent" in _checkpoint_row(checkpoint)[1]
     frames = []
     projection = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
     for row in turn.journal.replay(str(workspace), "coding", turn.id):
         projection.receipt(row["kind"], row["body"], row["seq"])
-    [boundary] = [row for row in frames if row["type"] == "check.checkpoint"]
+    boundaries = [row for row in frames if row["type"] == "check.checkpoint"]
+    boundary = boundaries[0]
+    assert [row["step"] for row in boundaries] == ([2, 3] if independent else [step])
     assert boundary.get("ready_files_observed") == (2 if observed else None)
+    assert boundary.get("independent", False) is independent
     assert all(name not in json.dumps(boundary) for name in names)
 
 
@@ -3631,7 +3669,8 @@ def test_checkpoint_file_probe_requires_a_regular_path_under_the_workspace(works
     for names in (["../outside/real"], [str(outside / "real")], ["answer.py", "answer.py"], ["build//engine"]):
         assert not valid_checkpoints([{"after_rounds": 1, "command": "run check", "ready_files": names}], 5, "verify")
     base = {"after_rounds": 1, "command": "run check"}
-    for invalid in ({"require_ready": True}, {"ready_files": ["file"], "require_ready": "true"},
+    for invalid in ({"require_ready": True}, {"independent": "true"}, {"independent": 1},
+                    {"ready_files": ["file"], "require_ready": "true"},
                     {"ready_files": ["file"], "ready_after": "readiness", "require_ready": True}):
         assert not valid_checkpoints([{**base, **invalid}], 5, "verify")
 
@@ -3732,10 +3771,11 @@ def test_headless_replays_two_distinct_smoke_checks_after_process_loss(workspace
         assert (workspace / f"{name}-effects").read_text() == "once\n"
 
 
-@pytest.mark.parametrize(("checkpoint", "finish", "smoke"), [
-    (0, False, False), (0, True, False), (1, False, False), (1, True, False), (1, True, True),
+@pytest.mark.parametrize(("checkpoint", "finish", "smoke", "independent"), [
+    (0, False, False, False), (0, True, False, False), (1, False, False, False),
+    (1, True, False, False), (1, True, True, False), (0, True, True, True),
 ])
-def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypatch, checkpoint, finish, smoke):
+def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypatch, checkpoint, finish, smoke, independent):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -3815,12 +3855,20 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                    DEEPSEEK_API_KEY=fixture.KEY)
         config = Path(flags[1])
         profile = config.read_text()
-        config.write_text(profile + f"check_after_rounds={checkpoint}\n" + ("finish_after_check=true\n" if finish else "")
-                          + (f"check_checkpoint_command={json.dumps(smoke_verifier)}\n" if smoke else ""))
+        if independent:
+            config.write_text(
+                profile + 'finish_after_check=true\ncheckpoints=['
+                '{after_rounds=1, command="touch wrong", ready_files=["missing"], require_ready=true}, '
+                f'{{after_rounds=3, command={json.dumps(smoke_verifier)}, ready_files=["smoke.py"], independent=true}}]\n'
+            )
+        else:
+            config.write_text(profile + f"check_after_rounds={checkpoint}\n" + ("finish_after_check=true\n" if finish else "")
+                              + (f"check_checkpoint_command={json.dumps(smoke_verifier)}\n" if smoke else ""))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui"]
         launch = [*command, "--session", "owner", "--model", f"deepseek:{fixture.MODEL}",
-                  "--require-check", verifier, "--reserve-check-round", "--max-tool-rounds", str(checkpoint + 3 + finish)]
+                  "--require-check", verifier, "--reserve-check-round", "--max-tool-rounds",
+                  str(6 if independent else checkpoint + 3 + finish)]
         with Peer(launch, env, workspace, 45, tmp_path / "checkpoint.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(fixture.PROMPT.encode() + b"\r")
@@ -3828,7 +3876,7 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
             [stream] = journal.streams(str(workspace), "coding")
             turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
             turn.load()
-            assert turn.check_checkpoint_step == checkpoint
+            assert list(turn.checkpoints) == [checkpoint]
             [approval] = turn.pending_approval_requests()
             assert approval["tool"] == "run_command" and not (workspace / "checks").exists()
             peer.kill()
@@ -3850,15 +3898,22 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
         usage = wairu_status(entry, env, tmp_path, workspace, 20, "usage", turn.id, "--json")
 
     turn.load()
-    assert usage["check_checkpoint"] == turn.check_checkpoint_status()
+    if independent:
+        assert usage["checkpoints"] == turn.checkpoint_status_fields()["checkpoints"]
+        queued, ran = usage["checkpoints"]
+        assert "step" not in queued and ran["independent"] is True
+        assert not (workspace / "wrong").exists()
+    else:
+        assert usage["check_checkpoint"] == turn.check_checkpoint_status()
     assert usage["required_check"]["step"] == checkpoint + 2
     assert usage["required_check"]["status"] == "passed"
     assert script.checks == list(range(checkpoint + 4)) and not script.failures
     assert (workspace / "checks").read_text() == ("0\n" if smoke else "0\n0\n" if finish else "7\n0\n")
     if smoke:
-        assert turn.opened["version"] == 43 and (workspace / "smoke-ran").read_text() == "once"
-        assert usage["check_checkpoint"]["result"]["status"] == "failed"
-        assert usage["check_checkpoint"]["result"]["exit_code"] == 7
+        assert turn.opened["version"] == (47 if independent else 43)
+        assert (workspace / "smoke-ran").read_text() == "once"
+        status = usage["checkpoints"][-1] if independent else usage["check_checkpoint"]
+        assert status["result"]["status"] == "failed" and status["result"]["exit_code"] == 7
     if finish:
         assert usage["check_finish"]["step"] == checkpoint + 3
         assert usage["check_finish"]["result_sequence"] == usage["required_check"]["result_sequence"]

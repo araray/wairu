@@ -1503,6 +1503,8 @@ def _checkpoint_row(checkpoint):
                 summary += f" or after {checkpoint['after_rounds']} tool rounds"
     if gated and step is not None and step > checkpoint["after_rounds"]:
         summary += f" · target round {checkpoint['after_rounds']}"
+    if checkpoint.get("independent"):
+        summary += " · independent"
     if sequence := checkpoint.get("sequence"):
         summary += f" · requested at journal #{sequence}"
     else:
