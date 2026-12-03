@@ -1475,7 +1475,9 @@ async def resume_options(
     )
 
 
-async def _close_council(writer, report, trace_file, *, trace_context=False, trace_http=False, trace_http_bodies=None):
+async def _close_council(
+    writer, report, trace_file, *, trace_context=False, trace_http=False, trace_http_bodies=None, managed_budget=None,
+):
     trace = TraceRecorder(
         trace_file, council_id=writer.id, provider_attempts=True,
         trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
@@ -1484,7 +1486,16 @@ async def _close_council(writer, report, trace_file, *, trace_context=False, tra
     try:
         if trace:
             await asyncio.to_thread(index_council_capture, writer, trace)
-        await writer.record("memo", "council.closed", report)
+        before_insert = None
+        if managed_budget:
+            from wairu.sessions.council_usage import council_owner_prefix
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(writer.journal, writer.workspace)
+
+            def before_insert(db):
+                ledger.discard_council_completions(db, managed_budget, council_owner_prefix(writer.id), by_prefix=True)
+        await writer.record("memo", "council.closed", report, **({"before_insert": before_insert} if before_insert else {}))
         code = council_exit_code(report)
         if trace:
             trace.council_event(
@@ -1541,6 +1552,20 @@ async def _continue_council(
         with writer.claim():
             saved = await asyncio.to_thread(CouncilReview.read, writer)
             writer.tail = saved.events[-1]["seq"]
+            managed_budget = saved.opened["budget_id"] if saved.managed_openrouter else None
+            continuing_pause = bool(
+                control and control["action"] == "continue" and saved.pause
+                and saved.pause["seq"] == control["pause_seq"] and not saved.resolved_pause(control)
+            )
+            if (managed_budget and not review_unknown and (intent is None or intent["action"] == "pass")
+                    and ((control is None and saved.pause is None) or continuing_pause)):
+                from wairu.sessions.openrouter_recovery import recover_openrouter_council
+
+                await recover_openrouter_council(
+                    saved, config_path=config if config is not None else getattr(session, "config_path", None),
+                    session_keys=getattr(session, "_session_provider_keys", None),
+                    read_accounting=(retry_unknown_at is None and (not control or control.get("retry_unknown_at") is None)),
+                )
             if control:
                 if replay := await saved.resolve_pause(writer, control):
                     if replay.get("ended_by_pause") == control and saved.events[-1]["kind"] != "council.closed":
@@ -1552,6 +1577,7 @@ async def _continue_council(
                         return await _close_council(
                             writer, replay, trace_file,
                             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+                            managed_budget=managed_budget,
                         )
                     return replay
                 accepted = next(
@@ -1575,6 +1601,7 @@ async def _continue_council(
                 return await _close_council(
                     writer, report, trace_file, trace_context=trace_context,
                     trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+                    managed_budget=managed_budget,
                 )
             unconfirmed = saved.unconfirmed()
             if review_unknown and (unconfirmed or saved.undispatched_retry):
@@ -2208,8 +2235,10 @@ def format_memo(report: dict) -> str:
                     pending.pop((item["role"], body["round"], item["seat"] or ""), None)
                 if request["action"] == "redirect":
                     lines.extend((f"Revised question · {request['question']}", f"Reason · {request['reason']}"))
+        saved_replies = {row["started_seq"] for row in report.get("unconfirmed", []) if row.get("completion_saved")}
         for (_, number, _), (label, started_seq) in pending.items():
-            lines.append(f"Round {number} · {label} · outcome unconfirmed · request #{started_seq}")
+            status = "saved completion" if started_seq in saved_replies else "outcome unconfirmed"
+            lines.append(f"Round {number} · {label} · {status} · request #{started_seq}")
         for charge in report.get("pending_round_charges", []):
             route = charge["quote"]
             lines.append(f"{charge['owner']} · {route.get('configured_instance') or route['provider']}/{route['model']} · {charge['state']}")
@@ -2220,7 +2249,7 @@ def format_memo(report: dict) -> str:
         if paused := report.get("pause"):
             lines.append(f"Round {paused['round']} paused at #{paused['pause_seq']}")
             resume = f"/council resume {report['council_id']} --pause-seq {paused['pause_seq']}"
-            if report["unconfirmed"]:
+            if report["unconfirmed"] and not saved_replies:
                 resume += f" --retry-unknown-at {report['through_seq']}"
             lines.append(resume)
         elif active := report.get("active"):
@@ -2238,7 +2267,7 @@ def format_memo(report: dict) -> str:
                 command.extend(("--retry-unknown-at", str(receipt["through_seq"]),
                                 "--retry-request", str(selected)))
                 lines.append(f"Request #{selected} · retry authorized, dispatch pending")
-            elif report.get("unconfirmed"):
+            elif report.get("unconfirmed") and not saved_replies:
                 command.extend(("--retry-unknown-at", str(report["through_seq"])))
                 lines.append("Another attempt for each unconfirmed request requires owner consent.")
                 lines.append("Add --retry-request STARTED_SEQ to retry one request by its number.")

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Callable
 
-from wairu.sessions.journal import SessionJournal, UninitializedJournal
+from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest
 
 if TYPE_CHECKING:
     from wairu.sessions.coding_pool import CodingPool
@@ -126,10 +126,22 @@ def _attempt_record(row) -> dict:
     }
 
 
-def _has_openrouter_pending(db) -> bool:
+def _has_table(db, name: str) -> bool:
     return db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='openrouter_pending_charges'"
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,),
     ).fetchone() is not None
+
+
+async def _finish_spend_write(operation):
+    """Drain a SQLite write before cancellation can release its caller's lease."""
+    transaction = asyncio.create_task(operation)
+    cancelled = False
+    while not transaction.done():
+        try:
+            await asyncio.shield(transaction)
+        except asyncio.CancelledError:
+            cancelled = True
+    return transaction.result(), cancelled
 
 
 def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
@@ -284,7 +296,15 @@ class BudgetLedger:
             if owner_prefix is not None:
                 query += " AND substr(owner,1,?)=?"
                 params += (len(owner_prefix), owner_prefix)
-            summary["attempts"] = [_attempt_record(row) for row in db.execute(query + " ORDER BY rowid", params)]
+            records = [_attempt_record(row) for row in db.execute(query + " ORDER BY rowid", params)]
+            if _has_table(db, "openrouter_council_completions"):
+                saved = {row["attempt"] for row in db.execute(
+                    "SELECT attempt FROM openrouter_council_completions WHERE budget=?", (budget,),
+                )}
+                for record in records:
+                    if record["id"] in saved and record["state"] in {"unknown", "settled"}:
+                        record["completion_saved"] = True
+            summary["attempts"] = records
         return summary
 
     def list_balances(self, *, limit: int | None = None) -> list[dict]:
@@ -511,9 +531,19 @@ class BudgetLedger:
 
     def bind_openrouter_generation(self, budget, owner, attempt, generation_id):
         """Persist the exact completion generation before reading its account charge."""
+        generation, _ = self._bind_openrouter_generation(budget, owner, attempt, generation_id)
+        return generation
+
+    def stage_openrouter_completion(self, budget, owner, attempt, generation_id, response, reported_model, destination_revision):
+        """Bind a verified completion to its original council opening before accounting."""
+        completion = {"response": response, "reported_model": reported_model, "destination_revision": destination_revision}
+        return self._bind_openrouter_generation(budget, owner, attempt, generation_id, completion=completion)
+
+    def _bind_openrouter_generation(self, budget, owner, attempt, generation_id, *, completion=None):
         from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, generation_fingerprint
 
         generation = generation_fingerprint(generation_id)
+        staged = False
         with self.journal.transaction(write=True) as db:
             row = self._dispatched_attempt(db, budget, owner, attempt)
             quote = json.loads(row["quote"])
@@ -542,7 +572,79 @@ class BudgetLedger:
                     FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
                 db.execute("""INSERT INTO openrouter_pending_charges VALUES (?, ?, ?)
                     ON CONFLICT(budget, attempt) DO NOTHING""", (budget, attempt, generation_id))
-        return generation
+                if completion is not None:
+                    staged = self._stage_council_completion(db, budget, owner, attempt, generation, completion)
+        return generation, staged
+
+    def _stage_council_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
+        parts = owner.split("/", 2)
+        if (len(parts) != 3 or parts[0] != "council"
+                or len(completion["response"].encode(errors="surrogatepass")) > 256 * 1024):
+            return False
+        council = parts[1]
+        opening = db.execute(
+            """SELECT e.seq FROM events e JOIN streams s ON s.id=e.stream
+            WHERE e.stream=? AND s.workspace=? AND s.category='council'
+            AND e.kind IN ('seat.started','facilitator.started')
+            AND json_extract(e.body,'$.budget_owner')=?
+            ORDER BY e.seq DESC LIMIT 1""", (council, self.workspace, owner),
+        ).fetchone()
+        fence = db.execute(
+            """SELECT kind FROM events WHERE stream=? AND kind IN ('owner.paused','owner.pause_resolved')
+            ORDER BY seq DESC LIMIT 1""", (council,),
+        ).fetchone()
+        if opening is None or (fence is not None and fence["kind"] == "owner.paused"):
+            return False
+        encoded = json.dumps(completion, separators=(",", ":"), sort_keys=True)
+        digest = contract_digest([generation, opening["seq"], completion])
+        db.execute("""CREATE TABLE IF NOT EXISTS openrouter_council_completions (
+            budget TEXT NOT NULL, attempt TEXT NOT NULL, start_seq INTEGER NOT NULL,
+            completion TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(budget, attempt),
+            FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+        saved = db.execute(
+            "SELECT start_seq,digest FROM openrouter_council_completions WHERE budget=? AND attempt=?",
+            (budget, attempt),
+        ).fetchone()
+        if saved is None:
+            db.execute("INSERT INTO openrouter_council_completions VALUES (?,?,?,?,?)",
+                       (budget, attempt, opening["seq"], encoded, digest))
+        elif (saved["start_seq"], saved["digest"]) != (opening["seq"], digest):
+            raise ValueError("The OpenRouter attempt already has a different saved completion")
+        return True
+
+    def council_completion(self, budget: str, owner: str, start_seq: int) -> tuple[dict, dict] | None:
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            if not _has_table(db, "openrouter_council_completions"):
+                return None
+            rows = db.execute(
+                """SELECT a.*, c.completion, c.digest FROM openrouter_council_completions c
+                JOIN spend_attempts a USING (budget,attempt)
+                WHERE c.budget=? AND a.owner=? AND c.start_seq=? LIMIT 2""",
+                (budget, owner, start_seq),
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError("Multiple OpenRouter completions match this council request")
+            if rows:
+                attempt = _attempt_record(rows[0])
+                completion = json.loads(rows[0]["completion"])
+                generation = (attempt["receipt"] or {}).get("openrouter_generation_sha256")
+                if generation is None or contract_digest([generation, start_seq, completion]) != rows[0]["digest"]:
+                    raise ValueError("The saved OpenRouter completion no longer matches its generation binding")
+                return attempt, completion
+        return None
+
+    def discard_council_completions(self, db, budget: str, owner: str, *, by_prefix: bool = False) -> None:
+        self._budget(db, budget)
+        if _has_table(db, "openrouter_council_completions"):
+            expression = "substr(owner,1,?)=?" if by_prefix else "owner=?"
+            params = (len(owner), owner) if by_prefix else (owner,)
+            db.execute(
+                f"""DELETE FROM openrouter_council_completions WHERE budget=? AND attempt IN (
+                    SELECT attempt FROM spend_attempts WHERE budget=? AND {expression})""", (budget, budget, *params),
+            )
 
     def openrouter_attempt(self, budget: str, attempt: str) -> tuple[dict, str | None]:
         """Read a bound managed charge and its private recovery ID from one snapshot."""
@@ -561,7 +663,7 @@ class BudgetLedger:
                 raise ValueError("This attempt has no OpenRouter managed charge quote")
             if not (report["receipt"] or {}).get("openrouter_generation_sha256"):
                 raise ValueError("This attempt has no bound OpenRouter generation")
-            if report["state"] == "unknown" and _has_openrouter_pending(db):
+            if report["state"] == "unknown" and _has_table(db, "openrouter_pending_charges"):
                 pending = db.execute(
                     "SELECT generation_id FROM openrouter_pending_charges WHERE budget=? AND attempt=?",
                     (budget, attempt),
@@ -613,7 +715,7 @@ class BudgetLedger:
                 "UPDATE spend_attempts SET state=?, receipt=?, amount=? WHERE budget=? AND attempt=?",
                 (state, receipt, str(amount) if amount is not None else None, budget, attempt),
             )
-            if charge is not None and _has_openrouter_pending(db):
+            if charge is not None and _has_table(db, "openrouter_pending_charges"):
                 db.execute("DELETE FROM openrouter_pending_charges WHERE budget=? AND attempt=?", (budget, attempt))
 
 
@@ -663,6 +765,7 @@ class BudgetGuard:
         self.owner = owner
         self.output_limit = output_limit
         self.admissions = 0
+        self.openrouter_completion_staged = False
         self.attempt_limit = attempt_limit
         self._check_admission = check_admission
         self._slots_taken = 0
@@ -679,25 +782,26 @@ class BudgetGuard:
         if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
             raise ValueError("This operation reached its spending attempt limit")
         self._slots_taken += 1
-        reservation = asyncio.create_task(asyncio.to_thread(
+        _, cancelled = await _finish_spend_write(asyncio.to_thread(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True,
             **({"check_admission": self._check_admission} if self._check_admission is not None else {}),
         ))
-        # A successor can use the absence of a reservation after taking the
-        # lease. Drain the SQLite writer before cancellation releases that lease.
-        cancelled = False
-        while not reservation.done():
-            try:
-                await asyncio.shield(reservation)
-            except asyncio.CancelledError:
-                cancelled = True
-        reservation.result()
         self.admissions += 1
         if cancelled:
             raise asyncio.CancelledError
 
     async def bind_openrouter_generation(self, attempt, generation_id):
         return await asyncio.to_thread(self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id)
+
+    async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision):
+        result, cancelled = await _finish_spend_write(asyncio.to_thread(
+            self.ledger.stage_openrouter_completion, self.budget, self.owner,
+            attempt, generation_id, response, reported_model, destination_revision,
+        ))
+        self.openrouter_completion_staged = result[1]
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
 
     async def finish(self, attempt, *, usage, model, charge=None):
         options = {"charge": charge} if charge is not None else {}

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOLS, LINKED_BLIND_SWARM_PROTOCOLS, passage_protocol, validate_blind_swarm
 from wairu.sessions.council_decision import (
@@ -19,6 +20,9 @@ from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_re
 from wairu.sessions.council_sources import WORKSPACE_SOURCE_PROTOCOL, packet_at
 from wairu.sessions.council_usage import council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+
+if TYPE_CHECKING:
+    from wairu.sessions.openrouter_recovery import RecoveredCouncilReply
 
 
 def owner_decision(
@@ -156,6 +160,7 @@ class CouncilReview:
     council_id: str
     events: list[dict]
     writer: JournalWriter | None = None
+    recovered: dict[tuple[str, str | None], RecoveredCouncilReply] = field(default_factory=dict)
 
     def __post_init__(self):
         if (
@@ -655,6 +660,15 @@ class CouncilReview:
             report.update(transport=transport, budget_id=self.opened["budget_id"])
         if (self.pooled or self.managed_openrouter) and self.writer:
             report["pending_round_charges"] = self._pending_charges()
+            saved_owners = {charge["owner"] for charge in report["pending_round_charges"] if charge.get("completion_saved")}
+            saved_starts = {
+                event["seq"] for event in self.eligible_events()
+                if event["kind"] in {"seat.started", "facilitator.started"}
+                and event["body"].get("budget_owner") in saved_owners
+            }
+            for item in report["unconfirmed"]:
+                if item["started_seq"] in saved_starts:
+                    item["completion_saved"] = True
         if pause:
             report["pause"] = self.pause_receipt(pause)
             report.update(self.paused_slots())
@@ -754,6 +768,7 @@ class CouncilReview:
     def ready_to_seal(self) -> bool:
         events = self.eligible_events()
         returned = {e["body"]["record"]["seat"] for e in events if e["kind"] == "seat.returned"}
+        returned.update(name for (role, name) in self.recovered if role == "seat")
         for event in events:
             if event["kind"] == "owner.decided" and "applied_sources" in event["body"]:
                 return set(event["body"]["applied_sources"]["review_seats"]) <= returned
@@ -764,7 +779,7 @@ class CouncilReview:
         return returned == roster and (
             not self.seals
             or not self.opened["pinned_facilitator"]
-            or agenda is not None
+            or agenda is not None or ("facilitator", None) in self.recovered
         )
 
     def needs_no_provider(self) -> bool:
@@ -775,6 +790,8 @@ class CouncilReview:
         number = len(self.seals) + 1
         if number == self.opened["round_limit"]:
             return True
+        if self.recovered:
+            return False
         if self.decision_method:
             records = [e["body"]["record"] for e in self.eligible_events() if e["kind"] == "seat.returned"]
             return method_failure(self.decision_method, number, records, None) is not None
@@ -800,7 +817,8 @@ class CouncilReview:
             elif kind in {"owner.retry_authorized", "owner.pause_resolved"}:
                 for item in body["requests"]:
                     pending.pop((item["role"], item["seat"]), None)
-        return list(pending.values())
+        return [item for key, item in pending.items()
+                if key not in self.recovered or self.recovered[key].start["seq"] != item["started_seq"]]
 
     @property
     def undispatched_retry(self) -> dict | None:

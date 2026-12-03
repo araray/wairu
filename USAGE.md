@@ -3328,17 +3328,25 @@ on that budget. This transport accepts plain text and uses the quoted
 output cap.
 
 When OpenRouter has accepted a completion but its accounting record takes
-longer to appear, Wairu briefly retries the lookup. If the reservation is
-still held, find its attempt ID with `budget show --attempts` and reconcile
-it from the original workspace using the same provider profile.
+longer to appear, Wairu briefly retries the lookup. It keeps a verified
+completion private while its charge is pending. A council with a saved
+completion can resume under the original brief. Wairu settles the
+existing generation, then validates and publishes the original response.
+
+```sh
+wairu council resume COUNCIL_ID
+```
+
+For accounting work on its own, find the attempt ID with
+`budget show --attempts` and reconcile it from the original workspace
+using the same provider profile.
 
 ```sh
 wairu budget reconcile BUDGET_ID ATTEMPT_ID
 ```
 
-The command queries the generation already bound to the attempt and
-updates only its spending receipt. The council memo keeps its original
-ballots and result. For a historical hold with a saved fingerprint and
+The command queries the generation already bound to the attempt and updates
+its spending receipt. For a historical hold with a saved fingerprint and
 no lookup ID, add `--capture FILE --exchange ATTEMPT.EXCHANGE` to use a
 matching retained private trace. A hold with no bound generation still
 requires evidence from the provider.

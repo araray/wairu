@@ -89,6 +89,8 @@ def managed_council(tmp_path, monkeypatch):
                          "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(ballot)}}],
                          "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}}
         assert (request.method, request.url.path) == ("GET", "/api/v1/generation")
+        if on_account := completion.get("on_account"):
+            on_account()
         generation = request.url.params["id"]
         model = generations[generation]
         if statuses := completion.get("account_statuses"):
@@ -307,6 +309,7 @@ def test_council_waits_for_late_accounting_without_repeating_inference(managed_c
 
 
 def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monkeypatch):
+    from wairu.cli.commands.council import format_memo
     from wairu.sessions.journal import default_journal
 
     invoke, command, budget, calls, _, _, completion = managed_council
@@ -315,6 +318,10 @@ def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monke
     result = invoke(*command)
     assert result.exit_code == 1, result.output
     memo = json.loads(result.output)
+    assert memo["status"] == "incomplete" and not any(event["kind"] == "seat.returned" for event in memo["events"])
+    assert "Verified scope" not in result.output
+    formatted = format_memo(memo)
+    assert "saved completion" in formatted and "--retry-unknown-at" not in formatted
     [pending] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
     assert pending["state"] == "unknown" and pending["receipt"]["openrouter_generation_sha256"]
     assert "gen-council-fixture" not in json.dumps(pending)
@@ -340,4 +347,76 @@ def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monke
         assert db.execute("SELECT count(*) FROM openrouter_pending_charges").fetchone()[0] == 0
     assert json.loads(invoke(*reconcile).output)["attempt"] == charge
     assert calls[len(before):] == [("GET", "/api/v1/generation")]
-    assert json.loads(invoke("council", "show", memo["council_id"]).output) == memo
+    assert json.loads(invoke("council", "show", memo["council_id"]).output)["events"] == memo["events"]
+    monkeypatch.delenv("WAIRU_FIXTURE_MANAGED_KEY")
+    resumed = invoke("council", "resume", memo["council_id"])
+    assert resumed.exit_code == 0, resumed.output
+    final = json.loads(resumed.output)
+    assert final["recommendation"] == "A" and final["seats"][0]["completion_recovered"] is True
+    assert final["seats"][0]["attempt"] == 1 and calls[len(before):] == [("GET", "/api/v1/generation")]
+    with default_journal().transaction() as db:
+        assert db.execute("SELECT count(*) FROM openrouter_council_completions").fetchone()[0] == 0
+
+
+def test_resume_reuses_a_facilitator_completion_then_sends_the_followup_voters(managed_council, monkeypatch):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    completion["account_statuses"] = [200, 200, 404, 404, 404, 404]
+    result = invoke(
+        *("facilitated" if value == "single" else value for value in command),
+        "--seat", f"critic=router-fixture:{CRITIC}", "--facilitator", f"router-fixture:{FACILITATOR}",
+    )
+    assert result.exit_code == 1, result.output
+    unfinished = json.loads(result.output)
+    assert unfinished["status"] == "incomplete" and unfinished["unconfirmed"][0]["role"] == "facilitator"
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 3
+    resumed = invoke("council", "resume", unfinished["council_id"])
+    assert resumed.exit_code == 0, resumed.output
+    memo = json.loads(resumed.output)
+    assert memo["recommendation"] == "A" and memo["facilitation"]["completion_recovered"]
+    assert memo["facilitation"]["challenges"][0]["source_text"] == "Needs rollback"
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 5
+    balance = json.loads(invoke("budget", "show", budget).output)
+    assert balance["settled"] == 5 * 357 and balance["held"] == 0
+
+
+def test_resume_refuses_a_changed_saved_response_before_accounting(managed_council, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    invoke, command, budget, calls, _, _, completion = managed_council
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    completion["account_statuses"] = [404] * 4
+    memo = json.loads(invoke(*command).output)
+    with default_journal().transaction(write=True) as db:
+        db.execute("UPDATE openrouter_council_completions SET completion=json_set(completion,'$.response','tampered')")
+    before = list(calls)
+    result = invoke("council", "resume", memo["council_id"])
+    diagnostic = " ".join(result.output.replace("│", " ").split())
+    assert result.exit_code == 2 and "matches its generation binding" in diagnostic, result.output
+    assert calls == before and json.loads(invoke("budget", "show", budget).output)["settled"] == 0
+
+
+def test_resume_of_paused_original_brief_reuses_pre_pause_completion(managed_council, monkeypatch):
+    from wairu.cli.commands.council import recorded_councils
+    from wairu.sessions.council_review import pause_council
+    from wairu.sessions.journal import JournalWriter, default_journal
+
+    invoke, command, _, calls, _, _, completion = managed_council
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    completion["account_statuses"] = [404] * 4
+
+    def pause_after_staging():
+        completion.pop("on_account")
+        [active] = recorded_councils()
+        writer = JournalWriter(default_journal(), str(Path.cwd()), "local-cli", "council", active["id"])
+        pause_council(writer, 1, 1, 0)
+
+    completion["on_account"] = pause_after_staging
+    first = invoke(*command)
+    assert first.exit_code == 0, first.output
+    paused = json.loads(first.output)
+    assert paused["status"] == "paused"
+    resumed = invoke("council", "resume", paused["council_id"], "--pause-seq", str(paused["pause"]["pause_seq"]))
+    assert resumed.exit_code == 0, resumed.output
+    assert json.loads(resumed.output)["seats"][0]["completion_recovered"]
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1

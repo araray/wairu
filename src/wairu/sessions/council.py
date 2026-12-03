@@ -581,10 +581,17 @@ async def _ask(
                     record["provider_diagnostics"] = summary
     except asyncio.TimeoutError as exc:
         _record_provider_failure(record, exc, observed_failure=True)
+        if getattr(guard, "openrouter_completion_staged", False):
+            return {**record, "status": "accounting_pending"}
         if guard and (guarded_stream or seat.openrouter_quote) and guard.admissions:
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
     except Exception as exc:
+        if getattr(guard, "openrouter_completion_staged", False):
+            from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+
+            if isinstance(exc, OpenRouterAccountingPending):
+                return {**record, "status": "accounting_pending"}
         if destinations:
             from llmcore.routing.reservations import DestinationChanged
 
@@ -764,7 +771,7 @@ def _facilitator_brief(material, source_round, sort_brief_keys):
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, choose_order=False,
-    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None, blind_swarm=None,
+    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None, blind_swarm=None, recovered=None,
 ) -> dict:
     prior = material["previous_round"]
     brief = _facilitator_brief(material, number - 1, sort_brief_keys)
@@ -783,26 +790,31 @@ async def _facilitate(
     opening = dict(receipt)
     if source_seal_sequence is not None:
         opening["source_seal_sequence"] = source_seal_sequence
-    started = await publish(f"facilitator-start-{number}", "facilitator.started", opening)
-    if not started:
-        return None
-    trace_inputs = None
-    if trace and trace.captures_council_inputs and type(started) is int and source_seal_sequence is not None:
-        from wairu.sessions.trace_council_inputs import facilitator_input_basis
+    if recovered:
+        reply = recovered.for_start(opening, revision, attempt)
+    else:
+        started = await publish(f"facilitator-start-{number}", "facilitator.started", opening)
+        if not started:
+            return None
+        trace_inputs = None
+        if trace and trace.captures_council_inputs and type(started) is int and source_seal_sequence is not None:
+            from wairu.sessions.trace_council_inputs import facilitator_input_basis
 
-        try:
-            trace_inputs = facilitator_input_basis(
-                started, source_seal_sequence, number - 1, material, ordinals, blind_swarm=blind_swarm,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass  # Optional provenance leaves the admitted request unchanged.
-    reply = await _ask(
-        llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
-        guarded_stream=guarded_stream, schedule=schedule, trace_inputs=trace_inputs,
-        provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="facilitator.started")
-                          if writer else None),
-        trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
-    )
+            try:
+                trace_inputs = facilitator_input_basis(
+                    started, source_seal_sequence, number - 1, material, ordinals, blind_swarm=blind_swarm,
+                )
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass  # Optional provenance leaves the admitted request unchanged.
+        reply = await _ask(
+            llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
+            guarded_stream=guarded_stream, schedule=schedule, trace_inputs=trace_inputs,
+            provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="facilitator.started")
+                              if writer else None),
+            trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
+        )
+    if reply["status"] == "accounting_pending":
+        return None
     receipt.update(reply)
     receipt["challenges"] = []
     if reply["status"] == "returned":
@@ -1203,6 +1215,11 @@ async def deliberate(
         except (KeyError, TypeError, ValueError) as exc:
             raise CouncilChargeChanged("The recorded managed charge no longer confirms this council reply") from exc
 
+    def record_managed_return(db, record, seat):
+        check_managed_charge(db, record, seat)
+        if seat and seat.openrouter_quote:
+            ledger.discard_council_completions(db, budget_id, record["budget_owner"])
+
     if poll:
         require_poll_voters(poll, seats)
 
@@ -1236,7 +1253,11 @@ async def deliberate(
             if managed and kind in {"seat.returned", "facilitator.returned"}:
                 record = body.get("record", body)
                 seat = voting_seats[record["seat"]] if kind == "seat.returned" else facilitator
-                before_insert = partial(check_managed_charge, record=record, seat=seat)
+                before_insert = partial(record_managed_return, record=record, seat=seat)
+            if managed and kind == "council.closed":
+                before_insert = partial(
+                    ledger.discard_council_completions, budget=budget_id, owner=council_owner_prefix(council_id), by_prefix=True,
+                )
             if (pooled or managed) and kind == "round.sealed":
                 def check_seal(db):
                     for record in body["decision"]["seats"]:
@@ -1458,52 +1479,50 @@ async def deliberate(
                 f"carry:{number}:{seat.name}", "seat.carried", {"round": number, "record": record}
             )
             return record if accepted else None
-        if retry_target is not None and retry_target != ("seat", seat.name):
+        recovered = previous.recovered.get(("seat", seat.name)) if previous and number == first_round else None
+        if recovered is None and retry_target is not None and retry_target != ("seat", seat.name):
             return None
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
             guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
             source_ids = source_packet["seats"][seat.name] if source_packet else []
-            started = None
-            if trace or writer:
-                started = await publish(
-                    f"start:{number}:{seat.name}",
-                    "seat.started",
-                    {
-                        "round": number,
-                        "seat": seat.name,
-                        "requested": seat.target,
-                        "brief_sha256": brief_digest,
-                        **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
-                        **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
-                        **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote else {}),
-                        **({"source_entries": source_ids} if source_packet else {}),
-                    },
-                )
-                if not started:
-                    return None
             role = roles.get(seat.name)
-            seat_system = system + "\n\n" + role["instructions"] if role else system
-            trace_inputs = None
-            if trace and trace.captures_council_inputs and type(started) is int:
-                from wairu.sessions.trace_council_inputs import blind_finding_basis, council_input_basis
+            opening = {
+                "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
+                **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
+                **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
+                **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote else {}),
+                **({"source_entries": source_ids} if source_packet else {}),
+            }
+            if recovered:
+                reply = recovered.for_start(opening, revision, attempt)
+            else:
+                started = await publish(f"start:{number}:{seat.name}", "seat.started", opening) if trace or writer else None
+                if started is False:
+                    return None
+                seat_system = system + "\n\n" + role["instructions"] if role else system
+                trace_inputs = None
+                if trace and trace.captures_council_inputs and type(started) is int:
+                    from wairu.sessions.trace_council_inputs import blind_finding_basis, council_input_basis
 
-                try:
-                    findings = blind_finding_basis(json.loads(brief), blind_swarm) if blind_swarm else None
-                    trace_inputs = council_input_basis(
-                        started, role is not None, source_packet, seat.name, source_ids, findings=findings,
-                    )
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    pass  # Optional provenance leaves the admitted request unchanged.
-            reply = await _ask(
-                llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
-                schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
-                provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
-                                  if writer else None),
-                trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
-                             "attempt": attempt, "seat": ordinals[seat.name]},
-            )
+                    try:
+                        findings = blind_finding_basis(json.loads(brief), blind_swarm) if blind_swarm else None
+                        trace_inputs = council_input_basis(
+                            started, role is not None, source_packet, seat.name, source_ids, findings=findings,
+                        )
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        pass  # Optional provenance leaves the admitted request unchanged.
+                reply = await _ask(
+                    llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
+                    schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
+                    provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
+                                      if writer else None),
+                    trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
+                                 "attempt": attempt, "seat": ordinals[seat.name]},
+                )
+            if reply["status"] == "accounting_pending":
+                return None
             admitted = (
                 {k: source_packet["entries"][k] for k in source_ids} if source_packet else None
             )
@@ -1594,7 +1613,8 @@ async def deliberate(
         agenda_sequence = prior_agenda_sequence
         voting_order = _voting_order(ordinals, "source_refresh" if source_refresh else "opening_round") if choose_order else None
         if number > 1 and facilitator and not source_refresh:
-            if retry_target is not None and retry_target[0] != "facilitator" and prior_agenda is None:
+            recovered_agenda = previous.recovered.get(("facilitator", None)) if previous and number == first_round else None
+            if retry_target is not None and retry_target[0] != "facilitator" and prior_agenda is None and recovered_agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
             moderator_attempt = attempts.get(("facilitator", None), 1)
             suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
@@ -1638,6 +1658,7 @@ async def deliberate(
                 schedule=schedule_for(len(seats) + 1),
                 writer=writer,
                 blind_swarm=blind_swarm,
+                recovered=recovered_agenda,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
@@ -1705,7 +1726,7 @@ async def deliberate(
                             for row in visible
                         ]
                 record = await consult(seat, briefs[name], number, peer_ballots, agenda_sequence if choose_order else None)
-                if record is None and retry_target is not None:
+                if record is None:
                     return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
                 outcomes[name] = record
                 if pause_seq is not None:
@@ -1723,7 +1744,7 @@ async def deliberate(
             except* CouncilChargeChanged as charges:
                 raise charges.exceptions[0] from None
             records = [task.result() for task in tasks]
-        if pause_seq is not None or (retry_target is not None and any(record is None for record in records)):
+        if pause_seq is not None or any(record is None for record in records):
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
         decision = summarize_round(question, options, current_seats, records, quorum=quorum)
         if ordered:

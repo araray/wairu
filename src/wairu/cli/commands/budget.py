@@ -59,57 +59,19 @@ def reconcile(
     exchange: str | None = typer.Option(None, "--exchange", help="Select ATTEMPT.EXCHANGE in the private trace."),
 ) -> None:
     """Verify and settle a bound OpenRouter charge without resending inference."""
+    from wairu.sessions.openrouter_recovery import reconcile_openrouter_charge
+
     try:
         if (capture is None) != (exchange is None):
             raise ValueError("Use --capture FILE and --exchange ATTEMPT.EXCHANGE together.")
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
         config = (ctx.obj or {}).get("config_path")
-        report = asyncio.run(_reconcile_openrouter(ledger, budget_id, attempt_id, config, capture, exchange))
+        report = asyncio.run(reconcile_openrouter_charge(
+            ledger, budget_id, attempt_id, config_path=config, capture=capture, exchange=exchange,
+        ))
         typer.echo(json.dumps({"budget_id": budget_id, "unit": "nanoUSD", "attempt": report}))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-
-
-async def _reconcile_openrouter(ledger, budget, attempt, config, capture, exchange):
-    from llmcore.exceptions import LLMCoreError
-    from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL, OpenRouterProvider
-    from llmcore.providers.openrouter_spending import generation_fingerprint
-
-    from wairu.credentials import CredentialError, open_provider_instance, openrouter_account_settings
-
-    report, identifier = await asyncio.to_thread(ledger.openrouter_attempt, budget, attempt)
-    if report["state"] in {"settled", "overrun"}:
-        return report
-    instance = report["quote"]["configured_instance"]
-    if capture is not None:
-        from wairu.sessions.trace_generation import read_trace_generation
-
-        captured, identifier = await asyncio.to_thread(read_trace_generation, capture, exchange)
-        if identifier is None or captured["instance"] != instance:
-            raise ValueError("The trace exchange did not confirm a generation from the recorded provider instance.")
-    if identifier is None:
-        raise ValueError("This hold has no saved lookup ID. Supply a matching retained trace exchange.")
-    if generation_fingerprint(identifier) != report["receipt"]["openrouter_generation_sha256"]:
-        raise ValueError("The lookup ID differs from the generation bound to this attempt.")
-
-    settings = await openrouter_account_settings(instance, config)
-    try:
-        async with open_provider_instance(instance, settings) as provider:
-            if not isinstance(provider, OpenRouterProvider) or provider._direct_base_url() != OPENROUTER_BASE_URL:
-                raise ValueError("The resolved origin differs from OpenRouter.")
-            evidence = await provider.get_generation_usage(identifier, wait_for_record=True)
-    except TimeoutError:
-        raise ValueError("OpenRouter accounting timed out. The reservation remains held.") from None
-    except (CredentialError, LLMCoreError) as exc:
-        status = getattr(exc, "status_code", None)
-        if status == 404:
-            raise ValueError("OpenRouter has no accounting record yet. The reservation remains held.") from None
-        if status in {401, 403} or isinstance(exc, CredentialError):
-            raise ValueError("OpenRouter rejected the lookup. Check the recorded instance's credential.") from None
-        raise ValueError("Could not read the verified charge from the recorded OpenRouter instance.") from None
-    await asyncio.to_thread(ledger.finish, budget, report["owner"], attempt, None, None, charge=evidence)
-    settled, _ = await asyncio.to_thread(ledger.openrouter_attempt, budget, attempt)
-    return settled
 
 
 @app.command("quote")
