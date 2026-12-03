@@ -94,6 +94,8 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+    from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
+    from wairu.sessions.trace_timing import inspect_trace_timing
 
     if not getattr(LLMCore, "supports_deferred_openrouter_accounting", False):
         pytest.skip("Requires host-paced native OpenRouter recovery")
@@ -135,14 +137,31 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
     assert checkpoint["phase"] == "model_request" and checkpoint["step"] == 0
     assert target not in json.dumps(snapshot) and snapshot["coordinator_active"] is True
     assert "Saved OpenRouter reply awaiting accounting" in format_swarm_watch(snapshot)
-    roster = read_swarm(journal, workspace, json.loads(result.stdout)["batch_id"])
+    batch = json.loads(result.stdout)["batch_id"]
+    roster = read_swarm(journal, workspace, batch)
     assert [m["state"] for m in roster["members"]] == ["completed", "completed"]
     assert roster["generation"] == 1
-    captured = [row for path in trace_dir.glob("*.jsonl")
-                for row in json.loads(invoke("trace", "show", str(path)).stdout).get("accounting", ())]
-    [waited] = [row for row in captured if "recovery" in row["sources"]]
+    captures = {path: json.loads(invoke("trace", "show", str(path)).stdout) for path in trace_dir.glob("*.jsonl")}
+    [(waited_path, waited)] = [(path, row) for path, capture in captures.items()
+                              for row in capture.get("accounting", ()) if "recovery" in row["sources"]]
     assert waited["sources"]["dispatch"] == 1 and waited["http_status"]["200"] == 1
     assert waited["http_status"]["404"] >= 1
+    counts = captures[waited_path]["counts"]
+    assert counts["attempt.accounting_pending"] == counts["attempt.reconciled"] == 1
+    assert "attempt.failed" not in counts and "attempt.returned" not in counts
+    [sibling] = [capture for path, capture in captures.items() if path != waited_path]
+    assert sibling["counts"]["attempt.returned"] == 1 and "attempt.accounting_pending" not in sibling["counts"]
+    timings = inspect_trace_timing(waited_path)["categories"]
+    assert timings["model_request"]["measured"] == timings["accounting_recovery"]["measured"] == 1
+    portable = trace_dir / "accounting.shareable.json"
+    export_shareable_trace(waited_path, portable)
+    [handoff] = [row for row in read_trace_report(portable)["events"] if row["kind"] == "attempt.accounting_pending"]
+    assert handoff == {"kind": "attempt.accounting_pending", "sequence": handoff["sequence"], "attempt": 1}
+    watched = invoke("swarm", "watch", batch, "--once", "--json", "--recorded-captures")
+    assert watched.exit_code == 0, watched.output
+    frames = [json.loads(line) for line in watched.stdout.splitlines()]
+    [observed_handoff] = [row for row in frames if row.get("trace", {}).get("type") == "attempt.accounting_pending"]
+    assert observed_handoff["link"] == "verified" and observed_handoff["attempt_at"] == waited["journal_seq"]
     charges = json.loads(invoke("budget", "show", budget).stdout)
     assert charges["settled"] == 714 and charges["held"] == 0
 

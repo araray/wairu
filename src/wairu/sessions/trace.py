@@ -26,7 +26,10 @@ from pathlib import Path
 from types import MethodType
 from typing import BinaryIO
 
-from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, AccountingProjection, format_accounting, lookup_fields
+from wairu.sessions.managed_accounting import is_saved_reply_accounting_pending
+from wairu.sessions.trace_accounting import (
+    ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, AccountingProjection, format_accounting, format_accounting_handoffs, lookup_fields,
+)
 from wairu.sessions.trace_ancestry import (
     format_ancestry,
     inspect_ancestry,
@@ -480,8 +483,8 @@ class TraceRecorder:
         terminal = "attempt.returned"
         try:
             yield
-        except BaseException:
-            terminal = "attempt.failed"
+        except BaseException as exc:
+            terminal = (ACCOUNTING_PENDING if self._turn and is_saved_reply_accounting_pending(exc) else "attempt.failed")
             raise
         finally:
             self._stream_text_sample.reset(token)
@@ -961,7 +964,7 @@ class TraceProjection:
                 if type(row.get("attempt")) is not int or row["attempt"] != 1:
                     raise ValueError("A workflow model capture has one logical request")
         else:
-            allowed_kinds = _KINDS | _RECEIPT_KINDS | {ACCOUNTING_LOOKUP} if self.turn_id else _KINDS
+            allowed_kinds = _KINDS | _RECEIPT_KINDS | {ACCOUNTING_LOOKUP, ACCOUNTING_PENDING} if self.turn_id else _KINDS
         if self.schema in _ATTEMPT_SCHEMAS:
             allowed_kinds = allowed_kinds | _PROVIDER_KINDS
         if self.schema == _HTTP_SCHEMA:
@@ -982,6 +985,8 @@ class TraceProjection:
             kind in _RECEIPT_KINDS or (self.council_id and "journal_seq" in row)
         ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
             raise ValueError("invalid trace journal cursor")
+        if kind == ACCOUNTING_PENDING and (type(row.get("attempt")) is not int or row["attempt"] < 1):
+            raise ValueError("Invalid accounting handoff attempt")
         if "darwin_phase" in row:
             phase, attempt = row["darwin_phase"], row.get("attempt")
             if (kind != "attempt.started" or not isinstance(phase, str) or phase not in _DARWIN_PHASES
@@ -1275,6 +1280,8 @@ def format_trace(summary: dict) -> str:
             lines.append("Reopened the saved answer.")
         if summary["counts"].get("turn.suspended"):
             lines.append("Turn suspended. Inspect the recorded turn for details.")
+        if count := summary["counts"].get(ACCOUNTING_PENDING):
+            lines.append(format_accounting_handoffs(count))
     if timeline := summary.get("darwin_timeline"):
         lines.append(format_darwin_timeline(timeline))
     if accounting := summary.get("accounting"):

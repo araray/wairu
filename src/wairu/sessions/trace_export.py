@@ -29,7 +29,9 @@ from wairu.sessions.trace import (
     format_trace,
     inspect_trace,
 )
-from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, LOOKUP_FIELDS, AccountingProjection, format_accounting
+from wairu.sessions.trace_accounting import (
+    ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, LOOKUP_FIELDS, AccountingProjection, format_accounting, format_accounting_handoffs,
+)
 from wairu.sessions.trace_http import END_STATES, HTTP_KIND, MAX_EXCHANGES, PHASES
 from wairu.sessions.trace_darwin import (
     DARWIN_STOP, DARWIN_UPDATE, STOP_FIELDS, UPDATE_FIELDS, DarwinTimeline, format_darwin_timeline,
@@ -218,7 +220,7 @@ def _validate_payload(payload, *, accounting=None):
     observed_provider = source in _ATTEMPT_SCHEMAS
     allowed = (_COUNCIL_KINDS | {"run.started", "run.closed", ACCOUNTING_LOOKUP}) if kind == "council" else _KINDS
     if source == _TURN_SCHEMA or (observed_provider and kind == "lite"):
-        allowed |= _RECEIPT_KINDS | {ACCOUNTING_LOOKUP}
+        allowed |= _RECEIPT_KINDS | {ACCOUNTING_LOOKUP, ACCOUNTING_PENDING}
     if observed_provider:
         allowed |= _PROVIDER_KINDS
         _valid(all(_number(capture[key]) for key in ("missing_provider_observations", "provider_unavailable_calls")))
@@ -263,6 +265,8 @@ def _validate_payload(payload, *, accounting=None):
             _validate_transport_marker(event, len(attempts))
         elif name == ACCOUNTING_LOOKUP:
             accounting.accept(event, portable=True)
+        elif name == ACCOUNTING_PENDING:
+            _valid(_number(event.get("attempt"), 1))
         elif name not in (DARWIN_UPDATE, DARWIN_STOP):
             for key in event.keys() - {"kind", "sequence", "status"}:
                 _valid(_number(event[key], 0 if key == "attempt" and kind != "council" else 1))
@@ -381,6 +385,8 @@ def format_trace_report(report: dict) -> str:
     lines = [f"Shareable trace · {report['kind']} · {state} · {capture['missing_file_events']} missing file events"]
     if timeline := report.get("darwin_timeline"):
         lines.append(format_darwin_timeline(timeline))
+    if count := sum(event["kind"] == ACCOUNTING_PENDING for event in report["events"]):
+        lines.append(format_accounting_handoffs(count))
     if accounting := report.get("accounting"):
         lines.append(format_accounting(accounting))
     provider_loss = capture["missing_provider_observations"]

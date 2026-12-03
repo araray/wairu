@@ -3740,9 +3740,9 @@ class ToolDispatcher:
                 except UnsettledTurn as exc:
                     if receipts is None or receipts.managed_budget_route is None or exc.state != "budget_unconfirmed":
                         raise
-                    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+                    from wairu.sessions.managed_accounting import is_saved_reply_accounting_pending
 
-                    if not isinstance(exc.__cause__, OpenRouterAccountingPending):
+                    if not is_saved_reply_accounting_pending(exc):
                         raise
                     recovered = await self._lookup_saved_completion(receipts, after_dispatch=True)
                     if recovered is None:

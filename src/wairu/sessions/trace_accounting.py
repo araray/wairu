@@ -3,6 +3,7 @@
 from collections import Counter, deque
 
 ACCOUNTING_LOOKUP = "accounting.lookup"
+ACCOUNTING_PENDING = "attempt.accounting_pending"
 LOOKUP_FIELDS = ("source", "outcome", "lookup_ns", "status_code")
 _OUTCOMES = {"received", "refused", "unavailable", "timed_out", "interrupted"}
 _MAX_NS = 2**63 - 1
@@ -67,6 +68,10 @@ class AccountingProjection:
 def format_accounting_lookup(row):
     status = f"HTTP {row['status_code']}" if "status_code" in row else row["outcome"].replace("_", " ")
     return f"{row['source'].title()} · {status} · {row['lookup_ns'] / 1_000_000:.1f} ms"
+
+
+def format_accounting_handoffs(count):
+    return f"Saved replies handed off for accounting · {count}"
 
 
 def format_accounting(rows):

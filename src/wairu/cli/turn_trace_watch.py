@@ -4,7 +4,7 @@ from collections import deque
 from pathlib import Path
 from time import monotonic
 
-from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, format_accounting_lookup
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, format_accounting_lookup
 from wairu.sessions.trace_catalog import recorded_turn_captures
 from wairu.sessions.trace_context import format_preparation_changes
 from wairu.sessions.trace_follow import TraceMetadataFollower, is_watch_activity
@@ -125,6 +125,8 @@ def format_trace_watch(record):
     kind = frame["type"]
     if kind == ACCOUNTING_LOOKUP:
         return " · ".join([*parts, "OpenRouter accounting", format_accounting_lookup(frame)])
+    if kind == ACCOUNTING_PENDING:
+        return " · ".join([*parts, "Saved reply handed off for OpenRouter accounting"])
     if kind in TOOL_CALL_LABELS:
         parts.append(f"Call {frame['call']} · {frame.get('tool', 'other')} · {TOOL_CALL_LABELS[kind]}")
         if catalog := frame.get("catalog"):

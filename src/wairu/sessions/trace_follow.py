@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
-from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, lookup_fields
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, lookup_fields
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_links import model_start_link
@@ -255,7 +255,8 @@ def is_watch_activity(frame):
     kind = frame["type"]
     return (
         kind.startswith("provider.")
-        or kind in (ACCOUNTING_LOOKUP, "attempt.started", "attempt.reconciled", "effect.reconciled", "round.rejected", "trace.state")
+        or kind in (ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, "attempt.started", "attempt.reconciled", "effect.reconciled",
+                    "round.rejected", "trace.state")
         or (kind in TOOL_CALL_LABELS and frame.get("call", 0) > 0)
     )
 

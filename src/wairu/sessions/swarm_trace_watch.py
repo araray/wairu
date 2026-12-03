@@ -2,7 +2,7 @@
 
 import json
 
-from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, ACCOUNTING_PENDING
 from wairu.sessions.trace_catalog import recorded_worker_captures
 from wairu.sessions.trace_follow import TraceMetadataFollower, is_watch_activity
 
@@ -63,7 +63,7 @@ class _WorkerFeed:
                 else:
                     linked = (request_step == step and generation == self.worker["generation"]
                               and sequence > self.worker["after"]
-                              and (frame["type"] != ACCOUNTING_LOOKUP or managed))
+                              and (frame["type"] not in (ACCOUNTING_LOOKUP, ACCOUNTING_PENDING) or managed))
                 emit({**self.base, "link": "verified" if linked else "unavailable",
                       **({"attempt_at": sequence, "step": step} if linked else {}),
                       "trace": {key: value for key, value in frame.items() if key not in ("attempt_at", "turn_id")}})

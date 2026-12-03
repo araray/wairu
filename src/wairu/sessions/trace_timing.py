@@ -6,11 +6,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
 
-from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, ACCOUNTING_PENDING
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_tool_calls import TraceBoundary, ToolTraceCall, observed_call, observed_interval
 
-_HOST_ATTEMPT = {"attempt.started", "attempt.returned", "attempt.failed"}
+_HOST_ENDINGS = ("attempt.returned", "attempt.failed", ACCOUNTING_PENDING)
+_HOST_ATTEMPT = {"attempt.started", *_HOST_ENDINGS}
 _LABELS = {
     "model_request": "Host model requests",
     "first_stream_text": "First streamed text",
@@ -100,7 +101,7 @@ class TraceTiming:
         if self.clock_invalid:
             raise ValueError("The capture's elapsed clock moved backwards.")
         for attempt, row in self.host.items():
-            interval = _closed_window(row, "attempt.started", ("attempt.returned", "attempt.failed"))
+            interval = _closed_window(row, "attempt.started", _HOST_ENDINGS)
             sample = observed_interval(row.get("attempt.started"), row.get("first_stream_text")) if interval else None
             yield attempt, interval, sample
 

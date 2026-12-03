@@ -17,6 +17,17 @@ def format_openrouter_reply_state(state: str) -> str:
     }.get(state, "Saved OpenRouter reply awaiting charge verification")
 
 
+def is_saved_reply_accounting_pending(error: BaseException) -> bool:
+    cause = error.__cause__
+    if cause is None:
+        return False
+    try:
+        from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+    except ImportError:
+        return False
+    return isinstance(cause, OpenRouterAccountingPending)
+
+
 async def recover_with_accounting_wait(lookup, *, after_dispatch=False, on_wait=None, wait_seconds=None):
     """Retry the same saved generation while the provider's accounting catches up."""
     from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
