@@ -49,8 +49,11 @@ SHELL_WORKSPACE_FEEDBACK_POLICY = 12
 GUARDED_OUTPUT_LIMIT_POLICY = 13
 # Version 14 gives a recorded worker's verified output cutoff its own terminal outcome.
 WORKER_OUTPUT_LIMIT_POLICY = 14
-HOST_TOOL_VALIDATION_POLICY = WORKER_OUTPUT_LIMIT_POLICY
-GUARDED_OUTPUT_LIMIT_POLICIES = (GUARDED_OUTPUT_LIMIT_POLICY, WORKER_OUTPUT_LIMIT_POLICY)
+# Version 15 reports conflicting test summaries in settled local shell feedback.
+SHELL_TEST_FEEDBACK_POLICY = 15
+HOST_TOOL_VALIDATION_POLICY = SHELL_TEST_FEEDBACK_POLICY
+WORKER_OUTPUT_LIMIT_POLICIES = (WORKER_OUTPUT_LIMIT_POLICY, SHELL_TEST_FEEDBACK_POLICY)
+GUARDED_OUTPUT_LIMIT_POLICIES = (GUARDED_OUTPUT_LIMIT_POLICY, *WORKER_OUTPUT_LIMIT_POLICIES)
 SHELL_WORKSPACE_FEEDBACK_POLICIES = (SHELL_WORKSPACE_FEEDBACK_POLICY, *GUARDED_OUTPUT_LIMIT_POLICIES)
 SHELL_WORKSPACE_PATH_POLICIES = (SHELL_WORKSPACE_PATH_POLICY, *SHELL_WORKSPACE_FEEDBACK_POLICIES)
 WORKSPACE_PATH_POLICIES = (WORKSPACE_PATH_FIELDS_POLICY, *SHELL_WORKSPACE_PATH_POLICIES)
@@ -536,11 +539,20 @@ def shell_exit_details(tool_name: str, execution: dict) -> dict:
 
 def successful_shell_feedback(result):
     details = shell_exit_details(result.get("tool_name"), result)
-    return details == {"exit_code": 0, "timed_out": False}
+    return details == {"exit_code": 0, "timed_out": False} and not result["result"].get("test_summary_conflicts")
+
+
+def shell_activity_details(tool_name: str, execution: dict) -> dict:
+    details = shell_exit_details(tool_name, execution)
+    if details and execution["result"].get("test_summary_conflicts"):
+        details["test_summary_conflicts"] = execution["result"]["test_summary_conflicts"]
+    return details
 
 
 def shell_exit_label(details: dict) -> str:
     label = f"exit {details['exit_code']}"
+    if details.get("test_summary_conflicts"):
+        label += " · test output conflicts"
     return f"timed out ({label})" if details.get("timed_out") is True else label
 
 

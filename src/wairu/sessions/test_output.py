@@ -68,6 +68,35 @@ def observed_test_output(tool: str, execution: dict) -> dict:
     return report
 
 
+def conflicting_test_summaries(report: dict) -> list[str]:
+    runners = {"pytest": report.get("pytest_output", {}), **report.get("test_output", {})}
+    return [runner for runner in RUNNER_LABELS if runners.get(runner, {}).get("shell_exit_conflict") is True]
+
+
+def annotate_shell_test_result(payload: dict) -> dict:
+    """Retain the tool's exit and record any conflicting visible test summary."""
+    if type(payload.get("returncode")) is not int or payload["returncode"] != 0 or payload.get("timed_out"):
+        return payload
+    report = observed_test_output("run_command", {"success": True, "result": payload})
+    if conflicts := conflicting_test_summaries(report):
+        return {**payload, "test_summary_conflicts": conflicts}
+    return payload
+
+
+def shell_test_result_hint(payload: dict) -> str | None:
+    conflicts = payload.get("test_summary_conflicts")
+    if not isinstance(conflicts, list):
+        return None
+    labels = [label for runner, label in RUNNER_LABELS.items() if runner in conflicts]
+    if labels:
+        return (
+            f"The retained {' and '.join(labels)} output reports unsuccessful tests. "
+            "The shell exited 0. Verify using the test runner's own exit status. "
+            "Use output_tail_lines to shorten the output while keeping that status."
+        )
+    return None
+
+
 def format_test_output_rows(report: dict) -> list[str]:
     lines = pytest_output_rows(report["pytest_output"]) if "pytest_output" in report else []
     for runner, evidence in report.get("test_output", {}).items():

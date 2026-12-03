@@ -156,7 +156,7 @@ from wairu.sessions.tool_outcomes import (
     ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
-    OPERATOR_DENIAL_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_OUTPUT_LIMIT_POLICY, WORKER_SYNTHESIS_POLICIES,
+    OPERATOR_DENIAL_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_OUTPUT_LIMIT_POLICIES, WORKER_SYNTHESIS_POLICIES,
     allow_tool_proposal_repair, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, normalize_denial_reason, output_limited_answer, shell_result_summary, stalled_tool_response,
     successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok,
@@ -3225,7 +3225,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def worker_reports_output_limit(self) -> bool:
-        return self.category == "swarm-turn" and self.opened.get("host_tool_validation") == WORKER_OUTPUT_LIMIT_POLICY
+        return self.category == "swarm-turn" and self.opened.get("host_tool_validation") in WORKER_OUTPUT_LIMIT_POLICIES
 
     @property
     def final_redraft(self) -> tuple[int, str] | None:

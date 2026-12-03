@@ -214,6 +214,7 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
+    SHELL_TEST_FEEDBACK_POLICY,
     SHELL_WORKSPACE_FEEDBACK_POLICIES,
     SHELL_WORKSPACE_PATH_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
@@ -240,8 +241,8 @@ from wairu.sessions.tool_outcomes import (
     mixed_failed_tool_round,
     output_limited_answer,
     repeated_local_reads,
+    shell_activity_details,
     shell_detached,
-    shell_exit_details,
     stalled_tool_response,
     worker_synthesis_signal,
     successful_shell_feedback,
@@ -1828,6 +1829,11 @@ def _format_result_value(tool_name: str, result: Any) -> str:
             returncode = result.get("returncode", None)
             if returncode is not None:
                 lines.append(f"Exit code: {returncode}")
+            if tool_name == "run_command" and "test_summary_conflicts" in result:
+                from wairu.sessions.test_output import shell_test_result_hint
+
+                if hint := shell_test_result_hint(result):
+                    lines.append(hint)
             if tool_name == "run_command" and result.get("error_code") == WORKSPACE_PATH_PREFIX:
                 hints, guidance = result.get("workspace_path_hints"), result.get("path_guidance")
                 if isinstance(hints, list) and hints and isinstance(guidance, str):
@@ -5453,7 +5459,7 @@ class ToolDispatcher:
                 pending_approvals.append(saved["pending"])
             if self._recorder and {"shell_completion", "mcp_owner_result", "shell_owner_result"} & saved.keys():
                 self._recorder.receipt("effect.reconciled", receipts.result_sequences[key])
-            if details := shell_exit_details(call["name"], saved["result"]):
+            if details := shell_activity_details(call["name"], saved["result"]):
                 status = "success" if tool_outcome_ok(call["name"], saved["result"]) else "error"
                 await self._emit_tool_activity(call["name"], details, status)
             return saved["result"]
@@ -5822,7 +5828,7 @@ class ToolDispatcher:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
-                payload = self._shell_path_feedback(receipts, shell, command, payload)
+                payload = self._settled_shell_feedback(receipts, shell, command, payload)
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
@@ -5910,7 +5916,7 @@ class ToolDispatcher:
             activity.result_sequence = receipts.result_sequences[key]
             activity.turn_id = receipts.id
             await self._emit_tool_activity(call["name"], activity, status)
-        elif details := shell_exit_details(call["name"], saved_result["result"]):
+        elif details := shell_activity_details(call["name"], saved_result["result"]):
             status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"
             await self._emit_tool_activity(call["name"], details, status)
         reconciled = saved_result["result"].get("recovery") in (
@@ -6945,7 +6951,7 @@ class ToolDispatcher:
                 else:
                     post_tool.append(invocation)
             ok = tool_effect_ok(call["name"], exec_result)
-            shell_exit = shell_exit_details(call["name"], exec_result)
+            shell_exit = shell_activity_details(call["name"], exec_result)
             if recorder and receipts is None:
                 recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref,
                                     **({"hook": hook.trace_fields("post_tool")} if hook is not None else {}))
@@ -7013,9 +7019,14 @@ class ToolDispatcher:
         )
 
     @staticmethod
-    def _shell_path_feedback(receipts, shell, command, payload):
-        if receipts.opened.get("host_tool_validation") in SHELL_WORKSPACE_FEEDBACK_POLICIES:
-            return shell_workspace_feedback(command, payload, Path(receipts.workspace), shell.allowed_dirs)
+    def _settled_shell_feedback(receipts, shell, command, payload, *, workspace_matches=True):
+        policy = receipts.opened.get("host_tool_validation")
+        if policy == SHELL_TEST_FEEDBACK_POLICY:
+            from wairu.sessions.test_output import annotate_shell_test_result
+
+            payload = annotate_shell_test_result(payload)
+        if workspace_matches and policy in SHELL_WORKSPACE_FEEDBACK_POLICIES:
+            payload = shell_workspace_feedback(command, payload, Path(receipts.workspace), shell.allowed_dirs)
         return payload
 
     async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, effect_at):
@@ -7028,7 +7039,7 @@ class ToolDispatcher:
             foreground_command.reset(token)
         if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
             result = await self._collect_foreground(foreground, step, call_id, effect_at)
-            result = self._shell_path_feedback(receipts, tool.handler.__self__, arguments["command"], result)
+            result = self._settled_shell_feedback(receipts, tool.handler.__self__, arguments["command"], result)
             return {"success": True, "result": result}
         return admission
 
@@ -7077,8 +7088,9 @@ class ToolDispatcher:
             saw_exit = True
             if preview is not None:
                 preview.finish(resource_usage)
-            if workspace_matches:
-                payload = self._shell_path_feedback(receipts, tool.handler.__self__, arguments["command"], payload)
+            payload = self._settled_shell_feedback(
+                receipts, tool.handler.__self__, arguments["command"], payload, workspace_matches=workspace_matches,
+            )
             result = self._with_shell_outputs({"success": True, "result": payload})
             result = {"tool_name": "run_command", "call_id": call_id, **result}
             recover_command = cwd is not None and shell_receipt_allowed(self._llmcore, arguments["command"], result)

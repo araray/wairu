@@ -4088,6 +4088,12 @@ For a test you name in a task, ask Wairu to send the command exactly as
 written and take the exit code from the structured tool result. This keeps
 exit reporting in Wairu and lets the command focus on running the tests.
 
+Recorded Lite turns flag a conflict when the shell exits zero and retained
+pytest, CTest, or Node TAP output reports unsuccessful tests. The tool
+feedback preserves the shell exit and tells the model to verify using
+the test runner's own exit status. The terminal displays `test output
+conflicts` alongside the exit.
+
 #### Prefer native tools for source inspection
 
 In a recorded Lite profile, enable source-read advice to present native

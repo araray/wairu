@@ -430,7 +430,7 @@ def smoke_check_report(turn, step: int | None, command: str) -> dict:
 
 def _shell_check_result(turn, step, key, *, detect_stale):
     from wairu.sessions.pytest_output import observed_pytest_output
-    from wairu.sessions.test_output import observed_test_output
+    from wairu.sessions.test_output import conflicting_test_summaries, observed_test_output
     from wairu.sessions.tool_outcomes import shell_exit_details
 
     report = {"step": step, "status": "unconfirmed"}
@@ -451,10 +451,7 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         policy = turn.opened.get("required_check_evidence")
         if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS:
             evidence = observed_test_output("run_command", saved["result"])
-            conflicts = [runner for runner, row in evidence.get("test_output", {}).items() if row["shell_exit_conflict"]]
-            if evidence.get("pytest_output", {}).get("shell_exit_conflict"):
-                conflicts.insert(0, "pytest")
-            if conflicts:
+            if conflicts := conflicting_test_summaries(evidence):
                 return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
         elif policy in REQUIRED_CHECK_EVIDENCE_VERSIONS and observed_pytest_output(
             "run_command", saved["result"],

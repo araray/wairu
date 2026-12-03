@@ -244,6 +244,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     shell_pipeline = (workspace / "shell-pipeline").exists()
+    shell_test_feedback = workspace / "shell-test-feedback"
+    shell_test_case = shell_test_feedback.read_text() if shell_test_feedback.exists() else None
+    if shell_test_case == "legacy" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import WORKER_OUTPUT_LIMIT_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = WORKER_OUTPUT_LIMIT_POLICY
     expired_shell_grant = (workspace / "shell-grant-expired").exists()
     reject_compact = (workspace / "reject-compact").exists()
     search_feedback = (workspace / "search-feedback").exists()
@@ -1089,6 +1096,21 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             paired = context[context.index(last) - 1].tool_calls
             assert paired[0]["id"] == last.tool_call_id
             names = [m.tool_calls[0]["function"]["name"] for m in context if m.tool_calls]
+            if shell_test_case and names[-1] == "run_command":
+                hint = "The retained Pytest output reports unsuccessful tests. The shell exited 0."
+                if last.tool_call_id == "direct-check":
+                    assert "Exit code: 1" in last.content and hint not in last.content and "1 failed" in last.content
+                    return {"message": {"role": "assistant", "content": "The direct test run failed."}}
+                assert "Exit code: 0" in last.content and "1 failed" in last.content
+                if shell_test_case == "legacy":
+                    assert hint not in last.content
+                    return {"message": {"role": "assistant", "content": "The pipeline returned zero."}}
+                assert hint in last.content and "output_tail_lines" in last.content
+                args = {"command": f"{shlex.quote(sys.executable)} verify.py", "output_tail_lines": 8}
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "direct-check", "type": "function",
+                    "function": {"name": "run_command", "arguments": json.dumps(args)},
+                }]}}
             if (workspace / "denial-recovery").exists():
                 if names == ["read_file_lines", "patch_file"]:
                     reason = (workspace / "denial-reason").read_text()
@@ -3322,6 +3344,37 @@ def test_finish_after_check_preserves_the_current_verifier_result(workspace, cas
     assert boundary["result_sequence"] < boundary["sequence"] < boundary["request_sequences"][0]
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("case", ["current", "legacy"])
+def test_ordinary_shell_test_feedback_survives_resume(workspace, case):
+    (workspace / "shell-test-feedback").write_text(case)
+    (workspace / "shell-pipeline").touch()
+    (workspace / "check_case.py").write_text("def test_illegal_chess_move():\n    assert 200 == 409\n")
+    with (workspace / "verify.py").open("a") as script:
+        script.write(
+            'import subprocess, sys\n'
+            'sys.stdout.flush()\n'
+            'raise SystemExit(subprocess.run([sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", '
+            '"-q", "check_case.py"]).returncode)\n'
+        )
+    turn = interrupted(workspace, "check-result")
+    key = turn.call_key(2, "run_command")
+    result = turn.results[key]["result"]["result"]
+    assert result["returncode"] == 0 and "1 failed" in result["stdout"]
+    assert result.get("test_summary_conflicts") == (["pytest"] if case == "current" else None)
+    assert turn.status().get("required_check") is None
+
+    code, response, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0, (response, stderr)
+    turn.load()
+    assert turn.results[key]["result"]["result"] == result
+    expected = "The direct test run failed." if case == "current" else "The pipeline returned zero."
+    assert response["response"] == expected
+    if case == "current":
+        retried = turn.results[turn.call_key(3, "direct-check")]["result"]["result"]
+        assert retried["returncode"] == 1 and "test_summary_conflicts" not in retried
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"] * (2 if case == "current" else 1)
 
 
 @pytest.mark.parametrize("runner", ["ctest", "node_tap", "legacy-ctest"])
