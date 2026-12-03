@@ -6120,6 +6120,11 @@ literal quote Wairu verifies against that voter's admitted source passage.
 Supply at least one passage for each voter. Use the same flag from
 `/council run` in the terminal.
 
+Wairu can recover a wrong byte offset when the exact quote occurs once
+in the granted passage. The private memo records the submitted and
+verified offsets. Repeated quotes require the correct offset. A quote
+that fails source verification makes the ballot ineligible.
+
 ```sh
 wairu council run --method single --question 'Does the API create a game with HTTP 201?' \
   --option 'HTTP 200' --option 'HTTP 201' --seat reviewer=PROVIDER/MODEL \

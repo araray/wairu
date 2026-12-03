@@ -54,12 +54,15 @@ def test_committed_read_grants_keep_each_revisions_own_seats_and_receipts(tmp_pa
                                for ballot in brief["previous_round"])
             ballots.append((compare, "previous_round" in brief, refreshed))
             cited = [page for page in pages if page["source"] == "engine.txt"]
+            citations = [{"field": "rationale", "entry_id": row["entry_id"], "quote": row["text"].strip()}
+                         for row in cited]
+            if compare and not refreshed:
+                citations[0]["offset"] = 1
             return json.dumps({
                 "choice": "A" if compare else "B",
                 "rationale": "; ".join(row["text"].strip() for row in cited),
                 "strongest_objection": "One seat has only the head evidence.", "verification": "Read the committed lines.",
-                "citations": [{"field": "rationale", "entry_id": row["entry_id"], "quote": row["text"].strip()}
-                              for row in cited],
+                "citations": citations,
             })
 
     with replacement.serve(script := ReviewAndVote(False)) as endpoint:
@@ -100,6 +103,10 @@ def test_committed_read_grants_keep_each_revisions_own_seats_and_receipts(tmp_pa
         first = cli(*command, "--expect-evidence", preview["sha256"], "--expect-roster",
                     reviewed["roster_preview"]["sha256"])
         council = first["council_id"]
+        comparer = next(vote for vote in first["seats"] if vote["seat"] == "comparer")
+        assert comparer["status"] == "voted" and comparer["citation_offset_corrections"] == [
+            {"citation": 1, "supplied_offset": 1, "resolved_offset": 0},
+        ]
         boundary = first["boundary"]
         second = cli("council", "review", council, "pass", "--seal", str(boundary["seal_seq"]),
                      "--revision", str(boundary["brief_revision"]))

@@ -68,8 +68,8 @@ from wairu.sessions.council_roles import facilitator_system as render_facilitato
 from wairu.sessions.council_roles import voter_roles, voter_system
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
-    GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY, WORKSPACE_SCHEMA,
-    WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references, mixed_sources, passage_commits, passage_type,
+    CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY,
+    WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references, mixed_sources, passage_commits, passage_type,
     rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
     source_origin, verify_rationale_citations,
 )
@@ -762,7 +762,7 @@ def _completion_issue(record):
 
 
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
-          require_citations=False) -> dict:
+          require_citations=False, correct_citation_offsets=False) -> dict:
     if record["status"] != "returned":
         return record
     try:
@@ -772,11 +772,19 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
         if "evidence_assessment" in ballot and ballot["evidence_assessment"] not in ASSESSMENTS:
             raise ValueError("Invalid evidence assessment")
         assessment = ballot.pop("evidence_assessment", None)
-        citations = (
-            bind_citations(ballot.pop("citations", []), entries) if entries is not None else None
-        )
     except (TypeError, ValueError, RecursionError):
         return {**record, "status": "invalid_ballot", **_completion_issue(record)}
+    corrections = [] if correct_citation_offsets else None
+    try:
+        citations = (
+            bind_citations(ballot.pop("citations", []), entries, offset_corrections=corrections)
+            if entries is not None else None
+        )
+    except (TypeError, ValueError, RecursionError):
+        issue = _completion_issue(record)
+        if correct_citation_offsets and not issue:
+            issue = {"completion_issue": "invalid_citation"}
+        return {**record, "status": "invalid_ballot", **issue}
     if require_citations and ballot["choice"] is not None and not rationale_citations(citations or ()):
         return {**record, "status": "invalid_ballot", "completion_issue": "citation_required"}
     return {
@@ -786,6 +794,7 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
         **({"evidence_requests": requests} if requests else {}),
         **({"evidence_assessment": assessment} if assessment else {}),
         **({"source_citations": citations} if citations is not None else {}),
+        **({"citation_offset_corrections": corrections} if corrections else {}),
     }
 
 
@@ -1031,6 +1040,8 @@ async def deliberate(
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
     git_revisions = bool(source_packet and source_packet["schema"] == GIT_REVISIONS_SCHEMA)
+    citation_offset_policy = (previous.opened.get("citation_offset_policy") if previous else
+                              CITATION_OFFSET_POLICY if source_packet else None)
     owner_review = (
         evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
@@ -1539,6 +1550,7 @@ async def deliberate(
                     "voter_roles_sha256": contract_digest(roles)} if roles else {}),
                 **({"roster_preview": preview} if preview is not None else {}),
                 **({"source_packet": source_packet} if source_packet else {}),
+                **({"citation_offset_policy": citation_offset_policy} if citation_offset_policy else {}),
                 **(
                     {
                         "facilitator": facilitator.target,
@@ -1666,6 +1678,7 @@ async def deliberate(
                 reply, options, admitted, with_requests=evidence_requests,
                 can_assess=bool(answer_request and answer_request["seat"] == seat.name),
                 require_citations=require_citations,
+                correct_citation_offsets=citation_offset_policy == CITATION_OFFSET_POLICY,
             )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {

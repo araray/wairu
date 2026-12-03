@@ -67,7 +67,8 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 row["source_seal_sequence"] = entry["source_seal_sequence"]
         if "attempt" in entry:
             row["attempt"] = entry["attempt"]
-        row.update({key: entry[key] for key in ("finish_reason", "completion_issue") if key in entry})
+        row.update({key: entry[key] for key in ("finish_reason", "completion_issue", "citation_offsets_corrected")
+                    if key in entry})
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
             row.update(provider_activity_fields(summary))
@@ -181,5 +182,7 @@ def format_council_watch(snapshot):
             details.append(row["provider_outcome"].replace("_", " "))
         if message := COMPLETION_ISSUES.get(row.get("completion_issue")):
             details.append(message)
+        if corrections := row.get("citation_offsets_corrected"):
+            details.append(f"Citation offsets corrected · {corrections}")
         lines.append(" · ".join(details))
     return plain_output("\n".join(lines))

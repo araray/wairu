@@ -28,6 +28,7 @@ GIT_REVISIONS_SCHEMA = "wairu.council.git-revisions.v1"
 WORKSPACE_SOURCE_PROTOCOL = 10
 GIT_REVISIONS_PROTOCOL = 14
 RATIONALE_CITATION_POLICY = "rationale-source-v1"
+CITATION_OFFSET_POLICY = "unique-literal-v1"
 _MIB = 1024 * 1024
 _DEFAULT_GIT_SOURCE_MIB = 8
 _MAX_GIT_SOURCE_MIB = 64
@@ -815,12 +816,13 @@ def _restore(row):
     )
 
 
-def bind_citations(items, entries):
+def bind_citations(items, entries, *, offset_corrections=None):
     """Validate the model's claim references against this seat's actual input."""
     if not isinstance(items, list) or len(items) > 12:
         raise ValueError("A ballot accepts up to twelve citations")
     validated = []
-    for item in items:
+    corrections = []
+    for number, item in enumerate(items, 1):
         if not isinstance(item, dict) or set(item) not in (
             {"field", "entry_id", "quote"},
             {"field", "entry_id", "quote", "offset"},
@@ -833,9 +835,18 @@ def bind_citations(items, entries):
             or entry_id not in entries
         ):
             raise ValueError("Citation names an unavailable field or source passage")
-        if "offset" in item and type(item["offset"]) is not int:
+        offset = item.get("offset")
+        if "offset" in item and type(offset) is not int:
             raise ValueError("Citation offset must be an integer")
-        excerpt = _restore(entries[entry_id]).locate_quote(item["quote"], offset=item.get("offset"))
+        passage = _restore(entries[entry_id])
+        try:
+            excerpt = passage.locate_quote(item["quote"], offset=offset)
+        except ValueError:
+            if offset_corrections is None or offset is None or offset < 0:
+                raise
+            excerpt = passage.locate_quote(item["quote"])
+            corrections.append({"citation": number, "supplied_offset": offset,
+                                "resolved_offset": excerpt.start - passage.start})
         receipt = {
             "field": field,
             "entry_id": entry_id,
@@ -846,6 +857,8 @@ def bind_citations(items, entries):
         if receipt in validated:
             raise ValueError("Duplicate citation")
         validated.append(receipt)
+    if offset_corrections is not None:
+        offset_corrections.extend(corrections)
     return validated
 
 

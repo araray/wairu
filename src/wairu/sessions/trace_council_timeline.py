@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from wairu.sessions.council_memo import COMPLETION_ISSUES
+from wairu.sessions.council_memo import COMPLETION_ISSUES, recorded_citation_offset_corrections
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import valid_provider_summary
 from wairu.sessions.trace import _COUNCIL_KINDS, _COUNCIL_STATUSES
@@ -139,6 +139,8 @@ class CouncilTimeline:
                 entry["finish_reason"] = finish
             if isinstance(issue := record.get("completion_issue"), str) and issue in COMPLETION_ISSUES:
                 entry["completion_issue"] = issue
+            if corrections := recorded_citation_offset_corrections(record):
+                entry["citation_offsets_corrected"] = len(corrections)
         if phase == "carried":
             carried = record.get("carried_from") or {}
             prior = self._prior(carried.get("seal_seq"), "round.sealed")

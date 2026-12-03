@@ -26,7 +26,26 @@ COMPLETION_ISSUES = {
     "output_limit": "Provider reported a token limit before returning a valid reply",
     "empty_response": "Provider returned no response text",
     "citation_required": "Vote omitted a required verified rationale citation",
+    "invalid_citation": "Vote included an invalid source citation",
 }
+
+
+def recorded_citation_offset_corrections(record):
+    corrections = record.get("citation_offset_corrections")
+    fields = {"citation", "supplied_offset", "resolved_offset"}
+    if not isinstance(corrections, list) or len(corrections) > 12 or any(
+        not isinstance(row, dict) or row.keys() != fields
+        or any(type(value) is not int or value < 0 for value in row.values())
+        or not 1 <= row["citation"] <= 12 or row["supplied_offset"] == row["resolved_offset"]
+        for row in corrections
+    ):
+        return []
+    return corrections
+
+
+def format_citation_offset_corrections(record):
+    return [f"Citation {row['citation']} byte offset corrected from {row['supplied_offset']} to {row['resolved_offset']}"
+            for row in recorded_citation_offset_corrections(record)]
 
 
 def closed_council_row_in(db, workspace: str, council_id: str):
@@ -421,6 +440,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["provider_failure"] = failure
         if (issue := row.get("completion_issue")) in COMPLETION_ISSUES:
             vote["completion_issue"] = issue
+        if corrections := recorded_citation_offset_corrections(row):
+            vote["citation_offset_corrections"] = corrections
         if (finish := row.get("finish_reason")) in ("stop", "length"):
             vote["finish_reason"] = finish
         if route := row.get("resolved"):
@@ -536,6 +557,7 @@ def format_council_memo(report: dict) -> str:
                 lines.append(f"  - {format_provider_failure(failure)}")
             if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
                 lines.append(f"  - {message}")
+            lines.extend(f"  - {message}" for message in format_citation_offset_corrections(vote))
             if ballot := vote.get("ballot"):
                 lines.extend(f"  - **{title}** {_md(ballot[key])}" for key, title in
                              zip(_VOTE_TEXT, ("Rationale", "Objection", "Verification"), strict=True))

@@ -955,6 +955,8 @@ def format_timeline_entry(entry):
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
     if message := COMPLETION_ISSUES.get(entry.get("completion_issue")):
         lines.append(f"  {message}")
+    if corrections := entry.get("citation_offsets_corrected"):
+        lines.append(f"  Citation offsets corrected · {corrections}")
     for observation in entry.get("observed_in", ()):
         label = _OBSERVATIONS[observation["kind"]]
         line = f"  Capture {observation['capture']} · {label}"

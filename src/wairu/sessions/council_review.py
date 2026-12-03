@@ -18,7 +18,7 @@ from wairu.sessions.council_decision import (
 )
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
 from wairu.sessions.council_sources import (
-    GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, WORKSPACE_SOURCE_PROTOCOL, packet_at,
+    CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, WORKSPACE_SOURCE_PROTOCOL, packet_at,
     require_citation_sources, verify_rationale_citations,
 )
 from wairu.sessions.council_usage import council_owner_prefix
@@ -181,6 +181,10 @@ class CouncilReview:
             self._verify_citation_policy()
         elif {"citation_policy", "citation_base_version"} & self.opened.keys():
             raise ValueError("Recorded citation policy requires its council protocol")
+        if "citation_offset_policy" in self.opened and (
+            self.opened["citation_offset_policy"] != CITATION_OFFSET_POLICY or not self.opened.get("source_packet")
+        ):
+            raise ValueError("Invalid recorded citation offset policy")
         if self.contract_version == QUORUM_COUNCIL_VERSION:
             opened = self.opened
             roster = opened.get("roster_preview") or {}
