@@ -12,6 +12,7 @@ from wairu.sessions.session_history import (
     recorded_display_turns,
     set_session_title,
     show_session,
+    workspace_conversation_status,
 )
 from wairu.sessions.turn_steering import bind_steering, queue_steering
 
@@ -68,7 +69,8 @@ async def test_workspace_status_reports_pending_recovery_in_cli_and_chat(tmp_pat
         assert result.exit_code == 0, result.output
         return json.loads(result.stdout)
 
-    assert cli_status()["conversations"] == 0
+    empty = cli_status()
+    assert empty["conversations"] == 0 and empty["headless"]["turns"] == 0
     assert not journal.path.exists()
     workspace = str(tmp_path.resolve())
     pending = add_turn(journal, "older", "Private pending prompt", workspace=workspace)
@@ -83,6 +85,38 @@ async def test_workspace_status_reports_pending_recovery_in_cli_and_chat(tmp_pat
     rows = dict(await status_rows(None, "workspace"))
     assert rows["Recorded conversations"] == "2"
     assert rows["Reopen pending turn"] == f"wairu run --resume-turn {pending}"
+
+
+@pytest.mark.asyncio
+async def test_workspace_headless_status_counts_the_queue_and_shows_the_latest_completion(tmp_path):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_cancellation import cancel_headless_turn
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+
+    async def open_turn(directory=workspace):
+        turn = CodingReceipts(journal, directory)
+        await turn.add("turn.opened", "", version=2, prompt="Private status fixture", binding="profile",
+                       headless_cancellation=True)
+        return turn
+
+    pending = [await open_turn() for _ in range(6)]
+    cancelled = await open_turn()
+    await cancel_headless_turn(journal, workspace, cancelled.id, uuid4().hex, cancelled.tail)
+    latest = await open_turn()
+    await latest.add("attempt.started", "0", step=0)
+    await latest.add("attempt.settled", "0", step=0, text="Private answer", calls=[])
+    await latest.add("turn.closed", "", response="Private answer")
+    await open_turn(str(tmp_path / "foreign"))
+
+    snapshot = workspace_conversation_status(journal, workspace)
+    assert snapshot["conversations"] == 0
+    headless = snapshot["headless"]
+    assert (headless["turns"], headless["pending_turns"]) == (8, 6)
+    assert headless["latest"]["turn_id"] == latest.id and headless["latest"]["phase"] == "closed"
+    assert [entry["turn_id"] for entry in headless["pending"]] == [turn.id for turn in reversed(pending[1:])]
+    assert all(entry["phase"] == "ready" for entry in headless["pending"])
+    assert "Private" not in json.dumps(snapshot)
 
 
 def test_offline_display_reads_settled_prompt_and_reply_before_the_selected_turn(tmp_path):

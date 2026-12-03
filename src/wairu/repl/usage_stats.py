@@ -452,7 +452,7 @@ def status_title(args: str) -> str:
     if fields and fields[0].casefold() == "routes":
         return "Route Health"
     if fields and fields[0].casefold() == "workspace":
-        return "Workspace Conversations"
+        return "Workspace Status"
     return "Provider Status" if fields else "Session Status"
 
 

@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import date
 from uuid import uuid4
@@ -414,7 +415,7 @@ def has_pending_workspace_conversation(journal, workspace: str) -> bool:
 
 
 def workspace_conversation_status(journal, workspace: str) -> dict:
-    """Summarize resumable conversations from a single local journal snapshot."""
+    """Summarize conversations and headless work from one local journal snapshot."""
     statement = _TURNS + """
         SELECT session_id, latest_turn_id, resume_turn_id, state, updated_at,
                count(*) OVER () AS conversations,
@@ -422,19 +423,24 @@ def workspace_conversation_status(journal, workspace: str) -> dict:
         FROM summaries ORDER BY position DESC
     """
     report = {"workspace": workspace, "conversations": 0, "pending_conversations": 0,
-              "latest": None, "latest_pending": None}
+              "latest": None, "latest_pending": None,
+              "headless": {"turns": 0, "pending_turns": 0, "latest": None, "pending": []}}
     try:
         with journal.transaction() as db:
+            db.execute("BEGIN")
             rows = db.execute(statement, {"workspace": workspace, "parent": None, "through": 2**63 - 1})
             first = rows.fetchone()
-            if first is None:
-                return report
-            for key in ("conversations", "pending_conversations"):
-                report[key] = first[key]
-            report["latest"] = _status_conversation(first)
-            if report["pending_conversations"]:
-                pending = first if first["state"] == "pending" else next(row for row in rows if row["state"] == "pending")
-                report["latest_pending"] = _status_conversation(pending)
+            if first is not None:
+                for key in ("conversations", "pending_conversations"):
+                    report[key] = first[key]
+                report["latest"] = _status_conversation(first)
+                if report["pending_conversations"]:
+                    pending = first if first["state"] == "pending" else next(
+                        row for row in rows if row["state"] == "pending"
+                    )
+                    report["latest_pending"] = _status_conversation(pending)
+            rows.close()
+            report["headless"].update(_headless_workspace_status(db, journal, workspace))
     except (FileNotFoundError, UninitializedJournal):
         pass
     return report
@@ -442,6 +448,59 @@ def workspace_conversation_status(journal, workspace: str) -> dict:
 
 def _status_conversation(row) -> dict:
     return {key: row[key] for key in ("session_id", "latest_turn_id", "resume_turn_id", "state", "updated_at")}
+
+
+_HEADLESS_STATUS_LIMIT = 5
+_HEADLESS_TERMINAL = "('turn.closed','turn.archived','turn.cancelled')"
+
+
+def _headless_workspace_status(db, journal, workspace: str) -> dict:
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
+
+    rows = db.execute(f"""
+        WITH headless AS MATERIALIZED (
+            SELECT s.id, head.rowid AS position, head.at AS updated_at,
+                   CASE WHEN head.kind IN {_HEADLESS_TERMINAL} THEN 0 ELSE NOT EXISTS (
+                SELECT 1 FROM events terminal WHERE terminal.stream=s.id
+                AND terminal.kind IN {_HEADLESS_TERMINAL}
+            ) END AS pending
+            FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+            JOIN events head ON head.stream=s.id AND head.seq=s.tail
+            WHERE s.workspace=? AND s.category='coding' AND s.parent='' AND opening.kind='turn.opened'
+        ), ranked AS (
+            SELECT *, count(*) OVER () AS turns, sum(pending) OVER () AS pending_turns,
+                   row_number() OVER (ORDER BY position DESC) AS recent,
+                   row_number() OVER (PARTITION BY pending ORDER BY position DESC) AS pending_rank
+            FROM headless
+        )
+        SELECT * FROM ranked WHERE recent=1 OR (pending AND pending_rank<=?) ORDER BY recent
+    """, (workspace, _HEADLESS_STATUS_LIMIT)).fetchall()
+    if not rows:
+        return {}
+
+    entries = []
+    for row in rows:
+        entry = {"turn_id": row["id"], "updated_at": row["updated_at"]}
+        try:
+            turn = CodingReceipts(journal, workspace, row["id"])
+            turn.load_in(db)
+            active = bool(row["pending"] and turn.claimed())
+            recovery = turn_recovery_in(db, turn, live=active, include_spending=False)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            entry.update(phase="unavailable", status="Saved turn could not be verified")
+        else:
+            action = "watch" if active else "recovery"
+            entry.update(phase=recovery["phase"], status=describe_recovery_phase(recovery),
+                         through_seq=recovery["through_seq"], coordinator_active=active,
+                         command=f"wairu turn {action} {turn.id}")
+            if route := recovery.get("recorded_route"):
+                entry["recorded_route"] = route
+            if check := recovery.get("required_check"):
+                entry["required_check"] = check["status"]
+        entries.append(entry)
+    return {"turns": rows[0]["turns"], "pending_turns": rows[0]["pending_turns"], "latest": entries[0],
+            "pending": [entry for row, entry in zip(rows, entries, strict=True) if row["pending"]]}
 
 
 def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
@@ -456,6 +515,25 @@ def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
         turn = _CONTROL.sub("", pending["resume_turn_id"])
         rows.append(("Turn in latest pending conversation", turn))
         rows.append(("Reopen pending turn", f"wairu run --resume-turn {turn}"))
+    headless = report["headless"]
+    rows.append(("Recorded headless turns", str(headless["turns"])))
+    pending = headless["pending"]
+    count = headless["pending_turns"]
+    rows.append(("Pending headless turns", f"{count} · showing {len(pending)}" if count > len(pending) else str(count)))
+    if latest := headless["latest"]:
+        from wairu.sessions.turn_recovery import recorded_route_row
+
+        for entry in (latest, *(row for row in pending if row["turn_id"] != latest["turn_id"])):
+            ident = _CONTROL.sub("", entry["turn_id"])
+            label = "Latest headless turn" if entry is latest else "Pending headless turn"
+            detail = [ident, entry["status"]]
+            if route := entry.get("recorded_route"):
+                detail.append(recorded_route_row(route)[1])
+            if check := entry.get("required_check"):
+                detail.append(f"verification {check}")
+            rows.append((label, " · ".join(detail)))
+            if command := entry.get("command"):
+                rows.append(("Watch headless turn" if entry["coordinator_active"] else "Inspect headless turn", command))
     return rows
 
 

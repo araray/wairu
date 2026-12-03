@@ -1338,7 +1338,7 @@ def status(
     check_effort: str | None = typer.Option(None, "--check-effort", help="Reasoning level for a chat or tool probe"),
     account: str | None = typer.Option(None, "--account", metavar="INSTANCE",
                                       help="Query one provider for its balance or API key limits"),
-    workspace: bool = typer.Option(False, "--workspace", help="Show recorded conversations and pending work in this checkout"),
+    workspace: bool = typer.Option(False, "--workspace", help="Show saved conversations and headless work in this checkout"),
     fly: bool = typer.Option(False, "--fly", help="Inspect the saved Fly checkpoint without contacting a provider"),
     as_json: bool = typer.Option(False, "--json", help="Print provider, account, workspace, or Fly status as JSON"),
 ) -> None:

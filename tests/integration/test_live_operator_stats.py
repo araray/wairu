@@ -3,6 +3,7 @@
 import json
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,96 @@ import pytest
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
+
+
+def test_workspace_status_follows_a_headless_turn_through_process_loss_and_recovery(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    entered, release = Event(), Event()
+    prompt = "Private task for the headless status fixture"
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                def pending():
+                    entered.set()
+                    if not release.wait(40):
+                        raise ValueError("The headless test request was not released")
+                    return "Response from the interrupted host."
+
+                return pending
+            assert len(self.requests) == 2 and prompt in json.dumps(body["messages"])
+            return "Recovered the original task."
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        launch = ["--config", str(tmp_path / "wairu.toml")]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+
+        def status():
+            code, expired, output, error = fixture.invoke(entry, ["status", "--workspace", "--json"], env, workspace, 20)
+            assert code == 0 and not expired, error.decode(errors="replace")
+            assert prompt.encode() not in output
+            return json.loads(output)["headless"]
+
+        headless = [*launch, "--engine", "lite", "--output-format", "jsonl"]
+        owner_command = [str(entry), *headless, "--model", f"deepseek:{fixture.MODEL}", "--record-turn", "-p", prompt]
+        with subprocess.Popen(owner_command, cwd=workspace, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as owner:
+            try:
+                assert entered.wait(20) and owner.poll() is None
+                active = status()
+                [running] = active["pending"]
+                ident = running["turn_id"]
+                assert (active["turns"], active["pending_turns"]) == (1, 1)
+                assert running["phase"] == "provider" and running["coordinator_active"] is True
+                assert running["command"] == f"wairu turn watch {ident}"
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                owner.wait(timeout=10)
+                release.set()
+
+        receipts = list(journal.replay(str(workspace), "coding", ident))
+        [interrupted] = status()["pending"]
+        assert interrupted["status"] == "Provider reply unconfirmed" and interrupted["coordinator_active"] is False
+        assert interrupted["command"] == f"wairu turn recovery {ident}"
+        command = [str(entry), *launch, "run", "--engine", "lite", "--tui-backend", "avui"]
+        with Peer(command, env, workspace, 45, tmp_path / "headless-status.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/status workspace\r")
+            peer.terminal(b"Pending headless turns")
+            peer.terminal(b"Provider reply unconfirmed")
+            peer.terminal(b"wairu turn recovery")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert len(model.requests) == 1 and list(journal.replay(str(workspace), "coding", ident)) == receipts
+
+        code, expired, output, error = fixture.invoke(
+            entry, [*headless, "--resume-turn", ident, "--retry-provider-at", str(interrupted["through_seq"])],
+            env, workspace, 25,
+        )
+        assert code == 0 and not expired, (output, error, model.failures)
+        latest = status()
+        assert latest["pending_turns"] == 0 and latest["pending"] == []
+        assert latest["latest"]["turn_id"] == ident and latest["latest"]["phase"] == "closed"
+    assert len(model.requests) == 2 and not model.failures
 
 
 def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_restart(tmp_path, monkeypatch):
@@ -82,12 +173,13 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.send(b"Please make the test change to quote.py.\r")
             try:
                 assert entered.wait(20)
-                peer.terminal(f"for model · deepseek:{fixture.MODEL}".encode())
+                peer.terminal(b"for model")
                 peer.send(b"/status routes pool:diagnostics\r")
                 peer.terminal(b"Route Health")
                 peer.terminal(f"pool:diagnostics · deepseek:{fixture.MODEL}".encode())
                 peer.send(b"/status attempts deepseek\r")
                 peer.terminal(b"Current provider attempt")
+                peer.terminal(f"deepseek:{fixture.MODEL}".encode())
                 peer.terminal(b"No observed outcomes for deepseek", b"outcome unconfirmed")
                 peer.send(b"/usage last\r")
                 peer.terminal(b"Current recorded turn")
@@ -118,11 +210,11 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.terminal(b"Enter sends")
             peer.send(draft + b"\r")
             peer.terminal(b"Resume saved turn")
+            peer.terminal(f"Turn {turn['id']} · review through #".encode())
             peer.terminal(b"Awaiting tool approval")
             peer.send(b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/usage last\r")
-            peer.terminal(f"Current recorded turn · {turn['id']}".encode())
             peer.terminal("Saved model steps · 1 record · 1 provider-reported".encode())
             peer.terminal("Recorded input / output · 20 / 5 tokens · 25 total".encode())
             peer.terminal(f"Turn spending · USD · {format_usd(balance['settled'])} settled".encode())

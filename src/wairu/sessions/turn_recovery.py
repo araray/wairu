@@ -230,6 +230,16 @@ def describe_recovery_phase(snapshot):
         return "Saved reply awaiting recovery"
     if snapshot.get("credential_rejected"):
         return "Provider rejected authentication (HTTP 401)"
+    if phase == "provider" and snapshot.get("interactive") is False and (recovery := snapshot.get("recovery")):
+        state, source = recovery["state"], recovery.get("source")
+        if source == "rate_limit":
+            return throttle_retry_status(recovery["retry_at_ms"], charge_held=bool(recovery.get("held_attempt")))
+        if state == "capacity_queued" or source == "capacity_queue":
+            return "Waiting for provider capacity"
+        if state == "unadmitted" or source == "spend_ledger":
+            return "Provider request awaits spending admission"
+        if not snapshot.get("coordinator_active"):
+            return "Provider resend authorized" if state == "authorized" else "Provider reply unconfirmed"
     if snapshot.get("coordinator_active"):
         active = {"provider": "Model request in progress", "effects": "Tool work in progress",
                   "hook": "Session hook in progress"}

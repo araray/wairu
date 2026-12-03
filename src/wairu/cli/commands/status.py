@@ -190,7 +190,7 @@ def _display_storage_status(verbose: bool) -> None:
 
 
 def _display_session_status(*, as_json: bool = False) -> None:
-    """Display the recorded conversations available to reopen in this checkout."""
+    """Display recorded conversations and headless work in this checkout."""
     from rich.text import Text
 
     from wairu.sessions.journal import default_journal
@@ -206,7 +206,7 @@ def _display_session_status(*, as_json: bool = False) -> None:
     if as_json:
         print(json.dumps(report))
         return
-    table = Table(title="Workspace conversations", box=None)
+    table = Table(title="Workspace activity", box=None)
     table.add_column("Property", style="cyan")
     table.add_column("Value")
     for label, value in workspace_conversation_rows(report):
