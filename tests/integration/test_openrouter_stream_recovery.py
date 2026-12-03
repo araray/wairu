@@ -408,6 +408,7 @@ def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_pa
     pytest.importorskip("openrouter")
     from inspect import signature
 
+    from benchmarks.chess_observations import report_trial
     from llmcore import LLMCore
 
     if "accept_truncated_tool_stream" not in signature(LLMCore.chat).parameters:
@@ -451,12 +452,16 @@ def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_pa
     script = Script()
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        env["XDG_DATA_HOME"] = str(tmp_path / "data")
+        capture = tmp_path / "native"
+        capture.mkdir()
         profile.write_text(profile.read_text().replace(
             "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
         ))
         result = subprocess.run([
             str(entry), "--config", str(profile), "--model", f"openrouter:{MODEL}", "--engine", "lite",
             "--allowed-tools", "run_command", "--max-tool-rounds", "2", "--output-format", "jsonl",
+            "--trace-file", str(capture / "trace.jsonl"), "--trace-context", "--trace-http",
             "--require-check", command, "--reserve-check-round", "--pin-task", "-p", "Inspect and verify the checkout.",
         ], cwd=workspace, env=env, text=True, capture_output=True, timeout=35)
         assert result.returncode == 9, (result.stderr, script.failures)
@@ -467,6 +472,14 @@ def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_pa
         assert not any(frame["type"] == "tool.proposed" and frame["step"] == 2 for frame in frames)
     assert len(script.requests) == 3 and not script.failures
     assert marker.read_text() == "once\n"
+    summary = report_trial(tmp_path, workspace, summary=True)
+    assert summary["model_requests"] == {"settled": 3}
+    assert summary["required_check"] == final["required_check"]
+    catalogs = summary["wire_tool_catalogs"]["exchanges"]
+    tool_counts = [len(request["body"].get("tools") or ()) for request in script.requests]
+    assert [(row["step"], row["host_count"], row["wire_count"]) for row in catalogs] == [
+        (step, count, count) for step, count in enumerate(tool_counts)
+    ]
 
 
 def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tmp_path, monkeypatch):

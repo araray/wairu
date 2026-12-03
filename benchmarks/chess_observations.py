@@ -51,7 +51,7 @@ _GRADE_REPORT_LIMIT = 64 * 1024
 def _trial_turn(run, workspace, turn_id=None):
     from wairu.sessions.journal import SessionJournal
 
-    journal = SessionJournal(_trial_journal_directory(run))
+    journal = SessionJournal(trial_journal_directory(run))
     if turn_id is not None:
         return journal, turn_id
     turns = journal.streams(str(workspace), "coding", limit=2)
@@ -62,7 +62,13 @@ def _trial_turn(run, workspace, turn_id=None):
     return journal, turns[0]["id"]
 
 
-def _trial_journal_directory(run):
+def trial_journal_directory(run):
+    """Locate the journal within the trial's private runtime directories."""
+    from wairu.sessions.journal import SessionJournal
+
+    data = run / "data" / "wairu" / "journal"
+    if SessionJournal(data).path.is_file():
+        return data
     return run / "home" / ".local" / "share" / "wairu" / "journal"
 
 
@@ -169,7 +175,7 @@ def read_activity_capture(run, capture, workspace, *, binding=None, turn_id=None
         retention = None
         if report.get("http_bodies"):
             retention = summarize_http_retention(
-                report, info, workspace=workspace, state=_trial_journal_directory(run), summarize_requests=True,
+                report, info, workspace=workspace, state=trial_journal_directory(run), summarize_requests=True,
             )
     timing.augment(report)
     if "timing" in report and (samples := timing.first_stream_text_samples()):
