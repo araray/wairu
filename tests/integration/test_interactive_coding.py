@@ -2721,6 +2721,44 @@ def test_recorded_avui_owner_explains_a_denial(workspace, monkeypatch):
     assert turn.results[turn.call_key(2, "read-instead")]["executed"] is True
 
 
+def test_recorded_avui_recovers_a_cancelled_summary_without_repeating_verification(workspace, monkeypatch):
+    (workspace / "finish-after-check").write_text("cancel-summary")
+    config = workspace / "fixture.toml"
+    config.write_text(config.read_text() + '\n[wairu.protocol]\nfinish_after_check=true\n')
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    options = ("--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8")
+    with terminal("summary-cancel.log", "--session", "owner", "--record-turns", *options) as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        for index in (1, 2):
+            peer.terminal(f"/allow {index}".encode())
+            peer.send(f"/allow {index}\r".encode())
+        peer.terminal(b"The required check passed.")
+        peer.terminal(b"closing model request was interrupted")
+        turn = _turn(workspace)
+        assert turn.blocked["state"] == "provider_outcome_unknown"
+        assert turn.inflight == turn.check_finish["step"] == 3 and turn.provider_retry_eligible
+        verification = turn.check_finish["result_sequence"]
+        assert turn.status()["required_check"]["result_sequence"] == verification
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+        peer.send(b"/recovery\r")
+        peer.terminal(f"/retry-provider {turn.tail} authorizes one resend".encode())
+        peer.send(f"/retry-provider {turn.tail} --resume\r".encode())
+        peer.terminal(b"Verified the edit.")
+        peer.terminal(b"Required shell check passed")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    turn.load()
+    assert turn.closed["required_check"]["status"] == "passed"
+    assert turn.closed["required_check"]["result_sequence"] == verification
+    assert turn.pending_provider_retry is None
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
 def test_avui_recovers_a_file_ready_checkpoint_at_opening(workspace, monkeypatch):
     import shlex
 

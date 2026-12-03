@@ -215,6 +215,23 @@ async def run_cancellable(receipts, work):
             if request := await asyncio.to_thread(pending_cancellation, receipts):
                 return request, ""
             if done:
+                if task.cancelled() and receipts.opened:
+                    # The worker may have been interrupted after committing a receipt.
+                    await asyncio.to_thread(receipts.load)
+                    if request := await asyncio.to_thread(pending_cancellation, receipts):
+                        return request, ""
+                    step = receipts.inflight
+                    if step is not None and not (receipts.closed or receipts.cancelled or receipts.archived):
+                        from wairu.sessions.coding_receipts import UnsettledTurn
+
+                        if receipts.check_finish and step >= receipts.check_finish["step"]:
+                            detail = (
+                                "The required check passed. The closing model request was interrupted "
+                                "before Wairu recorded a reply."
+                            )
+                        else:
+                            detail = f"Model step {step + 1} was interrupted before Wairu recorded a reply."
+                        raise UnsettledTurn("provider_outcome_unknown", detail)
                 return None, task.result()
     finally:
         if not task.done():

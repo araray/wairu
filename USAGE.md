@@ -1149,6 +1149,10 @@ next `/resume-turn` checks for a saved reply first. Use
 `/retry-provider CURSOR --resume` to authorize and reopen in one command.
 The earlier request may already have incurred charges.
 
+If the closing model request is interrupted after a required check passes,
+the recovery notice reports both facts. Reopening the turn uses the saved
+verifier result and resumes the tools-disabled summary.
+
 To continue from the verified pre-turn conversation, use `/archive-review`
 and then `/archive CURSOR`. The review lists unconfirmed model work and tool
 effects. If the scheduler or spending ledger proves a request stopped before

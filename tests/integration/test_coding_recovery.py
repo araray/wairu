@@ -1214,6 +1214,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         assert finish_case == "redraft"
                     else:
                         assert "The exact required check passed on the current work" in context[-1].content
+                        if finish_case == "cancel-summary" and not (workspace / "summary-cancelled").exists():
+                            (workspace / "summary-cancelled").touch()
+                            raise asyncio.CancelledError
                         if finish_case == "redraft":
                             return {"message": {"role": "assistant", "content": " ", "tool_calls": [{
                                 "id": "unexpected-verification", "type": "function", "function": {
