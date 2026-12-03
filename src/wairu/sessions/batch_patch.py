@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import sqlite3
 from pathlib import Path
@@ -19,6 +18,7 @@ from wairu.plugins.patch_files import (
     StalePatchTarget,
     inspect_patch_files,
     prepare_files,
+    run_file_worker,
     wait_for_directory_retry,
 )
 from wairu.sessions.journal import CoordinatorBusy
@@ -99,7 +99,7 @@ class BatchPatch:
         deadline = None
         try:
             while True:
-                result = await asyncio.to_thread(self._commit, plan, token, journal, stop, before_install)
+                result = await run_file_worker(self._commit, stop, plan, token, journal, stop, before_install)
                 if result.get("error_code") != DIRECTORY_BUSY:
                     return result
                 if any(row["state"] != "before" for row in result["files"]):

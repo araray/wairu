@@ -1949,33 +1949,8 @@ class CodingReceipts(JournalWriter):
                 key in self.effects or key in self.results or not matches_local_shell(self, body.get("step"), key, proof)
             ):
                 raise ValueError("Local shell effect differs from its approved invocation")
-            if isinstance(proof, dict) and "undo_token" in proof:
-                step = body.get("step")
-                approval = self.approvals.get(key, {})
-                if (
-                    self.stream_category != "coding" or not self.step_scoped or key in self.effects
-                    or proof.keys() - {"path", "before", "after", "failed_edits", "undo_token"}
-                    or approval.get("approved") is not True
-                    or {field: proof.get(field) for field in ("path", "before", "after")} != approval.get("file")
-                    or proof["before"] == proof["after"]
-                    or proof["undo_token"] != single_edit_undo_token(self.id, step, body["call_id"])
-                    or not any(call["id"] == body["call_id"] and call["name"] in MUTATING_FILE_TOOLS
-                               for call in self.steps.get(step, {}).get("calls", ()))
-                ):
-                    raise ValueError("Single-file undo images differ from the recorded edit")
-            if isinstance(proof, dict) and "patch_files" in proof:
-                patch = proof["patch_files"]
-                approval = self.approvals.get(key) or {}
-                calls = self.steps.get(body.get("step"), {}).get("calls", ())
-                if (
-                    not self.step_scoped or key in self.effects or self.opened.get("editor_edit_handoff")
-                    or set(proof) != {"patch_files"} or not valid_patch_proof(patch)
-                    or not self.allows_patch_targets(patch["files"])
-                    or approval.get("approved") is not True or approval.get("files") != patch["files"]
-                    or len(calls) != 1 or calls[0]["id"] != body["call_id"] or calls[0]["name"] != PATCH_FILES
-                    or (self.interactive and request.get("files") != patch["files"])
-                ):
-                    raise ValueError("Recorded patch differs from its approved file images")
+            if isinstance(proof, dict) and ("undo_token" in proof or "patch_files" in proof):
+                self.check_native_file_effect(body)
             if (self.opened.get("editor_edit_handoff") and request.get("tool") in MUTATING_FILE_TOOLS
                     and not (isinstance(proof, dict) and "editor_handoff" in proof)):
                 raise ValueError("Recorded local edit lacks its editor handoff")
@@ -2788,6 +2763,38 @@ class CodingReceipts(JournalWriter):
         self._apply(kind, body, sequence)
         if self._on_receipt is not None:
             self._on_receipt(self.id, kind, body, sequence)
+
+    def check_native_file_effect(self, body):
+        step, call_id, proof = body.get("step"), body["call_id"], body["proof"]
+        key = self.call_key(step, call_id)
+        approval = self.approvals.get(key, {})
+        calls = self.steps.get(step, {}).get("calls", ())
+        if not self.step_scoped or key in self.effects or key in self.results or approval.get("approved") is not True:
+            raise ValueError("The pending file effect has no exact approval")
+        if "patch_files" in proof:
+            patch = proof["patch_files"]
+            if (self.opened.get("editor_edit_handoff") or set(proof) != {"patch_files"} or not valid_patch_proof(patch)
+                    or not self.allows_patch_targets(patch["files"]) or approval.get("files") != patch["files"]
+                    or len(calls) != 1 or calls[0]["id"] != call_id or calls[0]["name"] != PATCH_FILES
+                    or (self.interactive and self.requests.get(key, {}).get("files") != patch["files"])):
+                raise ValueError("Recorded patch differs from its approved file images")
+            return
+        if (proof.keys() - {"path", "before", "after", "failed_edits", "undo_token"}
+                or {field: proof.get(field) for field in ("path", "before", "after")} != approval.get("file")
+                or not any(call["id"] == call_id and call["name"] in MUTATING_FILE_TOOLS for call in calls)):
+            raise ValueError("Recorded file images differ from the approved edit")
+        if "undo_token" in proof and (self.stream_category != "coding" or proof["before"] == proof["after"]
+                                     or proof["undo_token"] != single_edit_undo_token(self.id, step, call_id)):
+            raise ValueError("Single-file undo images differ from the recorded edit")
+
+    def adopt_file_effect(self, body, sequence):
+        """Project the start committed by the joined, serial file writer."""
+        if sequence != self.tail + 1:
+            raise JournalConflict("The file write start is outside the current turn boundary")
+        self.tail = sequence
+        self._apply("effect.started", body, sequence)
+        if self._on_receipt is not None:
+            self._on_receipt(self.id, "effect.started", body, sequence)
 
     @contextmanager
     def coordinate(self) -> Iterator[None]:

@@ -181,6 +181,30 @@ async def test_unavailable_operator_admission_prevents_a_waiting_write(tmp_path,
     assert target.read_bytes() == b"original"
 
 
+async def test_repeated_cancellation_drains_the_native_file_worker():
+    import asyncio
+
+    entered, release, stop = Event(), Event(), Event()
+
+    def worker():
+        entered.set()
+        assert release.wait(3)
+        assert stop.is_set()
+
+    task = asyncio.create_task(patch_files.run_file_worker(worker, stop))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        assert await asyncio.to_thread(stop.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
 def test_group_stages_existing_and_new_content_with_exact_bytes_and_modes(tmp_path, resolve):
     old = tmp_path / "script"
     new = tmp_path / "created"

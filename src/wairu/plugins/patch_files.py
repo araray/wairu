@@ -8,7 +8,7 @@ import hashlib
 import os
 import re
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -30,6 +30,7 @@ _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _PATCH_WRITER = Lock()
 _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
 _DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
+_FILE_STAGE_GATE = ContextVar("wairu_file_stage_gate", default=None)
 
 
 class PatchDirectoryBusy(ValueError):
@@ -278,6 +279,47 @@ def guard_directory_retry(check):
         _DIRECTORY_RETRY_GUARD.reset(token)
 
 
+@contextmanager
+def admit_file_stage(gate):
+    token = _FILE_STAGE_GATE.set(gate)
+    try:
+        yield
+    finally:
+        _FILE_STAGE_GATE.reset(token)
+
+
+def _check_file_stop(stop: Event | None):
+    if stop is not None and stop.is_set():
+        raise InterruptedError("Patch stopped")
+
+
+def _enter_file_stage(stop: Event | None):
+    _check_file_stop(stop)
+    if gate := _FILE_STAGE_GATE.get():
+        gate()
+        _check_file_stop(stop)
+
+
+async def run_file_worker(function, stop: Event, /, *args, **kwargs):
+    """Drain a cancelled filesystem worker before its owner releases the lease."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+            stop.set()
+        except Exception:
+            if not cancelled:
+                raise
+    if cancelled:
+        with suppress(Exception):
+            task.result()
+        raise asyncio.CancelledError
+    return task.result()
+
+
 async def wait_for_directory_retry(deadline: float) -> bool:
     """Yield without holding a writer lock and check admission before trying again."""
     remaining = deadline - monotonic()
@@ -297,6 +339,11 @@ async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, c
     deadline = None
     while True:
         try:
+            if _FILE_STAGE_GATE.get() is not None:
+                stop = Event()
+                return await run_file_worker(
+                    write_revision, stop, path, data, expected, create_parents=create_parents, stop=stop,
+                )
             return write_revision(path, data, expected, create_parents=create_parents)
         except PatchDirectoryBusy:
             if deadline is None:
@@ -305,9 +352,11 @@ async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, c
                 raise
 
 
-def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False) -> str:
+def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False, stop: Event | None = None) -> str:
     """Publish a complete image after rechecking the pinned file revision."""
     if not expected:
+        if _FILE_STAGE_GATE.get() is not None:
+            raise ValueError("The approved file write requires its original revision")
         if create_parents:
             path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -315,6 +364,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
 
     create = expected == "absent"
     with _PATCH_WRITER, ExitStack() as cleanup:
+        _check_file_stop(stop)
         parents = _open_write_parents({path.parent}, cleanup, create=create and create_parents)
         revision = byte_revision(data)
         target = _Target(path, parents[path.parent])
@@ -325,6 +375,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
             mode = stat.S_IMODE(before.st_mode) if before is not None else None
             if before is not None:
                 target.require_writable(before)
+            _enter_file_stage(stop)
             staged_mode = target.stage_bytes(staged, data, mode, cleanup, source=source)
             observer = _WRITE_IMAGES.get()
             remaining = MAX_BYTES - len(data)
@@ -349,6 +400,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
             ):
                 raise StalePatchTarget(f"Stale file revision: {path}")
         target.check_parent()
+        _check_file_stop(stop)
         try:
             target.publish(staged, create=create)
         except FileExistsError as exc:
@@ -495,18 +547,21 @@ def apply_prepared_files(
                 paths = [_path(resolve, str(edit.path)) for edit in plan]
                 parents = _open_write_parents({path.parent for path in paths}, stack)
                 targets = []
-                for index, (edit, path) in enumerate(zip(plan, paths, strict=True)):
+                for edit, path in zip(plan, paths, strict=True):
                     if stop.is_set():
                         raise InterruptedError("Patch stopped")
                     target = _Target(path, parents[path.parent])
                     unchanged = resume and target.read() == (edit.after, edit.post_mode if edit.after is not None else None)
                     if not unchanged:
                         target.require_before(edit)
-                        if edit.after is not None:
-                            mode = target.stage(_stage_name(token, index), edit, stack)
-                            if edit.post_mode is None:
-                                edit = replace(edit, installed_mode=mode)
                     targets.append((target, edit, unchanged))
+                _enter_file_stage(stop)
+                for index, (target, edit, unchanged) in enumerate(targets):
+                    _check_file_stop(stop)
+                    if not unchanged and edit.after is not None:
+                        mode = target.stage(_stage_name(token, index), edit, stack)
+                        if edit.post_mode is None:
+                            targets[index] = (target, replace(edit, installed_mode=mode), unchanged)
                 for target, edit, unchanged in targets:
                     if unchanged:
                         desired_mode = edit.post_mode if edit.after is not None else None

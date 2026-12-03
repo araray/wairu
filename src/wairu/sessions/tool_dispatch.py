@@ -91,6 +91,7 @@ from wairu.sessions.coding_receipts import (
     saved_history,
 )
 from wairu.sessions.context_observation import context_observation, read_live_context
+from wairu.sessions.file_effect import FileEffectAdmission
 from wairu.sessions.context_window import (
     ContextWindowPolicy,
     HistoryTurn,
@@ -1063,7 +1064,9 @@ def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
 
 
 def _stale_edit_preview(definition, call, request):
-    if request["tool"] != call["name"] or request["arguments_sha256"] != contract_digest(call["arguments"]):
+    if "tool" in request and (
+        request["tool"] != call["name"] or request["arguments_sha256"] != contract_digest(call["arguments"])
+    ):
         return False
     if (batch := bound_patch(definition)) is not None and (files := request.get("files")):
         return not batch.confirm_preimages(files)
@@ -3498,7 +3501,17 @@ class ToolDispatcher:
                 if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=bool(receipts.budget_id)):
                     repair_tools = False
                     runtime, runtime_digest = match
-            if expected_runtime and (match := _match_coding_runtime(runtime, expected_runtime, budgeted=bool(receipts.budget_id))):
+            match = _match_coding_runtime(runtime, expected_runtime, budgeted=bool(receipts.budget_id)) if expected_runtime else None
+            if (match is None and expected_runtime and PATCH_FILES in exclusive
+                    and not any(td.name == PATCH_FILES for td in advertised)
+                    and any((patch := bound_patch(td)) is not None and patch.worker_checkout is None
+                            and not patch.workspace_only for td, _ in tool_entries)):
+                # An unadvertised patch can still appear in the runtime's exclusive set.
+                prior_contract = {**runtime, "exclusive": sorted(exclusive - {PATCH_FILES})}
+                match = _match_coding_runtime(prior_contract, expected_runtime, budgeted=bool(receipts.budget_id))
+                if match is not None:
+                    exclusive.discard(PATCH_FILES)
+            if match is not None:
                 runtime, runtime_digest = match
             elif expected_runtime:
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_waits):
@@ -5573,10 +5586,12 @@ class ToolDispatcher:
             if type(source) is CodingProgram:
                 program = source
         edit_request = receipts.requests.get(key)
+        edit_decision = receipts.approvals.get(key, {})
+        edit_review = edit_request or (edit_decision if edit_decision.get("approved") is True else None)
         invalidated = (
-            edit_request is not None and bool(edit_request.get("file") or edit_request.get("files"))
+            edit_review is not None and bool(edit_review.get("file") or edit_review.get("files"))
             and key not in receipts.effects and source is None
-            and await asyncio.to_thread(_stale_edit_preview, definition, call, edit_request)
+            and await asyncio.to_thread(_stale_edit_preview, definition, call, edit_review)
         )
         if invalidated:
             result = {
@@ -6482,6 +6497,12 @@ class ToolDispatcher:
                         workspace_edits=workspace_edits, shell_profile=shell_profile, context=context,
                         **review_binding,
                     )
+                elif (receipts and receipts.step_scoped and tool_source is None
+                      and (batch is not None or (expected_post and local_edit(tool_def)))
+                      and (key := receipts.call_key(step, call["id"])) not in receipts.requests
+                      and receipts.approvals.get(key, {}).get("approved") is True):
+                    approved = True
+                    await receipts.approval(call["id"], approved, preview, step=step, **review_binding)
                 elif receipts and receipts.opened.get("headless_review"):
                     key = receipts.call_key(step, call["id"])
                     automatic = key not in receipts.requests and await self._request_approval(tool_def, call["arguments"], context)
@@ -6704,6 +6725,7 @@ class ToolDispatcher:
                 and _recorded_job_store(tool_def, receipts, READ_SWARM_RESULT)
             )
             capture_edit = None
+            file_effect = None
             if receipts and not (
                 pure_output_read or pure_catalog_read or pure_worker_read or pure_managed_read or planning_read or repeat_read
                 or pure_swarm_result_read
@@ -6784,11 +6806,19 @@ class ToolDispatcher:
                         or str(Path.cwd().resolve()) != receipts.workspace
                     ):
                         raise ShellGrantExpired("The shell policy or invocation changed. Request fresh approval.")
-                    await receipts.add_call(
-                        "effect.started", step, call["id"], call_id=call["id"], proof=proof,
-                        before_insert=(partial(require_current_shell_grant, workspace=receipts.workspace,
-                                               parent=receipts.parent, grant=grant) if grant else None),
-                    )
+                    # The native writer admits these effects after locking and checking all pre-images.
+                    if (receipts.step_scoped and tool_source is None and not has_tool_hooks
+                            and not receipts.opened.get("editor_buffer_guard")
+                            and (batch is not None or (expected_post and local_edit(tool_def)))
+                            and proof and ("patch_files" in proof or "path" in proof)):
+                        authorize = receipts.worker.require_current if isinstance(receipts, RecordedWorkerTurn) else None
+                        file_effect = FileEffectAdmission(receipts, step, call["id"], proof, authorize=authorize)
+                    else:
+                        await receipts.add_call(
+                            "effect.started", step, call["id"], call_id=call["id"], proof=proof,
+                            before_insert=(partial(require_current_shell_grant, workspace=receipts.workspace,
+                                                   parent=receipts.parent, grant=grant) if grant else None),
+                        )
                 except ShellGrantExpired as exc:
                     if recorder:
                         recorder.tool_event("call.blocked", ref)
@@ -6830,17 +6860,22 @@ class ToolDispatcher:
                 })
                 continue
 
-            if recorder:
+            def trace_effect_start(started_sequence=None):
+                if recorder is None:
+                    return
                 link = {}
                 if receipts and receipts.step_scoped:
                     key = receipts.call_key(step, call["id"])
-                    if sequence := receipts.effect_sequences.get(key):
+                    if sequence := started_sequence or receipts.effect_sequences.get(key):
                         link = {
                             "journal_seq": sequence, "step": step, "tool": call["name"],
                             "proposal_sequence": receipts.step_sequences[step],
                             "approval_sequence": receipts.approval_sequences.get(key),
                         }
                 recorder.tool_event("effect.started", ref, **link, **pre_trace)
+            if file_effect is None:
+                trace_effect_start()
+            file_stage = file_effect.stage(trace_effect_start) if file_effect is not None else nullcontext()
             logger.info("Executing tool %s", tool_def.name)
             activity_started_ns = time.perf_counter_ns()
             activity_arguments = execution_arguments if tool_source is None else call["arguments"]
@@ -6861,7 +6896,7 @@ class ToolDispatcher:
             )
             if batch is not None:
                 before_install = receipts.worker.check_patch_install if isinstance(receipts, RecordedWorkerTurn) else None
-                with guard_directory_retry(partial(_can_retry_patch_directory, receipts)):
+                with guard_directory_retry(partial(_can_retry_patch_directory, receipts)), file_stage:
                     payload = await batch.commit(plan, token, receipts.journal, before_install=before_install)
                 exec_result = {"success": True, "result": payload}
             elif recorded_swarm:
@@ -6929,7 +6964,7 @@ class ToolDispatcher:
             elif tool_source is None and local_edit(tool_def):
                 retry_guard = partial(_can_retry_patch_directory, receipts) if receipts else None
                 images = observe_write_images(capture_edit) if capture_edit is not None else nullcontext()
-                with guard_directory_retry(retry_guard), images:
+                with guard_directory_retry(retry_guard), images, file_stage:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif self.reference_dirs and tool_source is None and _foreground_file_read(tool_def):
                 from wairu.plugins.workspace import file_reference_dirs
@@ -6975,6 +7010,8 @@ class ToolDispatcher:
                     proposed_arguments,
                     retry_policy=tool_retry,
                 )
+            if file_effect is not None and file_effect.sequence is None and tool_effect_ok(call["name"], exec_result):
+                raise UnsettledTurn("file_admission_unavailable", "The native file write has no recorded start")
             if exec_result.get("error_code") == "outcome_unknown":
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 raise _unconfirmed_mcp_tool(call["name"])

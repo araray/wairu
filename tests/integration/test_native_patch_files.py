@@ -196,11 +196,13 @@ def test_headless_reports_a_busy_directory_and_accepts_a_fresh_edit(tmp_path, to
     assert summary["tool_failures"] == [{"name": tool, "error_code": "directory_busy", "exit_code": None, "count": 1}]
 
 
-@pytest.mark.parametrize(("tool", "changes_while_locked"), [
-    ("write_file", False), ("patch_file", False), ("edit_file", False), ("patch_files", False),
-    ("patch_file", True), ("patch_files", True),
+@pytest.mark.parametrize(("tool", "cut", "changes_while_locked"), [
+    ("write_file", None, False), ("patch_file", None, False), ("edit_file", None, False),
+    ("patch_files", None, False), ("patch_file", None, True), ("patch_files", None, True),
+    ("write_file", "wait", False), ("patch_files", "wait", False), ("patch_file", "wait", True),
+    ("write_file", "started", False),
 ])
-def test_recorded_edit_waits_for_the_lock_and_rechecks_the_approved_revision(tmp_path, tool, changes_while_locked):
+def test_recorded_edit_waits_for_the_lock_and_rechecks_the_approved_revision(tmp_path, tool, cut, changes_while_locked):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -242,6 +244,9 @@ def test_recorded_edit_waits_for_the_lock_and_rechecks_the_approved_revision(tmp
                 return "one-approved-edit", tool, arguments
             assert len(self.requests) == 2
             _, reply = fixture.native_feedback(request["messages"], "one-approved-edit")
+            if changes_while_locked and cut == "wait":
+                assert "reviewed file changed" in reply[1] and "Re-read" in reply[1]
+                return "The reviewed file changed while the edit was waiting."
             result = json.loads(reply[1])
             if changes_while_locked:
                 assert result["error_code"] == "stale_target" and "Re-read" in result["error"]
@@ -252,18 +257,29 @@ def test_recorded_edit_waits_for_the_lock_and_rechecks_the_approved_revision(tmp
             return "The approved edit was handled."
 
     entry = f"""
+import os
 from pathlib import Path
 from wairu.cli.main import main
 from wairu.plugins import patch_files
 from wairu.sessions import batch_patch
 
 wait = patch_files.wait_for_directory_retry
+enter = patch_files._enter_file_stage
+cut = {cut!r}
 
 async def note_wait(deadline):
     Path({str(ready)!r}).touch()
+    if cut == 'wait':
+        os._exit(86)
     return await wait(deadline)
 
+def note_start(stop):
+    enter(stop)
+    if cut == 'started':
+        os._exit(86)
+
 patch_files.wait_for_directory_retry = batch_patch.wait_for_directory_retry = note_wait
+patch_files._enter_file_stage = note_start
 main()
 """
     script = Script()
@@ -280,7 +296,7 @@ main()
 
         def release_contender():
             while not ready.exists():
-                if finished.wait(0.005):
+                if finished.wait(0.005) and not ready.exists():
                     return False
             assert target.read_bytes() == b"original\n"
             assert not list(workspace.rglob(".wairu-patch-*"))
@@ -303,15 +319,32 @@ main()
             finally:
                 finished.set()
             assert release.result(timeout=3)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if cut:
+            assert code == 86 and not expired, (stdout, stderr)
+            [stream] = journal.streams(str(workspace), "coding")
+            turn = CodingReceipts(journal, str(workspace), stream["id"])
+            turn.load()
+            assert len(turn.approvals) == 1 and not turn.results
+            assert bool(turn.effects) == (cut == "started")
+            assert not list(workspace.rglob(".wairu-patch-*"))
+            code, expired, stdout, stderr = fixture.invoke(
+                sys.executable, ["-B", "-m", "wairu.cli.main", *common[3:], "--resume-turn", turn.id], env, workspace, 40,
+            )
+            if cut == "started":
+                assert code != 0 and not expired and b"approved post-image is absent" in stdout + stderr
+                assert target.read_bytes() == b"original\n"
+                assert len(script.requests) == 1 and not script.failures
+                return
         assert code == 0 and not expired, (stdout, stderr)
         frames = [json.loads(line) for line in stdout.splitlines()]
         [settled] = [row for row in frames if row["type"] == "tool.settled"]
         assert settled["ok"] is not changes_while_locked
         assert settled.get("error_code") == ("stale_target" if changes_while_locked else None)
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         turn = CodingReceipts(journal, str(workspace), settled["turn_id"])
         turn.load()
-        assert len(turn.approvals) == len(turn.effects) == len(turn.results) == 1
+        assert len(turn.approvals) == len(turn.results) == 1
+        assert len(turn.effects) == (0 if changes_while_locked else 1)
         assert target.read_bytes() == (b"other writer\n" if changes_while_locked else b"revised\n")
         assert sibling.read_bytes() == (b"revised\n" if tool == "patch_files" and not changes_while_locked else b"original\n")
         assert not list(workspace.rglob(".wairu-patch-*"))
