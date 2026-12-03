@@ -18,17 +18,18 @@ def check_lease(writer, name):
     return JournalWriter(writer.journal, writer.workspace, writer.parent, writer.category, identifier)
 
 
-def check_rows_in(db, writer):
+def check_rows_in(db, writer, *, before_event=None):
     rows = db.execute("""
         SELECT events.seq, events.kind, events.at, events.digest, events.body
         FROM events JOIN streams ON streams.id=events.stream
-        WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=? ORDER BY events.seq
-        """, (writer.id, writer.workspace, writer.parent, writer.category))
+        WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=?
+          AND (? IS NULL OR events.rowid<?) ORDER BY events.seq
+        """, (writer.id, writer.workspace, writer.parent, writer.category, before_event, before_event))
     return [{"seq": row["seq"], "kind": row["kind"], "at": row["at"],
              "body": _event_body(row, label="goal candidate check")} for row in rows]
 
 
-def goal_check_activity_in(db, journal, workspace, session, goal):
+def goal_check_activity_in(db, journal, workspace, session, goal, *, scope=None, before_event=None):
     """Read check progress for the selected goal and its retained baseline."""
     if not (execution := goal.get("execution")):
         return {}
@@ -39,6 +40,10 @@ def goal_check_activity_in(db, journal, workspace, session, goal):
     )
     activity = {}
     for phase, settled, pending in scopes:
+        if scope is not None and phase != scope:
+            continue
+        if before_event is not None and round_["state"] == "expired" and phase == scope:
+            pending = phase == "baseline" or execution.get("verify_rounds") is True
         if not settled and not pending:
             continue
         baseline = phase == "baseline"
@@ -55,14 +60,14 @@ def goal_check_activity_in(db, journal, workspace, session, goal):
         checkpoint = settled or (round_["baseline_input"]["checkpoint"] if baseline else {})
         expected.update({key: checkpoint[key] for key in ("base", "head", "content_sha256") if key in checkpoint})
         writer = JournalWriter(journal, workspace, session, GOAL_CHECK_CATEGORY, identifier)
-        checks = _check_activity_in(db, writer, expected, settled)
+        checks = _check_activity_in(db, writer, expected, settled, before_event=before_event)
         if checks:
             activity[phase] = {"id": identifier, "checks": checks}
     return activity
 
 
-def _check_activity_in(db, writer, expected, settled):
-    rows = check_rows_in(db, writer)
+def _check_activity_in(db, writer, expected, settled, *, before_event=None):
+    rows = check_rows_in(db, writer, before_event=before_event)
     if not rows or rows[0]["kind"] != "candidate.opened":
         return []
     proof = rows[0]["body"]
@@ -85,7 +90,8 @@ def _check_activity_in(db, writer, expected, settled):
     if settled:
         return [check for receipt in settled["checks"] if (check := checks.get(receipt["name"]))
                 and check["seq"] == receipt.get("seq") and check["state"] == receipt["state"]]
-    for check in checks.values():
-        if check["state"] == "unconfirmed" and check_lease(writer, check["name"]).claimed():
-            check["state"] = "running"
+    if before_event is None:
+        for check in checks.values():
+            if check["state"] == "unconfirmed" and check_lease(writer, check["name"]).claimed():
+                check["state"] = "running"
     return list(checks.values())

@@ -435,11 +435,20 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         assert settled[1]["handoff"] == {"source_id": f"{settled[0]['batch']}/1", "generation": settled[0]["generation"]}
         assert first["content_sha256"] in sent[-1]
     if capture_workers:
-        for row in settled:
+        observed = [event["execution_activity"] for event in history["events"] if event["event"] == "goal.round.settled"]
+        for row, activity in zip(settled, observed, strict=True):
             timeline = await asyncio.to_thread(cli, "swarm", "timeline", row["batch"])
             [capture] = timeline["captures"]
             assert capture["worker"]["batch"] == row["batch"]
             assert timeline["parent"]["candidate_verification"]["id"] == row["verification"]["id"]
+            assert activity["phase"] == "round" and activity["elapsed_us"] > 0
+            assert activity["admission"] == row["at"]
+            worker = activity["worker"]
+            assert worker["batch_id"] == row["batch"] and worker["through_seq"] == timeline["journal_tail"]
+            assert worker["model_attempts"] == sum(event["kind"] == "attempt.started" for event in timeline["worker_events"])
+            assert worker["tool_results"] == sum(event["kind"] == "tool.result" for event in timeline["worker_events"])
+            assert worker["tool_timing"]["measured"] > 0
+            assert activity["check_activity"]["candidate"]["id"] == row["verification"]["id"]
         from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
 
         usage = (await asyncio.to_thread(cli, "session", "usage", session))["swarm"]
@@ -531,6 +540,15 @@ async def test_fresh_goal_deadline_fences_recovery_and_candidate_work(plan_host,
         assert verifier_entered.exists() and (checkout / "answer.py").read_text() == "value = 2\n"
         assert round_["verification"]["state"] == "deadline_reached"
         assert [check["state"] for check in round_["verification"]["checks"]] == ["passed", "deadline_reached"]
+    history = await asyncio.to_thread(cli, "goal", "history", "--session", session)
+    activity = history["events"][-1]["execution_activity"]
+    assert activity["phase"] == "round" and activity["admission"] == round_["at"]
+    assert activity["elapsed_us"] > 0 and activity["worker"]["model_attempts"] == len(sent)
+    if hold == "model":
+        assert "check_activity" not in activity and "seal_sequence" not in activity["worker"]
+    else:
+        assert activity["worker"]["seal_sequence"] > 0
+        assert activity["check_activity"]["candidate"]["checks"][-1]["state"] == "deadline_reached"
     request_count = len(sent)
     reopened = await asyncio.to_thread(cli, "goal", "run", result["goal"]["at"], "--session", session, code=1)
     assert reopened == result and len(sent) == request_count
@@ -715,9 +733,16 @@ app()
         (checkout / "answer.py").write_text("value = 7\n")
     result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session, code=0 if case == "recovered" else 1)
     settled = result["goal"]["execution"]["round"]
+    history = await asyncio.to_thread(cli, "goal", "history", "--session", session)
+    [baseline_event] = [event for event in history["events"] if event["event"] == "goal.baseline.settled"]
+    observed_baseline = baseline_event["execution_activity"]
+    assert observed_baseline["admission"] == round_["at"] and observed_baseline["phase"] == "baseline"
+    assert "worker" not in observed_baseline
     if case != "recovered":
         assert result["outcome"] == "blocked" and requests == []
         assert settled["blocker"]["code"] == ("unconfirmed" if case == "unconfirmed" else "candidate_changed")
+        if case == "unconfirmed":
+            assert observed_baseline["check_activity"]["baseline"] == baseline
         assert entered.read_text().splitlines() == ["checked"]
         return
     assert result["outcome"] == "ready_for_review" and len(requests) == 2
@@ -726,6 +751,11 @@ app()
     assert settled["baseline"]["id"] != settled["verification"]["id"]
     activity = (await asyncio.to_thread(cli, "goal", "status", "--session", session))["check_activity"]
     assert activity["baseline"] == baseline
+    assert observed_baseline["check_activity"]["baseline"] == baseline
+    [worker_event] = [event for event in history["events"] if event["event"] == "goal.round.settled"]
+    worker_activity = worker_event["execution_activity"]
+    assert observed_baseline["closed_at"] <= worker_activity["opened_at"] <= worker_activity["worker"]["opened_at"]
+    assert worker_activity["check_activity"] == {"candidate": activity["candidate"]}
     assert activity["candidate"]["id"] == settled["verification"]["id"]
     assert all(row["state"] == "passed" and row["elapsed_us"] > 0 for row in activity["candidate"]["checks"])
     assert entered.read_text().splitlines() == ["checked", "checked"]
@@ -902,6 +932,15 @@ app()
     [entry] = [row for row in timeline["worker_events"]
                if row["kind"] == "context.worker_compacted" and row["sequence"] == saved["seq"]]
     assert entry["exact_read_pages"] == 1 and entry["after_tokens"] < entry["before_tokens"]
+    history = await asyncio.to_thread(cli, "goal", "history", "--session", session)
+    [activity] = [item["execution_activity"] for item in history["events"] if item["event"] == "goal.round.settled"]
+    worker = activity["worker"]
+    cuts = [row for row in timeline["worker_events"] if row["kind"] == "context.worker_compacted"]
+    assert worker["dispatches"] == 2 and worker["model_attempts"] == 6
+    assert worker["context_compactions"] == len(cuts)
+    assert worker["compaction_token_delta"] == {
+        "estimated_tokens": sum(row["after_tokens"] - row["before_tokens"] for row in cuts), "measured": len(cuts),
+    }
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cuts the coordinator after its scoped search result")
@@ -1325,6 +1364,8 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                         peer.terminal(b"Shared host connected")
                         peer.send(b"/usage\r")
                         peer.terminal(b"1 verified goal round")
+                        peer.send(b"/goal history\r")
+                        peer.terminal(b"2 model attempts")
                         peer.send(b"/quit\r")
                         assert peer.process.wait(timeout=8) == 0
 
@@ -1340,6 +1381,9 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                 history = await client.verified_goal_history(anchor)
                 assert history["events"][-1]["event"] == "goal.completed"
                 assert [item["round"]["ordinal"] for item in history["events"] if item["event"] == "goal.round.opened"] == [1]
+                [history_round] = [item["execution_activity"] for item in history["events"] if item["event"] == "goal.round.settled"]
+                assert history_round["worker"]["batch_id"] == round_["batch"]
+                assert history_round["worker"]["model_attempts"] == usage["swarm"]["usage_samples"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="kills the goal coordinator across a native swarm settlement")

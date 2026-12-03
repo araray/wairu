@@ -489,10 +489,10 @@ def swarm_reader(journal, db, workspace, batch):
     return JournalWriter(journal, workspace, row["parent"], "swarm", batch)
 
 
-def swarm_batch_events(db, receipt, member):
+def swarm_batch_events(db, receipt, member, *, through=None):
     """Read validated roster events once for this journal snapshot."""
     batch, workspace, journal = receipt.id, receipt.workspace, receipt.journal
-    rows = list(journal.replay_in(db, workspace, "swarm", batch))
+    rows = list(journal.replay_in(db, workspace, "swarm", batch, through=through))
     if not rows or rows[0]["kind"] != "batch.opened":
         raise ValueError("Missing swarm admission record")
     manifest = rows[0]["body"]

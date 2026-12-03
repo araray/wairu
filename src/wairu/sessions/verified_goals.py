@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from wairu.sessions.coding_receipts import pending_interactive_in
 from wairu.sessions.goal_check_receipts import goal_check_activity_in
+from wairu.sessions.goal_execution_activity import goal_execution_activity_in
 from wairu.sessions.goal_waiver_signatures import (
     portable_waiver,
     sign_waiver,
@@ -20,6 +22,7 @@ from wairu.sessions.goal_waiver_signatures import (
 from wairu.sessions.journal import JournalConflict, UninitializedJournal, format_elapsed_us
 from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.session_plans import read_plan_in, validate_plan_criteria
+from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktrees import Worktrees
 
 _CATEGORY = "verified-goal"
@@ -393,30 +396,47 @@ def _complete(journal, workspace, session, at, base, head):
 
 
 def _history(journal, workspace, session, after):
-    goal = read_verified_goal(journal, workspace, session)
-    rows = (
-        journal.events(workspace, _CATEGORY, _stream(workspace, session), after=after, limit=_HISTORY_PAGE + 1)
-        if goal["at"] else []
-    )
-    events = []
-    for row in rows[:_HISTORY_PAGE]:
-        body = row["body"]
-        event = {"at": row["seq"], "time": row["at"], "event": row["kind"], "state": body["state"], "id": body["id"]}
-        if row["kind"] in {"goal.waived", "goal.waiver_revoked", "goal.waiver_signing_required"}:
-            event["decision"] = body["decision"]
-        if row["kind"] == "goal.completed" and "completion" in body:
-            event["completion"] = body["completion"]
-        if row["kind"] in {"goal.baseline.opened", "goal.baseline.settled", "goal.round.opened", "goal.round.settled", "goal.execution.ended"}:
-            event["round"] = body["execution"]["round"]
-        if row["kind"] == "goal.execution.ended":
-            event["outcome"] = body["execution"]["stop"]
-        if "plan_criteria" in body:
-            view = goal_view(_snapshot(row))
-            event["criterion_status"] = view["criterion_status"]
-            if "candidate_criterion_status" in view:
-                event["candidate_criterion_status"] = view["candidate_criterion_status"]
-        events.append(event)
+    stream = _stream(workspace, session)
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            rows = list(db.execute("""
+                SELECT e.rowid AS position, e.seq, e.at, e.kind, e.body, e.digest
+                FROM streams s JOIN events e ON e.stream=s.id
+                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=? AND e.seq>?
+                ORDER BY e.seq LIMIT ?
+                """, (stream, workspace, session, _CATEGORY, after, _HISTORY_PAGE + 1)))
+            events = [_history_event(db, journal, workspace, session, stream, row) for row in rows[:_HISTORY_PAGE]]
+    except (FileNotFoundError, UninitializedJournal):
+        return {"events": [], "next_after": None}
     return {"events": events, "next_after": events[-1]["at"] if len(rows) > _HISTORY_PAGE else None}
+
+
+def _history_event(db, journal, workspace, session, stream, row):
+    kind = row["kind"]
+    body = _event_body(row, label="goal history")
+    event = {"at": row["seq"], "time": row["at"], "event": kind, "state": body["state"], "id": body["id"]}
+    if kind in {"goal.waived", "goal.waiver_revoked", "goal.waiver_signing_required"}:
+        event["decision"] = body["decision"]
+    if kind == "goal.completed" and "completion" in body:
+        event["completion"] = body["completion"]
+    if kind in {"goal.baseline.opened", "goal.baseline.settled", "goal.round.opened", "goal.round.settled", "goal.execution.ended"}:
+        event["round"] = body["execution"]["round"]
+    if kind == "goal.execution.ended":
+        event["outcome"] = body["execution"]["stop"]
+    if "plan_criteria" in body:
+        view = goal_view(_snapshot({"seq": row["seq"], "body": body}))
+        event["criterion_status"] = view["criterion_status"]
+        if "candidate_criterion_status" in view:
+            event["candidate_criterion_status"] = view["candidate_criterion_status"]
+    if kind in {"goal.baseline.settled", "goal.round.settled"} or (
+        kind == "goal.execution.ended" and event["round"]["state"] == "expired"
+    ):
+        try:
+            event["execution_activity"] = goal_execution_activity_in(db, journal, workspace, session, stream, body, row)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            event["execution_activity"] = {"unavailable": True}
+    return event
 
 
 def _revision(value):
@@ -498,6 +518,27 @@ def _format_goal_checks(label, settled, activity):
     return []
 
 
+def _format_execution_activity(activity):
+    if activity.get("unavailable"):
+        return ["  Execution activity unavailable"]
+    lines = []
+    if (elapsed := activity["elapsed_us"]) is not None:
+        lines.append(f"  {activity['phase'].capitalize()} elapsed · {format_elapsed_us(elapsed)}")
+    if worker := activity.get("worker"):
+        counts = ((worker["model_attempts"], "model attempt"), (worker["tool_results"], "tool result"),
+                  (worker["context_compactions"], "context compaction"))
+        details = [f"{count:,} {label}{'s' if count != 1 else ''}" for count, label in counts]
+        if (elapsed := worker.get("elapsed_us")) is not None:
+            details.append(f"{format_elapsed_us(elapsed)} worker batch")
+        lines.append("  Worker · " + " · ".join(details))
+        if delta := worker.get("compaction_token_delta"):
+            lines.append(f"  Compaction · {delta['estimated_tokens']:+,} estimated tokens · "
+                         f"{delta['measured']:,}/{worker['context_compactions']:,} measured")
+    for phase in activity.get("check_activity", {}).values():
+        lines.extend(_format_verifier_check(check) for check in phase["checks"])
+    return lines
+
+
 def format_verified_goal(goal):
     if "events" in goal:
         lines = ["Verified goal history"]
@@ -519,6 +560,8 @@ def format_verified_goal(goal):
             if criteria := event.get("criterion_status"):
                 line += " · " + ", ".join(f"{item['id']} {item['state']}" for item in criteria)
             lines.append(line)
+            if activity := event.get("execution_activity"):
+                lines.extend(_format_execution_activity(activity))
         if goal["next_after"] is not None:
             lines.append(f"More history · /goal history {goal['next_after']}")
         return "\n".join(lines)

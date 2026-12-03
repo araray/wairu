@@ -621,8 +621,11 @@ wairu trace wire-size "$capture" 1.1 --tree
 ```
 
 The first command resumes an enrolled goal. Use `goal history` to find its
-round and batch. The swarm timeline finds the worker capture automatically
-and shows the goal's baseline and candidate check receipts when available.
+round and batch. History shows baseline and round elapsed times, verifier
+durations, worker attempts, tool results and recorded context compactions.
+Use `/goal history` in AVUI or ACP for the same summaries. The swarm timeline
+finds the worker capture automatically and shows the goal's baseline and
+candidate check receipts when available.
 The capture's existing `trace` commands open the supporting model and tool
 evidence.
 
