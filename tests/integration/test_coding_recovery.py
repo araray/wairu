@@ -313,6 +313,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         from wairu.sessions.tool_outcomes import SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
 
         print_cmd.HOST_TOOL_VALIDATION_POLICY = SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
+    if reject_case == "fields-dictionary" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY
     if reject_case == "limits-v7" and crash:
         from wairu.cli.commands import print_cmd
         from wairu.sessions.tool_outcomes import SCHEMA_FIELDS_TOOL_VALIDATION_POLICY
@@ -733,6 +738,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             request = context[-1].content
             repairing = request.startswith("Your last native tool proposal was rejected")
             assert all(not message.tool_calls and "private-" not in message.content for message in context)
+            edit = next(tool for tool in tools if tool.name == "edit_file")
+            items = edit.parameters["properties"]["edits"]["items"]
+            if reject_case in {"fields-dictionary", "fields-legacy"}:
+                assert "properties" not in items
+            else:
+                assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old"]
+                assert '"path":"example.txt"' in edit.description
             correct = {"path": "answer.py", "edits": [{"old": "value = 1", "new": "value = 2"}]}
             if repairing:
                 append_line("field-repair-prompt", request)
@@ -740,13 +752,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "fields-dictionary": "Additional values in `edits[0]` must each have JSON type `string`.",
                     "fields-required": "`path` is required.",
                     "fields-legacy": "Call 1 did not match the tool's argument schema.",
+                    "fields-nested-edit": "`edits[0].old` is required.",
                 }[reject_case]
                 assert expected in request
+                if reject_case == "fields-nested-edit":
+                    assert "`path` is required." in request
                 calls = [("fixed", correct)]
             else:
                 rejected = {"path": "answer.py", "edits": [{"private-key-marker": ["private-value-marker"]}]}
                 if reject_case == "fields-required":
                     rejected = {"edits": [{"old": "value = 1", "new": "private-value-marker"}]}
+                elif reject_case == "fields-nested-edit":
+                    rejected = {"edits": [{"path": "private-path-marker", "edits": correct["edits"]}]}
                 calls = [("invalid", rejected), ("blocked-sibling", correct)]
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": key, "type": "function", "function": {"name": "edit_file", "arguments": json.dumps(args)},
@@ -2071,7 +2088,7 @@ def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(worksp
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
-@pytest.mark.parametrize("case", ["fields-dictionary", "fields-required", "fields-legacy"])
+@pytest.mark.parametrize("case", ["fields-dictionary", "fields-required", "fields-legacy", "fields-nested-edit"])
 def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case):
     from base64 import b64decode
 
@@ -2095,6 +2112,12 @@ def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case
                     "violations": [{"path": ["edits", 0], "rule": "additional_type", "expected": "string"}]}
     elif case == "fields-required":
         expected = {**base, "tool": "edit_file", "violations": [{"path": ["path"], "rule": "required"}]}
+    elif case == "fields-nested-edit":
+        expected = {**base, "tool": "edit_file", "violations": [
+            {"path": ["edits", 0, "old"], "rule": "required"},
+            {"path": ["edits", 0], "rule": "additional_type", "expected": "string"},
+            {"path": ["path"], "rule": "required"},
+        ]}
     assert turn.steps[0]["tool_rejection"] == {"reason": "rejected", "repair": True, "issue": expected}
     assert turn.steps[0]["calls"] == []
     assert "private-" not in json.dumps(turn.steps)

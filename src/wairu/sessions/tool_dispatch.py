@@ -208,6 +208,7 @@ from wairu.sessions.tool_outcomes import (
     FLAT_TOOL_REPAIR_POLICIES,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
+    NAMED_EDIT_FIELDS_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
@@ -772,9 +773,41 @@ def _catalog_before_atomic_edits(definitions: list[Any]) -> list[Any]:
     ]
 
 
-def _coding_file_defaults(tool, source):
+def _with_named_edit_fields(tool):
+    if tool.name != "edit_file" or not local_edit(tool):
+        return tool
+    return replace(
+        tool,
+        description=(
+            'Edit one file with ordered exact-text replacements. Supply path once at the top level and use old '
+            'and new inside each edit. Each old string must match once when applied. For example, use '
+            '{"path":"example.txt","edits":[{"old":"before","new":"after"}]}. '
+            'Use an empty new string to delete the matched text.'
+        ),
+        parameters={
+            **tool.parameters,
+            "path": {**tool.parameters["path"], "description": "Path of the single target file, outside the edits array."},
+            "edits": {
+                **tool.parameters["edits"], "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old": {"type": "string", "description": "Unique, nonempty text to find."},
+                        "new": {"type": "string", "default": "", "description": "Replacement text. Omit or leave empty to delete."},
+                    },
+                    "required": ["old"],
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+        },
+    )
+
+
+def _coding_file_defaults(tool, source, validation_policy):
     if source is None:
         tool = _with_atomic_edit_default(tool)
+        if validation_policy == NAMED_EDIT_FIELDS_POLICY:
+            tool = _with_named_edit_fields(tool)
     return _with_dependency_filter_default(_with_grouped_grep_default(tool))
 
 
@@ -2718,6 +2751,7 @@ class ToolDispatcher:
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
         fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None, durable_tasks=True,
+        host_validation_policy=HOST_TOOL_VALIDATION_POLICY,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2765,7 +2799,7 @@ class ToolDispatcher:
             entries = [(self._rune_catalog.inspect_policy(td) if id(td) in registered_tools else td, source)
                        for td, source in entries]
         if self.coding_loop:
-            entries = [(_coding_file_defaults(td, source), source) for td, source in entries]
+            entries = [(_coding_file_defaults(td, source, host_validation_policy), source) for td, source in entries]
         deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
                                           schema_budget=0 if planning else self.tool_schema_budget)
         definitions = ([td for td, _ in entries if td is plan_tool or self._tool_is_advertisable(td)]
@@ -2913,6 +2947,7 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         from wairu.sessions.required_check import (
             CHECK_FINISH_PROMPT,
             CHECK_REMINDER_PROMPT,
@@ -3203,7 +3238,8 @@ class ToolDispatcher:
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         if self.coding_loop:
-            tool_entries = [(_coding_file_defaults(td, source), source) for td, source in tool_entries]
+            tool_entries = [(_coding_file_defaults(td, source, host_validation_policy), source)
+                            for td, source in tool_entries]
         # Keep blocked definitions available for diagnosis if a model invents a call.
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         schema_budget = 0 if planning else (
@@ -3307,7 +3343,6 @@ class ToolDispatcher:
             self.coding_loop and self._context_window is None and self._retains_tool_requests()
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
         )
-        host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         diagnose_proposals = host_validation_policy in TOOL_DIAGNOSIS_POLICIES
         sdk_proposal_issues = diagnose_proposals and getattr(self._llmcore, "supports_tool_proposal_issues", False) is True
         schema_limits = (host_validation_policy in TOOL_SCHEMA_POLICIES

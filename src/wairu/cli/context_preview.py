@@ -88,6 +88,7 @@ async def capture_opening_draft(
             attachments=attachments, handoff=None, guidance=guidance, omissions=[],
             pool=enrollment.get("coding_pool"), guarded_input_limit=input_limit, fresh=True, draft_context=draft,
             durable_tasks=durable_tasks,
+            host_validation_policy=receipts.opened.get("host_tool_validation"),
         )
     except Exception as exc:
         logger.debug("Opening draft preparation unavailable (%s)", type(exc).__name__)

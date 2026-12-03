@@ -1611,6 +1611,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             steps = self.steps[item]
             steps.append(len(steps))
             assert names == {"read_file_lines", "patch_file", "edit_file", "patch_files"}
+            edit_tool = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "edit_file")
+            edit_items = edit_tool["parameters"]["properties"]["edits"]["items"]
+            assert set(edit_items["properties"]) == {"old", "new"} and edit_items["required"] == ["old"]
             if len(steps) == 1:
                 return f"read-{item}", "read_file_lines", {"path": item}
             if len(steps) == 2:

@@ -46,7 +46,7 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         ) +
             '\n[wairu.hooks]\nsession_start="touch session-started"\n')
         common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--record-turn",
-                  "--model", f"openrouter:{fixture.MODEL}", "--swarm", "--allowed-tools", "run_command,agent_swarm",
+                  "--model", f"openrouter:{fixture.MODEL}", "--swarm", "--allowed-tools", "run_command,agent_swarm,edit_file",
                   "--require-check", check, "-p", draft]
 
         def run(*flags):
@@ -61,8 +61,8 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert preview["context"]["provider"] == "openrouter"
         assert preview["context"]["model"] == fixture.MODEL
         assert preview["context"]["tool_schema_tokens"] > 0
-        assert {"agent_swarm", "find_tools"} <= set(preview["tools"]) and "web_search" not in preview["tools"]
-        assert not {"edit_file", "patch_file", "patch_files"} & set(preview["tools"])
+        assert {"agent_swarm", "find_tools", "edit_file"} <= set(preview["tools"]) and "web_search" not in preview["tools"]
+        assert not {"patch_file", "patch_files"} & set(preview["tools"])
         assert "message_excerpts" not in preview["context"] and draft not in json.dumps(preview)
         _, opt_in = run("--preview-context", "--context-text")
         excerpts = "\n".join(opt_in["result"]["context"]["message_excerpts"])
@@ -85,8 +85,10 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert "a trailing command can hide the build or test exit" in system
         assert "Use it as a standalone command so the recorded exit belongs to the verifier" in system
         assert "Available Tools" not in system and "web_search" not in system
-        wire_tools = [item["function"]["name"] for item in script.requests[0]["body"]["tools"]]
-        assert preview["tools"] == wire_tools
+        wire_tools = {row["function"]["name"]: row["function"] for row in script.requests[0]["body"]["tools"]}
+        assert preview["tools"] == list(wire_tools)
+        items = wire_tools["edit_file"]["parameters"]["properties"]["edits"]["items"]
+        assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old"]
         from wairu.sessions.trace import inspect_trace
         from wairu.sessions.trace_context import context_progression
 

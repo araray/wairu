@@ -874,6 +874,31 @@ async def test_annotated_edit_schema_accepts_nested_edits_and_rejects_text():
     assert not check.is_valid({"path": "sample", "edits": [], "unknown": 3})
 
 
+async def test_native_edit_declaration_names_item_fields_and_keeps_deletion_arguments():
+    from jsonschema import Draft202012Validator
+
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.tool_dispatch import _coding_file_defaults, tool_argument_schema
+    from wairu.sessions.tool_outcomes import BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, NAMED_EDIT_FIELDS_POLICY
+
+    plugin = FilesPlugin()
+    await plugin.initialize()
+    definition = next(tool for tool in plugin.get_tools() if tool.name == "edit_file")
+    original = _coding_file_defaults(definition, None, BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY)
+    current = _coding_file_defaults(definition, None, NAMED_EDIT_FIELDS_POLICY)
+    legacy_items = tool_argument_schema(original)["properties"]["edits"]["items"]
+    current_schema = tool_argument_schema(current)
+    items = current_schema["properties"]["edits"]["items"]
+    assert "properties" not in legacy_items
+    assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old"]
+    check = Draft202012Validator(current_schema)
+    assert check.is_valid({"path": "sample", "edits": [{"old": "a"}]})
+    assert check.is_valid({"path": "sample", "edits": [{"old": "a", "new": "", "note": "reason"}]})
+    assert not check.is_valid({"path": "sample", "edits": [{"new": "b"}]})
+    assert not check.is_valid({"edits": [{"path": "sample", "edits": [{"old": "a", "new": "b"}]}]})
+    assert _coding_file_defaults(definition, object(), NAMED_EDIT_FIELDS_POLICY) is definition
+
+
 async def test_unresolved_schema_ref_stops_group_before_effects():
     handler = AsyncMock()
     tool = _make_tool("edit", handler)

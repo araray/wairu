@@ -36,8 +36,11 @@ SCHEMA_LIMITS_TOOL_VALIDATION_POLICY = 6
 SCHEMA_FIELDS_TOOL_VALIDATION_POLICY = 7
 # Version 8 bounds repair chains and reopens the allowance after a settled round.
 BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY = 8
-HOST_TOOL_VALIDATION_POLICY = BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY
-TOOL_SCHEMA_FIELD_POLICIES = (SCHEMA_FIELDS_TOOL_VALIDATION_POLICY, BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY)
+# Version 9 declares the named item fields of the native single-file editor.
+NAMED_EDIT_FIELDS_POLICY = 9
+HOST_TOOL_VALIDATION_POLICY = NAMED_EDIT_FIELDS_POLICY
+BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES = (BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, NAMED_EDIT_FIELDS_POLICY)
+TOOL_SCHEMA_FIELD_POLICIES = (SCHEMA_FIELDS_TOOL_VALIDATION_POLICY, *BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES)
 TOOL_SCHEMA_POLICIES = (SCHEMA_LIMITS_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_FIELD_POLICIES)
 MAX_TOOL_PROPOSAL_REPAIRS = 3
 TOOL_DIAGNOSIS_POLICIES = (DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_POLICIES)
@@ -144,7 +147,7 @@ def valid_tool_proposal_issue(issue: object) -> bool:
 def allow_tool_proposal_repair(policy: int | None, rejections: dict[int, dict], step: int, current: dict) -> bool:
     """Fence repair requests using only prior settled rejections and their safe diagnostics."""
     used = sum(offer["repair"] for number, offer in rejections.items() if number < step)
-    if policy != BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY:
+    if policy not in BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES:
         return used == 0
     if used >= MAX_TOOL_PROPOSAL_REPAIRS:
         return False
