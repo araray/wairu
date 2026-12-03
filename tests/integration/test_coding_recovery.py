@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -1227,9 +1228,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
                 expected_exit = 7 if check_followup in ("reserved-failed-edit", "text-failed") else 0
                 assert f"Exit code: {expected_exit}" in last.content
-                if finish_case == "inconsistent":
-                    assert tools and "1 failed in" in last.content
-                    assert "Pytest reported failures with shell exit 0" in context[-1].content
+                conflicts = {
+                    "inconsistent": ("1 failed in", "Pytest"),
+                    "ctest-inconsistent": ("1 tests failed out of 1", "CTest"),
+                    "node_tap-inconsistent": ("# fail 1", "Node TAP"),
+                }
+                if finish_case in conflicts:
+                    literal, runner = conflicts[finish_case]
+                    assert tools and literal in last.content
+                    assert f"{runner} reported failures with shell exit 0" in context[-1].content
                     return {"message": {"role": "assistant", "content": "The required check remains incomplete."}}
                 if finish_case:
                     assert not tools
@@ -1412,6 +1419,11 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         from wairu.cli.commands import print_cmd
 
         print_cmd.required_check_evidence_version = lambda *_: 1
+    if (workspace / "legacy-test-summaries").exists():
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.required_check import FILE_READINESS_CHECK_EVIDENCE_VERSION
+
+        print_cmd.required_check_evidence_version = lambda *_: FILE_READINESS_CHECK_EVIDENCE_VERSION
     if (workspace / "pre-stall-check-evidence").exists():
         from wairu.cli.commands import print_cmd
         from wairu.sessions.required_check import POST_REJECTION_CHECK_EVIDENCE_VERSION
@@ -3281,6 +3293,67 @@ def test_finish_after_check_preserves_the_current_verifier_result(workspace, cas
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
+@pytest.mark.parametrize("runner", ["ctest", "node_tap", "legacy-ctest"])
+def test_required_check_keeps_native_test_failures_after_process_loss(workspace, runner):
+    from benchmarks.chess_observations import report_trial
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    legacy = runner == "legacy-ctest"
+    runner = runner.removeprefix("legacy-")
+    if runner == "ctest":
+        executable = shutil.which("ctest", path=os.defpath) or shutil.which("ctest")
+        if not executable:
+            pytest.skip("CTest is unavailable")
+        (workspace / "CTestTestfile.cmake").write_text(
+            f'add_test(chess_move "{sys.executable}" "-c" "raise SystemExit(1)")\n'
+        )
+        argv = [executable, "--output-on-failure"]
+        failing_exit = 8
+    else:
+        executable = shutil.which("node")
+        if not executable or int(subprocess.check_output([executable, "--version"], text=True).split(".")[0][1:]) < 18:
+            pytest.skip("Node with the TAP test reporter is unavailable")
+        (workspace / "chess.test.cjs").write_text(
+            "const {test} = require('node:test');\n"
+            "test('illegal move', () => require('node:assert/strict').equal(200, 409));\n"
+        )
+        argv = [executable, "--test", "--test-reporter=tap", "chess.test.cjs"]
+        failing_exit = 1
+    with (workspace / "verify.py").open("a") as script:
+        script.write(f"import subprocess, sys\nsys.stdout.flush()\nassert subprocess.run({argv!r}).returncode == {failing_exit}\n")
+    with (workspace / "fixture.toml").open("a") as profile:
+        profile.write("\n[wairu.protocol]\nfinish_after_check = true\n")
+    (workspace / "finish-after-check").write_text("legacy-conflict" if legacy else f"{runner}-inconsistent")
+    if legacy:
+        (workspace / "legacy-test-summaries").touch()
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    flags = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8"]
+    turn = interrupted(workspace, "check-result", launch_options=flags)
+    check = turn.status()["required_check"]
+    assert check["exit_code"] == 0
+    assert check["status"] == ("passed" if legacy else "inconsistent")
+    assert check.get("test_summary_conflicts") == (None if legacy else [runner])
+    (workspace / "legacy-test-summaries").unlink(missing_ok=True)
+
+    resume = ["--resume-turn", turn.id]
+    code, response, stderr = run_host(workspace, resume)
+    assert code == (0 if legacy else EXIT_REQUIRED_CHECK_FAILED), (response, stderr)
+    assert response["required_check"] == check
+    turn.load()
+    assert bool(turn.check_finish) == legacy
+    assert run_host(workspace, resume)[:2] == (code, response)
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+    trial = workspace / "trial-evidence"
+    trial.mkdir()
+    (trial / "home").symlink_to(workspace, target_is_directory=True)
+    summary = report_trial(trial, workspace, summary=True)
+    [observed] = summary["test_output"]
+    assert observed["result_sequence"] == check["result_sequence"] and observed["exit_code"] == 0
+    assert observed[runner]["shell_exit_conflict"]
+    assert observed[runner]["streams"]["stdout"]["failed"] == 1
+
+
 @pytest.mark.parametrize("case", ["wrong", "denied", "already-passed"])
 def test_reserved_headless_round_preserves_exact_command_and_policy(workspace, case):
     if case != "already-passed":
@@ -3578,7 +3651,10 @@ def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(
     receipt = turn.checkpoint_allocations[target]
     assert receipt.get("independent", False) is independent
     if independent:
-        assert turn.opened["required_check_evidence"] == 9 and 1 not in turn.checkpoint_allocations
+        from wairu.sessions.required_check import INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION, base_check_evidence_policy
+
+        assert base_check_evidence_policy(turn.opened) == INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION
+        assert 1 not in turn.checkpoint_allocations
     observed = step < target or gated
     if observed:
         assert receipt["ready_files"] == [

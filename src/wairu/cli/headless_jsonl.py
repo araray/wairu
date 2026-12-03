@@ -19,9 +19,9 @@ from wairu.sessions.headless_compaction import (
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_usage import recorded_shell_usage
-from wairu.sessions.pytest_output import observed_pytest_output
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
+from wairu.sessions.test_output import observed_test_output
 from wairu.sessions.tool_outcomes import (
     EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
@@ -355,7 +355,7 @@ class HeadlessJsonl:
             self.emit("swarm.tool.settled", step=step, call_id=result["call_id"], name=result["tool_name"],
                       executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin,
                       **tool_error_summary(result), **recorded_shell_usage(body),
-                      **(observed_pytest_output(result["tool_name"], result) if body["executed"] else {}))
+                      **(observed_test_output(result["tool_name"], result) if body["executed"] else {}))
 
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
         self.turn_id = turn_id
@@ -535,7 +535,7 @@ class CodingFrames:
                       ok=tool_outcome_ok(result["tool_name"], result), **origin,
                       **tool_error_summary(result),
                       **shell_result_summary(result["tool_name"], result), **recorded_shell_usage(body),
-                      **(observed_pytest_output(result["tool_name"], result) if body["executed"] else {}))
+                      **(observed_test_output(result["tool_name"], result) if body["executed"] else {}))
 
     def _step(self, body, call_id):
         return body.get("step", self._legacy_steps.get(call_id))

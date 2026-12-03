@@ -2901,9 +2901,9 @@ class ToolDispatcher:
             CHECKPOINT_NO_RESULT_PROMPT,
             CHECKPOINT_PROMPT,
             REJECTED_PROPOSAL_CHECK_GUIDANCE,
-            REQUIRED_CHECK_EVIDENCE_VERSIONS,
             SMOKE_CHECK_FEEDBACK,
             STALL_CHECK_GUIDANCE,
+            check_conflict_detail,
             check_follows_rejected_proposal,
             check_follows_tool_stall,
             check_reminder_needed,
@@ -4188,15 +4188,15 @@ class ToolDispatcher:
             if (checkpoint_round and (smoke_command := receipts.checkpoint_command(_round))
                     and smoke_command != receipts.opened["required_check"]):
                 continuation += f"\n\n{SMOKE_CHECK_FEEDBACK}"
-                if smoke_check_report(receipts, _round, smoke_command)["status"] == "inconsistent":
-                    continuation += " Pytest reported failures with shell exit 0. The early checkpoint is incomplete."
+                smoke = smoke_check_report(receipts, _round, smoke_command)
+                if smoke["status"] == "inconsistent":
+                    continuation += f" {check_conflict_detail(smoke)}. The early checkpoint is incomplete."
             if (
                 check_reminder_enabled
-                and receipts.opened.get("required_check_evidence") in REQUIRED_CHECK_EVIDENCE_VERSIONS
                 and (check := required_check_report(receipts, pending=True))["status"] == "inconsistent"
                 and check["step"] == _round
             ):
-                continuation += "\n\nPytest reported failures with shell exit 0. The required check is incomplete."
+                continuation += f"\n\n{check_conflict_detail(check)}. The required check is incomplete."
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
             results_text = format_tool_results_as_message(

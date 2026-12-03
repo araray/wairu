@@ -34,6 +34,11 @@ REQUIRED_CHECK_EVIDENCE_VERSIONS = (
     REQUIRED_CHECK_EVIDENCE_VERSION, REQUIRED_CHECK_TAIL_EVIDENCE_VERSION, REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION,
     *DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
 )
+# Preserve the checkpoint and staleness rules of each historical policy. Older
+# hosts reject the extended IDs before they can replay a different verdict.
+_TEST_SUMMARIES_POLICY_OFFSET = 16
+_TEST_SUMMARIES_EVIDENCE_VERSIONS = frozenset(version + _TEST_SUMMARIES_POLICY_OFFSET
+                                             for version in REQUIRED_CHECK_EVIDENCE_VERSIONS)
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -128,19 +133,28 @@ def valid_check_tail_lines(value: object) -> bool:
 
 def required_check_evidence_version(turn_version: int, checkpoints=()) -> int:
     if turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("independent") for row in checkpoints):
-        return INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION
-    if turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("require_ready") for row in checkpoints):
-        return GATED_CHECKPOINT_EVIDENCE_VERSION
-    if turn_version in RESERVED_CHECK_TURN_VERSIONS:
-        return FILE_READINESS_CHECK_EVIDENCE_VERSION
-    if turn_version in CHECK_REMINDER_VERSIONS:
-        return REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
-    return REQUIRED_CHECK_EVIDENCE_VERSION
+        policy = INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION
+    elif turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("require_ready") for row in checkpoints):
+        policy = GATED_CHECKPOINT_EVIDENCE_VERSION
+    elif turn_version in RESERVED_CHECK_TURN_VERSIONS:
+        policy = FILE_READINESS_CHECK_EVIDENCE_VERSION
+    elif turn_version in CHECK_REMINDER_VERSIONS:
+        policy = REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
+    else:
+        policy = REQUIRED_CHECK_EVIDENCE_VERSION
+    return policy + _TEST_SUMMARIES_POLICY_OFFSET
+
+
+def base_check_evidence_policy(opening: dict) -> int | None:
+    policy = opening.get("required_check_evidence")
+    if type(policy) is not int:
+        return None
+    return policy - _TEST_SUMMARIES_POLICY_OFFSET if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS else policy
 
 
 def valid_required_check_evidence(opening: dict) -> bool:
-    policy = opening.get("required_check_evidence")
-    if type(policy) is not int:
+    policy = base_check_evidence_policy(opening)
+    if policy is None:
         return False
     if policy in (GATED_CHECKPOINT_EVIDENCE_VERSION, INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION):
         return opening.get("version") in READY_CHECKPOINTS_TURN_VERSIONS
@@ -340,16 +354,24 @@ def required_check_failed(report: dict | None) -> bool:
 
 def required_check_summary(report: dict) -> str:
     if report["status"] == "inconsistent":
-        return "inconsistent (pytest reported failures with shell exit 0)"
+        detail = check_conflict_detail(report).replace("Pytest", "pytest", 1)
+        return f"inconsistent ({detail})"
     state = report["status"].replace("_", " ")
     if "exit_code" in report:
         state += f" (exit {report['exit_code']})"
     return state
 
 
+def check_conflict_detail(report: dict) -> str:
+    from wairu.sessions.test_output import RUNNER_LABELS
+
+    labels = [RUNNER_LABELS[runner] for runner in report.get("test_summary_conflicts", ("pytest",))]
+    return f"{' and '.join(labels)} reported failures with shell exit 0"
+
+
 def _later_effect(turn, sequence: int) -> bool:
     allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
-    allow_text_reads = turn.opened.get("required_check_evidence") in (
+    allow_text_reads = base_check_evidence_policy(turn.opened) in (
         REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION, *DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
     )
 
@@ -408,6 +430,7 @@ def smoke_check_report(turn, step: int | None, command: str) -> dict:
 
 def _shell_check_result(turn, step, key, *, detect_stale):
     from wairu.sessions.pytest_output import observed_pytest_output
+    from wairu.sessions.test_output import observed_test_output
     from wairu.sessions.tool_outcomes import shell_exit_details
 
     report = {"step": step, "status": "unconfirmed"}
@@ -425,12 +448,20 @@ def _shell_check_result(turn, step, key, *, detect_stale):
     elif "exit_code" in outcome and outcome["exit_code"] != 0:
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
-        if turn.opened.get("required_check_evidence") in REQUIRED_CHECK_EVIDENCE_VERSIONS and (
-            observed_pytest_output("run_command", saved["result"]).get("pytest_output", {}).get("shell_exit_conflict")
-        ):
+        policy = turn.opened.get("required_check_evidence")
+        if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS:
+            evidence = observed_test_output("run_command", saved["result"])
+            conflicts = [runner for runner, row in evidence.get("test_output", {}).items() if row["shell_exit_conflict"]]
+            if evidence.get("pytest_output", {}).get("shell_exit_conflict"):
+                conflicts.insert(0, "pytest")
+            if conflicts:
+                return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
+        elif policy in REQUIRED_CHECK_EVIDENCE_VERSIONS and observed_pytest_output(
+            "run_command", saved["result"],
+        ).get("pytest_output", {}).get("shell_exit_conflict"):
             report["status"] = "inconsistent"
-        else:
-            report["status"] = "superseded" if detect_stale and _later_effect(turn, sequence) else "passed"
+            return report
+        report["status"] = "superseded" if detect_stale and _later_effect(turn, sequence) else "passed"
     return report
 
 
@@ -465,7 +496,7 @@ def check_reminder_needed(turn) -> bool:
 
 def check_follows_rejected_proposal(turn, step: int | None) -> bool:
     """Whether an exact verifier may follow this settled ordinary rejection."""
-    if (turn.opened.get("required_check_evidence") not in POST_REJECTION_CHECK_EVIDENCE_VERSIONS
+    if (base_check_evidence_policy(turn.opened) not in POST_REJECTION_CHECK_EVIDENCE_VERSIONS
             or step is None or not 1 <= step <= turn.ordinary_tool_round_limit
             or step - 1 in turn.checkpoints):
         return False
@@ -477,7 +508,7 @@ def check_follows_tool_stall(turn, step: int | None) -> bool:
     """Allow only the step immediately after a stopped ordinary tool round."""
     stall = turn.tool_stall
     return bool(
-        turn.opened.get("required_check_evidence") in POST_STALL_CHECK_EVIDENCE_VERSIONS
+        base_check_evidence_policy(turn.opened) in POST_STALL_CHECK_EVIDENCE_VERSIONS
         and stall and step == stall["step"] + 1 <= turn.ordinary_tool_round_limit
         and stall["step"] not in turn.checkpoints
     )
@@ -491,7 +522,7 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     if required_check_report(turn, pending=True)["status"] == "passed":
         return None
     remaining = turn.ordinary_tool_round_limit - step
-    deferred = (turn.opened.get("required_check_evidence") in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
+    deferred = (base_check_evidence_policy(turn.opened) in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
                 and valid_check_after_rounds(step, turn.tool_round_limit))
     pending = sum(
         (deferred or row["after_rounds"] > step) and row["after_rounds"] not in turn.checkpoint_allocations

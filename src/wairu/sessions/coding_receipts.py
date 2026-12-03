@@ -84,6 +84,7 @@ from wairu.sessions.required_check import (
     RESERVED_CHECK_TURN_VERSIONS,
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     SMOKE_CHECK_TURN_VERSIONS,
+    base_check_evidence_policy,
     check_follows_rejected_proposal,
     check_follows_tool_stall,
     check_reminder_needed,
@@ -689,7 +690,7 @@ class CodingReceipts(JournalWriter):
                         or body["check_checkpoint_command"] == body.get("required_check")):
                     raise ValueError("Invalid recorded smoke-check command")
             if "checkpoints" in body or version in CHECKPOINTS_TURN_VERSIONS:
-                evidence_policy = body.get("required_check_evidence")
+                evidence_policy = base_check_evidence_policy(body)
                 if (version not in CHECKPOINTS_TURN_VERSIONS
                         or not valid_checkpoints(body.get("checkpoints"), limit, body.get("required_check"))
                         or (version in READY_CHECKPOINTS_TURN_VERSIONS) != any(
@@ -3103,7 +3104,7 @@ class CodingReceipts(JournalWriter):
             return None
         if step and not self._settled_tool_group(step - 1):
             return None
-        deferred = self.opened.get("required_check_evidence") in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
+        deferred = base_check_evidence_policy(self.opened) in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
         if deferred and not valid_check_after_rounds(step, self.tool_round_limit):
             return None
         if (schedule := self.opened.get("checkpoints")) is None:

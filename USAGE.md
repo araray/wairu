@@ -10414,10 +10414,12 @@ wairu -p "Fix the failing tests" --allowed-tools run_command \
 
 The check passes when the latest exact invocation has a recorded local shell
 exit of zero and any later effects are verified local reads. If retained
-output ends with a pytest summary reporting failures or errors alongside
-exit zero, new turns record an `inconsistent` check. Run pytest directly
-when diagnosing a masked exit. Run the configured verifier again after
-further edits. With foreground jobs enabled, a supervised exit
+output shows failures in a terminal pytest, CTest or Node TAP summary
+alongside exit zero, new turns record an `inconsistent` check. A Node TAP
+cancellation also leaves verification incomplete. The shell receipt keeps
+its actual exit code. JSONL and tool inspection show the observed runner
+counts. Run the configured verifier again after further edits. With
+foreground jobs enabled, a supervised exit
 also supplies verification evidence after recovery. A detached job leaves the
 turn unverified. If the model finishes with a missing or superseded
 check and has a tool round left, Lite makes one follow-up request with only the
@@ -10425,7 +10427,9 @@ exact verifier available. The command goes through normal tool approval.
 Missing, denied, timed-out, unconfirmed, failed, inconsistent, or superseded
 checks yield exit code 9 when the turn otherwise succeeds. JSON and JSONL
 include a `required_check` result with its status, command digest, and the
-shell receipt sequence and exit code when available. `wairu turn show ID`
+shell receipt sequence and exit code when available. `test_summary_conflicts`
+names the runners whose results disagree with the shell exit in a new turn.
+`wairu turn show ID`
 reports the same state. `wairu --resume-turn ID` keeps the original requirement
 and reuses a saved result.
 

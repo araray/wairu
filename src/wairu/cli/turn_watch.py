@@ -17,7 +17,7 @@ from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, jour
 from wairu.sessions.live_process_usage import format_live_process_activity
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
 from wairu.sessions.process_usage import format_resource_usage
-from wairu.sessions.pytest_output import pytest_output_rows
+from wairu.sessions.test_output import format_test_output_rows
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
@@ -404,8 +404,7 @@ def format_watch_record(record):
             if field in event:
                 label += f" · {title} {format_elapsed_us(event[field])}"
         lines.append(plain_output(label))
-        if evidence := event.get("pytest_output"):
-            lines.extend(pytest_output_rows(evidence))
+        lines.extend(format_test_output_rows(event))
     return "\n".join(lines)
 
 
