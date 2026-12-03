@@ -452,7 +452,8 @@ class CodingFrames:
                       **({"reader": "owner"} if body.get("reader") == "owner" else {}))
         elif kind == "attempt.throttled_retry":
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,
-                      retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin)
+                      retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin,
+                      **({"held_attempt": body["held_attempt"]} if "held_attempt" in body else {}))
         elif kind == "attempt.context_rejected":
             proof = body["rejection"]
             self.emit("model.context_rejected", step=body["step"], **origin, **self._request_link(body),

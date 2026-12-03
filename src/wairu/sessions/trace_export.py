@@ -187,7 +187,8 @@ def _validate_attempt(item, number, phases, kind):
     _validate_host(item["host"], kind)
     _valid(all(type(item[key]) is bool for key in ("streaming", "finished", "reservation_observed")))
     if item["streaming"]:
-        _valid(not any(phase in phases for phase in ("budget_denied", "sdk_entered", "sdk_returned")))
+        if any(phase in phases for phase in ("budget_denied", "sdk_entered", "sdk_returned")):
+            _valid(item["reservation_observed"])
     else:
         _valid(not any(phase in phases for phase in ("stream_opened", "stream_consumed")))
     _valid(item["finished"] == ("finished" in phases) and _member(item["outcome"], _OUTCOMES))

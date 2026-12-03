@@ -168,12 +168,23 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
         raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded streams")
     require_guarded_chat(client, stream=True)
     ledger = BudgetLedger(receipts.journal, receipts.workspace)
-    guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner)
     active = client.get_provider(provider)
     instance = provider or active.get_name()
     model = model or active.default_model
     target = f"{instance}:{model}#{instance}"
-    if getattr(active, "requires_explicit_managed_quote", False) is True or receipts.managed_budget_route:
+    managed = getattr(active, "requires_explicit_managed_quote", False) is True or receipts.managed_budget_route is not None
+
+    def check_retry_admission(db):
+        # A separate no-send recovery can follow a refused admission for this
+        # same step. Keep the original throttle hold in force for all its retries.
+        step = (receipts.provider_attempt or {}).get("step")
+        for retry in receipts.provider_retries.values():
+            if retry["step"] == step and (held := retry.get("held_attempt")) is not None:
+                check_coding_throttle_hold(db, receipts, held)
+
+    guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner,
+                                    check_admission=check_retry_admission if managed else None)
+    if managed:
         if (getattr(client, "supports_saved_managed_openrouter_streams", False) is not True
                 or getattr(active, "requires_explicit_managed_quote", False) is not True):
             raise UnsettledTurn("contract_changed", "This route cannot save a managed OpenRouter tool stream")
@@ -221,6 +232,17 @@ def coding_charge_options(turn, spend) -> dict:
         return {"quote": route.openrouter_quote, "generation_sha256": spend["generation_sha256"],
                 "reported_fee_usd": spend["reported_fee_usd"]}
     return {"quote": turn.pool.quote(spend) if turn.pool else None}
+
+
+def check_coding_throttle_hold(db, turn, attempt: str) -> None:
+    """Require the unbound hold for one proved pre-stream managed rejection."""
+    ledger = BudgetLedger(turn.journal, turn.workspace)
+    charge = ledger._dispatched_attempt(db, turn.budget_id, turn.budget_owner, attempt)
+    route = turn.managed_budget_route
+    if (route is None or charge["state"] != "unknown" or charge["amount"] is not None
+            or json.loads(charge["quote"]) != route.openrouter_quote
+            or json.loads(charge["receipt"] or "null") != {"usage": None, "model": None}):
+        raise ValueError("The original OpenRouter throttle hold changed")
 
 
 async def guarded_turn_schedule(

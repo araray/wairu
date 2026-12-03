@@ -82,8 +82,11 @@ def coding(tmp_path, monkeypatch, router_script):
         if respond_to_chat := router_script.get("respond"):
             status, reply = respond_to_chat(body)
             if status != 200:
-                return status, {"error": reply}
-            frames = [chunk(delta, reason) for delta, reason in reply]
+                return status, {"error": reply}, router_script.get("headers", {})
+            if isinstance(reply, dict):
+                frames = [{**chunk({}, "error"), "error": reply}]
+            else:
+                frames = [chunk(delta, reason) for delta, reason in reply]
         elif len(wire) == 1:
             assert source.read_text() == "answer = 0\n"
             args = json.dumps({"path": "fixture.py", "edits": [{"old": "answer = 0\n", "new": "answer = 1\n"}]})
@@ -348,3 +351,127 @@ def test_openrouter_reactive_turn_reuses_a_settled_shell_effect(coding, router_s
             assert json.loads(capture.stdout)["context_retry_bindings"] == [
                 {"attempt": 3, "journal_seq": status["context_retry"]["sequence"]},
             ]
+
+
+@pytest.mark.parametrize("mode", ["immediate", "resume", "restored_hold", "grouped", "second_throttle", "insufficient", "in_band", "quota"])
+def test_managed_throttle_recovery_preserves_the_tool_effect_and_hold(coding, router_script, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from wairu.sessions import recorded_throttle
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    config = source.with_name("wairu.toml")
+    with config.open("a") as settings:
+        settings.write('\n[wairu.resilience]\nbase_delay=0.0\nmax_delay=2.0\n')
+    wall_time = recorded_throttle.time.time
+    clock = SimpleNamespace(offset=0)
+    monkeypatch.setattr(recorded_throttle, "time", SimpleNamespace(time=lambda: wall_time() + clock.offset))
+    restart = mode in {"resume", "restored_hold"}
+    router_script["headers"] = {"Retry-After": "60" if restart else "1" if mode == "grouped" else "0"}
+    dispatched_at = []
+    if mode == "immediate":
+        start = tuple("jsonl" if arg == "json" else arg for arg in start)
+    journal, workspace = default_journal(), str(Path.cwd())
+    if mode == "grouped":
+        from wairu.sessions.swarm_scheduling import RouteScheduler
+
+        RouteScheduler(journal, workspace).set_capacity("router-account", 2, ["router-fixture", "router-peer"], account=True)
+        start = tuple(arg for arg in start if arg not in {"--model", f"router-fixture:{MODEL}"})
+    if mode == "insufficient":
+        created = invoke("budget", "create", "--usd", "0.0012", "--max-output-tokens", "64")
+        assert created.exit_code == 0, created.output
+        small_budget = json.loads(created.stdout)["budget_id"]
+        start = tuple(small_budget if arg == budget else arg for arg in start)
+        budget = small_budget
+
+    def respond(body):
+        dispatched_at.append(wall_time())
+        if len(wire) == 1:
+            arguments = json.dumps({"path": "fixture.py", "edits": [{"old": "answer = 0\n", "new": "answer = 1\n"}]})
+            return 200, [({"tool_calls": [{"index": 0, "id": "edit", "type": "function",
+                                           "function": {"name": "edit_file", "arguments": arguments}}]}, "tool_calls")]
+        assert source.read_text() == "answer = 1\n"
+        if len(wire) == 2 or mode == "second_throttle":
+            error = {"code": 429, "message": "Controlled rate limit", "metadata": {"limit_source": "upstream_provider_shared_pool"}}
+            if mode == "quota":
+                error["metadata"]["provider_code"] = "insufficient_quota"
+            return (200 if mode == "in_band" else 429), error
+        assert len(wire) == 3 and wire[-1] == wire[-2]
+        return 200, [({"content": "Edit verified."}, "stop")]
+
+    router_script["respond"] = respond
+    started = wall_time()
+    trace = source.with_name("throttle-trace.jsonl")
+    start += ("--trace-file", str(trace), "--trace-http")
+    result = invoke(*start)
+    [turn] = journal.streams(workspace, "coding")
+    turn_id = turn["id"]
+    if restart:
+        assert result.exit_code == 1 and "provider_rate_limited" in result.output
+        assert len(wire) == 2 and len(accounting) == 1
+        pending = json.loads(invoke("turn", "show", turn_id).stdout)["provider_retry"]
+        assert pending["pending"] and pending["retry_at_ms"] >= (started + 60) * 1000
+        assert "original charge unconfirmed" in invoke("turn", "recovery", turn_id).stdout
+        clock.offset += 61
+        resume = ("--engine", "lite", "--model", f"router-fixture:{MODEL}", "--allowed-tools", "edit_file",
+                  "--output-format", "json", "--resume-turn", turn_id)
+        if mode == "restored_hold":
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE spend_attempts SET amount='1' WHERE budget=? AND attempt=?", (budget, pending["held_attempt"]))
+            refused = invoke(*resume)
+            assert refused.exit_code == 1 and "budget_denied" in refused.output
+            assert len(wire) == 2
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE spend_attempts SET amount=NULL WHERE budget=? AND attempt=?", (budget, pending["held_attempt"]))
+        result = invoke(*resume)
+
+    rows = journal.events(workspace, "coding", turn_id)
+    balance = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
+    assert sum(row["kind"] == "effect.started" for row in rows) == 1
+    assert source.read_text() == "answer = 1\n"
+    retries = [row for row in rows if row["kind"] == "attempt.throttled_retry"]
+    attempts = balance["attempts"]
+    holds = attempts[1:] if mode == "second_throttle" else attempts[1:2]
+    assert all(row["state"] == "unknown" for row in holds) and balance["held"] == sum(row["ceiling"] for row in holds)
+    if mode in {"in_band", "quota"}:
+        assert result.exit_code == 1 and "budget_unconfirmed" in result.output
+        assert not retries and len(wire) == 2 and len(accounting) == 1
+        return
+    assert retries, result.output
+    [retry] = retries
+    assert retry["body"]["held_attempt"] == attempts[1]["id"]
+    trace_report = invoke("trace", "show", str(trace))
+    assert trace_report.exit_code == 0, trace_report.output
+    proof = json.loads(trace_report.stdout)
+    [rate_limited, *_] = [row for row in proof["provider_attempts"] if row.get("status_code") == 429]
+    assert rate_limited["reservation_id"] == attempts[1]["id"] and rate_limited["chunks"] == 0
+    assert "sdk_entered" in rate_limited["phases"] and proof["provider_capture"]["missing_observations"] == 0
+    if mode == "second_throttle":
+        assert result.exit_code == 1 and "budget_unconfirmed" in result.output
+        assert len(wire) == 3 and len(accounting) == 1 and len(attempts) == 3
+        return
+    if mode == "insufficient":
+        assert result.exit_code == 1 and "budget_denied" in result.output
+        assert len(wire) == 2 and len(accounting) == 1 and len(attempts) == 2
+        return
+    assert result.exit_code == 0, result.output
+    if mode == "immediate":
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        [scheduled] = [frame for frame in frames if frame["type"] == "model.retry_scheduled"]
+        assert scheduled["held_attempt"] == attempts[1]["id"]
+        assert frames[-1]["result"]["response"] == "Edit verified."
+        portable = trace.with_name("shareable-throttle.jsonl")
+        exported = invoke("trace", "export", str(trace), "--output", str(portable))
+        assert exported.exit_code == 0, exported.output
+        assert attempts[1]["id"] not in portable.read_text()
+        [anonymous] = [row for row in json.loads(invoke("trace", "show", str(portable)).stdout)["attempts"]
+                       if row["status_code"] == 429]
+        assert anonymous["reservation_observed"] and "sdk_entered" in anonymous["phases"]
+    else:
+        assert json.loads(result.stdout)["response"] == "Edit verified."
+    if mode == "grouped":
+        assert dispatched_at[2] - dispatched_at[1] >= 1.0
+        usage = json.loads(invoke("turn", "usage", turn_id, "--json").stdout)
+        assert usage["recorded_route"] == {"provider": "router-fixture", "model": MODEL}
+    assert len(wire) == 3 and len(accounting) == 2
+    assert [row["state"] for row in attempts] == ["settled", "unknown", "settled"]

@@ -57,6 +57,8 @@ def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
     """Read the admitted request route independently of the conversation default."""
     if turn.pool_name:
         return {"pool": turn.pool_name}
+    if route := turn.managed_budget_route:
+        return {"provider": route.instance, "model": route.model}
     if budget_route := turn.opened.get("budget_route"):
         from wairu.sessions.swarm_routes import split_worker_route
 
@@ -391,7 +393,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         if snapshot.get("saved_reply"):
             lines.append("A saved reply matches the pending request.")
         elif source == "rate_limit":
-            lines.append(throttle_retry_status(recovery["retry_at_ms"]))
+            lines.append(throttle_retry_status(recovery["retry_at_ms"], charge_held=bool(recovery.get("held_attempt"))))
         elif not live:
             if state == "capacity_queued" or source == "capacity_queue":
                 lines.append("The request waited for capacity before sending.")

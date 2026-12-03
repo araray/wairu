@@ -167,7 +167,7 @@ from wairu.sessions.process_jobs import (
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
-from wairu.sessions.spending import BudgetGuard, coding_charge_options, require_guarded_chat
+from wairu.sessions.spending import BudgetGuard, check_coding_throttle_hold, coding_charge_options, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn, SteeringError, WorkerInbox
 from wairu.sessions.swarm_job_notices import notice_tip, review_notice_guidance, select_review_notices
@@ -4447,18 +4447,22 @@ class ToolDispatcher:
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
             capacity = self._recorded_capacity if completion and replay_pin else None
-            throttle = ThrottleProbe() if (
-                receipts.category == "coding" and not receipts.budget_id and completion and replay_pin
+            throttle = None
+            if (
+                receipts.category == "coding" and completion and replay_pin
                 and self._retry_policy.max_attempts > 1 and owner_retry is None
-                and not receipts.throttle_retry_used(step) and not prepared_options.get("context_recovery")
-                and self._supports_chat_field("attempt_context") and (
-                    self._can_seal_direct_stream(prepared_options)
-                    or can_observe_direct_throttle(
-                        self._llmcore, prepared_options.get("provider") or self._provider,
-                        prepared_options.get("route_options") or {},
-                    )
-                )
-            ) else None
+                and not receipts.throttle_retry_used(step) and self._supports_chat_field("attempt_context")
+            ):
+                if receipts.managed_budget_route and completion.get("spend") and completion.get("stream"):
+                    throttle = ThrottleProbe(completion["key"])
+                elif not receipts.budget_id and not prepared_options.get("context_recovery") and (
+                        self._can_seal_direct_stream(prepared_options)
+                        or can_observe_direct_throttle(
+                            self._llmcore, prepared_options.get("provider") or self._provider,
+                            prepared_options.get("route_options") or {},
+                        )
+                ):
+                    throttle = ThrottleProbe()
             ancestry = None
             if (self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None
                     and not (worker_turn and receipts.rolling_cut)):
@@ -4600,9 +4604,14 @@ class ToolDispatcher:
                 refusal = exc
             except Exception as exc:
                 if throttle and receipts.provider_retry_eligible and (retry_at_ms := throttle.retry_at(exc, self._retry_policy)):
+                    proof = {}
+                    if held := throttle.reservation:
+                        proof = {"held_attempt": held,
+                                 "before_insert": partial(check_coding_throttle_hold, turn=receipts, attempt=held)}
                     await receipts.add(
                         "attempt.throttled_retry", str(receipts.tail), step=step, attempt_sequence=receipts.provider_attempt["sequence"],
                         replay_pin=replay_pin, observed_sequence=receipts.tail, retry_at_ms=retry_at_ms,
+                        **proof,
                     )
                     continue
                 if isinstance(receipts, RecordedWorkerTurn) and isinstance(exc, UnsettledTurn) and exc.state == "budget_denied":

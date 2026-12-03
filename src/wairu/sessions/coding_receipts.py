@@ -1386,7 +1386,12 @@ class CodingReceipts(JournalWriter):
                     self.category != "coding" or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
                 ))
                 or (kind == "attempt.throttled_retry" and (
-                    self.category != "coding" or self.budget_id or not attempt.get("completion")
+                    self.category != "coding" or not attempt.get("completion")
+                    or (self.budget_id and (
+                        self.managed_budget_route is None or attempt["completion"].get("spend") is not True
+                        or body.get("held_attempt") != attempt["completion"]["key"]
+                    ))
+                    or (not self.budget_id and "held_attempt" in body)
                     or attempt.get("owner_retry_sequence") is not None
                     or self.throttle_retry_used(body["step"])
                     or type(body.get("retry_at_ms")) is not int or not 0 < body["retry_at_ms"] <= 2**63 - 1
@@ -3607,6 +3612,7 @@ class CodingReceipts(JournalWriter):
                 recovery = {"state": "authorized", "step": retry["step"], "attempt_sequence": retry["attempt_sequence"],
                             "authorization_sequence": retry["sequence"], "retry_eligible": False,
                             **({"source": retry["source"]} if "source" in retry else {}),
+                            **({"held_attempt": retry["held_attempt"]} if "held_attempt" in retry else {}),
                             **({"retry_at_ms": retry["retry_at_ms"]} if retry.get("source") == "rate_limit" else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
                 source = self.provider_no_send_source(db) if self.provider_retry_eligible else None

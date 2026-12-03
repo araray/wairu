@@ -404,7 +404,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         elif recovery.get("source") == "rate_limit":
             from wairu.sessions.recorded_throttle import throttle_retry_status
 
-            value = throttle_retry_status(recovery["retry_at_ms"])
+            value = throttle_retry_status(recovery["retry_at_ms"], charge_held=bool(recovery.get("held_attempt")))
         elif state == "unsettled" and recovery.get("credential_rejected"):
             value = "Authentication rejected (HTTP 401) · /recovery"
         recovery_action = ("Provider recovery", value)

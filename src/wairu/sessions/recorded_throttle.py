@@ -45,7 +45,8 @@ def can_observe_direct_throttle(client, provider, route) -> bool:
 
 
 class ThrottleProbe:
-    def __init__(self):
+    def __init__(self, reservation: str | None = None):
+        self.reservation = reservation
         self._events: list[dict] = []
         self._wire = HttpProjection()
         self._invalid = False
@@ -76,9 +77,16 @@ class ThrottleProbe:
 
     def retry_at(self, error: Exception, policy: RetryPolicy) -> int | None:
         from llmcore.exceptions import ProviderError
+        from llmcore.routing.reservations import SpendUnconfirmed
 
         # Wairu wraps saved-stream consumption failures in UnsettledTurn.
-        provider_error = error if isinstance(error, ProviderError) else error.__cause__
+        cause = error if isinstance(error, (ProviderError, SpendUnconfirmed)) else error.__cause__
+        if self.reservation:
+            if not isinstance(cause, SpendUnconfirmed) or not cause.rejected_before_response:
+                return None
+            provider_error = cause.provider_error
+        else:
+            provider_error = cause
         if (self._invalid or not isinstance(provider_error, ProviderError) or provider_error.status_code != 429
                 or provider_error.retryable is not True or len(self._events) < 3):
             return None
@@ -87,24 +95,34 @@ class ThrottleProbe:
             return None
         resolved, entered, *prepared, finished = self._events
         if ((resolved["phase"], entered["phase"], finished["phase"]) != ("resolved", "adapter_entered", "finished")
-                or any(event["phase"] != NATIVE_INPUT_PHASE for event in prepared)
-                or entered.get("http_observation") != "enabled" or finished.get("outcome") != "failed"
+                or entered.get("http_observation") != "enabled"
+                or finished.get("outcome") != ("unconfirmed" if self.reservation else "failed")
                 or finished.get("status_code") != 429 or finished.get("chunks", 0) != 0
                 or not resolved.get("configured_instance") or not resolved.get("model")):
+            return None
+        if self.reservation:
+            if [event["phase"] for event in prepared[:3]] != ["stream_opened", "stream_consumed", "sdk_entered"]:
+                return None
+            prepared = prepared[3:]
+        if any(event["phase"] != NATIVE_INPUT_PHASE for event in prepared):
             return None
         request, attempt = resolved["provider_request"], resolved["provider_attempt"]
         route = (resolved["configured_instance"], resolved["model"])
         for sequence, event in enumerate(self._events, 1):
+            expected_hold = self.reservation if event["phase"] in {"sdk_entered", "finished"} else None
             if ((event["provider_request"], event["provider_attempt"]) != (request, attempt)
                     or (event.get("configured_instance"), event.get("model")) != route
                     or event["route_ordinal"] != 1 or event["observation_sequence"] != sequence
-                    or event["dropped_before"] or event.get("reservation_id") or event.get("requested_pool")):
+                    or event["dropped_before"] or event.get("reservation_id") != expected_hold or event.get("requested_pool")):
                 return None
         evidence = self._wire.attempts.get(attempt)
         if (len(self._wire.attempts) != 1 or not evidence or evidence["request"] != request
-                or evidence["missing_observations"] or evidence["exchange_limit"] or evidence.get("reservation_id")):
+                or evidence["missing_observations"] or evidence["exchange_limit"]
+                or evidence.get("reservation_id") != self.reservation):
             return None
         exchanges = evidence["exchanges"]
+        if self.reservation and (len(exchanges) != 1 or exchanges.get(1, {}).get("request", {}).get("endpoint") != "chat_completions"):
+            return None
         if not exchanges or sorted(exchanges) != list(range(1, len(exchanges) + 1)) or not all(
             exchange.get("request", {}).get("endpoint") in {"chat_completions", "responses", "messages"}
             and exchange.get("headers", {}).get("status_code") == 429
@@ -175,6 +193,7 @@ async def wait_for_throttle_retry(
         await asyncio.sleep(delay)
 
 
-def throttle_retry_status(retry_at_ms: int) -> str:
+def throttle_retry_status(retry_at_ms: int, *, charge_held: bool = False) -> str:
     remaining = math.ceil(retry_at_ms / 1000 - time.time())
-    return f"HTTP 429 · retry in {remaining:,}s" if remaining > 0 else "HTTP 429 · retry ready"
+    status = f"HTTP 429 · retry in {remaining:,}s" if remaining > 0 else "HTTP 429 · retry ready"
+    return f"{status} · original charge unconfirmed" if charge_held else status

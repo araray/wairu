@@ -1223,6 +1223,12 @@ endpoint and tries a smaller history or linked tool result. It reuses the
 settled tool effect and keeps the first reservation held. Use
 `wairu turn show TURN_ID` to inspect the rejected request and its retry.
 
+For a verified HTTP 429 before streaming, Wairu can retry the same model step
+once after the provider's cooldown. The previous reservation remains held, and
+the budget must cover a new reservation. If the cooldown exceeds the configured
+wait, `turn show` reports the deadline and the held attempt. Resume the turn
+with its original route and approval settings after that deadline.
+
 **Use a configured pool for a recorded headless turn.** Set explicit configured
 instances and models in llmcore's `[routing.pools.review]` section. Every member
 needs a supported native Chat Completions adapter and a USD tariff.
