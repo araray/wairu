@@ -567,9 +567,12 @@ includes up to 2 KiB from each saved stream and identifies the original
 check receipt. Checks with `report = "counters-v1"` also report their measured
 counts in goal status and in the next round's instructions.
 
-Passing checks stop the runner at `ready_for_review`. An unchanged failing
-candidate, changed checkout or interrupted check stops at `blocked` with a
-reason in goal status. The original cap and verifier policy carry across rearm.
+Passing checks stop the runner at `ready_for_review`. For a new run, if the
+writer leaves a failed candidate unchanged and a round remains, Wairu uses the
+next round to try a repair with the original failed check evidence. It skips
+the duplicate checks. If the repair leaves it unchanged again, the runner
+stops at `blocked`. Checkout drift and interrupted checks also block the
+runner. The original cap and verifier policy carry across rearm.
 
 ```sh
 wairu goal checks "$verification_id" "$check_name" --session "$session"

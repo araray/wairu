@@ -60,7 +60,7 @@ def effect_for(goal):
 
 
 def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedback=None, *,
-             fresh=False, baseline=None, search=False):
+             fresh=False, baseline=None, search=False, repair_after=None):
     description = f"Work on verified goal {goal['id']} (round {ordinal}/{limit})"
     instructions = (
         f"Round {ordinal} of {limit}. Use the assigned worktree to implement or refine the accepted plan. "
@@ -71,6 +71,12 @@ def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedb
     )
     if search:
         instructions += "\n\nWhen available, use grep or glob to locate relevant lines or paths before reading larger files."
+    if repair_after:
+        instructions += (
+            f"\n\nRound {repair_after['ordinal']} left the failed candidate unchanged. The saved verifier failure "
+            "below still applies. Investigate its cause in the assigned files, then make a targeted change "
+            "within the accepted plan. If you cannot make a repair, report the specific blocker."
+        )
     if baseline:
         from wairu.sessions.goal_candidate_checks import candidate_feedback_in
 
@@ -200,7 +206,7 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                     _admit_submission(journal, db, workspace, session, submission, goal, execution["round"])
                 return _end_at_deadline(journal, db, workspace, session, goal), None
         plan = _live_plan(db, workspace, session, goal)
-        handoff = baseline = None
+        handoff = baseline = repair_after = None
         if execution:
             if limit is not None or verify_rounds or fresh_rounds or deadline_seconds is not None:
                 raise ValueError("This goal already has a recorded round limit and route. Resume with its revision alone.")
@@ -216,7 +222,8 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             if previous["state"] == "pending":
                 args, digest = _request(db, workspace, session, goal, plan, previous["ordinal"], limit, previous["source"],
                                         previous.get("feedback"), fresh=fresh_rounds, baseline=previous.get("baseline"),
-                                        search=authority.get("worktree_search") == 1)
+                                        search=authority.get("worktree_search") == 1,
+                                        repair_after=previous.get("repair_after"))
                 if digest != previous["request_sha256"]:
                     raise JournalConflict("The pending goal round prompt differs from its recorded request")
                 if submission is not None:
@@ -228,6 +235,11 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             else:
                 ordinal, source = previous["ordinal"] + 1, f"{previous['batch']}/1"
                 feedback = previous.get("verification")
+                if previous.get("repair_pending"):
+                    repair_after = {"ordinal": previous["ordinal"], "verification": feedback["id"]}
+                    feedback = _unchanged_failure(previous, feedback)
+                    if feedback is None:
+                        raise JournalConflict("The unchanged goal candidate lacks its original failed verification")
                 if fresh_rounds:
                     handoff, source = {"source_id": source, "generation": previous["generation"]}, None
         else:
@@ -241,6 +253,8 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                   "batch": uuid5(UUID(goal["id"]), f"round:{ordinal}").hex}
         if feedback:
             round_["feedback"] = feedback
+        if repair_after:
+            round_["repair_after"] = repair_after
         if handoff:
             round_["handoff"] = handoff
         run = {**(execution or {}), "limit": limit, "authority": authority, "round": round_}
@@ -249,13 +263,16 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             run.update(fresh_rounds=1, deadline=time.time() + seconds)
         if verify_rounds or fresh_rounds or baseline_input:
             run["verify_rounds"] = True
+            if execution is None:
+                run["retry_unchanged"] = 1
         if baseline_input:
             round_.update(state="checking_base", baseline_input=baseline_input)
             run["baseline"] = None
             event, args = "goal.baseline.opened", None
         else:
             args, digest = _request(db, workspace, session, goal, plan, ordinal, limit, source, feedback,
-                                    fresh=fresh_rounds, baseline=baseline, search=authority.get("worktree_search") == 1)
+                                    fresh=fresh_rounds, baseline=baseline, search=authority.get("worktree_search") == 1,
+                                    repair_after=repair_after)
             round_["request_sha256"] = digest
             if baseline:
                 round_.update(baseline=baseline, baseline_input=previous["baseline_input"])
@@ -371,6 +388,14 @@ def goal_round_verification_in(db, receipt, effect):
     return None
 
 
+def _unchanged_failure(round_, verification):
+    prior = round_.get("feedback") or round_.get("baseline")
+    if (verification["state"] == "candidate_unchanged" and prior and prior["state"] == "failed"
+            and verification.get("previous") == prior["id"]):
+        return prior
+    return None
+
+
 def settle_round(journal, workspace, session, effect, sealed, at, verification=None):
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
@@ -395,7 +420,10 @@ def settle_round(journal, workspace, session, effect, sealed, at, verification=N
                 or any(verification[key] != checkpoint.get(key) for key in ("head", "content_sha256"))):
                 raise JournalConflict("The goal round lacks checks for its settled candidate")
             settled["verification"] = verification
-            if verification["state"] not in {"passed", "failed"}:
+            if (run.get("retry_unchanged") == 1 and "repair_after" not in round_
+                    and round_["ordinal"] < run["limit"] and _unchanged_failure(round_, verification)):
+                settled["repair_pending"] = True
+            elif verification["state"] not in {"passed", "failed"}:
                 settled["blocker"] = {"code": verification["state"], "verification": verification["id"]}
         uninterrupted = goal["at"] == at and goal["state"] == "active"
         goal = _append(journal, db, workspace, session, goal, "goal.round.settled",

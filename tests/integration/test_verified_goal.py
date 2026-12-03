@@ -349,18 +349,18 @@ async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waiv
         assert restored["criterion_status"] == complete["criterion_status"]
 
 
-@pytest.mark.parametrize("repair", [True, False], ids=["repair", "unchanged"])
+@pytest.mark.parametrize("repair_round", [2, 3, None], ids=["repair", "repair-after-unchanged", "unchanged"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
 @pytest.mark.parametrize("candidate", [None, "diagnostics"], indirect=True, ids=["status", "diagnostics"])
-async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair, fresh):
+async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair_round, fresh):
     workspace, connect, model, transport, command, env = plan_host
-    cli, assignment, checkout, _, _ = candidate
+    cli, assignment, checkout, _, entered = candidate
     session, goal = await _track_goal(plan_host, assignment)
     budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
     sent = []
     discarded = "Earlier worker transcript marker."
     deliver_diagnostics = assignment["verification_profile"]["checks"][1].get("goal_feedback") == "diagnostics"
-    capture_workers = fresh and repair and deliver_diagnostics
+    capture_workers = fresh and repair_round == 2 and deliver_diagnostics
     trace_dir = workspace.parent / "acp-traces"
     if capture_workers:
         trace_dir.mkdir(mode=0o700)
@@ -375,17 +375,20 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         inputs = [m["content"] for m in messages if m["role"] == "user" and "Accepted plan:\n" in m["content"]]
         latest = inputs[-1]
         sent.append(latest)
-        if "Round 1 of 3" in latest:
+        if "Round 1 of 4" in latest:
             assert "Previous candidate verifier checks" not in latest
             if not transport.native_feedback(messages, "first-edit"):
                 return "first-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 0"}
             return f"{discarded} GOAL_COMPLETE"
         else:
-            assert "Round 2 of 3" in latest
+            ordinal = 3 if "Round 3 of 4" in latest else 2
+            assert f"Round {ordinal} of 4" in latest
+            assert ("Round 2 left the failed candidate unchanged" in latest) == (ordinal == 3)
+            assert entered.read_text().splitlines() == ["checked"]
             if fresh:
                 _, _, handoff = latest.partition("Previous round handoff (host evidence):\n")
                 proof = json.loads(handoff)
-                assert proof["previous_round"] == 1
+                assert proof["previous_round"] == ordinal - 1
                 verification = proof["verification"]
                 assert verification["state"] == "failed"
                 checks = verification["checks"]
@@ -407,7 +410,7 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
                     assert checks == [{"name": "syntax", "state": "passed"}, {"name": "behavior", "state": "failed"}]
                 assert "Traceback" not in latest
             assert str(workspace.parent) not in latest
-            if repair and not transport.native_feedback(messages, "repair"):
+            if repair_round == ordinal and not transport.native_feedback(messages, "repair"):
                 return "repair", "patch_file", {"path": "answer.py", "old_string": "value = 0", "new_string": "value = 2"}
         return "Candidate prepared for review. GOAL_COMPLETE"
 
@@ -418,17 +421,17 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
         mode = "--fresh-rounds --deadline-seconds 120" if fresh else "--verify-rounds"
         armed = await _prompt(connection, session,
-            f"/goal run {goal['at']} --rounds 3 --route deepseek/{transport.MODEL} --budget {budget['budget_id']} {mode}")
+            f"/goal run {goal['at']} --rounds 4 --route deepseek/{transport.MODEL} --budget {budget['budget_id']} {mode}")
         assert armed.field_meta["wairu.dev/goalDriver"]["state"] == "armed"
         await asyncio.wait_for(editor.background_notice.wait(), 30)
         result = (await _prompt(connection, session, "/goal status")).field_meta
-        assert result["wairu.dev/goalDriver"]["state"] == ("ready_for_review" if repair else "blocked")
+        assert result["wairu.dev/goalDriver"]["state"] == ("ready_for_review" if repair_round else "blocked")
         history = (await _prompt(connection, session, "/goal history")).field_meta["wairu.dev/goalHistory"]
     current = result["wairu.dev/goal"]
     assert current["state"] == "active" and "evidence" not in current
     settled = [event["round"] for event in history["events"] if event["event"] == "goal.round.settled"]
-    assert [row["ordinal"] for row in settled] == [1, 2]
-    first, second = (row["verification"] for row in settled)
+    assert [row["ordinal"] for row in settled] == ([1, 2] if repair_round == 2 else [1, 2, 3])
+    first, second, *_ = (row["verification"] for row in settled)
     if fresh:
         assert current["execution"]["fresh_rounds"] == 1 and current["execution"]["deadline"] > 0
         assert settled[1]["worker"] != settled[0]["worker"] and settled[1]["source"] is None
@@ -473,20 +476,27 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
     assert local_receipt["seq"] == first["checks"][1]["seq"] and "AssertionError" in local_receipt["stderr"]
     hidden = await asyncio.to_thread(cli, "goal", "checks", first["id"], "behavior", "--session", "different-session", code=2)
     assert "no receipt" in hidden
-    if repair:
-        assert second["state"] == "passed" and second["content_sha256"] != first["content_sha256"]
-        if deliver_diagnostics:
-            assert second["checks"][1]["counters"] == {"tests_passed": 1}
-    else:
+    if repair_round != 2:
         assert second["state"] == "candidate_unchanged" and second["previous"] == first["id"]
-        assert settled[1]["blocker"] == {"code": "candidate_unchanged", "verification": second["id"]}
+        assert second["checks"] == [] and settled[1]["repair_pending"]
+        assert settled[2]["repair_after"] == {"ordinal": 2, "verification": second["id"]}
+        assert settled[2]["feedback"] == first
+    last = settled[-1]["verification"]
+    if repair_round:
+        assert last["state"] == "passed" and last["content_sha256"] != first["content_sha256"]
+        if deliver_diagnostics:
+            assert last["checks"][1]["counters"] == {"tests_passed": 1}
+    else:
+        assert last["state"] == "candidate_unchanged" and last["previous"] == first["id"]
+        assert settled[2]["blocker"] == {"code": "candidate_unchanged", "verification": last["id"]}
+    assert entered.read_text().splitlines() == ["checked"] * (2 if repair_round else 1)
     count = len(sent)
-    resumed = await asyncio.to_thread(cli, "goal", "run", current["at"], "--session", session, code=0 if repair else 1)
+    resumed = await asyncio.to_thread(cli, "goal", "run", current["at"], "--session", session, code=0 if repair_round else 1)
     assert resumed["outcome"] == result["wairu.dev/goalDriver"]["state"] and len(sent) == count
     assert (workspace / "answer.py").read_text() == "value = 1\n"
-    assert (checkout / "answer.py").read_text() == f"value = {2 if repair else 0}\n"
+    assert (checkout / "answer.py").read_text() == f"value = {2 if repair_round else 0}\n"
     assert git(checkout, "rev-parse", "HEAD").strip() == assignment["base"]
-    if repair:
+    if repair_round:
         denied = await asyncio.to_thread(
             cli, "goal", "complete", current["at"], assignment["base"], assignment["base"], "--session", session, code=2,
         )
@@ -767,10 +777,11 @@ app()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="stops a real coordinator after round admission")
-@pytest.mark.parametrize("candidate", ["diagnostics"], indirect=True)
+@pytest.mark.parametrize("candidate", ["diagnostics", "baseline"], indirect=True)
 async def test_goal_reopens_the_exact_pending_diagnostic_prompt(plan_host, candidate):
     workspace, _, model, transport, command, env = plan_host
-    cli, assignment, checkout, _, _ = candidate
+    cli, assignment, checkout, _, entered = candidate
+    baseline_enrolled = assignment["verification_profile"]["checks"][1].get("goal_baseline") is True
     session, goal = await _track_goal(plan_host, assignment)
     budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
     later_inputs = []
@@ -819,6 +830,14 @@ app()
     pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
     round_ = pending["execution"]["round"]
     assert round_["state"] == "pending" and round_["ordinal"] == 2
+    assert entered.read_text().splitlines() == ["checked"]
+    if baseline_enrolled:
+        history = await asyncio.to_thread(cli, "goal", "history", "--session", session)
+        [unchanged] = [event["round"]["verification"] for event in history["events"]
+                       if event["event"] == "goal.round.settled"]
+        assert unchanged["state"] == "candidate_unchanged" and unchanged["checks"] == []
+        assert round_["repair_after"] == {"ordinal": 1, "verification": unchanged["id"]}
+        assert round_["feedback"]["id"] == pending["execution"]["baseline"]["id"]
     trace_dir = workspace.parent / "resumed-traces"
     invalid = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session,
                                      "--trace-http-bodies", "5", code=2)
@@ -829,6 +848,8 @@ app()
     latest = later_inputs[0]
     assert latest == "Task: " + json.loads(saved.read_text()).replace("{{item}}", assignment["assignment"])
     assert "Expected value 2, authorization: Bearer [REDACTED]" in latest
+    assert ("Round 1 left the failed candidate unchanged" in latest) == baseline_enrolled
+    assert entered.read_text().splitlines() == ["checked", "checked"]
     assert (checkout / "answer.py").read_text() == "value = 2\n"
     [capture] = trace_dir.glob("*.jsonl")
     assert capture.stat().st_mode & 0o777 == 0o600
@@ -840,6 +861,12 @@ app()
     assert b"sk-test-fixture" not in request_path.read_bytes() and b"sk-test-fixture" not in capture.read_bytes()
     timeline = await asyncio.to_thread(cli, "swarm", "timeline", round_["batch"])
     assert timeline["captures"][0]["worker"]["batch"] == round_["batch"]
+    if baseline_enrolled:
+        from wairu.sessions.swarm_timeline import format_swarm_timeline
+
+        assert timeline["parent"]["repair_after"] == {**round_["repair_after"],
+                                                       "failed_verification": round_["feedback"]["id"]}
+        assert f"Original failed verification {round_['feedback']['id']}" in format_swarm_timeline(timeline)
     verification = result["goal"]["execution"]["round"]["verification"]
     assert timeline["parent"]["candidate_verification"]["id"] == verification["id"]
 

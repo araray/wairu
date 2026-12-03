@@ -71,6 +71,8 @@ def _goal_in(db, workspace, session):
 
 def _version(body):
     execution = body.get("execution", {})
+    if execution.get("retry_unchanged") == 1:
+        return 10
     if "code_index" in execution.get("authority", {}):
         return 9
     if "worktree_search" in execution.get("authority", {}):
@@ -561,6 +563,8 @@ def format_verified_goal(goal):
                     line += f" · {decision['criterion']} · waiver #{decision['waiver_at']}"
             if round_ := event.get("round"):
                 line += f" · round {round_['ordinal']} {round_['state']} · batch {round_['batch']}"
+                if repair := round_.get("repair_after"):
+                    line += f" · repair after unchanged round {repair['ordinal']}"
                 if baseline := round_.get("baseline"):
                     line += f" · baseline {baseline['state']}"
                 if candidate := round_.get("verification"):
@@ -587,6 +591,10 @@ def format_verified_goal(goal):
     if execution := goal.get("execution"):
         round_ = execution["round"]
         lines.append(f"Goal round {round_['ordinal']}/{execution['limit']} · {round_['state']} · batch {round_['batch']}")
+        if round_.get("repair_pending") and not execution.get("stop"):
+            lines.append("Candidate unchanged · repair available in the next round")
+        if repair := round_.get("repair_after"):
+            lines.append(f"Repair after unchanged round {repair['ordinal']} · verification {repair['verification']}")
         if execution.get("fresh_rounds") == 1:
             deadline = datetime.fromtimestamp(execution["deadline"], timezone.utc).isoformat(timespec="seconds")
             lines.append(f"Fresh goal workers · deadline {deadline}")

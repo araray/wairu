@@ -635,6 +635,8 @@ def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):
             parent = {"kind": "goal", "id": effect["goal"], "round": effect["ordinal"], "start_sequence": effect["at"]}
             if baseline := round_.get("baseline"):
                 parent["baseline"] = {key: baseline[key] for key in ("id", "head", "state", "checks")}
+            if repair := round_.get("repair_after"):
+                parent["repair_after"] = {**repair, "failed_verification": round_["feedback"]["id"]}
             if verification := goal_round_verification_in(db, receipt, effect):
                 parent["candidate_verification"] = verification
         elif "workflow" in effect:
@@ -731,6 +733,9 @@ def format_swarm_batch_entry(entry, parent):
             value = entry[field].replace("_", " ") if field == "outcome" else entry[field]
             title += f" · {label}{value}"
     lines = [title]
+    if entry["kind"] == "batch.opened" and parent and (repair := parent.get("repair_after")):
+        lines.append(f"  Repair after unchanged goal round {repair['ordinal']} · verification {repair['verification']}")
+        lines.append(f"  Original failed verification {repair['failed_verification']}")
     if entry["kind"] == "batch.closed" and parent and (verification := parent.get("candidate_verification")):
         if verification["generation"] == entry["generation"]:
             from wairu.sessions.worktree_verifiers import format_verifier_counters
