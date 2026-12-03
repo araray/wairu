@@ -570,6 +570,12 @@ Copy the candidate verification ID from goal status or history to inspect the
 local receipt and its captured output. After reviewing a passing candidate,
 commit it and run `worktree verify-profile` before recording `goal complete`.
 
+Open goal status while a round is checking to see each admitted check. A check
+shows `running` while its coordinator holds the check lease. An admission with
+no saved result or live lease shows `unconfirmed`. Finished checks show their
+recorded duration. The CLI JSON includes timestamps and durations in
+microseconds under `check_activity`, grouped by `baseline` and `candidate`.
+
 ##### Check the original worktree before the first goal round
 
 Set `goal_baseline = true` on the checks in `checks.toml` that should run

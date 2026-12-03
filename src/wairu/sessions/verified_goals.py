@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from wairu.sessions.coding_receipts import pending_interactive_in
+from wairu.sessions.goal_check_receipts import goal_check_activity_in
 from wairu.sessions.goal_waiver_signatures import (
     portable_waiver,
     sign_waiver,
@@ -16,7 +17,7 @@ from wairu.sessions.goal_waiver_signatures import (
     valid_policy,
     validate_waiver_reason,
 )
-from wairu.sessions.journal import JournalConflict, UninitializedJournal
+from wairu.sessions.journal import JournalConflict, UninitializedJournal, format_elapsed_us
 from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.session_plans import read_plan_in, validate_plan_criteria
 from wairu.sessions.worktrees import Worktrees
@@ -425,7 +426,22 @@ def _revision(value):
 
 
 def verified_goal_command(journal, workspace, session, arguments):
-    return goal_view(_verified_goal_command(journal, workspace, session, arguments))
+    action, *rest = (arguments.strip() or "status").split(maxsplit=1)
+    arguments = rest[0] if rest else ""
+    if action == "status" and not arguments:
+        try:
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                goal = _goal_in(db, workspace, session)
+                activity = goal_check_activity_in(db, journal, workspace, session, goal)
+        except (FileNotFoundError, UninitializedJournal):
+            return {"at": 0, "state": "inactive"}
+        view = goal_view(goal)
+        return {**view, "check_activity": activity} if activity else view
+    if action == "history":
+        return _history(journal, workspace, session, _revision(arguments) if arguments else 0)
+    at, fields = parse_verified_goal_change(action, arguments)
+    return goal_view(change_verified_goal(journal, workspace, session, action, at, *fields.values()))
 
 
 def change_verified_goal(journal, workspace, session, action, at, *values):
@@ -444,17 +460,6 @@ def change_verified_goal(journal, workspace, session, action, at, *values):
     else:
         raise ValueError(_USAGE)
     return result
-
-
-def _verified_goal_command(journal, workspace, session, arguments):
-    action, *rest = (arguments.strip() or "status").split(maxsplit=1)
-    arguments = rest[0] if rest else ""
-    if action == "status" and not arguments:
-        return read_verified_goal(journal, workspace, session)
-    if action == "history":
-        return _history(journal, workspace, session, _revision(arguments) if arguments else 0)
-    at, fields = parse_verified_goal_change(action, arguments)
-    return change_verified_goal(journal, workspace, session, action, at, *fields.values())
 
 
 def parse_verified_goal_change(action, arguments):
@@ -477,7 +482,20 @@ def _format_verifier_check(check):
         details += f" · {format_verifier_counters(counters)}"
     if error := check.get("report_error"):
         details += f" · {error} counter report"
+    if (elapsed := check.get("elapsed_us")) is not None:
+        details += f" · {format_elapsed_us(elapsed)}"
     return details
+
+
+def _format_goal_checks(label, settled, activity):
+    if settled:
+        receipt = f" · {settled['id']}" if "id" in settled else ""
+        timing = {check["name"]: check for check in activity.get("checks", [])}
+        rows = ({**check, **timing.get(check["name"], {})} for check in settled["checks"])
+        return [f"{label} checks {settled['state']}{receipt}", *map(_format_verifier_check, rows)]
+    if activity:
+        return [f"{label} check activity · {activity['id']}", *map(_format_verifier_check, activity["checks"])]
+    return []
 
 
 def format_verified_goal(goal):
@@ -532,13 +550,9 @@ def format_verified_goal(goal):
             lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")
         if index := execution["authority"].get("code_index"):
             lines.append(f"Keyword index {index['collection']} · generation {index['generation']}")
-        if baseline := execution.get("baseline"):
-            receipt = f" · {baseline['id']}" if "id" in baseline else ""
-            lines.append(f"Baseline checks {baseline['state']}{receipt}")
-            lines.extend(_format_verifier_check(check) for check in baseline["checks"])
-        if candidate := round_.get("verification"):
-            lines.append(f"Candidate checks {candidate['state']} · {candidate['id']}")
-            lines.extend(_format_verifier_check(check) for check in candidate["checks"])
+        activity = goal.get("check_activity", {})
+        lines.extend(_format_goal_checks("Baseline", execution.get("baseline"), activity.get("baseline", {})))
+        lines.extend(_format_goal_checks("Candidate", round_.get("verification"), activity.get("candidate", {})))
         if blocker := round_.get("blocker"):
             lines.append(f"Goal blocked · {blocker['code']}")
     evidence = goal.get("evidence", {})

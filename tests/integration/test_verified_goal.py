@@ -93,7 +93,10 @@ def candidate(plan_host, request):
             Path(command[0]), [*command[1:], *map(str, args)], env, workspace, 30,
         )
         assert not expired and status == code, (output + errors).decode(errors="replace")
-        return json.loads(output) if status in (0, 1) else errors.decode()
+        if status in (0, 1):
+            assert output, errors.decode(errors="replace")
+            return json.loads(output)
+        return errors.decode()
 
     checkout = workspace.parent / "candidate"
     assignment = cli("worktree", "create", checkout, "--target", "main", "--owns", "answer.py",
@@ -520,7 +523,7 @@ async def test_fresh_goal_deadline_fences_recovery_and_candidate_work(plan_host,
 @pytest.mark.skipif(os.name != "posix", reason="kills a coordinator after a real verifier effect")
 @pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
 async def test_goal_candidate_checks_recover_without_repeating_an_uncertain_effect(plan_host, candidate, fresh):
-    workspace, _, model, transport, command, env = plan_host
+    workspace, connect, model, transport, command, env = plan_host
     cli, assignment, _, _, entered = candidate
     session, goal = await _track_goal(plan_host, assignment)
     budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
@@ -573,11 +576,25 @@ app()
         assert entered.exists()
         current = await asyncio.to_thread(_goal_snapshot, plan_host, session)
         assert current["execution"]["round"]["state"] == "pending"
+        observed = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+        activity = observed["check_activity"]["candidate"]
+        syntax, behavior = activity["checks"]
+        assert syntax["name"] == "syntax" and syntax["state"] == "passed" and syntax["elapsed_us"] > 0
+        assert behavior["name"] == "behavior" and behavior["state"] == "running"
+        assert "finished_at" not in behavior and "elapsed_us" not in behavior
+        assert {key: value for key, value in observed.items() if key != "check_activity"} == current
+        async with connect(EditorClient(workspace)) as (connection, _):
+            await _initialize(connection)
+            await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+            status = await _prompt(connection, session, "/goal status")
+            assert status.field_meta["wairu.dev/goal"] == {key: value for key, value in observed.items() if key != "objective"}
     finally:
         if coordinator.returncode is None:
             coordinator.kill()
         await asyncio.wait_for(coordinator.communicate(), timeout=10)
 
+    interrupted = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+    assert interrupted["check_activity"]["candidate"]["checks"] == [syntax, {**behavior, "state": "unconfirmed"}]
     await asyncio.to_thread(entered.unlink)
     count = len(sent)
     recovered = await asyncio.to_thread(cli, "goal", "run", current["at"], "--session", session, code=1)
@@ -589,6 +606,7 @@ app()
     assert proof["state"] == "unconfirmed"
     assert [(row["name"], row["state"]) for row in proof["checks"]] == [("syntax", "passed"), ("behavior", "unconfirmed")]
     assert round_["blocker"] == {"code": "unconfirmed", "verification": proof["id"]}
+    assert (await asyncio.to_thread(cli, "goal", "status", "--session", session))["check_activity"] == interrupted["check_activity"]
 
 
 @pytest.mark.parametrize("candidate", ["diagnostics"], indirect=True)
@@ -669,6 +687,14 @@ app()
     round_ = pending["execution"]["round"]
     assert round_["state"] == "checking_base" and round_["ordinal"] == 1
     assert requests == [] and entered.read_text().splitlines() == ["checked"]
+    observed = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+    baseline = observed["check_activity"]["baseline"]
+    [check] = baseline["checks"]
+    assert check["name"] == "behavior" and "stderr" not in check and "worker_feedback" not in check
+    if case == "unconfirmed":
+        assert check["state"] == "unconfirmed" and "finished_at" not in check
+    else:
+        assert check["state"] == "failed" and check["elapsed_us"] > 0
     if case == "changed":
         (checkout / "answer.py").write_text("value = 7\n")
     result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session, code=0 if case == "recovered" else 1)
@@ -682,6 +708,10 @@ app()
     assert settled["batch"] == round_["batch"] and settled["ordinal"] == 1
     assert settled["baseline"]["state"] == "failed" and settled["verification"]["state"] == "passed"
     assert settled["baseline"]["id"] != settled["verification"]["id"]
+    activity = (await asyncio.to_thread(cli, "goal", "status", "--session", session))["check_activity"]
+    assert activity["baseline"] == baseline
+    assert activity["candidate"]["id"] == settled["verification"]["id"]
+    assert all(row["state"] == "passed" and row["elapsed_us"] > 0 for row in activity["candidate"]["checks"])
     assert entered.read_text().splitlines() == ["checked", "checked"]
     assert (checkout / "answer.py").read_text() == "value = 2\n"
     timeline = await asyncio.to_thread(cli, "swarm", "timeline", settled["batch"])
@@ -1254,6 +1284,9 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                         terminal.terminal(b"Goal runner ready for review")
                         terminal.send(b"/goal run status\r")
                         terminal.terminal(b"Goal run admitted")
+                        terminal.send(b"/goal status\r")
+                        terminal.terminal(b"Candidate checks passed")
+                        terminal.terminal("behavior · passed · ".encode())
                         terminal.send(b"/quit\r")
                         assert terminal.process.wait(timeout=8) == 0
 
@@ -1265,6 +1298,7 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                                    "ordinal": 1, "round_at": round_["at"]}
                 assert receipt == await client.submit_verified_goal_run(anchor, queued["command_id"], at=active["at"], **fields)
                 assert round_["verification"]["state"] == "passed" and len(worker_requests) == 2
+                assert all(check["elapsed_us"] > 0 for check in settled["check_activity"]["candidate"]["checks"])
                 assert (checkout / "answer.py").read_text() == "value = 2\n"
                 assert (workspace / "answer.py").read_text() == "value = 1\n"
                 head = await asyncio.to_thread(write_commit, checkout, "answer.py", "value = 2\n")

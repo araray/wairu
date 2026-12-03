@@ -8,9 +8,9 @@ import stat
 import tempfile
 import time
 from pathlib import Path
-from uuid import UUID, uuid5
 
 from wairu.plugins.builtin.shell import run_local_command
+from wairu.sessions.goal_check_receipts import GOAL_CHECK_CATEGORY, check_lease, check_rows_in, verification_id
 from wairu.sessions.goal_rounds import GoalDeadlineReached, deadline_reached
 from wairu.sessions.journal import JournalConflict, JournalWriter
 from wairu.sessions.swarm_worktrees import member_worktrees, worker_settlement
@@ -35,9 +35,6 @@ from wairu.sessions.worktrees import (
     _git,
     _physical_entries,
 )
-
-_CATEGORY = "goal-candidate-checks"
-
 
 class CandidateChanged(ValueError):
     """The live candidate differs from the admitted writer's bytes or Git target."""
@@ -249,8 +246,8 @@ async def verify_goal_baseline(journal, workspace, session, goal):
 
 async def _verify_checks(journal, workspace, session, goal, context, *, names=None):
     worktrees, binding, manifest, checkpoint, proof = context
-    identifier = uuid5(UUID(proof["batch"]), "base-checks/v1" if names else "candidate-checks/v1").hex
-    writer = JournalWriter(journal, workspace, session, _CATEGORY, identifier)
+    identifier = verification_id(proof["batch"], baseline=names is not None)
+    writer = JournalWriter(journal, workspace, session, GOAL_CHECK_CATEGORY, identifier)
     rows = await asyncio.to_thread(_read_checks, writer)
     if rows:
         opening = rows[0]
@@ -284,7 +281,8 @@ async def _verify_checks(journal, workspace, session, goal, context, *, names=No
             seq = previous["seq"]
             result = previous["body"] if previous["kind"] == "candidate.check.finished" else {"state": "unconfirmed"}
         else:
-            result, seq = await _run_check(writer, goal, check, context)
+            with check_lease(writer, name).claim():
+                result, seq = await _run_check(writer, goal, check, context)
         status = result["state"]
         checks.append({"name": name, "state": status, **counter_evidence(result),
                        **({"seq": seq} if seq is not None else {})})
@@ -309,7 +307,7 @@ def candidate_feedback_in(db, workspace, session, feedback):
                 SELECT events.kind, events.digest, events.body FROM events JOIN streams ON streams.id=events.stream
                 WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=?
                   AND events.seq=? AND events.kind='candidate.check.finished'
-                """, (feedback["id"], workspace, session, _CATEGORY, check["seq"])).fetchone()
+                """, (feedback["id"], workspace, session, GOAL_CHECK_CATEGORY, check["seq"])).fetchone()
             if row is None:
                 raise JournalConflict("The previous goal check receipt is unavailable")
             body = _event_body(row, label="goal candidate check")
@@ -323,19 +321,14 @@ def candidate_feedback_in(db, workspace, session, feedback):
 
 def _read_checks(writer):
     with writer.journal.transaction() as db:
-        rows = db.execute("""
-            SELECT events.seq, events.kind, events.digest, events.body FROM events JOIN streams ON streams.id=events.stream
-            WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=? ORDER BY events.seq
-            """, (writer.id, writer.workspace, writer.parent, writer.category))
-        return [{"seq": row["seq"], "kind": row["kind"], "body": _event_body(row, label="goal candidate check")}
-                for row in rows]
+        return check_rows_in(db, writer)
 
 
 def read_candidate_check(journal, workspace, session, identifier, name):
     """Read one check's bounded diagnostic receipt for the local operator."""
     if not re.fullmatch(r"[0-9a-f]{32}", identifier):
         raise ValueError("Choose the candidate verification ID shown by goal status or history")
-    writer = JournalWriter(journal, workspace, session, _CATEGORY, identifier)
+    writer = JournalWriter(journal, workspace, session, GOAL_CHECK_CATEGORY, identifier)
     rows = _read_checks(writer)
     for row in reversed(rows[1:]):
         if row["body"]["name"] == name:
