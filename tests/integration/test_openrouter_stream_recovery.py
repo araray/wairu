@@ -482,6 +482,105 @@ def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_pa
     ]
 
 
+@pytest.mark.parametrize("mode", ["live", "reopen", "older-host"])
+def test_recorded_edit_feedback_shows_the_removed_line_before_verification(tmp_path, monkeypatch, mode):
+    pytest.importorskip("openrouter")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", lambda body, answer: stream_response(body, answer, fault=None))
+
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    target = workspace / "board.py"
+    untouched = "# Fixture context outside the replacement"
+    target.write_text(f"{untouched}\nready = True\nmaterials = 'old'\n")
+    verify = shlex.quote(sys.executable) + " -B -c " + shlex.quote(
+        "from board import ready, materials; assert ready and materials == 'new'",
+    )
+
+    class Script:
+        lock = Lock()
+        requests = []
+        failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if len(self.requests) == 1:
+                return "new-materials", "edit_file", {"path": "board.py", "edits": [
+                    {"old": "ready = True\nmaterials = 'old'", "new": "materials = 'new'"},
+                ]}
+            if len(self.requests) == 2:
+                feedback = replacement.native_feedback(messages, "new-materials")
+                payload = json.loads(feedback[-1][1])
+                assert untouched not in feedback[-1][1]
+                if mode == "older-host":
+                    assert "replacement_diff" not in payload
+                else:
+                    assert payload["replacement_diff"] == {"omitted_replacements": 0, "excerpts": [{
+                        "replacement": 1, "diff": "@@ -1,2 +1 @@\n-ready = True\n-materials = 'old'\n+materials = 'new'",
+                    }]}
+                if mode != "live":
+                    assert payload["recovery"] == "post_image_observed"
+                return "restore-ready", "patch_file", {"path": "board.py", "old_string": "materials = 'new'",
+                                                       "new_string": "ready = True\nmaterials = 'new'"}
+            if len(self.requests) == 3:
+                restored = json.loads(replacement.native_feedback(messages, "restore-ready")[-1][1])
+                assert ("replacement_diff" in restored) is (mode != "older-host")
+                return "verify", "run_command", {"command": verify}
+            assert len(self.requests) == 4
+            assert "Exit code: 0" in replacement.native_feedback(messages, "verify")[-1][1]
+            return "Verified both changes."
+
+    cut_after_write = """
+import os, runpy, sys
+from wairu.sessions import tool_dispatch
+from wairu.sessions.coding_receipts import CodingReceipts
+
+if OLDER_HOST:
+    digest = tool_dispatch.contract_digest
+    def old_digest(value):
+        if isinstance(value, dict) and 'literal_edit_feedback' in value:
+            value = {k: v for k, v in value.items() if k != 'literal_edit_feedback'}
+        return digest(value)
+    tool_dispatch.contract_digest = old_digest
+
+add_call = CodingReceipts.add_call
+async def cut(self, kind, step, call, **kwargs):
+    if kind == 'tool.result' and call == 'new-materials':
+        os._exit(79)
+    return await add_call(self, kind, step, call, **kwargs)
+CodingReceipts.add_call = cut
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        arguments = ["--config", str(profile), "--engine", "lite", "--output-format", "jsonl",
+                     "--allowed-tools", "edit_file,patch_file,run_command"]
+        first = [*arguments, "--model", f"openrouter:{MODEL}", "--pin-task", "--require-check", verify, "-p",
+                 "Update the board materials while keeping the renderer ready, then run the verifier."]
+
+        def invoke(command, expected):
+            result = subprocess.run(command, cwd=workspace, env=env, capture_output=True, text=True, timeout=35)
+            assert result.returncode == expected, (result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        if mode == "live":
+            frames = invoke([str(entry), *first], 0)
+        else:
+            invoke([sys.executable, "-B", "-c", cut_after_write.replace("OLDER_HOST", repr(mode == "older-host")),
+                    str(entry), *first], 79)
+            assert target.read_text() == f"{untouched}\nmaterials = 'new'\n"
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [turn] = journal.streams(str(workspace), "coding")
+            frames = invoke([str(entry), *arguments, "--resume-turn", turn["id"]], 0)
+    assert not script.failures and len(script.requests) == 4
+    assert frames[-1]["result"]["required_check"]["status"] == "passed"
+    assert target.read_text() == f"{untouched}\nready = True\nmaterials = 'new'\n"
+
+
 def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openrouter")

@@ -140,6 +140,7 @@ from wairu.sessions.mutation_preview import (
     bind_mutation_revision,
     compute_mutation_preview,
     edit_rejection_feedback,
+    literal_replacement_diff,
     mutation_preview_is_current,
     mutation_target_path,
 )
@@ -871,6 +872,9 @@ def _match_coding_runtime(runtime, expected, *, budgeted):
     versions = [runtime]
     if runtime.get("native_read_advice") == SOURCE_READ_ADVICE_VERSION:
         versions.append({**runtime, "native_read_advice": SED_GREP_ADVICE_VERSION})
+    if "literal_edit_feedback" in runtime:
+        versions += [{key: value for key, value in version.items() if key != "literal_edit_feedback"}
+                     for version in versions]
     for candidate in versions:
         digest = contract_digest(candidate)
         if expected == digest or (not budgeted and "retain_tool_requests" in candidate and expected == contract_digest({
@@ -1003,6 +1007,25 @@ def _stale_edit_preview(definition, call, request):
         preview = MutationPreview(path=file["path"], revision=file["before"])
         return not mutation_preview_is_current(call["name"], call["arguments"], definition, preview)
     return False
+
+
+def _with_literal_edit_feedback(receipts, step, call, result):
+    if call["name"] not in {"edit_file", "patch_file"} or result.get("success") is not True:
+        return result
+    key = receipts.call_key(step, call["id"])
+    proof = receipts.effects.get(key, {}).get("proof") or {}
+    payload = result.get("result")
+    if (not isinstance(payload, dict) or not proof.get("path") or not proof.get("after")
+            or payload.get("path") != proof["path"] or payload.get("revision") != proof["after"]
+            or proof.get("before") in {None, "absent", proof["after"]} or proof.get("failed_edits")
+            or payload.get("failed")):
+        return result
+    arguments = call["arguments"]
+    if call["name"] == "patch_file" and not arguments["old_string"]:
+        return result
+    if diff := literal_replacement_diff(call["name"], arguments):
+        return {**result, "result": {**payload, "replacement_diff": diff}}
+    return result
 
 
 def _is_builtin_shell(tool) -> bool:
@@ -3262,6 +3285,7 @@ class ToolDispatcher:
         exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
         runtime_digest = ""
         native_read_advice_version = None
+        literal_edit_feedback = False
         repair_tools = (
             self.coding_loop and self._context_window is None and self._retains_tool_requests()
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
@@ -3304,6 +3328,10 @@ class ToolDispatcher:
                 _shell_advises_native_reads(*self._resolve_tool("run_command", tool_entries))
             ):
                 runtime["native_read_advice"] = SOURCE_READ_ADVICE_VERSION
+            if self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding" and any(
+                td.name in {"edit_file", "patch_file"} and source is None and local_edit(td) for td, source in tool_entries
+            ):
+                runtime["literal_edit_feedback"] = 1
             if route_options:
                 runtime["manual_route"] = route_options
             if deferred:
@@ -3375,6 +3403,7 @@ class ToolDispatcher:
                         "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                     )
             native_read_advice_version = runtime.get("native_read_advice")
+            literal_edit_feedback = runtime.get("literal_edit_feedback") == 1
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
@@ -4098,8 +4127,15 @@ class ToolDispatcher:
                 # results before and after reopening a recorded step.
                 tool_calls = json.loads(json.dumps(tool_calls, sort_keys=True))
                 round_results = json.loads(json.dumps(round_results, sort_keys=True))
+            feedback_results = round_results
+            if literal_edit_feedback:
+                calls_by_id = {call["id"]: call for call in tool_calls}
+                feedback_results = [
+                    _with_literal_edit_feedback(receipts, _round, calls_by_id[result["call_id"]], result)
+                    for result in round_results
+                ]
             feedback_messages = self._build_tool_feedback_messages(
-                tool_calls, round_results, output_reader=bool(output_reader and any(
+                tool_calls, feedback_results, output_reader=bool(output_reader and any(
                     tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                 )),
                 include_error_code=include_error_code,
@@ -4153,7 +4189,7 @@ class ToolDispatcher:
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
             results_text = format_tool_results_as_message(
-                round_results, continuation=continuation, include_error_code=include_error_code,
+                feedback_results, continuation=continuation, include_error_code=include_error_code,
             )
             if feedback_messages is not None:
                 request_text = continuation

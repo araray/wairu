@@ -23,11 +23,23 @@ import pytest
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
     compute_mutation_preview,
+    literal_replacement_diff,
     mutation_preview_is_current,
     mutation_target_path,
     unified_diff_text,
 )
 from wairu.sessions.tool_dispatch import ApprovalContext, ToolDispatcher
+
+
+def test_literal_replacement_diff_omits_oversized_excerpts_and_keeps_later_small_changes():
+    result = literal_replacement_diff("edit_file", {"edits": [
+        {"old": "before", "new": "😀" * 512},
+        {"old": "keep\nremove\nold\n", "new": "keep\nnew\n"},
+        {"old": "unchanged", "new": "unchanged"},
+    ]})
+    assert result == {"omitted_replacements": 1, "excerpts": [{
+        "replacement": 2, "diff": "@@ -2,2 +2 @@\n-remove\n-old\n+new",
+    }]}
 
 # =========================================================================
 # compute_mutation_preview

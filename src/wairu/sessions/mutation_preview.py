@@ -23,6 +23,7 @@ import logging
 import os
 import stat
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Optional
 
@@ -47,6 +48,9 @@ MUTATING_FILE_TOOLS: frozenset[str] = frozenset({"patch_file", "edit_file", "wri
 #: Files larger than this are not previewed (the diff would be unwieldy and
 #: reading them on the approval path is wasteful).
 _MAX_PREVIEW_BYTES = 2_000_000
+_MAX_FEEDBACK_REPLACEMENTS = 8
+_MAX_FEEDBACK_INPUT_CHARS = 8_192
+_MAX_FEEDBACK_DIFF_BYTES = 2_048
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,33 @@ def edit_rejection_feedback(preview: MutationPreview, path: str) -> str:
         f"{preview.error}\nRead these candidate locations with read_file_lines. "
         f"They are pinned to the file before the rejected batch.\n{json.dumps(reads, ensure_ascii=True)}"
     )
+
+
+def literal_replacement_diff(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Summarize committed literal replacements using only their supplied text."""
+    edits = arguments["edits"] if tool == "edit_file" else [
+        {"old": arguments["old_string"], "new": arguments["new_string"]},
+    ]
+    remaining = _MAX_FEEDBACK_DIFF_BYTES
+    excerpts = []
+    omitted = max(0, len(edits) - _MAX_FEEDBACK_REPLACEMENTS)
+    for index, edit in enumerate(edits[:_MAX_FEEDBACK_REPLACEMENTS], 1):
+        old, new = edit["old"], edit.get("new", "")
+        if old == new:
+            continue
+        if len(old) + len(new) > _MAX_FEEDBACK_INPUT_CHARS:
+            omitted += 1
+            continue
+        diff = "\n".join(islice(difflib.unified_diff(old.splitlines(), new.splitlines(), n=0, lineterm=""), 2, None))
+        size = len(json.dumps(diff))
+        if not diff or size > remaining:
+            omitted += 1
+            continue
+        excerpts.append({"replacement": index, "diff": diff})
+        remaining -= size
+    if excerpts or omitted:
+        return {"excerpts": excerpts, "omitted_replacements": omitted}
+    return None
 
 
 def mutation_target_path(
