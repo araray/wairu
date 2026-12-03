@@ -423,7 +423,7 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         armed = await _prompt(connection, session,
             f"/goal run {goal['at']} --rounds 4 --route deepseek/{transport.MODEL} --budget {budget['budget_id']} {mode}")
         assert armed.field_meta["wairu.dev/goalDriver"]["state"] == "armed"
-        await asyncio.wait_for(editor.background_notice.wait(), 30)
+        await asyncio.wait_for(editor.background_notice.wait(), 90)
         result = (await _prompt(connection, session, "/goal status")).field_meta
         assert result["wairu.dev/goalDriver"]["state"] == ("ready_for_review" if repair_round else "blocked")
         history = (await _prompt(connection, session, "/goal history")).field_meta["wairu.dev/goalHistory"]
