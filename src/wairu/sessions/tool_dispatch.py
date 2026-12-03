@@ -167,7 +167,7 @@ from wairu.sessions.process_jobs import (
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
-from wairu.sessions.spending import BudgetGuard, require_guarded_chat
+from wairu.sessions.spending import BudgetGuard, coding_charge_options, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn, SteeringError, WorkerInbox
 from wairu.sessions.swarm_job_notices import notice_tip, review_notice_guidance, select_review_notices
@@ -4700,14 +4700,11 @@ class ToolDispatcher:
         try:
             if isinstance(receipts, RecordedWorkerTurn):
                 await asyncio.to_thread(receipts.check_spend, self._spend_guard.ledger, spend)
-            elif self._coding_pool:
-                quote = self._coding_pool.quote(spend)
-                counters = {field: spend[field] for field in ("attempt", "model", "prompt_tokens", "completion_tokens")}
-                await self._spend_guard.require_settled(**counters, quote=quote)
-            elif spend["model"] != self._member_route.model:
+            elif not self._coding_pool and spend["model"] != self._member_route.model:
                 raise ValueError("The settled model differs from the recorded route")
             else:
-                await self._spend_guard.require_settled(**spend)
+                counters = {field: spend[field] for field in ("attempt", "model", "prompt_tokens", "completion_tokens")}
+                await self._spend_guard.require_settled(**counters, **coding_charge_options(receipts, spend))
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise UnsettledTurn("budget_unconfirmed", "The model step has no matching within-budget settlement") from exc
 
@@ -6294,7 +6291,8 @@ class ToolDispatcher:
                     continue
 
             if receipts and receipts.budget_id and (
-                receipts.interactive or (isinstance(receipts, RecordedWorkerTurn)
+                receipts.interactive or (isinstance(receipts, CodingReceipts) and receipts.managed_budget_route)
+                or (isinstance(receipts, RecordedWorkerTurn)
                                          and receipts.worker.checkout and preview)
             ):
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
@@ -7434,6 +7432,8 @@ class ToolDispatcher:
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
                 kwargs.update(route.request_options())
+                if route.openrouter_quote:
+                    kwargs["retain_tool_requests"] = True
                 if destinations := route.destination_bindings():
                     if verify_direct_destination:
                         self._require_worker_destination(route)

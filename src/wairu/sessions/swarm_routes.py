@@ -82,9 +82,10 @@ class MemberRoute:
     instance: str | None = None
     destination_revision: str | None = None
     listed_effort: bool = False
+    openrouter_quote: dict | None = None
 
     def __post_init__(self):
-        _, _, effort = split_worker_route(self.grant)
+        grant_instance, grant_model, effort = split_worker_route(self.grant)
         if not isinstance(self.provider, str) or not self.provider.strip():
             raise ValueError("Missing swarm route provider identity")
         if self.instance is not None:
@@ -97,6 +98,14 @@ class MemberRoute:
             raise ValueError("Invalid native swarm destination revision")
         if type(self.listed_effort) is not bool or (self.listed_effort and not (self.instance and effort)):
             raise ValueError("Listed worker effort requires a pinned instance and effort")
+        if self.openrouter_quote is not None:
+            from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+            quote = OpenRouterTextQuote.from_record(self.openrouter_quote)
+            if not (quote.local_tools and self.destination_revision and effort is None
+                    and (self.provider, self.instance, grant_model) == (quote.provider, quote.configured_instance, quote.model)
+                    and grant_instance == self.instance):
+                raise ValueError("Managed OpenRouter coding requires a pinned local-function quote")
 
     @property
     def model(self) -> str:
@@ -110,6 +119,10 @@ class MemberRoute:
     def request_options(self) -> dict:
         _, _, effort = split_worker_route(self.grant)
         options: dict = {"target": self.target, "provider_name": self.provider, "model_name": self.model}
+        if self.openrouter_quote is not None:
+            from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+            options["openrouter_quote"] = OpenRouterTextQuote.from_record(self.openrouter_quote)
         if self.listed_effort:
             options["reasoning_effort"] = effort
         elif effort is not None:
@@ -119,13 +132,14 @@ class MemberRoute:
                 options["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
         return options
 
-    def record(self) -> dict[str, str | bool]:
+    def record(self) -> dict[str, str | bool | dict]:
         return {
             "grant": self.grant,
             "provider": self.provider,
             **({"instance": self.instance} if self.instance else {}),
             **({"destination_revision": self.destination_revision} if self.destination_revision else {}),
             **({"listed_effort": True} if self.listed_effort else {}),
+            **({"openrouter_quote": self.openrouter_quote} if self.openrouter_quote is not None else {}),
         }
 
     def destination_bindings(self) -> dict[str, str]:

@@ -40,6 +40,9 @@ def capture_model_usage(reply):
     metadata = getattr(reply.assistant, "metadata", None)
     metadata = metadata if isinstance(metadata, Mapping) else {}
     fields = provider_tool_usage_fields(reply.usage)
+    if charge := getattr(reply.usage, "openrouter_spend", None):
+        fields["reported_cost_usd"] = float(charge["reported_fee_usd"])
+        return {"version": 1, "source": "provider-reported", "fields": fields}
     if observed := saved_provider_usage(metadata):
         # Avoid mixing local counts or cache estimates into a provider sample.
         route = {key: fields[key] for key in ("provider", "configured_instance", "model", "reported_model") if key in fields}
@@ -57,7 +60,7 @@ def valid_model_usage(receipt):
 
 
 def _model_step_receipts(db, turn, step_numbers):
-    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.spending import BudgetLedger, coding_charge_options
 
     ledger = BudgetLedger(turn.journal, turn.workspace) if turn.budget_id else None
     charges = {}
@@ -70,8 +73,9 @@ def _model_step_receipts(db, turn, step_numbers):
         settled = None
         if spend := step.get("spend"):
             tokens = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
-            quote = turn.pool.quote(spend) if turn.pool else None
-            ledger.check_settled(db, turn.budget_id, owner, spend["attempt"], spend["model"], tokens, quote=quote)
+            ledger.check_settled(
+                db, turn.budget_id, owner, spend["attempt"], spend["model"], tokens, **coding_charge_options(turn, spend),
+            )
             settled = charges[spend["attempt"]]
         usage = step.get("model_usage")
         if usage and (not spend or usage["source"] == "provider-reported"):
@@ -79,7 +83,9 @@ def _model_step_receipts(db, turn, step_numbers):
         elif spend:
             quote = settled["quote"]
             route = {key: quote[key] for key in ("provider", "configured_instance") if key in quote}
-            fee = usage["fields"].get("reported_cost_usd") if usage else None
+            fee = float(spend["reported_fee_usd"]) if "reported_fee_usd" in spend else (
+                usage["fields"].get("reported_cost_usd") if usage else None
+            )
             yield number, {"source": "spending receipt", "fields": {**route, "model": spend["model"], **tokens,
                            **({"reported_cost_usd": fee} if fee is not None else {})}}, settled
         else:
@@ -437,16 +443,18 @@ def _verify_reply_boundary(journal, workspace, parent, candidate, reply):
             return False
         if candidate["binding"].get("spend"):
             from wairu.sessions.coding_archive import saved_completion_spend
-            from wairu.sessions.spending import BudgetLedger
+            from wairu.sessions.spending import BudgetLedger, coding_charge_options
             from wairu.sessions.swarm_routes import MemberRoute
 
             turn.load_in(db)
-            route = MemberRoute(**turn.opened["budget_route"]) if "budget_route" in turn.opened else None
+            route = turn.managed_budget_route
+            if route is None and "budget_route" in turn.opened:
+                route = MemberRoute(**turn.opened["budget_route"])
             spend = saved_completion_spend(reply, candidate["binding"]["key"], turn, pool=turn.pool, route=route)
             tokens = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
-            quote = turn.pool.quote(spend) if turn.pool else None
             BudgetLedger(journal, workspace).check_settled(
-                db, turn.budget_id, turn.budget_owner, spend["attempt"], spend["model"], tokens, quote=quote,
+                db, turn.budget_id, turn.budget_owner, spend["attempt"], spend["model"], tokens,
+                **coding_charge_options(turn, spend),
             )
         return True
 

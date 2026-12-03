@@ -61,7 +61,24 @@ def saved_completion_spend(reply, key, turn, *, pool, route):
         "attempt": reply.spend_attempt_id, "model": usage.reported_model,
         "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
     }
-    if pool:
+    if route and route.openrouter_quote:
+        from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING
+
+        proof = getattr(usage, "openrouter_spend", None) or {}
+        billed = route.openrouter_quote.get("canonical_model")
+        if (
+            reply.spend_attempt_id != key or proof.get("attempt") != key
+            or proof.get("charge_basis") != OPENROUTER_MANAGED_BILLING
+            or proof.get("billed_model") != billed or usage.reported_model not in (route.model, billed or route.model)
+            or (usage.adapter_provider, usage.configured_instance, usage.model, usage.destination_revision) != (
+                route.provider, route.instance, route.model, route.destination_revision,
+            )
+            or not proof.get("openrouter_generation_sha256") or "reported_fee_usd" not in proof
+        ):
+            raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its managed OpenRouter charge")
+        spend.update(model=route.model, generation_sha256=proof["openrouter_generation_sha256"],
+                     reported_fee_usd=proof["reported_fee_usd"])
+    elif pool:
         spend.update(provider=usage.adapter_provider, instance=usage.configured_instance)
         try:
             if reply.pool != pool.name:

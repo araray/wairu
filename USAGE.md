@@ -629,7 +629,8 @@ wairu goal-waiver verify waiver.json --principal "$principal" \
 #### Budget a recorded interactive run
 
 Choose an existing workspace budget and a priced Kimi or DeepSeek Chat
-Completions route, or select an explicit llmcore pool. The budget covers every model round in the recorded lite run,
+Completions route, a [configured OpenRouter endpoint](#budget-openrouter-coding),
+or an explicit llmcore pool. The budget covers every model round in the recorded lite run,
 including the reply after approved tools finish.
 
 ```sh
@@ -1169,7 +1170,8 @@ shown in the review to finish it.
 
 **Budget a recorded headless turn.** Add `--budget BUDGET_ID` to a new
 `--record-turn` invocation. Choose a priced Kimi or DeepSeek Chat Completions
-route with native tool feedback. Every model round uses a guarded stream and
+route with native tool feedback or [configure OpenRouter](#budget-openrouter-coding).
+Every model round uses a guarded stream and
 the normal approval policy still applies. The budget covers the recorded
 model rounds. Any separate model-using tools have their own enrollment.
 
@@ -1191,6 +1193,29 @@ turn normally. Wairu rechecks the original request and the ledger before
 trying again under the same budget. For a pool, it checks every candidate
 charge ID. An earlier member's held or settled charge still requires the
 usual resend review if the reply is missing.
+
+<a id="budget-openrouter-coding"></a>
+
+**Budget OpenRouter coding.** Set `guarded_endpoint` on the configured
+OpenRouter provider instance. Use an exact endpoint tag that advertises native
+function tools for the selected model. Keep the full OpenRouter model ID after
+the provider separator, for example `openrouter:namespace/model`.
+
+```sh
+wairu --record-turn --budget BUDGET_ID --model openrouter:namespace/model \
+  --allowed-tools patch_file,run_command -p 'Fix the failing test and verify it'
+wairu run --engine lite --record-turns --budget BUDGET_ID \
+  --model openrouter:namespace/model --tui-backend avui
+wairu turn usage TURN_ID --attempts
+wairu budget show BUDGET_ID --attempts
+```
+
+Wairu rechecks the exact endpoint price before each model request and confirms
+the generation's managed charge before releasing tools. An unconfirmed charge
+leaves a hold and stops the turn. The pinned route uses text input and local
+functions. Select a separate ordinary route for pool routing, effort overrides
+or reactive context retry. OpenRouter requests billed through bring-your-own-key
+are ineligible for this budget mode.
 
 **Use a configured pool for a recorded headless turn.** Set explicit configured
 instances and models in llmcore's `[routing.pools.review]` section. Every member

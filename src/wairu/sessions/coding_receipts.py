@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import re
+import sqlite3
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -603,6 +604,7 @@ class CodingReceipts(JournalWriter):
         self.cancelled: dict[str, Any] | None = None
         self.steering_steps: dict[int, list[dict[str, str]]] = {}
         self.pool = None
+        self.managed_budget_route: MemberRoute | None = None
         self.archive_request: dict[str, Any] | None = None
         self.archived: dict[str, Any] | None = None
         self.file_instruction_targets: dict[str, dict[str, Any]] = {}
@@ -874,13 +876,21 @@ class CodingReceipts(JournalWriter):
                     fields = {"grant", "provider", "instance"}
                     if guarded_recovery:
                         fields.add("destination_revision")
+                    managed = isinstance(route, dict) and "openrouter_quote" in route
+                    if managed:
+                        fields.update(("destination_revision", "openrouter_quote"))
                     if (
                         "budget_pool" in body or not isinstance(route, dict)
                         or set(route) != fields or not route["instance"]
+                        or (managed and (guarded_recovery or route["openrouter_quote"] is None))
                         or (guarded_recovery and not route["destination_revision"])
-                        or MemberRoute(**route).grant.split("/", 1)[0] != route["instance"]
                     ):
                         raise ValueError("Invalid budgeted interactive route")
+                    admitted = MemberRoute(**route)
+                    if admitted.grant.split("/", 1)[0] != admitted.instance:
+                        raise ValueError("Invalid budgeted interactive route")
+                    if managed:
+                        self.managed_budget_route = admitted
                 version = profile
             elif any(key in body for key in ("profile_version", "budget_route", "budget_pool")):
                 raise ValueError("Unsupported budgeted interactive receipt")
@@ -1154,6 +1164,19 @@ class CodingReceipts(JournalWriter):
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
             if self.headless_context and not self.pool.destination_bindings():
                 raise ValueError("Headless pool context recovery requires pinned destinations")
+        elif kind == "turn.managed_route_admitted":
+            if (not self.budget_id or self.pool_name or self.interactive or self.headless_context or self.closed
+                    or self.managed_budget_route or self.provider_attempt or self.steps or body.keys() != {"budget_route"}):
+                raise ValueError("Unexpected managed coding route admission")
+            record = body["budget_route"]
+            if not isinstance(record, dict) or record.keys() != {
+                "grant", "provider", "instance", "destination_revision", "openrouter_quote",
+            }:
+                raise ValueError("Invalid managed coding route admission")
+            route = MemberRoute(**record)
+            if route.openrouter_quote is None:
+                raise ValueError("Missing managed coding quote")
+            self.managed_budget_route = route
         elif kind == "context.headless_bound":
             route = body.get("budget_route")
             needs_route = self.budget_id is not None and not self.pool_name
@@ -1704,6 +1727,8 @@ class CodingReceipts(JournalWriter):
                 fields = {"attempt", "model", "prompt_tokens", "completion_tokens"}
                 if self.pool:
                     fields.update(("instance", "provider"))
+                if self.managed_budget_route:
+                    fields.update(("generation_sha256", "reported_fee_usd"))
                 if (
                     completion.get("spend") is not True or not isinstance(spending, dict)
                     or set(spending) != fields
@@ -1713,6 +1738,13 @@ class CodingReceipts(JournalWriter):
                            for k in ("prompt_tokens", "completion_tokens"))
                 ):
                     raise ValueError("Invalid budgeted completion settlement")
+                if self.managed_budget_route and (
+                    spending["model"] != self.managed_budget_route.model
+                    or not _valid_digest(spending["generation_sha256"])
+                    or not isinstance(spending["reported_fee_usd"], str)
+                    or not re.fullmatch(r"(0|[1-9][0-9]{0,23})(\.[0-9]{0,23}[1-9])?", spending["reported_fee_usd"])
+                ):
+                    raise ValueError("Invalid managed coding settlement")
                 if self.pool:
                     self.pool.require_spend(spending, completion["key"])
                     self.require_context_retry_member(spending, body["step"])
@@ -4042,17 +4074,20 @@ def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_s
 
         verify_budget = None
         if approved and turn.budget_id:
-            from wairu.sessions.spending import BudgetLedger
+            from wairu.sessions.spending import BudgetLedger, coding_charge_options
 
             ledger = BudgetLedger(journal, workspace)
             receipt = turn.steps[request["step"]]["spend"]
 
             def verify_budget(db):
-                ledger.check_settled(
-                    db, turn.budget_id, turn.budget_owner, receipt["attempt"], receipt["model"],
-                    {name: receipt[name] for name in ("prompt_tokens", "completion_tokens")},
-                    quote=turn.pool.quote(receipt) if turn.pool else None,
-                )
+                try:
+                    ledger.check_settled(
+                        db, turn.budget_id, turn.budget_owner, receipt["attempt"], receipt["model"],
+                        {name: receipt[name] for name in ("prompt_tokens", "completion_tokens")},
+                        **coding_charge_options(turn, receipt),
+                    )
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    raise UnsettledTurn("budget_unconfirmed", str(exc)) from exc
 
         committed = journal.append(
             stream=turn.id, workspace=workspace, parent=parent, category=turn.category,

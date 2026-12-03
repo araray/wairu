@@ -171,8 +171,30 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
     guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner)
     active = client.get_provider(provider)
     instance = provider or active.get_name()
+    model = model or active.default_model
+    target = f"{instance}:{model}#{instance}"
+    if getattr(active, "requires_explicit_managed_quote", False) is True or receipts.managed_budget_route:
+        if (getattr(client, "supports_saved_managed_openrouter_streams", False) is not True
+                or getattr(active, "requires_explicit_managed_quote", False) is not True):
+            raise UnsettledTurn("contract_changed", "This route cannot save a managed OpenRouter tool stream")
+        if reactive:
+            raise UnsettledTurn("context_recovery_unavailable", "Managed OpenRouter coding requires a pinned context")
+        destination = client.preview_chat_destination(target)
+        if not destination.revision or destination.instance != instance or destination.model != model:
+            raise UnsettledTurn("contract_changed", "Managed OpenRouter requires its configured native destination")
+        if pinned := receipts.managed_budget_route:
+            if ((pinned.instance, pinned.model, pinned.destination_revision) != (instance, model, destination.revision)
+                    or pinned.openrouter_quote["output_limit"] != guard.output_limit):
+                raise UnsettledTurn("contract_changed", "The managed OpenRouter budget route changed")
+            return guard, pinned
+        quote = await active.prepare_managed_text_quote(model, guard.output_limit, local_tools=True)
+        route = MemberRoute(f"{instance}/{model}", destination.provider, instance, destination.revision,
+                            openrouter_quote=quote.record())
+        if receipts.opened and not receipts.interactive:
+            await receipts.add("turn.managed_route_admitted", "", budget_route=route.record())
+        return guard, route
     selected = client.preview_chat_target(
-        f"{instance}:{model or active.default_model}#{instance}",
+        target,
         guarded_output_tokens=guard.output_limit, guarded_stream=True,
     )
     if not selected.instance:
@@ -192,6 +214,13 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
         if not revision:
             raise UnsettledTurn("context_recovery_unavailable", "The budgeted context retry requires a pinned destination")
     return guard, MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance, revision)
+
+
+def coding_charge_options(turn, spend) -> dict:
+    if route := turn.managed_budget_route:
+        return {"quote": route.openrouter_quote, "generation_sha256": spend["generation_sha256"],
+                "reported_fee_usd": spend["reported_fee_usd"]}
+    return {"quote": turn.pool.quote(spend) if turn.pool else None}
 
 
 async def guarded_turn_schedule(
@@ -719,10 +748,11 @@ class BudgetLedger:
                 db.execute("DELETE FROM openrouter_pending_charges WHERE budget=? AND attempt=?", (budget, attempt))
 
 
-    def require_settled(self, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None):
+    def require_settled(self, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None, reported_fee_usd=None):
         """Verify a saved reply against its scoped, within-quote ledger receipt."""
         with self.journal.transaction() as db:
-            self.check_settled(db, budget, owner, attempt, model, usage, quote=quote, generation_sha256=generation_sha256)
+            self.check_settled(db, budget, owner, attempt, model, usage, quote=quote, generation_sha256=generation_sha256,
+                               reported_fee_usd=reported_fee_usd)
 
     def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None,
                       reported_fee_usd=None):
@@ -807,8 +837,10 @@ class BudgetGuard:
         options = {"charge": charge} if charge is not None else {}
         await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options)
 
-    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None, generation_sha256=None):
+    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None, generation_sha256=None,
+                              reported_fee_usd=None):
         await asyncio.to_thread(
             self.ledger.require_settled, self.budget, self.owner, attempt, model,
             {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}, quote=quote, generation_sha256=generation_sha256,
+            reported_fee_usd=reported_fee_usd,
         )
