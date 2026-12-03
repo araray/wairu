@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from wairu.credentials import NEEDS_PROVIDER_KEY
+from wairu.repl.catalog_cache import CATALOG_RATE_LABELS
 from wairu.repl.model_catalog import (
     CHAT_TYPES,
     EFFORTS,
@@ -105,8 +106,16 @@ def _catalog_capabilities(card, details) -> tuple[str, ...]:
     return details.capabilities if details is not None else ()
 
 
-def _listing_preview(session, provider, model, llm) -> tuple[str, ...]:
-    details = discovered_model_details(session, provider, llm).get(model)
+def _listing_rates(details) -> str | None:
+    if details is None or not details.token_rates:
+        return None
+    rates = dict(details.token_rates)
+    parts = [f"{rates[field]} {label}" if field in rates else f"{label} unlisted"
+             for field, label in CATALOG_RATE_LABELS.items() if field in ("prompt", "completion") or field in rates]
+    return "USD/1M tokens · " + " · ".join(parts)
+
+
+def _listing_preview(session, provider, llm, details) -> tuple[str, ...]:
     if details is None:
         return ()
     source = catalog_status(session, provider, llm)["source"]
@@ -117,7 +126,10 @@ def _listing_preview(session, provider, model, llm) -> tuple[str, ...]:
         entries.append(f"{details.output_tokens:,} output tokens")
     if details.capabilities:
         entries.append(", ".join(details.capabilities))
-    return (f"{source.capitalize()} · {' · '.join(entries)}",)
+    rows = [f"{source.capitalize()} · {' · '.join(entries)}"] if entries else []
+    if pricing := _listing_rates(details):
+        rows.append(f"{source.capitalize()} rates · {pricing}")
+    return tuple(rows)
 
 
 def model_preview(session, provider: str, model: str, *, draft_client=None) -> tuple[str, ...]:
@@ -129,12 +141,14 @@ def model_preview(session, provider: str, model: str, *, draft_client=None) -> t
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     _, instance = _provider(llm, provider)
     card = _card(llm, instance, model)
-    listing = _listing_preview(session, provider, model, llm)
+    details = discovered_model_details(session, provider, llm).get(model)
+    listing = _listing_preview(session, provider, llm, details)
     health = route_health_warning(session, f"{provider}:{model}", draft_client=draft_client)
     warning = (health,) if health else ()
     if card is None:
-        description = ("No model card · base rates unknown" if listing
-                       else "No model card · token limits, capabilities and rates unknown")
+        description = "No model card"
+        if details is None or not details.token_rates:
+            description += (" · base rates unknown" if listing else " · token limits, capabilities and rates unknown")
         return (*listing, description, *warning)
 
     source = _CARD_LABELS.get(card.source, "model card")
@@ -261,7 +275,11 @@ def model_catalog_rows(session, tokens: list[str]) -> list[str]:
     rows = [f"Models on {instance} · {len(matches)} of {len(models)}"]
     if status := catalog_status(session, instance):
         rows.append(format_catalog_status(status))
-    rows.extend(f"{model} · {', '.join(models[model])}" for model in matches[:40])
+    for model in matches[:40]:
+        row = f"{model} · {', '.join(models[model])}"
+        if pricing := _listing_rates(details.get(model)):
+            row += f" · listing rates · {pricing}"
+        rows.append(row)
     if len(matches) > 40:
         rows.append("Showing the first 40. Add a search term or use /model pick to browse all models.")
     if not models:

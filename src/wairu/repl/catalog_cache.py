@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, DecimalException
 from pathlib import Path
 
 from wairu.config import get_user_config_path
@@ -16,6 +18,10 @@ _MAX_BYTES = 1100000
 _MAX_DETAILS_BYTES = 1500000
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}")
 CATALOG_CAPABILITIES = ("tools", "vision", "reasoning")
+CATALOG_RATE_LABELS = {
+    "prompt": "in", "completion": "out", "input_cache_read": "cache read",
+    "input_cache_write": "cache write", "input_cache_write_1h": "cache write (1h)",
+}
 
 
 @dataclass(frozen=True)
@@ -23,10 +29,39 @@ class CatalogModelDetails:
     capabilities: tuple[str, ...]
     context_tokens: int | None
     output_tokens: int | None
+    token_rates: tuple[tuple[str, str], ...] = ()
 
     @staticmethod
     def bounded_limit(value) -> int | None:
         return value if type(value) is int and 0 < value <= 2**31 - 1 else None
+
+
+def catalog_token_rates(values, *, per_token=False) -> tuple[tuple[str, str], ...]:
+    """Normalize the advertised token rates to local, display-safe USD per million."""
+    if not isinstance(values, Mapping):
+        return ()
+    rates = []
+    for rate_key in CATALOG_RATE_LABELS:
+        value = values.get(rate_key)
+        if type(value) not in (str, int, float):
+            continue
+        try:
+            token = str(value)
+            if len(token) > 64:
+                continue
+            amount = Decimal(token)
+            if not amount.is_finite() or amount < 0:
+                continue
+            price = amount.scaleb(6 if per_token else 0).normalize()
+        except (DecimalException, ValueError):
+            continue
+        if not price:
+            if not amount:
+                rates.append((rate_key, "0"))
+            continue
+        # Very small or large values stay in scientific notation instead of expanding zeros.
+        rates.append((rate_key, format(price, "f") if -12 <= price.adjusted() <= 8 else str(price)))
+    return tuple(rates)
 
 
 @dataclass(frozen=True)
@@ -60,6 +95,9 @@ def _decode_details(encoded, started_ns, ids) -> dict[str, CatalogModelDetails]:
     rows = snapshot[1]
     if not isinstance(rows, dict):
         return {}
+    token_rates = rows.get("_token_rates")
+    if not isinstance(token_rates, dict):
+        token_rates = {}
     result = {}
     for model in ids:
         row = rows.get(model)
@@ -68,8 +106,9 @@ def _decode_details(encoded, started_ns, ids) -> dict[str, CatalogModelDetails]:
         flags = tuple(cap for cap in CATALOG_CAPABILITIES if cap in row[0])
         context = CatalogModelDetails.bounded_limit(row[1])
         output = CatalogModelDetails.bounded_limit(row[2])
-        if flags or context is not None or output is not None:
-            result[model] = CatalogModelDetails(flags, context, output)
+        rates = catalog_token_rates(token_rates.get(model))
+        if flags or context is not None or output is not None or rates:
+            result[model] = CatalogModelDetails(flags, context, output, rates)
     return result
 
 
@@ -119,10 +158,14 @@ def write_saved_catalog(profile, provider, started_ns, snapshot: SavedCatalog | 
         if bounded:
             scope, observed_at = snapshot.scope, snapshot.observed_at
             ids = json.dumps(safe, separators=(",", ":"))
-            rows = {
+            rows: dict[str, object] = {
                 model: (row.capabilities, row.context_tokens, row.output_tokens)
                 for model in safe if (row := snapshot.details.get(model)) is not None
             }
+            if rates := {model: dict(row.token_rates) for model in rows
+                         if (row := snapshot.details[model]).token_rates}:
+                # The private key cannot be a model ID. Old readers can still use the other rows.
+                rows["_token_rates"] = rates
             if rows:
                 details = json.dumps([started_ns, rows], separators=(",", ":"))
                 if len(details) > _MAX_DETAILS_BYTES:

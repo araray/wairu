@@ -754,6 +754,8 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
     requests = []
     status = 200
     context_limit = 65536
+    pricing = {"prompt": "0.0000002", "completion": "0.0000012", "input_cache_read": "0.00000004",
+               "input_cache_write": "0", "input_cache_write_1h": "0.0000004", "discarded": key}
 
     class Handler(replacement.BaseHTTPRequestHandler):
         def parse_request(self):
@@ -766,6 +768,7 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
                 body = {"data": [
                     {"id": item, "object": "model", "owned_by": "fixture",
                      "context_length": context_limit, "top_provider": {"max_completion_tokens": 4096},
+                     "pricing": pricing,
                      "supported_parameters": ["tools"],
                      "reasoning": {"supported_efforts": ["low"]},
                      "architecture": {"input_modalities": ["text", "image"],
@@ -822,6 +825,8 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
         inventory = capsys.readouterr().out
         assert "research-team/new-chat · listed by provider" in inventory and " · fetched " in inventory
         assert "fixture-default" not in inventory and len(requests) == 1
+        assert ("0.2 in · 1.2 out" in inventory) is public
+        assert key not in inventory
 
         draft = await prepare_provider_selection(session, "openrouter")
         try:
@@ -846,10 +851,12 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             status = 200
             if public:
                 context_limit = 32768
+                pricing["prompt"] = "0.00000023"
                 await session.process_input("/provider refresh openrouter")
                 revised = capsys.readouterr().out
                 assert "0 added, 0 removed, 1 updated" in revised
                 assert "Updated research-team/new-chat · context 65,536 tokens → 32,768 tokens" in revised
+                assert "in USD/1M tokens 0.2 → 0.23" in " ".join(revised.split())
 
             context_limit = 65536
             listed[:] = ["research-team/replacement"]
@@ -891,7 +898,8 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             try:
                 assert model_preview(reopened, "openrouter", "research-team/replacement", draft_client=client) == (
                     "Saved listing · 65,536 context tokens · 4,096 output tokens · tools, vision, reasoning",
-                    "No model card · base rates unknown",
+                    "Saved listing rates · USD/1M tokens · 0.23 in · 1.2 out · 0.04 cache read · 0 cache write · 0.4 cache write (1h)",
+                    "No model card",
                 )
             finally:
                 await client.close()
@@ -2388,7 +2396,8 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         "openrouter": {"type": "openrouter"},
     })
     model = "thinkingmachines/inkling-2-mini"
-    fetch = AsyncMock(return_value=({model: ("none", "high")}, {model: CatalogModelDetails(("vision",), 100000, 4096)}))
+    rates = (("prompt", "0.2"), ("completion", "1.2"), ("input_cache_read", "0.04"))
+    fetch = AsyncMock(return_value=({model: ("none", "high")}, {model: CatalogModelDetails(("vision",), 100000, 4096, rates)}))
     register = AsyncMock(return_value=(False, "Credential setup cancelled."))
     monkeypatch.setattr(credentials, "register_provider_credential", register)
     session._llmcore.get_provider("openrouter").get_supported_parameters = lambda model: {
@@ -2518,7 +2527,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         fetch.assert_awaited_once()
         assert session.model == "fixture-default"
         assert "100,000 context tokens · 4,096 output tokens · vision" in backend.plain_text()
-        assert "No model card · base rates unknown" in backend.plain_text()
+        assert "Listed by provider rates · USD/1M tokens · 0.2 in · 1.2 out · 0.04 cache read" in backend.plain_text()
         assert [host.route_picker.list.model.at(i)["label"] for i in range(3)] == ["default", "none", "high"]
         host.route_picker.list.move_cursor(2)
         assert host.route_picker.list.activate_cursor()

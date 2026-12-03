@@ -12,6 +12,7 @@ from wairu.repl.catalog_cache import (
     CatalogModelDetails,
     SavedCatalog,
     cache_profile,
+    catalog_token_rates,
     read_saved_catalogs,
     write_saved_catalog,
 )
@@ -59,9 +60,19 @@ def test_saved_model_details_follow_the_listing_across_cache_versions(tmp_path, 
     snapshot = SavedCatalog("gateway", 1795634569, ids, details)
     assert write_saved_catalog(profile, "example", 2, snapshot)
     assert read_saved_catalogs(profile, scopes)["example"] == snapshot
+    rates = catalog_token_rates({
+        "prompt": "0", "completion": "1.25e-6", "input_cache_read": "NaN", "input_cache_write": "-1",
+        "input_cache_write_1h": None, "unrelated": "1.0",
+    }, per_token=True)
+    assert rates == (("prompt", "0"), ("completion", "1.25"))
+    priced = SavedCatalog("gateway", 1795634570, ids, {
+        ids[0]: CatalogModelDetails(("tools", "vision"), 65536, None, rates),
+    })
+    assert write_saved_catalog(profile, "example", 3, priced)
+    assert read_saved_catalogs(profile, scopes)["example"] == priced
     with journal.transaction(write=True) as db:
-        db.execute("UPDATE model_catalog_cache SET started_ns=3, observed_at=1795634570 WHERE profile=?", (profile,))
-    assert read_saved_catalogs(profile, scopes)["example"] == SavedCatalog("gateway", 1795634570, ids)
+        db.execute("UPDATE model_catalog_cache SET started_ns=4, observed_at=1795634571 WHERE profile=?", (profile,))
+    assert read_saved_catalogs(profile, scopes)["example"] == SavedCatalog("gateway", 1795634571, ids)
 
 
 @pytest.mark.parametrize("invalidate", [False, True])
@@ -296,6 +307,7 @@ async def test_malformed_credential_command_never_reaches_the_auth_handler(capsy
 
 def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     from wairu import credentials
+    from wairu.repl import provider_check
     from wairu.repl.model_catalog import ModelCatalog, provider_config_scope
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
@@ -305,6 +317,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
 
     monkeypatch.setattr(credentials, "_load_provider_config", unexpected)
     monkeypatch.setattr(credentials, "credential_states", unexpected)
+    monkeypatch.setattr(provider_check, "_load_provider_config", unexpected)
     route = "thinkingmachines/inkling-2-mini"
     instance = SimpleNamespace(default_model="fixture-default", get_name=lambda: "openrouter", get_supported_parameters=lambda model: {
         "effort": {}, "reasoning_effort": {},

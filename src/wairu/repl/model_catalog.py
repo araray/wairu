@@ -15,9 +15,11 @@ from datetime import datetime, timezone
 
 from wairu.repl.catalog_cache import (
     CATALOG_CAPABILITIES,
+    CATALOG_RATE_LABELS,
     CatalogModelDetails,
     SavedCatalog,
     cache_profile,
+    catalog_token_rates,
     read_saved_catalogs,
     write_saved_catalog,
 )
@@ -100,6 +102,11 @@ def _revised_model(model, previous, models, details):
             changes.append(f"{label} {_token_limit(before)} → {_token_limit(after)}")
     if observed.capabilities != baseline.capabilities:
         changes.append(f"capabilities {_advertised(baseline.capabilities)} → {_advertised(observed.capabilities)}")
+    old_rates, new_rates = dict(baseline.token_rates), dict(observed.token_rates)
+    for rate_key, label in CATALOG_RATE_LABELS.items():
+        before, after = old_rates.get(rate_key, "unlisted"), new_rates.get(rate_key, "unlisted")
+        if before != after:
+            changes.append(f"{label} USD/1M tokens {before} → {after}")
     before, after = previous.models[model], models[model]
     if not previous.saved and before != after:
         changes.append(f"effort {_advertised(before)} → {_advertised(after)}")
@@ -301,8 +308,9 @@ def _text_models(details, namespaces, *, native_openrouter):
             capabilities = tuple(cap for cap in CATALOG_CAPABILITIES if getattr(row, f"supports_{cap}", None) is True)
             context = CatalogModelDetails.bounded_limit(row.context_length)
             output = CatalogModelDetails.bounded_limit(row.max_output_tokens)
-            if capabilities or context is not None or output is not None:
-                metadata[row.id] = CatalogModelDetails(capabilities, context, output)
+            rates = catalog_token_rates(row.metadata.get("pricing"), per_token=True) if native_openrouter else ()
+            if capabilities or context is not None or output is not None or rates:
+                metadata[row.id] = CatalogModelDetails(capabilities, context, output, rates)
     return models, metadata
 
 

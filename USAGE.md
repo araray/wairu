@@ -6335,6 +6335,12 @@ the most recent request can update the inventory.
 The picker and refresh use the loaded provider settings. To enter a key for an
 edited destination through the picker, apply the profile with `/reload` first.
 
+For the official OpenRouter catalog, `/provider list` and the model preview
+show any advertised input, output, and cache token rates in USD per million
+tokens. A saved listing keeps those rates and its fetch time. Use
+`/provider changes INSTANCE` to see rate changes from the latest refresh.
+Budget estimates and provider-reported charges retain their own sources.
+
 For a loaded vLLM gateway, including one being selected in `/model`, refresh
 also gives llmcore the context window reported for each served model. Use
 `/context DRAFT` to see the window Wairu will use in its local preview. These
