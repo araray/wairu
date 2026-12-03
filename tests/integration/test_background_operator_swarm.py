@@ -437,17 +437,16 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
         def answer(self, body):
             messages = body["messages"]
             prompt = messages[-1]["content"]
-            if prompt == f"Task: {assignment}":
+            if prompt == f"Task: {assignment}" or committed and prompt.startswith(f"Task: {assignment}\n\nRequired evidence"):
                 assert "Trace the changed behavior" in messages[0]["content"]
                 assert ("read_review_file" in {tool["function"]["name"] for tool in body.get("tools", [])}) is committed
                 if committed:
-                    side = "base" if self.index else "head"
-                    return "commit-read", "read_review_file", {"path": "parser.py", "side": side}
+                    assert "parser.py:1-1 (side head" in prompt
+                    return "commit-read", "read_review_file", {"path": "parser.py", "side": "head"}
                 return findings[self.index] + " GOAL_COMPLETE"
             if committed and (pair := replacement.native_feedback(messages, "commit-read")):
                 page = json.loads(pair[-1][1])
-                side, row = ("base", "old parser") if self.index else ("head", "new parser")
-                assert page["commit"] == commits[side] and page["lines"] == [f"1|{row}"]
+                assert page["commit"] == commits["head"] and page["lines"] == ["1|new parser"]
                 return findings[self.index] + " GOAL_COMPLETE"
             assert self.index == 0
             if git_review:
@@ -476,8 +475,18 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
         with Peer(command, env, tmp_path, 65, tmp_path / "compare-models.log") as peer:
             peer.terminal(b"Enter sends")
             verb = "/review --staged" if staged else f"/review {comparison}" if git_review else "/swarm launch"
-            peer.send((f"{verb} --compare-models --model deepseek:{replacement.MODEL} --role {ROLE}\r").encode())
+            coverage = " --require-read head:parser.py:1-1" if committed else ""
+            peer.send((f"{verb} --compare-models --model deepseek:{replacement.MODEL} --role {ROLE}{coverage}\r").encode())
             peer.terminal(b"F3 add model")
+            if committed:
+                peer.send(b"\x1bOQ")  # F2
+                peer.terminal(b"F8 patch")
+                peer.send(b"\x1b[19~")  # F8
+                peer.terminal(b"head:parser.py:1-1")
+                peer.send(b"\x1b")
+                peer.terminal(b"Review swarm workers")
+                peer.send(b"\x1b")
+                peer.terminal(b"F3 add model")
             if git_review:
                 first.write_text("later working copy\n")
                 if committed:
@@ -514,6 +523,11 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             assert read["model_comparison"] and [member["item"] for member in read["members"]] == [assignment] * 2
             assert read.get("review_commits") == commits
             assert [member["requested_route"]["instance"] for member in read["members"]] == ["deepseek", "review-backend"]
+            if committed:
+                for member in read["members"]:
+                    [required] = member["required_reads"]
+                    assert required["committed_source"]["commit"] == commits["head"]
+                    assert member["result"]["read_evidence"]["verified"]
             if staged:
                 peer.send((f'/swarm brief {batch} --member 1@1 --member 2 --focus '
                            '"Which regression should block release?"\r').encode())

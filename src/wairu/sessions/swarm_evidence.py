@@ -8,14 +8,19 @@ from pathlib import Path
 from threading import Event
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_source import REVIEW_FILE_READER, valid_committed_source
 
 MAX_RANGES = 16
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _RANGE_FIELDS = {"path", "start", "end"}
+_COMMITTED_RANGE = re.compile(r"(base|head):(.+):([1-9][0-9]{0,9})-([1-9][0-9]{0,9})")
 
 
-def _valid_range(row, *, admitted):
-    if not isinstance(row, dict) or row.keys() != (_RANGE_FIELDS | {"revision"} if admitted else _RANGE_FIELDS):
+def _valid_range(row, *, admitted, commits):
+    fields = _RANGE_FIELDS | ({"revision"} if admitted else set())
+    if commits:
+        fields |= {"committed_source"} if admitted else {"side"}
+    if not isinstance(row, dict) or row.keys() != fields:
         return False
     path = row["path"]
     return (
@@ -25,17 +30,37 @@ def _valid_range(row, *, admitted):
         and all(type(row[field]) is int for field in ("start", "end"))
         and 1 <= row["start"] <= row["end"] < 2**31
         and (not admitted or isinstance(row["revision"], str) and _REVISION.fullmatch(row["revision"]))
+        and (not commits or (valid_committed_source(row["committed_source"], commits) if admitted
+                             else row["side"] in ("base", "head")))
     )
 
 
-def validate_required_reads(value, count, *, admitted=False):
+def validate_required_reads(value, count, *, admitted=False, commits=None):
     if (not isinstance(value, list) or len(value) != count or not any(value)
             or any(not isinstance(rows, list) or len(rows) > MAX_RANGES
-                   or any(not _valid_range(row, admitted=admitted) for row in rows)
-                   or len({(row["path"], row["start"], row["end"]) for row in rows}) != len(rows)
+                   or any(not _valid_range(row, admitted=admitted, commits=commits) for row in rows)
+                   or len({(row.get("side", row.get("committed_source", {}).get("side")),
+                            row["path"], row["start"], row["end"]) for row in rows}) != len(rows)
                    for rows in value)):
-        raise ValueError("Supply up to 16 distinct workspace file ranges per fresh item in member_required_reads")
+        kind = "committed" if commits else "workspace"
+        raise ValueError(f"Supply up to {MAX_RANGES} distinct {kind} file ranges per fresh item in member_required_reads")
     return value
+
+
+def parse_committed_read_ranges(specs):
+    ranges = []
+    for spec in specs:
+        match = _COMMITTED_RANGE.fullmatch(spec)
+        if not match:
+            raise ValueError("Use --require-read SIDE:PATH:FIRST-LAST with base or head and inclusive line numbers.")
+        side, path, first, last = match.groups()
+        ranges.append({"side": side, "path": path, "start": int(first), "end": int(last)})
+    if ranges:
+        try:
+            validate_required_reads([ranges], 1, commits=True)
+        except ValueError as exc:
+            raise ValueError(f"Use --require-read for up to {MAX_RANGES} distinct committed file ranges with valid paths and lines.") from exc
+    return ranges
 
 
 def bind_required_reads(workspace, raw, roots, packets, worktrees):
@@ -65,17 +90,48 @@ def bind_required_reads(workspace, raw, roots, packets, worktrees):
     return bound
 
 
+async def bind_committed_required_reads(raw, reader, packets):
+    if reader is None:
+        raise ValueError("Required committed reads need access to read_review_file")
+    bound, snapshots = [], {}
+    for index, ranges in enumerate(raw):
+        role = packets[index] if index < len(packets) else None
+        if ranges and role and "reader_tools" in role and REVIEW_FILE_READER not in role["reader_tools"]:
+            raise ValueError("Required committed reads need a role with read_review_file")
+        pinned = []
+        for row in ranges:
+            side, path = row["side"], row["path"]
+            if (side, path) not in snapshots:
+                canonical, source, revision, lines = await reader.snapshot(path, side)
+                if canonical != path:
+                    raise ValueError(f"Required read must name a canonical committed file: {path}")
+                snapshots[side, path] = source, revision, len(lines)
+            source, revision, count = snapshots[side, path]
+            if count < row["end"]:
+                raise ValueError(f"Required lines are unavailable in {side}:{path}")
+            pinned.append({"path": path, "start": row["start"], "end": row["end"], "revision": revision,
+                           "committed_source": source})
+        bound.append(pinned)
+    return bound
+
+
 def required_read_prompt(rows, *, review=None):
-    heading = ("Required evidence. Use read_file_lines to inspect each complete range at its pinned revision."
+    reader = REVIEW_FILE_READER if rows and rows[0].get("committed_source") else "read_file_lines"
+    heading = (f"Required evidence. Use {reader} to inspect each complete range at its pinned revision."
                if review is None else
                "Required evidence is still missing. Continue the original assignment and read these ranges.")
+    if review is not None and reader == REVIEW_FILE_READER:
+        heading += f" Use {reader} with the listed side."
     lines = []
     for index, row in enumerate(rows):
         missing = (row["start"], 0) if review is None else review["ranges"][index].get("missing")
         if missing is not None:
             line, column = missing
+            cursor = ""
+            if source := row.get("committed_source"):
+                cursor = f"side {source['side']}, limit {min(200, row['end'] - line + 1)}, "
             lines.append(f"- {row['path']}:{row['start']}-{row['end']} "
-                         f"(offset {line}, column_offset {column}, expected_revision {row['revision']})")
+                         f"({cursor}offset {line}, column_offset {column}, expected_revision {row['revision']})")
     return "\n".join([heading, *lines, "Use GOAL_COMPLETE after the required evidence has been read."])
 
 
@@ -86,7 +142,8 @@ def check_required_reads(rows, proofs):
         tip = (requirement["start"], 0)
         end = (requirement["end"] + 1, 0)
         matching = sorted(
-            (row for row in proofs if (row["source"], row["revision"]) == (requirement["path"], requirement["revision"])),
+            (row for row in proofs if (row["source"], row["revision"], row.get("committed_source"))
+             == (requirement["path"], requirement["revision"], requirement.get("committed_source"))),
             key=lambda row: (row["first"], row["first_column"], row["sequence"]),
         )
         used = []

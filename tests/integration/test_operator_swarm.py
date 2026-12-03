@@ -870,6 +870,109 @@ def test_required_read_coverage_does_not_join_different_revisions_or_skip_column
     assert complete["verified"] and complete["ranges"] == [{"receipts": [prefix["id"], rest["id"]]}]
 
 
+def test_required_committed_pages_keep_their_side_through_a_restart(tmp_path):
+    from benchmarks import replacement
+    from wairu.sessions.swarm_retry import SAVED_READ_CHECK
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    replacement.git(workspace, "init", "-q")
+    author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+    line = "é" + "x" * 8300
+    source = workspace / "same.txt"
+    source.write_text(f"{line}\nShared last line\n")
+    patch = workspace / "change.txt"
+    commits = {}
+    for side in ("base", "head"):
+        patch.write_text(side + "\n")
+        replacement.git(workspace, "add", ".")
+        replacement.git(workspace, *author, "commit", "-qm", side)
+        commits[side] = replacement.git(workspace, "rev-parse", "HEAD").strip()
+
+    class Review(DirectReviews):
+        cursor = None
+        first_page = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            query = messages[-1]["content"]
+            step = len(self.requests)
+            if step == 1:
+                assert "Use read_review_file" in query and "side base" in query and "side head" in query
+                return "head", "read_review_file", {"side": "head", "path": "same.txt", "offset": 2, "limit": 1}
+            if step == 2:
+                page = json.loads(replacement.native_feedback(messages, "head")[-1][1])
+                assert page["commit"] == commits["head"] and page["lines"] == ["2|Shared last line"]
+                return "Complete. GOAL_COMPLETE"
+            if step == 3:
+                assert "Required evidence is still missing" in query and "side base" in query and "side head" not in query
+                return "base-first", "read_review_file", {"side": "base", "path": "same.txt", "offset": 1, "limit": 2}
+            if step == 4:
+                page = json.loads(replacement.native_feedback(messages, "base-first")[-1][1])
+                assert page["commit"] == commits["base"] and page["side"] == "base"
+                self.cursor = page["next_read"]
+                [self.first_page] = page["lines"]
+                assert self.cursor["offset"] == 1 and self.cursor["column_offset"] > 8_000
+                return "The partial page suffices. GOAL_COMPLETE"
+            if step == 5:
+                assert "Required evidence is still missing" in query and "side base" in query
+                assert f"offset 1, column_offset {self.cursor['column_offset']}" in query
+                return "base-rest", "read_review_file", self.cursor
+            assert step == 6
+            page = json.loads(replacement.native_feedback(messages, "base-rest")[-1][1])
+            continuation, last = page["lines"]
+            assert page["commit"] == commits["base"] and last == "2|Shared last line"
+            assert self.first_page[2:] + continuation[2:] == line
+            return "Verified both versions. GOAL_COMPLETE"
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_before_retry(self, kind, *args, **body):
+    await record(self, kind, *args, **body)
+    if kind == 'turn.closed' and (body.get('read_evidence') or {}).get('verified') is False:
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_before_retry
+main()
+"""
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        with Path(flags[1]).open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=3\n")
+        cli = Path(sys.executable).with_name("wairu")
+        route = f"deepseek:{replacement.MODEL}"
+        comparison = f'{commits["base"]}..{commits["head"]}'
+        launch = [*flags[:2], "swarm", "run", "--changes", comparison, "--together", "--model", route]
+        code, expired, _, error = replacement.invoke(cli, [*launch, "--require-read", "base:same.txt:1-999"], env, workspace, 45)
+        assert code == 2 and not expired and b"Required lines are unavailable in base:same.txt" in error
+        assert not script.requests
+        code, expired, out, error = replacement.invoke(sys.executable, ["-B", "-c", cut, *launch,
+            "--require-read", "base:same.txt:1-2", "--require-read", "head:same.txt:2-2"], env, workspace, 45)
+        assert code == 74 and not expired and len(script.requests) == 2, (out, error, script.failures)
+        source.write_text("Live checkout has diverged\n")
+        replacement.git(workspace, *author, "commit", "-qam", "new checkout")
+
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        pending = read_swarm(journal, str(workspace), batch["id"])["members"][0]
+        required = pending["required_reads"]
+        assert pending["dispatch_state"] == SAVED_READ_CHECK
+        assert {row["committed_source"]["side"] for row in required} == {"base", "head"}
+        assert len({row["revision"] for row in required}) == 1
+        code, expired, out, error = replacement.invoke(cli, [*flags[:2], "swarm", "resume", batch["id"],
+            "--generation", "1", "--member", "1", "--retry-unknown"], env, workspace, 45)
+        assert code == 0 and not expired, (out, error, script.failures)
+        [member] = json.loads(out)["members"]
+        assert member["state"] == "completed" and member["required_reads"] == required
+        result = member["result"]["read_evidence"]
+        assert result["verified"] and [len(row["receipts"]) for row in result["ranges"]] == [2, 1]
+        assert len(script.requests) == 6 and not script.failures
+
+
 @pytest.mark.parametrize(("recover", "transport"), [
     (False, "buffered"), (True, "buffered"), (True, "guarded"), (True, "native"),
 ], ids=["refuse-incomplete", "recover-buffered", "recover-guarded", "recover-native"])

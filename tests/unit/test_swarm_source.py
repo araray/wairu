@@ -1,6 +1,7 @@
 """Review exact Git objects without consulting the live file contents."""
 
 from benchmarks.replacement import git
+from wairu.sessions.swarm_evidence import check_required_reads
 from wairu.sessions.swarm_source import ReviewFileReader
 
 
@@ -38,3 +39,17 @@ async def test_review_file_pages_keep_the_committed_side_path_and_revision(tmp_p
     assert "error" in await reader.read("src/alias")
     assert "error" in await reader.read("src/../private.txt")
     assert "error" in await reader.read("src/engine.txt", side="HEAD")
+
+
+def test_identical_bytes_from_head_or_the_checkout_cannot_cover_the_base():
+    base = {"side": "base", "commit": "a" * 40, "blob": "b" * 40}
+    head = {**base, "side": "head", "commit": "c" * 40}
+    revision = "sha256:" + "d" * 64
+    required = [{"path": "engine.txt", "start": 2, "end": 2, "revision": revision, "committed_source": base}]
+    live = {"source": "engine.txt", "first": 2, "first_column": 0, "end_position": [3, 0],
+            "revision": revision, "sequence": 1, "id": "1" * 64}
+    other_side = {**live, "sequence": 2, "id": "2" * 64, "committed_source": head}
+    correct = {**live, "sequence": 3, "id": "3" * 64, "committed_source": base}
+    assert check_required_reads(required, [live, other_side])["ranges"] == [{"receipts": [], "missing": [2, 0]}]
+    result = check_required_reads(required, [live, other_side, correct])
+    assert result["verified"] and result["ranges"] == [{"receipts": [correct["id"]]}]

@@ -38,9 +38,11 @@ async def _resolve_commit(workspace, ref):
     return oid
 
 
-def git_review_selector(selector, *, staged=False, unstaged=False, verifications=()):
+def git_review_selector(selector, *, staged=False, unstaged=False, verifications=(), required_reads=()):
     if verifications and (not selector or ".." not in selector or staged or unstaged):
         raise ValueError("Use --verification ASSIGNMENT/RUN_ID with a commit-to-commit --changes review.")
+    if required_reads and (not selector or ".." not in selector or staged or unstaged):
+        raise ValueError("Use --require-read SIDE:PATH:FIRST-LAST with a commit-to-commit --changes review.")
     if staged and unstaged:
         raise ValueError("Choose either --staged or --unstaged.")
     if selector is None and (staged or unstaged):

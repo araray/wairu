@@ -283,6 +283,8 @@ def run_swarm(
     unstaged: bool = typer.Option(False, "--unstaged", help="Review tracked working-tree changes against the index."),
     verification: list[str] = typer.Option([], "--verification", metavar="ASSIGNMENT/RUN_ID",
                                             help="Attach a recorded check for the exact committed comparison."),
+    require_read: list[str] = typer.Option([], "--require-read", metavar="SIDE:PATH:FIRST-LAST",
+                                            help="Require each reviewer to read this range at the captured base or head."),
     together: bool = typer.Option(False, "--together", help="Review the selected Git patch as one cross-file change."),
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
@@ -307,10 +309,13 @@ def run_swarm(
 ) -> None:
     """Run literal or templated assignments, a JSON manifest, or tracked Git reviews."""
     from wairu.sessions.swarm_changes import capture_git_review, git_review_selector
+    from wairu.sessions.swarm_evidence import parse_committed_read_ranges
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        changes = git_review_selector(changes, staged=staged, unstaged=unstaged, verifications=verification)
+        changes = git_review_selector(changes, staged=staged, unstaged=unstaged, verifications=verification,
+                                      required_reads=require_read)
+        required_ranges = parse_committed_read_ranges(require_read)
         if sum((manifest is not None, changes is not None, bool(task), template is not None)) > 1:
             raise ValueError("Choose --task, --template with --item, --manifest or --changes.")
         if bool(item) != (template is not None):
@@ -376,6 +381,8 @@ def run_swarm(
                     "prompt_template": template or "{{item}}", "items": tasks}
             if commits:
                 args["review_commits"] = commits
+            if required_ranges:
+                args["member_required_reads"] = [required_ranges] * len(tasks)
             if compare_models:
                 args.update(compare_models=True, member_models=model)
             elif len(model) > 1:

@@ -46,6 +46,8 @@ def reviewed_commits(opened):
 
 
 def valid_committed_source(source, commits):
+    if not isinstance(source, dict) or source.keys() != {"side", "commit", "blob"}:
+        return False
     side, commit, blob = (source.get(field) for field in ("side", "commit", "blob"))
     return (
         side in ("base", "head") and commit == commits[side]
@@ -93,10 +95,24 @@ class ReviewFileReader:
             rune_id="wairu/swarm/read_review_file",
         )
 
-    async def read(self, path: str, side: str = "head", offset: int = 1, limit: int = 100,
-                   column_offset: int = 0, expected_revision: str = "") -> dict:
+    async def snapshot(self, path, side):
         from llmcore.agents.sandbox.managed_workspace import workspace_path
 
+        path = workspace_path(path)
+        if not any((self.workspace / path).is_relative_to(root) for root in self.roots):
+            raise ValueError("The committed path is outside the workspace reader grants.")
+        commit, blob, data = await read_committed_blob(self.workspace, self.commits[side], path, max_bytes=_FILE_LIMIT)
+        if commit != self.commits[side] or b"\0" in data:
+            raise ValueError("The review requires a regular text file from the selected commit.")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("The committed file is not UTF-8 text.") from exc
+        revision = "sha256:" + hashlib.sha256(data).hexdigest()
+        return path, {"commit": commit, "blob": blob, "side": side}, revision, text.splitlines()
+
+    async def read(self, path: str, side: str = "head", offset: int = 1, limit: int = 100,
+                   column_offset: int = 0, expected_revision: str = "") -> dict:
         if (
             not isinstance(side, str) or side not in self.commits
             or type(offset) is not int or not 1 <= offset <= _MAX_CURSOR
@@ -109,26 +125,15 @@ class ReviewFileReader:
         if not isinstance(expected_revision, str) or (expected_revision and not _REVISION.fullmatch(expected_revision)):
             return {"error": "Use the revision from a previous committed read."}
         try:
-            path = workspace_path(path)
-            if not any((self.workspace / path).is_relative_to(root) for root in self.roots):
-                return {"error": "The committed path is outside the workspace reader grants."}
-            commit, blob, data = await read_committed_blob(
-                self.workspace, self.commits[side], path, max_bytes=_FILE_LIMIT,
-            )
-            if commit != self.commits[side] or b"\0" in data:
-                return {"error": "The review requires a regular text file from the selected commit."}
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            return {"error": "The committed file is not UTF-8 text."}
+            path, source, revision, lines = await self.snapshot(path, side)
         except (OSError, ValueError) as exc:
             return {"error": str(exc)}
-        revision = "sha256:" + hashlib.sha256(data).hexdigest()
         if expected_revision and revision != expected_revision:
             return {"error": "The requested revision does not match the committed file."}
-        page = snapshot_line_page(Path(path), text.splitlines(), revision, offset, limit, column_offset, _PAGE_CHARACTERS)
+        page = snapshot_line_page(Path(path), lines, revision, offset, limit, column_offset, _PAGE_CHARACTERS)
         if cursor := page.get("next_read"):
             cursor["side"] = side
-        return {**page, "commit": commit, "blob": blob, "side": side}
+        return {**page, **source}
 
 
 def is_review_file_reader(definition):

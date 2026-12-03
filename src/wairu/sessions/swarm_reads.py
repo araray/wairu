@@ -78,7 +78,7 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
         if committed:
             body["committed_source"] = {key: page[key] for key in ("side", "commit", "blob")}
             committed_feedback.append(message.id)
-        elif getattr(inbox, "required_reads", ()):
+        if getattr(inbox, "required_reads", ()):
             next_read = page.get("next_read") or {}
             body["end_position"] = (
                 [last, next_read["column_offset"]] if next_read.get("offset") == last else [last + 1, 0]

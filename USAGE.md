@@ -1964,6 +1964,15 @@ printed on the receipt. Repeat the option to give a seat both the base
 and head pages. `--source-ref COMMIT` requires every Git grant to match
 that commit.
 
+Repeat `--require-read SIDE:PATH:FIRST-LAST` to require verified coverage of
+specific lines in a commit review. Each reviewer must receive all requested
+ranges before Wairu accepts completion. The AVUI launch preview shows the
+requirements, and the completed worker lists the receipts that covered them.
+
+```text
+/review main..HEAD --require-read base:tests/test_engine.py:38-44 --require-read head:tests/test_engine.py:40-48
+```
+
 Add `--verification ASSIGNMENT/RUN_ID` to either launch command to give
 reviewers a recorded worktree check for the exact commit pair. Use a
 commit-to-commit `--changes` selection. Repeat the option to select up to

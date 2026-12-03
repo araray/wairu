@@ -125,11 +125,15 @@ def _conversation_route(session) -> str | None:
 
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
                        reviewed_preset=None, member_workers=None, member_worktrees=None, expected_destinations=None,
-                       reviewed_checks=None):
+                       reviewed_checks=None, review_commits=None):
     template = flags.template
     if template is not None:
         check_inline_template(template, tasks)
     args = {"description": "Operator review", "prompt_template": template or "{{item}}", "items": list(tasks)}
+    if review_commits:
+        args["review_commits"] = review_commits
+        if flags.require_read:
+            args["member_required_reads"] = [flags.require_read] * len(tasks)
     if flags.stream:
         args["stream"] = True
     if flags.member_timeout is not None:
@@ -265,6 +269,7 @@ LAUNCH_OPTIONS = {
     "--staged": (0, False, "Compare the Git index with HEAD or a selected base"),
     "--unstaged": (0, False, "Compare the tracked working tree with the Git index"),
     "--verification": (1, True, "Attach a recorded check as ASSIGNMENT/RUN_ID to a commit review"),
+    "--require-read": (1, True, "Require each reviewer to read SIDE:PATH:FIRST-LAST in the reviewed commits"),
     "--together": (0, False, "Review the selected Git patch as one cross-file change"),
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
@@ -289,6 +294,7 @@ LAUNCH_OPTIONS = {
 
 def _launch_flags(arguments):
     from wairu.sessions.swarm_changes import git_review_selector
+    from wairu.sessions.swarm_evidence import parse_committed_read_ranges
     from wairu.sessions.swarm_index import parse_review_index
 
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -307,7 +313,9 @@ def _launch_flags(arguments):
         raise ValueError(_LAUNCH_USAGE) from exc
     flags.changes = git_review_selector(
         flags.changes, staged=flags.staged, unstaged=flags.unstaged, verifications=flags.verification,
+        required_reads=flags.require_read,
     )
+    flags.require_read = parse_committed_read_ranges(flags.require_read or ())
     manifest_selected = flags.manifest is not None
     templated = flags.template is not None
     if flags.item and not templated:
@@ -657,9 +665,8 @@ class OperatorSwarmLaunch:
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
                 reviewed_preset=self.reviewed_preset, member_worktrees=member_worktrees,
                 expected_destinations=expected_destinations, reviewed_checks=self.reviewed_checks,
+                review_commits=self.review_commits,
             )
-            if self.review_commits:
-                args["review_commits"] = self.review_commits
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):
             budget, submission, _ = self._bind_follow_up(jobs, args)

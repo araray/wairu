@@ -1262,8 +1262,10 @@ class LocalSwarm:
                 from wairu.sessions.swarm_evidence import validate_required_reads
 
                 if not _operator_submission or not _operator_submission.requires_reads or tower_launch:
-                    raise ValueError("Required reads need an operator manifest")
-                member_required_reads = validate_required_reads(member_required_reads, len(items))
+                    raise ValueError("Required reads need an operator submission")
+                member_required_reads = validate_required_reads(
+                    member_required_reads, len(items), commits=_operator_submission.review_commits,
+                )
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
             if compare_models:
@@ -1426,7 +1428,7 @@ class LocalSwarm:
                         self.journal, receipt.workspace, scoped, collection=collection, generation=selected_generation,
                     ))
                     scoped = [*scoped, (index_reader.definition(), None)]
-                commits = None
+                commits, git_reader = None, None
                 if _operator_submission:
                     from wairu.sessions.swarm_follow_up import follow_review_commits
 
@@ -1535,12 +1537,16 @@ class LocalSwarm:
                     role_manifest = freeze_roles(packets, base, scoped)
                 required_reads = None
                 if member_required_reads:
-                    from wairu.sessions.swarm_evidence import bind_required_reads
+                    from wairu.sessions.swarm_evidence import bind_committed_required_reads, bind_required_reads
 
-                    required_reads = await asyncio.to_thread(
-                        bind_required_reads, receipt.workspace, [[] for _ in sources] + member_required_reads,
-                        policy.get("readers", {}).get("read_file_lines", []), packets, checkout_mounts,
-                    )
+                    ranges = [[] for _ in sources] + member_required_reads
+                    if _operator_submission.review_commits:
+                        required_reads = await bind_committed_required_reads(ranges, git_reader, packets)
+                    else:
+                        required_reads = await asyncio.to_thread(
+                            bind_required_reads, receipt.workspace, ranges,
+                            policy.get("readers", {}).get("read_file_lines", []), packets, checkout_mounts,
+                        )
                 worker_checkpoint = None
                 if worker_store:
                     from wairu.subagents import subagent_system_prompt

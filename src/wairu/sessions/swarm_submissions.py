@@ -198,7 +198,7 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         minimum=minimum_fresh,
     )
     if "member_required_reads" in args:
-        validate_required_reads(args["member_required_reads"], len(items))
+        validate_required_reads(args["member_required_reads"], len(items), commits=args.get("review_commits"))
     compare = "compare_models" in args
     if compare:
         if (args["compare_models"] is not True or len(items) != 1 or minimum_fresh > 1
@@ -436,7 +436,7 @@ def valid_reader_grants(workspace, readers):
 
 
 def operator_admission(body, workspace):
-    reviewed_commits(body)
+    commits = reviewed_commits(body)
     if "worker_replay_scope" in body and (
         type(body["worker_replay_scope"]) is not int or body["worker_replay_scope"] != OPERATOR_REPLAY_SCOPE
         or not isinstance(body.get("operator_submission"), dict) or body["operator_submission"].get("version") not in (1, 3, 4)
@@ -470,7 +470,9 @@ def operator_admission(body, workspace):
     if "member_required_reads" in body or "requires_reads" in marker:
         if marker.get("requires_reads") is not True:
             raise ValueError("Required reads need an operator submission")
-        validate_required_reads(body.get("member_required_reads"), len(body["items"]), admitted=True)
+        if commits and "review_source_receipts" not in body:
+            raise ValueError("Required committed reads need the Git source receipt policy")
+        validate_required_reads(body.get("member_required_reads"), len(body["items"]), admitted=True, commits=commits)
     if "key_destination" in marker:
         destination = marker["key_destination"]
         routes = manifest_routes(body)

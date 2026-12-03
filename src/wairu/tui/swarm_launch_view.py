@@ -313,7 +313,11 @@ class SwarmLaunchView(Stack):
     def _open_assignment_preview(self, index):
         item = self.worker_tasks[index]
         if self.launch.change_assignments:
-            prompt = display_assignment_text(self.launch.change_assignments[item])
+            prompt = self.launch.change_assignments[item]
+            if ranges := self.launch.flags.require_read:
+                requirements = "\n".join(f"{row['side']}:{row['path']}:{row['start']}-{row['end']}" for row in ranges)
+                prompt = f"Required committed reads\n{requirements}\n\n{prompt}"
+            prompt = display_assignment_text(prompt)
             title, identifier = "Captured Git assignment", "swarm-git-patch"
         else:
             from wairu.plugins.swarm import ITEM
