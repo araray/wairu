@@ -196,8 +196,8 @@ def require_draft_checkpoint(checkout, checkpoint, check):
             raise UnsettledTurn("draft_check_changed", "The checked draft changed before the repair request")
 
 
-def seal_failed_draft(worker, iterations):
-    """Seal only the newest failed draft in a fully closed worker conversation."""
+def seal_failed_draft(worker, iterations, *, inherited=None):
+    """Seal the newest failed draft, including an admitted unchanged follow-up."""
     for iteration in reversed(range(iterations)):
         turn = worker.turn(iteration)
         if not turn.load_if_started() or turn.closed is None:
@@ -207,7 +207,9 @@ def seal_failed_draft(worker, iterations):
                 return None
             require_repair_checkpoint(worker, draft)
             return {"turn": turn.id, "checkpoint": draft["checkpoint"], "failure": draft_repair_pin(draft)}
-    return None
+    if inherited is not None:
+        require_draft_checkpoint(worker.checkout, inherited["checkpoint"], inherited["failure"])
+    return inherited
 
 
 def valid_failed_draft(seal):
@@ -228,7 +230,16 @@ def read_failed_draft_in(db, workspace, seal, source, *, publisher=None):
         raise ValueError("The failed draft's saved edit is unavailable")
     worker = json.loads(row["opening"])["worker"]
     if publisher is not None and (worker["batch"], worker["member"]) != publisher:
-        raise ValueError("The failed draft belongs to another writer")
+        from wairu.sessions.swarm_submissions import bound_verifications
+
+        batch, ordinal = publisher
+        opening = db.execute("""SELECT e.kind,e.body,e.digest FROM streams s JOIN events e ON e.stream=s.id
+            WHERE s.id=? AND s.workspace=? AND s.category='swarm' AND e.seq=1 AND e.kind='batch.opened'""",
+            (batch, workspace)).fetchone()
+        manifest = _event_body(opening, label="failed draft follow-up admission") if opening else {}
+        admitted = bound_verifications(manifest.get("operator_submission", {})).get(str(ordinal), {})
+        if admitted != {"verification": source, "recheck": True, "draft_failure": seal}:
+            raise ValueError("The failed draft belongs to another writer")
     edit = _event_body(row, label="failed draft edit")
     if not edit["executed"] or not edit["result"]["success"] or edit["result"]["tool_name"] not in _EDITS:
         raise ValueError("The failed draft has no matching settled edit")

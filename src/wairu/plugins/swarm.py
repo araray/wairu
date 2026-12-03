@@ -2601,7 +2601,10 @@ class LocalSwarm:
                 from wairu.sessions.swarm_draft_checks import seal_failed_draft
 
                 try:
-                    result.failed_draft = await asyncio.to_thread(seal_failed_draft, recorded_workers[position - 1], result.iterations)
+                    inherited = (verifications or {}).get(str(ordinal), {}).get("draft_failure")
+                    result.failed_draft = await asyncio.to_thread(
+                        seal_failed_draft, recorded_workers[position - 1], result.iterations, inherited=inherited,
+                    )
                 except (OSError, ValueError, sqlite3.Error, StopBeforeDispatch) as exc:
                     logging.getLogger(__name__).debug("No settled failed draft: %s", exc)
             await receipt.member_event(

@@ -8646,6 +8646,8 @@ If a writer stops with a sealed failed draft, use the draft run from
 **Failed checks** on the failed writer's result. The successor receives the
 saved diagnostic and keeps the same checkout. Its draft check must pass
 before Wairu can mark it complete and offer to commit it.
+If the follow-up stops before making an edit, its original failed run can
+be used again while the checked files and draft ref still match.
 
 #### Repair several writers and start fresh reviewers together
 
