@@ -204,6 +204,60 @@ def test_openrouter_repairs_a_proposal_for_an_unadvertised_headless_tool(coding,
     assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
 
 
+def test_openrouter_recovers_the_workspace_path_hint_from_a_saved_read(coding, router_script, monkeypatch):
+    from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    workspace = source.parent
+
+    def respond(body):
+        grep = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "grep")
+        description = grep["parameters"]["properties"]["path"]["description"]
+        assert 'Use "."' in description and "Omit the workspace folder name" in description
+        feedback = [row for row in body["messages"] if row["role"] == "tool"]
+        if len(wire) == 3:
+            observed = json.loads(feedback[-1]["content"])
+            assert feedback[-1]["tool_call_id"] == "corrected-path" and observed["count"] == 1
+            return 200, [({"content": "Located the assignment."}, "stop")]
+        if len(wire) == 1:
+            identity, path = "repeated-prefix", workspace.name
+            assert not feedback
+        else:
+            assert len(wire) == 2
+            [failure] = feedback
+            observed = json.loads(failure["content"])
+            assert failure["tool_call_id"] == "repeated-prefix" and observed["error_code"] == "workspace_path_prefix"
+            identity, path = "corrected-path", observed["suggested_path"]
+            assert path == "."
+        call = {"index": 0, "id": identity, "type": "function", "function": {
+            "name": "grep", "arguments": json.dumps({"pattern": "answer", "path": path, "include": "fixture.py"}),
+        }}
+        return 200, [({"tool_calls": [call]}, "tool_calls")]
+
+    router_script["respond"] = respond
+    add = CodingReceipts.add
+
+    async def interrupt(self, kind, *args, **kwargs):
+        await add(self, kind, *args, **kwargs)
+        if kind == "tool.result" and kwargs.get("step") == 0:
+            raise UnsettledTurn("fixture_interrupted", "Stopped after recording the path hint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodingReceipts, "add", interrupt)
+        first = invoke(*start[:-1], "Find the answer assignment.")
+    assert first.exit_code == 1 and "Stopped after recording the path hint" in first.output
+    assert len(wire) == len(accounting) == 1
+    turn_id = json.loads(first.stdout)["turn_id"]
+    result = invoke("--resume-turn", turn_id, "--model", f"router-fixture:{MODEL}", "--allowed-tools", "edit_file",
+                    "--output-format", "json")
+    assert result.exit_code == 0 and json.loads(result.stdout)["response"] == "Located the assignment.", result.output
+    assert len(wire) == len(accounting) == 3
+    rows = default_journal().events(str(workspace), "coding", turn_id)
+    assert [row["body"]["step"] for row in rows if row["kind"] == "effect.started"] == [0, 1]
+    assert source.read_text() == "answer = 0\n"
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
+
+
 @pytest.mark.parametrize("effort", [None, "low"], ids=["default", "low"])
 def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resume(coding, router_script, monkeypatch, effort):
     from wairu.sessions.coding_receipts import UnsettledTurn

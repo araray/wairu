@@ -8,6 +8,7 @@ import json
 import sys
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,6 +57,57 @@ async def test_reference_root_opens_native_readers_without_extending_edits(tmp_p
         file_reference_dirs.reset(token)
     assert "outside allowed directories" in (await files.read_file_lines(str(source)))["error"]
     assert source.read_text() == "fixture reference line\n"
+
+
+async def test_repeated_workspace_prefix_offers_a_path_without_searching_it(tmp_path, monkeypatch):
+    from wairu.plugins.workspace import read_path_hint_scope
+
+    workspace = tmp_path / "chess"
+    engine = workspace / "engine"
+    engine.mkdir(parents=True)
+    (engine / "main.cpp").write_text("int perft();\n")
+    (workspace / "jump").symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.chdir(workspace)
+    files = FilesPlugin(config={"allowed_dirs": [str(workspace)]})
+    await files.initialize()
+
+    assert await files.grep("perft", "chess") == {"error": "Path not found: chess"}
+    with read_path_hint_scope(True):
+        blocked = await files.grep("perft", "chess")
+        assert blocked["suggested_path"] == "." and blocked["error_code"] == "workspace_path_prefix"
+        assert "matches" not in blocked and "files" not in blocked
+        assert (await files.grep("perft", path=blocked["suggested_path"]))["count"] == 1
+        assert (await files.list_dir("chess/engine"))["suggested_path"] == "engine"
+        assert (await files.read_file_lines("chess/engine/main.cpp"))["suggested_path"] == "engine/main.cpp"
+        assert "suggested_path" not in await files.glob("*.cpp", "chess/engine/main.cpp")
+        assert "suggested_path" not in await files.grep("perft", "chess/missing")
+        assert "suggested_path" not in await files.grep("perft", "chess/jump")
+        assert "suggested_path" not in await files.grep("perft", str(workspace / "chess"))
+        (workspace / "chess").mkdir()
+        (workspace / "chess/same-name.txt").write_text("perft in the real child\n")
+        [match] = (await files.grep("perft", "chess"))["matches"]
+        assert match["file"] == str(workspace / "chess/same-name.txt")
+
+
+async def test_repeated_prefix_hint_uses_the_worker_checkout_and_its_grants(tmp_path, monkeypatch):
+    from wairu.plugins.workspace import read_path_hint_scope
+    from wairu.sessions.swarm_worktrees import WorkerCheckout
+
+    origin, assignment = tmp_path / "origin", tmp_path / "assignment"
+    origin.mkdir()
+    assignment.mkdir()
+    (assignment / "owned.txt").write_text("perft worker source\n")
+    monkeypatch.chdir(origin)
+    worktrees = SimpleNamespace(check_worker_checkout=lambda binding: None)
+    files = FilesPlugin(config={"allowed_dirs": [str(assignment)]})
+    files.worker_checkout = WorkerCheckout(worktrees, {"path": str(assignment), "owned_paths": ["owned.txt"]})
+    await files.initialize()
+
+    with read_path_hint_scope(True):
+        assert (await files.grep("perft", "assignment"))["suggested_path"] == "."
+        assert (await files.read_file_lines("assignment/owned.txt"))["suggested_path"] == "owned.txt"
+        assert "suggested_path" not in await files.grep("perft", "origin")
+        assert "suggested_path" not in await files.grep("perft", "assignment/.git/config")
 
 
 class TestPluginMetadata:

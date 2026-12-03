@@ -69,6 +69,7 @@ from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import observe_write_images
+from wairu.plugins.workspace import read_path_hint_scope
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
     EDITOR_HANDOFF_DIFF_LIMIT,
@@ -208,7 +209,7 @@ from wairu.sessions.tool_outcomes import (
     FLAT_TOOL_REPAIR_POLICIES,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
-    NAMED_EDIT_FIELDS_POLICY,
+    NAMED_EDIT_FIELDS_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
@@ -225,6 +226,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
+    WORKSPACE_PATH_FIELDS_POLICY,
     allow_tool_proposal_repair,
     compact_search_feedback,
     empty_tool_synthesis,
@@ -803,11 +805,25 @@ def _with_named_edit_fields(tool):
     )
 
 
+def _with_workspace_read_paths(tool):
+    if not _foreground_file_read(tool):
+        return tool
+    description = "Relative paths start at the active workspace or assigned worktree. Omit the workspace folder name."
+    if tool.name != "read_file_lines":
+        description += ' Use "." to start at the workspace root.'
+    parameters = {**tool.parameters, "path": {**tool.parameters["path"], "description": description}}
+    if tool.name == "glob":
+        parameters["pattern"] = {**parameters["pattern"], "description": "Glob relative to the selected path."}
+    return replace(tool, parameters=parameters)
+
+
 def _coding_file_defaults(tool, source, validation_policy):
     if source is None:
         tool = _with_atomic_edit_default(tool)
-        if validation_policy == NAMED_EDIT_FIELDS_POLICY:
+        if validation_policy in NAMED_EDIT_FIELDS_POLICIES:
             tool = _with_named_edit_fields(tool)
+        if validation_policy == WORKSPACE_PATH_FIELDS_POLICY:
+            tool = _with_workspace_read_paths(tool)
     return _with_dependency_filter_default(_with_grouped_grep_default(tool))
 
 
@@ -4080,7 +4096,7 @@ class ToolDispatcher:
             with provider_tool_scope(
                 tool_route, guarded=self._spend_guard is not None,
                 observe_usage=lambda name, usage: self._record_usage(usage, provider_tool=name),
-            ):
+            ), read_path_hint_scope(self.coding_loop and host_validation_policy == WORKSPACE_PATH_FIELDS_POLICY):
                 round_results = await self._run_tool_step(
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,

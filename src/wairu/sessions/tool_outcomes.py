@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
+from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
@@ -38,8 +39,11 @@ SCHEMA_FIELDS_TOOL_VALIDATION_POLICY = 7
 BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY = 8
 # Version 9 declares the named item fields of the native single-file editor.
 NAMED_EDIT_FIELDS_POLICY = 9
-HOST_TOOL_VALIDATION_POLICY = NAMED_EDIT_FIELDS_POLICY
-BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES = (BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, NAMED_EDIT_FIELDS_POLICY)
+# Version 10 describes native workspace paths and identifies a repeated root prefix.
+WORKSPACE_PATH_FIELDS_POLICY = 10
+HOST_TOOL_VALIDATION_POLICY = WORKSPACE_PATH_FIELDS_POLICY
+NAMED_EDIT_FIELDS_POLICIES = (NAMED_EDIT_FIELDS_POLICY, WORKSPACE_PATH_FIELDS_POLICY)
+BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES = (BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, *NAMED_EDIT_FIELDS_POLICIES)
 TOOL_SCHEMA_FIELD_POLICIES = (SCHEMA_FIELDS_TOOL_VALIDATION_POLICY, *BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES)
 TOOL_SCHEMA_POLICIES = (SCHEMA_LIMITS_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_FIELD_POLICIES)
 MAX_TOOL_PROPOSAL_REPAIRS = 3
@@ -128,7 +132,7 @@ OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is i
 TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "approval_expired", "stale_target", "unavailable", "timeout", "execution_failed",
-    "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED,
+    "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
 })
 
 
@@ -309,11 +313,14 @@ def tool_error_summary(result: dict) -> dict[str, str]:
     payload = result.get("result")
     if (
         "error_code" not in result and result.get("success") is True
-        and result.get("tool_name") in ("write_file", "patch_file", "edit_file", PATCH_FILES)
-        and isinstance(payload, dict) and payload.get("error_code") == DIRECTORY_BUSY
+        and isinstance(payload, dict)
         and isinstance(payload.get("error"), str) and payload["error"]
     ):
-        return {"error_code": DIRECTORY_BUSY}
+        code, name = payload.get("error_code"), result.get("tool_name")
+        if code == DIRECTORY_BUSY and name in ("write_file", "patch_file", "edit_file", PATCH_FILES):
+            return {"error_code": DIRECTORY_BUSY}
+        if code == WORKSPACE_PATH_PREFIX and name in ("list_dir", "grep", "glob", "read_file_lines"):
+            return {"error_code": WORKSPACE_PATH_PREFIX}
     return {}
 
 

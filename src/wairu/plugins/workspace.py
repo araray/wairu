@@ -7,6 +7,17 @@ from pathlib import Path
 from uuid import uuid4
 
 file_reference_dirs: ContextVar[tuple[str, ...]] = ContextVar("file_reference_dirs", default=())
+WORKSPACE_PATH_PREFIX = "workspace_path_prefix"
+read_path_hints: ContextVar[bool] = ContextVar("read_path_hints", default=False)
+
+
+@contextmanager
+def read_path_hint_scope(enabled: bool):
+    token = read_path_hints.set(enabled)
+    try:
+        yield
+    finally:
+        read_path_hints.reset(token)
 
 
 def resolve_workspace_path(path: str, allowed_dirs: list[str], *, reference_dirs: tuple[str, ...] = ()) -> Path:

@@ -346,7 +346,7 @@ def test_pool_context_preview_is_free_and_tracked_send_compares_each_reached_rou
         assert attempt["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
 
 
-@pytest.mark.parametrize("schema_budget", [0, 2304], ids=["regular", "bounded"])
+@pytest.mark.parametrize("schema_budget", [0, 3072], ids=["regular", "bounded"])
 def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_path, monkeypatch, schema_budget):
     for package in ("avui", "openai", "mcp"):
         pytest.importorskip(package)
@@ -494,7 +494,7 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
     workspace.mkdir()
     evidence = "Unique text from a real file read."
     (workspace / "evidence.txt").write_text(evidence + "\n")
-    budget = 2304
+    budget = 3072
 
     class Script:
         def __init__(self):
@@ -550,7 +550,8 @@ main()
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
         original = config.read_text()
-        args = ["--config", str(config), "--output-format", "json", "--provider", "deepseek", "--model", fixture.MODEL]
+        args = ["--config", str(config), "--output-format", "json", "--provider", "deepseek", "--model", fixture.MODEL,
+                "--allowed-tools", "edit_file,run_command"]
         open_turn = ["--record-turn", "-p", "Read evidence.txt with both file readers."]
         entry = Path(sys.executable).with_name("wairu")
         code, timed_out, output, error = fixture.invoke(entry, [*args, *open_turn], env, workspace, 45)
@@ -567,7 +568,7 @@ main()
         config.write_text(original)
         resume = [*args, "--resume-turn", match[1]]
         code, timed_out, output, error = fixture.invoke(entry, resume, env, workspace, 45)
-        assert code == 0 and not timed_out, error.decode()
+        assert code == 0 and not timed_out, (output.decode(), error.decode())
         assert json.loads(output)["response"] == "Verified both file reads."
         assert len(script.sizes["compact"]) == 4 and len(script.sizes["full"]) == 3
         assert script.sizes["compact"][0] < budget < script.sizes["full"][0] and not script.failures
