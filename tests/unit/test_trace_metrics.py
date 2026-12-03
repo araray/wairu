@@ -67,6 +67,7 @@ def test_metrics_group_routes_and_pool_samples_without_mixing_shareable_exports(
                    "statuses": {"429": 1}, "fallback_attempts": 1},
         "shareable": {"attempts": 1, "outcomes": {"returned": 1}, "statuses": {}, "fallback_attempts": 0},
     }
+    assert report["native_unconfirmed"] == {"observations": 1, "verified_saved_replies": 0, "without_verified_reply": 1}
     timing = report["timing"]
     assert timing["provider_adapter"] == {
         "measured": 3, "unmeasured": 2, "min_ns": 40 * MS, "p50_ns": 140 * MS,

@@ -4449,7 +4449,9 @@ their native token counts and the settled amount by route and quoted effort.
 An original capture and its resume count the same settled request once. A
 resume can contribute a verified reply even when the original capture is
 outside the selection. The report also shows the original provider outcomes
-and counts accounting lookups by source and HTTP status.
+and counts accounting lookups by source and HTTP status. For initially
+unconfirmed native observations, it shows how many have a verified saved
+reply and how many still lack one in the selected evidence.
 
 The report marks interrupted, replaced, missing and duplicate captures.
 Shareable exports contribute their own outcome counts and keep their timings

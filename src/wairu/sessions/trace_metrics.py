@@ -73,15 +73,23 @@ def _adopted_totals(replies):
     }
 
 
+def _provider_observation_key(run, attempt):
+    return run, attempt["attempt"], attempt["provider_attempt"]
+
+
 class _AdoptedReplyMetrics:
     def __init__(self):
         self.requests = {}
         self.conflicts = set()
+        self.unconfirmed = defaultdict(set)
 
     def observe(self, report):
         for attempt in report.get("provider_attempts", ()):
             if adoption := attempt.get("reply_adoption"):
                 self._observe(report["turn_id"], adoption, observed=True)
+                if attempt["outcome"] == "unconfirmed":
+                    key = report["turn_id"], adoption["request_sequence"]
+                    self.unconfirmed[key].add(_provider_observation_key(report["run"], attempt))
         for adoption in report.get("earlier_reply_adoptions", ()):
             self._observe(report["turn_id"], adoption, observed=False)
 
@@ -113,6 +121,10 @@ class _AdoptedReplyMetrics:
             "conflicting_requests": len(self.conflicts),
             "routes": routes,
         }
+
+    def resolved_unconfirmed(self, observations):
+        resolved = {row for key in self.requests for row in self.unconfirmed.get(key, ())}
+        return len(observations & resolved)
 
 
 class _AccountingMetrics:
@@ -147,6 +159,7 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
     accounting = defaultdict(_AccountingMetrics)
     adopted = _AdoptedReplyMetrics()
     phases, routes = defaultdict(list), defaultdict(_AttemptMetrics)
+    unconfirmed = set()
     runs, files = set(), set()
     remaining = _MAX_BYTES
     for source in paths:
@@ -204,6 +217,8 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
             attempts[kind].observe(item)
             if not portable:
                 routes[tuple(item.get(key) for key in _ROUTE_KEYS)].observe(item, route=True)
+                if item["outcome"] == "unconfirmed":
+                    unconfirmed.add(_provider_observation_key(run, item))
         capture.update(state="read", kind=kind, closed=report["closed"], attempts=len(observations),
                        missing_file_events=coverage["missing_file_events"] if portable else report["missing_events"],
                        missing_provider_observations=missing, provider_unavailable_calls=unavailable)
@@ -219,11 +234,14 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
     route_rows = [stats.route(identity) for identity, stats in routes.items()]
     route_rows.sort(key=lambda row: (-row["attempts"], *(row[key] or "" for key in _ROUTE_KEYS)))
     settlements = adopted.report()
+    verified = adopted.resolved_unconfirmed(unconfirmed)
     return {
         "schema": "wairu.trace.metrics.v1", "scope": scope, "captures": captures,
         "provider_attempts": {kind: stats.report() for kind, stats in attempts.items()},
         **({"accounting": {kind: stats.report() for kind, stats in sorted(accounting.items())}} if accounting else {}),
         **({"adopted_replies": settlements} if settlements is not None else {}),
+        **({"native_unconfirmed": {"observations": len(unconfirmed), "verified_saved_replies": verified,
+                                   "without_verified_reply": len(unconfirmed) - verified}} if unconfirmed else {}),
         "timing": {key: _distribution(phases[key]) for key in _LABELS if phases[key]},
         "routes": route_rows,
     }
@@ -285,6 +303,9 @@ def format_trace_metrics(report):
                          f" · {stats['fallback_attempts']:,} fallback attempts{redaction}")
             if stats["statuses"]:
                 lines.append("  " + " · ".join(f"HTTP {status} ({count:,})" for status, count in stats["statuses"].items()))
+            if kind == "native" and (pending := report.get("native_unconfirmed")):
+                lines.append(f"  Unconfirmed observations · {pending['verified_saved_replies']:,} with verified saved replies"
+                             f" · {pending['without_verified_reply']:,} without verified replies in this report")
     for kind, stats in report.get("accounting", {}).items():
         sources = " · ".join(f"{count:,} {name}" for name, count in stats["sources"].items())
         lines.append(f"{kind.capitalize()} OpenRouter accounting · {stats['lookups']:,} lookups · {sources}")

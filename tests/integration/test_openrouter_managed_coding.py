@@ -538,6 +538,7 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     assert settled["routes"][0]["configured_instance"] == "router-fixture"
     assert combined["provider_attempts"]["native"]["attempts"] == 2
     assert combined["provider_attempts"]["native"]["outcomes"]["unconfirmed"] == 1
+    assert combined["native_unconfirmed"] == {"observations": 1, "verified_saved_replies": 1, "without_verified_reply": 0}
     only_resume = json.loads(invoke("trace", "metrics", str(recovered_trace)).stdout)["adopted_replies"]
     assert only_resume["requests"] == 1 and only_resume["with_provider_observation"] == 0
     assert only_resume["settled_nano_usd"] == 357
@@ -656,6 +657,9 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     metrics = json.loads(invoke("trace", "metrics", str(copy), str(trace)).stdout)
     assert [row["state"] for row in metrics["captures"]] == ["read", "duplicate"]
     assert metrics["adopted_replies"]["requests"] == 1
+    assert metrics["native_unconfirmed"] == {"observations": 1, "verified_saved_replies": 1, "without_verified_reply": 0}
+    rendered = invoke("trace", "metrics", str(copy), str(trace), "--tree")
+    assert rendered.exit_code == 0 and "1 with verified saved replies · 0 without verified replies" in rendered.stdout
     assert metrics["adopted_replies"]["routes"][0]["reasoning_effort"] == "low"
     assert metrics["accounting"]["native"]["lookups"] == 6
     assert metrics["timing"]["accounting_recovery"]["measured"] == 1
