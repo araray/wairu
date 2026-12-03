@@ -59,6 +59,11 @@ def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_
     assert len(wire) == len(accounting) == 7
     assert "Recheck your conclusion" in wire[-1]["messages"][-1]["content"]
 
+    router_script["prompt_price"] = "0.0000000357"
+    repriced = invoke("swarm", "follow", continued["agent_id"], "Check the saved results once more.")
+    assert "endpoint tariff changed" in repriced.output
+    assert len(wire) == len(accounting) == 7
+
     with journal.transaction(write=True) as db:
         db.execute("UPDATE spend_attempts SET receipt=json_set(receipt, '$.reported_fee_usd', '0.0000003565') "
                    "WHERE budget=? AND attempt=?", (budget, usage["attempts"][0]["id"]))

@@ -62,7 +62,7 @@ def coding(tmp_path, monkeypatch, router_script):
                 "model_id": MODEL, "tag": ENDPOINT, "provider_name": UPSTREAM, "context_length": 32768,
                 "max_completion_tokens": 256,
                 "supported_parameters": router_script.get("catalog_parameters", ["max_tokens", "tools"]),
-                "pricing": {"prompt": "0.0000000356", "completion": "0.0000000815"},
+                "pricing": {"prompt": router_script.get("prompt_price", "0.0000000356"), "completion": "0.0000000815"},
             }]}}
         if path == "/api/v1/generation":
             generation = request.url.params["id"]
