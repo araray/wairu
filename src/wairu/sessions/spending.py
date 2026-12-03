@@ -352,13 +352,13 @@ class BudgetLedger:
                 query += " AND substr(owner,1,?)=?"
                 params += (len(owner_prefix), owner_prefix)
             records = [_attempt_record(row) for row in db.execute(query + " ORDER BY rowid", params)]
-            if _has_table(db, "openrouter_council_completions"):
-                saved = {row["attempt"] for row in db.execute(
-                    "SELECT attempt FROM openrouter_council_completions WHERE budget=?", (budget,),
-                )}
-                for record in records:
-                    if record["id"] in saved and record["state"] in {"unknown", "settled"}:
-                        record["completion_saved"] = True
+            saved = set()
+            for table in ("openrouter_council_completions", "openrouter_native_completions"):
+                if _has_table(db, table):
+                    saved.update(row["attempt"] for row in db.execute(f"SELECT attempt FROM {table} WHERE budget=?", (budget,)))
+            for record in records:
+                if record["id"] in saved and record["state"] in {"unknown", "settled"}:
+                    record["completion_saved"] = True
             summary["attempts"] = records
         return summary
 
@@ -697,6 +697,17 @@ class BudgetLedger:
                     AND EXISTS (SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=? AND owner=? AND state='settled')""",
                     (budget, key, budget, key, owner))
 
+    def openrouter_native_completion_state_in(self, db, budget, owner, key):
+        """Read the accounting state of a private native reply without opening its payload."""
+        if _has_table(db, "openrouter_native_completions"):
+            row = db.execute("""SELECT a.state FROM openrouter_native_completions p
+                JOIN spend_attempts a USING (budget,attempt) JOIN budgets b ON b.id=p.budget
+                WHERE b.workspace=? AND p.budget=? AND p.attempt=? AND a.owner=?""",
+                (self.workspace, budget, key, owner)).fetchone()
+            if row is not None:
+                return row["state"]
+        return None
+
     def _stage_council_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
         parts = owner.split("/", 2)
         if (len(parts) != 3 or parts[0] != "council"
@@ -926,11 +937,12 @@ class BudgetGuard:
         return result
 
     async def stage_openrouter_native_completion(self, key, generation_id, pending):
-        _, cancelled = await _finish_spend_write(asyncio.to_thread(
+        result, cancelled = await _finish_spend_write(asyncio.to_thread(
             self.ledger.stage_openrouter_native_completion, self.budget, self.owner, key, generation_id, pending,
         ))
         if cancelled:
             raise asyncio.CancelledError
+        return result[1]
 
     async def read_openrouter_native_completion(self, key):
         return await asyncio.to_thread(self.ledger.read_openrouter_native_completion, self.budget, self.owner, key)

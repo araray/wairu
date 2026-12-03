@@ -3565,10 +3565,7 @@ class ToolDispatcher:
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
             observation = None
             if saved:
-                response_text = saved.assistant.content
-                self._assistant_message_id = saved.assistant.id
-                self._last_response_streamed = bool(recovered[0]["completion"].get("stream"))
-                self._system_message_sent = True
+                response_text = self._activate_saved_reply(recovered)
             elif cached is None:
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
@@ -3655,6 +3652,18 @@ class ToolDispatcher:
                                 observation = context_observation(details, self.last_service)
                     else:
                         response = await self._chat(request_text, system_prompt, **chat_options)
+                except UnsettledTurn as exc:
+                    if receipts is None or receipts.managed_budget_route is None or exc.state != "budget_unconfirmed":
+                        raise
+                    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+
+                    if not isinstance(exc.__cause__, OpenRouterAccountingPending):
+                        raise
+                    recovered = await self._lookup_saved_completion(receipts)
+                    if recovered is None:
+                        raise
+                    saved = recovered[1]
+                    response = self._activate_saved_reply(recovered)
                 except WorkerSpendStopped as exc:
                     exc.tools = [entry["tool_name"] for entry in tools_executed if entry.get("tool_name")]
                     raise
@@ -4800,6 +4809,13 @@ class ToolDispatcher:
             if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.native_stream:
                 self._verify_worker_reply(receipts.worker.route, saved.usage)
         return (attempt, saved) if saved else None
+
+    def _activate_saved_reply(self, recovered):
+        attempt, saved = recovered
+        self._assistant_message_id = saved.assistant.id
+        self._last_response_streamed = bool(attempt["completion"].get("stream"))
+        self._system_message_sent = True
+        return saved.assistant.content
 
     async def _recover_openrouter_native_reply(self, receipts, binding):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged

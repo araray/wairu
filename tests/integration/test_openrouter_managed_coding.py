@@ -218,6 +218,19 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     receipt = CodingReceipts(journal, workspace, turn["id"])
     receipt.load()
     key = receipt.recoverable_provider_attempt["completion"]["key"]
+    held = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    [pending_charge] = [attempt for attempt in held["attempts"] if attempt["id"] == key]
+    assert pending_charge["state"] == "unknown" and pending_charge["completion_saved"] is True
+    assert "draft" not in pending_charge and "generation_id" not in pending_charge
+    recovery = invoke("turn", "recovery", turn["id"], "--json")
+    assert recovery.exit_code == 0, recovery.output
+    snapshot = json.loads(recovery.output)
+    assert snapshot["openrouter_native_reply"] == "unknown"
+    text = invoke("turn", "recovery", turn["id"]).output
+    assert "Saved OpenRouter reply awaiting accounting" in text and "--retry-provider-at" not in text
+    resend = invoke("turn", "retry-provider", turn["id"], "--at", str(snapshot["through_seq"]))
+    assert resend.exit_code == 2 and "The OpenRouter reply is saved" in resend.output
+    assert len(wire) == missing
     with journal.transaction() as db:
         [draft] = db.execute("SELECT draft FROM openrouter_native_completions WHERE attempt=?", (key,))
     staged = json.loads(draft["draft"])
@@ -235,6 +248,8 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     if missing == 2:
         reconciled = invoke("budget", "reconcile", budget, key)
         assert reconciled.exit_code == 0, reconciled.output
+        text = invoke("turn", "recovery", turn["id"]).output
+        assert "Saved OpenRouter reply ready to recover" in text
         lookups = len(accounting)
     resumed = invoke(*resume)
     assert resumed.exit_code == 0, resumed.output
@@ -244,6 +259,7 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
         assert len(accounting) == lookups
     ledger = json.loads(invoke("budget", "show", budget, "--attempts").output)
     assert ledger["settled"] == 714 and ledger["held"] == 0
+    assert all("completion_saved" not in attempt for attempt in ledger["attempts"])
     with journal.transaction() as db:
         assert db.execute("SELECT count(*) FROM openrouter_native_completions").fetchone()[0] == 0
     events = journal.events(workspace, "coding", turn["id"])
@@ -251,6 +267,34 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     assert sum(row["kind"] == "effect.started" for row in events) == 1
     replay = invoke(*resume)
     assert replay.exit_code == 0 and len(wire) == 2
+
+
+def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, router_script, monkeypatch):
+    from llmcore.api import LLMCore
+
+    if not hasattr(LLMCore, "recover_openrouter_native_completion"):
+        pytest.skip("Requires delayed native OpenRouter recovery")
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
+    invoke, start, budget, source, wire, accounting, _ = coding
+    target = router_script["unavailable_accounting"] = "gen-tool-fixture-1"
+
+    def publish_charge(generation):
+        if generation == target and accounting.count(target) == 2:
+            del router_script["unavailable_accounting"]
+
+    router_script["on_accounting"] = publish_charge
+    result = invoke(*start)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["response"] == "Updated the file."
+    assert source.read_text() == "answer = 1\n" and len(wire) == 2
+    assert accounting == [target, target, "gen-tool-fixture-2"]
+    report = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    assert report["held"] == 0 and report["settled"] == 714 and len(report["attempts"]) == 2
+    journal, workspace = default_journal(), str(Path.cwd())
+    [turn] = journal.streams(workspace, "coding")
+    events = journal.events(workspace, "coding", turn["id"])
+    assert sum(row["kind"] == "attempt.reconciled" for row in events) == 1
+    assert sum(row["kind"] == "effect.started" for row in events) == 1
 
 
 @pytest.mark.parametrize("alter_charge", [False, True])

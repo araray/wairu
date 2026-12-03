@@ -3552,6 +3552,16 @@ class CodingReceipts(JournalWriter):
             self.load()
             return asyncio.run(self.authorize_coordinated_provider_retry(observed_sequence))
 
+    def pending_openrouter_reply_in(self, db) -> str | None:
+        if self.category == "coding" and self.managed_budget_route and (attempt := self.recoverable_provider_attempt):
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(self.journal, self.workspace)
+            return ledger.openrouter_native_completion_state_in(
+                db, self.budget_id, self.budget_owner, attempt["completion"]["key"],
+            )
+        return None
+
     async def authorize_coordinated_provider_retry(self, observed_sequence: int) -> dict[str, Any]:
         """Authorize one resend after loading the turn under a held coordinator lease."""
         parent = self.opened.get("parent_session", "")
@@ -3565,10 +3575,15 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("No unanswered model step with a verifiable saved input")
             attempt = self.provider_attempt
             assert attempt is not None
+
+            def check_pending_reply(db):
+                if self.pending_openrouter_reply_in(db):
+                    raise ValueError("The OpenRouter reply is saved. Resume to verify its original charge.")
+
             await self.add(
                 "attempt.owner_retry", str(observed_sequence), step=self.inflight,
                 attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
-                observed_sequence=observed_sequence,
+                observed_sequence=observed_sequence, before_insert=check_pending_reply,
             )
         return _public_provider_retry(self.provider_retries[observed_sequence])
 

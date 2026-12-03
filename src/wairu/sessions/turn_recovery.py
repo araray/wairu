@@ -175,6 +175,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         if turn.interactive and isinstance(startup, str) and startup and startup != route.get("provider"):
             snapshot["startup_provider"] = startup
     if attempt := turn.provider_attempt:
+        if phase == "provider" and (accounting := turn.pending_openrouter_reply_in(db)):
+            snapshot["openrouter_native_reply"] = accounting
         if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"]):
             snapshot["provider_outcome"] = outcome
             last = outcome["routes"][-1] if outcome["routes"] else {}
@@ -228,6 +230,12 @@ def describe_recovery_phase(snapshot):
         return "Turn closed · verification incomplete"
     if snapshot.get("saved_reply"):
         return "Saved reply awaiting recovery"
+    if accounting := snapshot.get("openrouter_native_reply"):
+        return {
+            "unknown": "Saved OpenRouter reply awaiting accounting",
+            "settled": "Saved OpenRouter reply ready to recover",
+            "overrun": "Saved OpenRouter reply exceeded its reservation",
+        }.get(accounting, "Saved OpenRouter reply awaiting charge verification")
     if snapshot.get("credential_rejected"):
         return "Provider rejected authentication (HTTP 401)"
     if phase == "provider" and snapshot.get("interactive") is False and (recovery := snapshot.get("recovery")):
@@ -250,7 +258,7 @@ def describe_recovery_phase(snapshot):
 
 def resend_cursor(snapshot):
     if (snapshot.get("phase", "provider") != "provider" or snapshot.get("coordinator_active")
-            or snapshot.get("saved_reply")):
+            or snapshot.get("saved_reply") or snapshot.get("openrouter_native_reply")):
         return None
     if (snapshot.get("recovery") or {}).get("retry_eligible"):
         return snapshot["through_seq"]
@@ -270,7 +278,9 @@ def recovery_credential_target(snapshot):
 def recovery_resume_label(snapshot):
     if snapshot["phase"] in {"archive_pending", "context_stopped", "closed", "archived"}:
         return None
-    return "Resume with saved reply" if snapshot.get("saved_reply") else "Resume saved turn"
+    if snapshot.get("saved_reply") or snapshot.get("openrouter_native_reply"):
+        return "Resume with saved reply"
+    return "Resume saved turn"
 
 
 def _tool_text(value):
@@ -402,6 +412,10 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         state, source = recovery["state"], recovery.get("source")
         if snapshot.get("saved_reply"):
             lines.append("A saved reply matches the pending request.")
+        elif snapshot.get("openrouter_native_reply") in {"unknown", "settled"}:
+            lines.append("Resuming uses the original reply and charge.")
+        elif snapshot.get("openrouter_native_reply") == "overrun":
+            lines.append("Review the recorded overrun in the workspace budget.")
         elif source == "rate_limit":
             lines.append(throttle_retry_status(recovery["retry_at_ms"], charge_held=bool(recovery.get("held_attempt"))))
         elif not live:
