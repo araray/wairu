@@ -3380,6 +3380,10 @@ on that budget. With `--guarded-stream`, Wairu waits for the complete text
 stream and verifies the generation charge before publishing any ballot.
 OpenRouter seats can share a council with native guarded seats and pools.
 
+Add `?effort=low` to a voter or facilitator route when the model and
+its exact endpoint support that effort. The roster preview pins the
+selection. Reasoning and visible output share the quoted output-token limit.
+
 If every participant uses an exact managed OpenRouter route, the council
 uses the budget's output-token limit for each reply. The default is
 1,200. For a model that needs more reasoning space, set

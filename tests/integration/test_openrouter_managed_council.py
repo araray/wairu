@@ -65,7 +65,10 @@ def managed_council(tmp_path, monkeypatch):
             assert request.method == "GET" and "Authorization" not in request.headers
             if before_model_read := completion.get("on_model"):
                 before_model_read()
-            return 200, {"data": {"id": requested, "canonical_slug": completion["canonical"].get(requested, requested)}}
+            return 200, {"data": {
+                "id": requested, "canonical_slug": completion["canonical"].get(requested, requested),
+                **({"reasoning": completion["reasoning"]} if "reasoning" in completion else {}),
+            }}
         if request.url.path.endswith("/endpoints"):
             model = request.url.path.removeprefix("/api/v1/models/").removesuffix("/endpoints")
             assert model in {MODEL, CRITIC, FACILITATOR}
@@ -75,13 +78,16 @@ def managed_council(tmp_path, monkeypatch):
             return 200, {"data": {"id": model, "endpoints": [{
                 "model_id": model, "tag": ENDPOINT, "provider_name": PROVIDER, "context_length": 4096,
                 "max_completion_tokens": completion.get("output_capacity", 512),
-                "supported_parameters": ["max_tokens"], "pricing": prices,
+                "supported_parameters": completion.get("supported_parameters", ["max_tokens"]), "pricing": prices,
             }]}}
         assert request.headers["Authorization"] == "Bearer fixture-council-key"
         if request.url.path == "/api/v1/chat/completions":
             assert request.method == "POST"
             body = json.loads(request.content)
             expected = {"model", "messages", "stream", "max_tokens", "provider", "transforms", "plugins"}
+            if effort := completion.get("expected_effort"):
+                expected.add("reasoning")
+                assert body["reasoning"] == {"effort": effort}
             model = body["model"]
             assert model in {MODEL, CRITIC, FACILITATOR} and body["max_tokens"] == completion.get("output_limit", 64)
             assert body["stream"] is completion.get("stream", False)
@@ -487,6 +493,84 @@ def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monke
     assert final["seats"][0]["attempt"] == 1 and calls[len(before):] == [("GET", "/api/v1/generation")]
     with default_journal().transaction() as db:
         assert db.execute("SELECT count(*) FROM openrouter_council_completions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_managed_effort_is_previewed_sent_and_recovered(managed_council, monkeypatch, stream):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    completion.update(
+        stream=stream, expected_effort="low", supported_parameters=["max_tokens", "reasoning"],
+        reasoning={"supported_efforts": ["low", "high"], "mandatory": True},
+    )
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    if stream:
+        command = (*command, "--guarded-stream")
+
+    def select(effort):
+        return tuple(f"{value}?effort={effort}" if value == f"voter=router-fixture:{MODEL}" else value for value in command)
+
+    default = invoke(*command, "--preview-roster")
+    preview = invoke(*select("low"), "--preview-roster")
+    assert default.exit_code == preview.exit_code == 0, preview.output
+    default_roster = json.loads(default.stdout)["roster_preview"]
+    roster = json.loads(preview.stdout)["roster_preview"]
+    [seat] = roster["seats"]
+    assert seat["effort"] == seat["openrouter_quote"]["reasoning_effort"] == "low"
+    assert roster["sha256"] != default_roster["sha256"]
+    assert roster["one_attempt_total_nusd"] == default_roster["one_attempt_total_nusd"]
+    changed = invoke(*select("high"), "--expect-roster", roster["sha256"])
+    assert changed.exit_code == 2 and "Preview the roster again" in changed.output
+    assert ("POST", "/api/v1/chat/completions") not in calls
+
+    completion["account_statuses"] = [404] * 4
+    result = invoke(*select("low"), "--expect-roster", roster["sha256"])
+    assert result.exit_code == 1, result.output
+    saved = json.loads(result.stdout)
+    assert saved["unconfirmed"][0]["completion_saved"]
+    completion["reasoning"]["supported_efforts"] = ["high"]
+    model_lookups = calls.count(("GET", f"/api/v1/model/{MODEL}"))
+    result = invoke("council", "resume", saved["council_id"])
+    assert result.exit_code == 0, result.output
+    final = json.loads(result.stdout)
+    assert final["seats"][0]["completion_recovered"] and final["recommendation"] == "A"
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert calls.count(("GET", f"/api/v1/model/{MODEL}")) == model_lookups
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
+
+
+def test_managed_effort_refuses_unverified_model_or_endpoint_before_opening(managed_council):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    args = tuple(f"{value}?effort=low" if value == f"voter=router-fixture:{MODEL}" else value for value in command)
+    missing = invoke(*args)
+    assert missing.exit_code == 2 and "did not publish reasoning efforts" in missing.output
+    completion["reasoning"] = {"supported_efforts": ["low", "none"], "mandatory": True}
+    unavailable = invoke(*args, "--preview-roster")
+    assert unavailable.exit_code == 2 and "endpoint does not advertise reasoning" in unavailable.output
+    completion["supported_parameters"] = ["max_tokens", "reasoning"]
+    none = invoke(*(value.replace("?effort=low", "?effort=none") for value in args))
+    assert none.exit_code == 2 and "requested reasoning effort is unavailable" in none.output
+    assert ("POST", "/api/v1/chat/completions") not in calls
+    assert json.loads(invoke("council", "list").stdout) == []
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
+
+
+def test_managed_effort_withdrawn_after_admission_cannot_spend(managed_council):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    completion.update(supported_parameters=["max_tokens", "reasoning"], reasoning={"supported_efforts": ["low"]})
+    args = tuple(f"{value}?effort=low" if value == f"voter=router-fixture:{MODEL}" else value for value in command)
+    preview = invoke(*args, "--preview-roster")
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.stdout)["roster_preview"]
+    completion["on_catalog"] = lambda: completion["reasoning"].update(supported_efforts=["high"])
+    result = invoke(*args, "--expect-roster", roster["sha256"])
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.stdout)
+    [seat] = report["seats"]
+    assert report["recommendation"] is None and seat["status"] == "budget_denied"
+    assert "requested reasoning effort is unavailable" in seat["error"]
+    assert calls.count(("GET", f"/api/v1/model/{MODEL}")) == 3
+    assert ("POST", "/api/v1/chat/completions") not in calls
+    assert json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"] == []
 
 
 def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed_council, monkeypatch):

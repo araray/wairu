@@ -108,8 +108,9 @@ class Seat:
             from llmcore.providers.openrouter_spending import OpenRouterTextQuote
 
             quote = OpenRouterTextQuote.from_record(self.openrouter_quote)
-            if self.pool_name or self.effort is not None or (self.provider, self.model) != (quote.configured_instance, quote.model):
-                raise ValueError("Managed OpenRouter spending requires its exact configured route without an effort override")
+            if (self.pool_name or self.effort != getattr(quote, "reasoning_effort", None)
+                    or (self.provider, self.model) != (quote.configured_instance, quote.model)):
+                raise ValueError("Managed OpenRouter spending requires its exact configured route and quoted effort")
 
     @property
     def target(self) -> str:
@@ -125,6 +126,8 @@ class Seat:
         target, separator, parameters = self.target.partition("?")
         if self.instance:
             target += f"#{self.instance}"
+        if self.openrouter_quote:
+            return {"target": target}
         options: dict = {"target": target + ("" if self.listed_effort else separator + parameters)}
         if self.listed_effort:
             options["reasoning_effort"] = self.effort
@@ -187,7 +190,7 @@ class Seat:
         if not resolved.instance or not resolved.provider or resolved.model != self.model:
             raise ValueError(f"Cannot pin council route {self.target}")
         listed_effort = self.listed_effort
-        if self.effort is not None:
+        if self.effort is not None and not self.openrouter_quote:
             from wairu.repl.route_picker import model_effort_choices
 
             choices = model_effort_choices(llm, resolved.instance, self.model)
@@ -267,7 +270,12 @@ async def prepare_managed_council(llm, seats, facilitator, budget_limit):
     async def prepare(seat, operation):
         if operation is None:
             return seat
-        quote = await operation(seat.model, output_limit)
+        if seat.effort is not None:
+            if "reasoning_effort" not in inspect.signature(operation).parameters:
+                raise ValueError("This llmcore build cannot quote a managed OpenRouter reasoning effort")
+            quote = await operation(seat.model, output_limit, reasoning_effort=seat.effort)
+        else:
+            quote = await operation(seat.model, output_limit)
         return replace(seat, openrouter_quote=quote.record())
 
     quotes = await asyncio.gather(*(prepare(seat, operation) for seat, operation in participants))
@@ -297,7 +305,7 @@ TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
 async def council_effort_catalogs(llm, seats, facilitator=None) -> dict:
     """Verify exact live-only choices once for a preview or a dispatch admission."""
     participants = [*seats, facilitator] if facilitator is not None else seats
-    explicit = [seat for seat in participants if seat.effort is not None]
+    explicit = [seat for seat in participants if seat.effort is not None and not seat.openrouter_quote]
     if not explicit:
         return {}
     from wairu.repl.model_catalog import native_openrouter_efforts
