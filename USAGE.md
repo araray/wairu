@@ -3287,6 +3287,9 @@ Writable worktrees keep the full numbered pages for their owned files inside
 rolling handoffs. The page includes its saved revision. A recorded write or
 a read of a newer revision retires the older pages from that selection.
 `swarm timeline` shows how many exact pages the cut carried.
+New literal worktree handoffs reference repeated user text and fully covered
+read pages by their saved message IDs. Each occurrence stays in order. The
+full tool results are available through `swarm receipt --output`.
 
 ```toml
 [wairu.swarm_compaction]

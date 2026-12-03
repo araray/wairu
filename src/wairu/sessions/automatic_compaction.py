@@ -30,6 +30,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
 
 
 def compaction_policy(settings, *, admit_feedback_retry=False, interactive=False):
@@ -372,6 +373,8 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         body, excerpts = await _literal_proposal(
             session, covered, review, coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
             compact_worker_reads=compact_worker_reads or exact_pages is not None, worktree_read_pages=exact_pages,
+            coalesce_worktree_history=(exact_pages is not None and
+                                      policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY),
         )
     except JournalConflict:
         raise
@@ -403,7 +406,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
     if outcome != "compacted":
         return {"outcome": outcome, **result}
     if exact_pages is not None:
-        result["exact_read_pages"] = len(exact_pages)
+        result["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
     if (
         storage_binding(client) != store
         or history_handoff_digest((await client.get_session(source)).messages) != review["reviewed_history"]

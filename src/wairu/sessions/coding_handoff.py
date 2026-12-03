@@ -10,6 +10,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.plugins.line_reader import line_page_handoff
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, pending_interactive_in
 from wairu.sessions.handoff_images import (
@@ -157,7 +158,7 @@ def _review_state(db, turn, *, admission=None):
 
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
-                     saved_text_refs=None, saved_command_refs=None):
+                     saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=()):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -166,6 +167,16 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         lines.append(WORKER_EVIDENCE)
     if worktree_read_pages:
         lines.append(WORKTREE_PAGE_NOTICE)
+    covered_by, user_text_sources = {}, {}
+    if coalesce_worktree_history:
+        from wairu.sessions.worktree_read_context import coalesce_worktree_read_pages
+
+        worktree_read_pages, covered_by = coalesce_worktree_read_pages(worktree_read_pages or {})
+        for message in prior_sources:
+            if message.role == "user":
+                user_text_sources.setdefault(message.content, message.id)
+        lines.append("same_text_as quotes the exact user text of the named occurrence. "
+                     "numbered_read_from points to the full page containing the returned rows.")
     if saved_text_refs:
         lines.append("Use read_saved_text with a saved_text selector to reopen historical feedback from this turn.")
     if saved_command_refs:
@@ -178,9 +189,10 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
     included_read = False
     for message in sources:
         content = message.content
-        if message.role == "user" and len(content) > remaining:
-            raise HandoffSizeExceeded()
         quote = {"source": message.id, "role": message.role}
+        original = message.id
+        if coalesce_worktree_history and message.role == "user":
+            original = user_text_sources.setdefault(content, message.id)
         read_page = None
         if native_calls:
             calls = message.tool_calls or message.metadata.get("tool_calls")
@@ -197,12 +209,15 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             elif message.role == "tool" and (call_id := message.tool_call_id or message.metadata.get("tool_call_id")):
                 quote["result_for"] = call_id
                 if calls_in_group.pop(call_id, None) == "read_file_lines" and len(content) > head_chars + tail_chars:
-                    from wairu.plugins.line_reader import line_page_handoff
-
                     read_page = line_page_handoff(content)
             else:
                 calls_in_group = {}
-        if worktree_read_pages and message.id in worktree_read_pages:
+        if original != message.id and len(content.encode()) > len(original.encode()) + len("same_text_as") - len("text"):
+            quote["same_text_as"] = original
+        elif message.id in covered_by:
+            quote["numbered_read_from"] = covered_by[message.id]
+            quote["read_again"] = (read_page or line_page_handoff(content))["read_again"]
+        elif worktree_read_pages and message.id in worktree_read_pages:
             quote["numbered_read"] = worktree_read_pages[message.id]
         elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
             quote.update(read_page)
@@ -214,6 +229,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                 quote["tail"] = content[-tail_chars:]
             quote["omitted_chars"] = len(content) - head_chars - tail_chars
         else:
+            if message.role == "user" and len(content) > remaining:
+                raise HandoffSizeExceeded()
             quote["text"] = content
         if saved_text_refs and message.id in saved_text_refs:
             quote["saved_text"] = saved_text_refs[message.id]
@@ -608,7 +625,7 @@ async def _model_proposal(
 
 
 async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
-                            compact_worker_reads=False, worktree_read_pages=None):
+                            compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
@@ -621,7 +638,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
         excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
     literal, excerpts = await asyncio.to_thread(
         _bounded_literal_extract, covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence,
-        worktree_read_pages=worktree_read_pages, **excerpt_limits,
+        worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history, **excerpt_limits,
     )
     literal += suffix
     estimate = await _local_estimate(covered, literal, images=len(images))

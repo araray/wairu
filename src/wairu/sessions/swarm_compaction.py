@@ -6,6 +6,7 @@ import re
 
 from wairu.sessions.automatic_compaction import compaction_policy
 from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE
+from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
 
 HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
@@ -31,8 +32,8 @@ def worker_compaction_policy(settings):
         return None
     if "rolling_threshold_tokens" in policy:
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
-    return {**policy, "history_evidence": HISTORICAL_EVIDENCE,
-            "worktree_continuation_evidence": WORKTREE_CONTINUATION_EVIDENCE}
+    continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
+    return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
 def streaming_worker_compaction_policy(client):
@@ -52,7 +53,8 @@ def validate_worker_compaction_policy(policy):
     version = base.pop("history_evidence", HISTORICAL_EVIDENCE)
     if "worktree_continuation_evidence" in base:
         evidence = base.pop("worktree_continuation_evidence")
-        if type(evidence) is not int or evidence != WORKTREE_CONTINUATION_EVIDENCE:
+        if (type(evidence) is not int or evidence not in (WORKTREE_CONTINUATION_EVIDENCE, COALESCED_WORKTREE_HISTORY)
+                or (evidence == COALESCED_WORKTREE_HISTORY and base.get("auto") != "literal")):
             raise ValueError("Invalid recorded worktree continuation evidence policy")
     if "rolling_read_evidence" in base:
         read_version = base.pop("rolling_read_evidence")

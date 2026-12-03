@@ -8,6 +8,8 @@ from pathlib import Path
 from wairu.plugins.line_reader import line_page_handoff
 from wairu.plugins.patch_files import PATCH_FILES
 
+COALESCED_WORKTREE_HISTORY = 2
+
 
 def _native_results(messages):
     from llmcore.context.tool_feedback import response_tool_calls
@@ -69,3 +71,26 @@ def active_worktree_read_pages(checkout, messages, covered_ids):
                     by_path.pop(checkout.root / raw_path, None)
     return {message.id: _object(message.content) for _, windows in by_path.values()
             for message in windows.values() if message.id in covered_ids}
+
+
+def coalesce_worktree_read_pages(pages):
+    """Reference one full page when it contains the exact rows of another."""
+    complete = sorted(
+        ((source, page) for source, page in pages.items() if not page["truncated"] and not page.get("column_offset")),
+        key=lambda item: (item[1]["path"], item[1]["revision"], item[1]["offset"], -len(item[1]["lines"])),
+    )
+    wider_pages = {}
+    covered_by = {}
+    for source, page in complete:
+        group = (page["path"], page["revision"])
+        offset, rows = page["offset"], page["lines"]
+        end = offset + len(rows)
+        wider = wider_pages.get(group)
+        if wider is None or end > wider[1]["offset"] + len(wider[1]["lines"]):
+            wider_pages[group] = (source, page)
+            continue
+        broader_source, broader_page = wider
+        relative = offset - broader_page["offset"]
+        if broader_page["lines"][relative:relative + len(rows)] == rows:
+            covered_by[source] = broader_source
+    return {source: page for source, page in pages.items() if source not in covered_by}, covered_by

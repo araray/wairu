@@ -62,6 +62,7 @@ def candidate(plan_host, request):
     mode = getattr(request, "param", None)
     tracked = ["answer.py", "check.py"]
     if mode == "compaction":
+        (workspace / "answer.py").write_text("value = 1\n# candidate note\n")
         (workspace / "reference.txt").write_text("Reference details for compaction. " * 550 + "\n")
         tracked.append("reference.txt")
     git(workspace, "add", "--", *tracked)
@@ -786,22 +787,28 @@ async def test_verified_goal_recovers_compacted_owned_evidence(plan_host, candid
         assert "Expected value 2, authorization: Bearer [REDACTED]" in contents
         step = len(requests)
         requests.append(len(json.dumps(body)))
-        if step < 3:
-            path = ("reference.txt", "answer.py", "check.py")[step]
-            return path, "read_file_lines", {"path": path, "limit": 1}
-        if step == 3:
+        if step < 4:
+            call, path, limit = (("reference.txt", "reference.txt", 1), ("narrow", "answer.py", 1),
+                                 ("wide", "answer.py", 2), ("check.py", "check.py", 1))[step]
+            return call, "read_file_lines", {"path": path, "limit": limit}
+        if step == 4:
             assert transport.native_feedback(messages, "check.py")
             assert not transport.native_feedback(messages, "reference.txt")
-            assert not transport.native_feedback(messages, "answer.py")
+            assert not transport.native_feedback(messages, "wide") and not transport.native_feedback(messages, "narrow")
             [handoff] = [row["content"] for row in messages if (row.get("content") or "").startswith(
                 "Handoff from settled conversation history",
             )]
             recovered.append(handoff)
             rows = [json.loads(line) for line in handoff.splitlines() if line.startswith("{")]
-            [page] = [row["numbered_read"] for row in rows if row.get("result_for") == "answer.py"]
-            assert page["lines"] == ["1|value = 1"]
-            return "patch", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2",
-                                           "expected_revision": page["revision"]}
+            [wide] = [row for row in rows if row.get("result_for") == "wide"]
+            [narrow] = [row for row in rows if row.get("result_for") == "narrow"]
+            page = wide["numbered_read"]
+            assert page["lines"] == ["1|value = 1", "2|# candidate note"]
+            assert narrow["numbered_read_from"] == wide["source"]
+            assert narrow["read_again"]["expected_revision"] == page["revision"]
+            assert any("same_text_as" in row for row in rows)
+            return "patch", "patch_file", {"path": "answer.py", "old_string": "value = 1\n# candidate note",
+                                           "new_string": "value = 2", "expected_revision": page["revision"]}
         assert transport.native_feedback(messages, "patch")
         return "Repaired the candidate. GOAL_COMPLETE"
 
@@ -815,7 +822,7 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 record = RecordedWorkerTurn.add
 async def stop_after_compaction(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if kind == WORKER_COMPACTION_EVENT and kwargs['step'] == 3:
+    if kind == WORKER_COMPACTION_EVENT and kwargs['step'] == 4:
         os._exit(74)
 RecordedWorkerTurn.add = stop_after_compaction
 app()
@@ -832,17 +839,17 @@ app()
         if child.returncode is None:
             child.kill()
             await child.wait()
-    assert len(requests) == 3 and entered.read_text().splitlines() == ["checked"]
+    assert len(requests) == 4 and entered.read_text().splitlines() == ["checked"]
     pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
     batch = pending["execution"]["round"]["batch"]
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
     [turn] = journal.streams(str(workspace), "swarm-turn")
     [saved] = [row for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
-               if row["kind"] == "context.worker_compacted" and row["body"]["step"] == 3]
+               if row["kind"] == "context.worker_compacted" and row["body"]["step"] == 4]
     config.write_text(original_config)
     result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
-    assert result["outcome"] == "ready_for_review" and len(requests) == 5
-    assert recovered == [saved["body"]["text"]] and requests[3] < requests[1]
+    assert result["outcome"] == "ready_for_review" and len(requests) == 6
+    assert recovered == [saved["body"]["text"]] and requests[4] < requests[1]
     assert entered.read_text().splitlines() == ["checked", "checked"]
     assert (checkout / "answer.py").read_text() == "value = 2\n"
     timeline = await asyncio.to_thread(cli, "swarm", "timeline", batch)

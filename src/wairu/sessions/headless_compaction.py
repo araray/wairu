@@ -83,14 +83,18 @@ def valid_headless_compaction_policy(policy):
 
 
 def worker_rolling_policy(opened):
+    from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
+
     policy = opened.get("compaction") or {}
     if "rolling_threshold_tokens" in policy:
+        preserve = (policy.get("rolling_read_evidence") == WORKTREE_ROLLING_READ_EVIDENCE
+                    and opened.get("worker", {}).get("worktree"))
+        coalesce = preserve and policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY
         return {
             "threshold_tokens": policy["rolling_threshold_tokens"], "keep_recent": policy["keep_recent"],
             **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
-            **({"preserve_worktree_reads": True} if (
-                policy.get("rolling_read_evidence") == WORKTREE_ROLLING_READ_EVIDENCE and opened.get("worker", {}).get("worktree")
-            ) else {}),
+            **({"preserve_worktree_reads": True} if preserve else {}),
+            **({"coalesce_worktree_history": True} if coalesce else {}),
         }
     return None
 
@@ -350,6 +354,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return {"outcome": "no_eligible_cut", **observation}
     prefix = base.text + "\n\n" if base else ""
     sources = covered[len(base.source_message_ids):] if base else covered
+    coalesce = policy.get("coalesce_worktree_history", False)
+    prior_sources = covered[:len(base.source_message_ids)] if coalesce and base else ()
     exact_pages = None
     if checkout is not None:
         from wairu.sessions.worktree_read_context import active_worktree_read_pages
@@ -376,10 +382,11 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         text_roster = [matched_reads[msg.id] for msg in sources
                        if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
         try:
-            text, _ = await asyncio.to_thread(
+            text, excerpts = await asyncio.to_thread(
                 _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
                 head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
                 worktree_read_pages=exact_pages,
+                coalesce_worktree_history=coalesce, prior_sources=prior_sources,
                 saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
                 saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
             )
@@ -387,7 +394,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             if worker:
                 cut["retain_assignment"] = retain_assignment
             if exact_pages is not None:
-                cut["exact_read_pages"] = len(exact_pages)
+                cut["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
             if text_policy:
                 cut["saved_text_reads"] = text_roster
             if commands is not None:
