@@ -1,6 +1,10 @@
 """Exercise the recorded Lite tool loop against managed OpenRouter wire receipts."""
 
+import asyncio
 import json
+import multiprocessing
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,7 +21,12 @@ UPSTREAM = "Fixture FP4"
 
 
 @pytest.fixture
-def coding(tmp_path, monkeypatch):
+def router_script():
+    return {}
+
+
+@pytest.fixture
+def coding(tmp_path, monkeypatch, router_script):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_managed_openrouter_streams", False):
@@ -70,7 +79,12 @@ def coding(tmp_path, monkeypatch):
         def chunk(delta, reason=None):
             return {**head, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
 
-        if len(wire) == 1:
+        if respond_to_chat := router_script.get("respond"):
+            status, reply = respond_to_chat(body)
+            if status != 200:
+                return status, {"error": reply}
+            frames = [chunk(delta, reason) for delta, reason in reply]
+        elif len(wire) == 1:
             assert source.read_text() == "answer = 0\n"
             args = json.dumps({"path": "fixture.py", "edits": [{"old": "answer = 0\n", "new": "answer = 1\n"}]})
             frames = [
@@ -212,3 +226,125 @@ def test_interactive_openrouter_edit_confirms_settlement_at_approval(coding, mon
     else:
         assert result.exit_code == 0 and "Updated the file." in result.output, result.output
         assert source.read_text() == "answer = 1\n" and len(wire) == len(accounting) == 2
+
+
+@pytest.mark.parametrize("mode", ["recover", "output_limit", "second_rejection", "resume", "interactive"])
+def test_openrouter_reactive_turn_reuses_a_settled_shell_effect(coding, router_script, monkeypatch, mode):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_managed_openrouter_context_recovery", False):
+        pytest.skip("Requires managed OpenRouter context recovery")
+    invoke, _, budget, source, wire, accounting, _ = coding
+    config = source.with_name("wairu.toml")
+    with config.open("a") as settings:
+        settings.write('\n[wairu.compaction]\nauto="literal"\nreactive=true\n')
+    source.write_text('from pathlib import Path\nwith Path("checks").open("a") as log: log.write("once\\n")\n'
+                      'print("BEGIN\\n" + "fixture log line " * 780 + "\\nEND")\n')
+    arguments = json.dumps({"command": shlex.join([sys.executable, "fixture.py"])})
+
+    def script(body):
+        if len(wire) == 1:
+            return 200, [({"tool_calls": [{"index": 0, "id": "verify", "type": "function",
+                                           "function": {"name": "run_command", "arguments": arguments}}]}, "tool_calls")]
+        if len(wire) == 2 or mode == "second_rejection":
+            code = "max_tokens_exceeded" if mode == "output_limit" else "context_length_exceeded"
+            return 400, {"code": 400, "message": "Controlled limit response", "metadata": {"error_type": code}}
+        assert len(wire) == 3
+        return 200, [({"content": "Verifier finished."}, "stop")]
+
+    router_script["respond"] = script
+    journal = default_journal()
+    task = "Run fixture.py and report its result."
+    route = ("--engine", "lite", "--model", f"router-fixture:{MODEL}")
+    headless = (*route, "--allowed-tools", "run_command", "--output-format", "json")
+    start = (*headless, "--record-turn", "--budget", budget, "-p", task)
+    trace = source.with_name("context-retry.jsonl")
+    if mode == "recover":
+        start += ("--trace-file", str(trace), "--trace-context", "--trace-http")
+    if mode == "interactive":
+        from wairu.repl.session import REPLSession
+
+        async def submit(self, **kwargs):
+            await self.process_input(task)
+
+        async def approve(self, label):
+            assert label.startswith("Approve run_command?")
+            return "yes"
+
+        monkeypatch.setattr(REPLSession, "run", submit)
+        monkeypatch.setattr(REPLSession, "_prompt_turn_input", approve)
+        result = invoke("run", *route, "--record-turns", "--budget", budget, "--session", "fixture", "--no-tui")
+    elif mode == "resume":
+        from wairu.sessions.journal import JournalWriter
+
+        if "fork" not in multiprocessing.get_all_start_methods():
+            pytest.skip("Requires a forked process interruption fixture")
+        context = multiprocessing.get_context("fork")
+        retry_saved = context.Event()
+        observed = source.with_name("before-interruption.json")
+        record = JournalWriter.record
+
+        async def interrupt(self, command, kind, body, **kwargs):
+            sequence = await record(self, command, kind, body, **kwargs)
+            if kind == "context.retry.prepared":
+                observed.write_text(json.dumps({"wire": wire, "accounting": accounting}))
+                retry_saved.set()
+                await asyncio.Event().wait()
+            return sequence
+
+        with monkeypatch.context() as cut:
+            cut.setattr(JournalWriter, "record", interrupt)
+            process = context.Process(target=invoke, args=start)
+            process.start()
+            try:
+                assert retry_saved.wait(20), f"The first host did not save its retry (exit {process.exitcode})"
+            finally:
+                if process.is_alive():
+                    process.kill()
+                process.join(10)
+        assert process.exitcode == -9
+        before_stop = json.loads(observed.read_text())
+        wire.extend(before_stop["wire"])
+        accounting.extend(before_stop["accounting"])
+        assert len(wire) == 2 and len(accounting) == 1
+        [turn] = journal.streams(str(Path.cwd()), "coding")
+        result = invoke(*headless, "--resume-turn", turn["id"])
+    else:
+        result = invoke(*start)
+    [turn] = journal.streams(str(Path.cwd()), "coding")
+    rows = journal.events(str(Path.cwd()), "coding", turn["id"])
+    status = json.loads(invoke("turn", "show", turn["id"]).output)
+    balance = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    assert source.with_name("checks").read_text() == "once\n"
+    assert sum(row["kind"] == "effect.started" for row in rows) == 1
+    binding_kind = "turn.opened" if mode == "interactive" else "context.headless_bound"
+    [binding] = [row["body"] for row in rows if row["kind"] == binding_kind]
+    assert binding["budget_route"]["openrouter_quote"]["endpoint"] == ENDPOINT
+    if mode == "output_limit":
+        assert result.exit_code == 1 and "budget_unconfirmed" in result.output
+        assert len(wire) == 2 and len(accounting) == 1
+        assert not status.get("last_context_rejection") and not status.get("context_retry")
+        assert [row["state"] for row in balance["attempts"]] == ["settled", "unknown"]
+        return
+    assert len(wire) == 3 and status["context_retry"]["feedback_calls"] == 1
+    rejected, retry = wire[1:]
+    assert rejected["provider"] == retry["provider"]
+    assert rejected["messages"][-3] == retry["messages"][-3]
+    assert rejected["messages"][-2]["tool_call_id"] == retry["messages"][-2]["tool_call_id"] == "verify"
+    assert len(retry["messages"][-2]["content"]) < len(rejected["messages"][-2]["content"])
+    if mode == "second_rejection":
+        assert result.exit_code == 1 and "context_recovery_stopped" in result.output
+        assert len(accounting) == 1
+        assert [row["state"] for row in balance["attempts"]] == ["settled", "unknown", "unknown"]
+    else:
+        assert result.exit_code == 0 and "Verifier finished." in result.stdout, result.output
+        if mode != "interactive":
+            assert json.loads(result.stdout)["response"] == "Verifier finished."
+        assert status["closed"] and len(accounting) == 2
+        assert [row["state"] for row in balance["attempts"]] == ["settled", "unknown", "settled"]
+        if mode == "recover":
+            capture = invoke("trace", "show", str(trace))
+            assert capture.exit_code == 0, capture.output
+            assert json.loads(capture.stdout)["context_retry_bindings"] == [
+                {"attempt": 3, "journal_seq": status["context_retry"]["sequence"]},
+            ]

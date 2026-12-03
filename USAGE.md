@@ -1213,9 +1213,15 @@ wairu budget show BUDGET_ID --attempts
 Wairu rechecks the exact endpoint price before each model request and confirms
 the generation's managed charge before releasing tools. An unconfirmed charge
 leaves a hold and stops the turn. The pinned route uses text input and local
-functions. Select a separate ordinary route for pool routing, effort overrides
-or reactive context retry. OpenRouter requests billed through bring-your-own-key
-are ineligible for this budget mode.
+functions. Select an ordinary route for pool routing or effort overrides.
+OpenRouter requests billed through bring-your-own-key are ineligible for this
+budget mode.
+
+Enable `[wairu.compaction] reactive = true` to recover once from a typed
+OpenRouter context rejection before streaming starts. Wairu keeps the same
+endpoint and tries a smaller history or linked tool result. It reuses the
+settled tool effect and keeps the first reservation held. Use
+`wairu turn show TURN_ID` to inspect the rejected request and its retry.
 
 **Use a configured pool for a recorded headless turn.** Set explicit configured
 instances and models in llmcore's `[routing.pools.review]` section. Every member

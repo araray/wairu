@@ -177,8 +177,8 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
         if (getattr(client, "supports_saved_managed_openrouter_streams", False) is not True
                 or getattr(active, "requires_explicit_managed_quote", False) is not True):
             raise UnsettledTurn("contract_changed", "This route cannot save a managed OpenRouter tool stream")
-        if reactive:
-            raise UnsettledTurn("context_recovery_unavailable", "Managed OpenRouter coding requires a pinned context")
+        if reactive and getattr(client, "supports_managed_openrouter_context_recovery", False) is not True:
+            raise UnsettledTurn("context_recovery_unavailable", "This llmcore build lacks managed OpenRouter context recovery")
         destination = client.preview_chat_destination(target)
         if not destination.revision or destination.instance != instance or destination.model != model:
             raise UnsettledTurn("contract_changed", "Managed OpenRouter requires its configured native destination")
@@ -190,7 +190,7 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
         quote = await active.prepare_managed_text_quote(model, guard.output_limit, local_tools=True)
         route = MemberRoute(f"{instance}/{model}", destination.provider, instance, destination.revision,
                             openrouter_quote=quote.record())
-        if receipts.opened and not receipts.interactive:
+        if receipts.opened and not (receipts.interactive or receipts.headless_context):
             await receipts.add("turn.managed_route_admitted", "", budget_route=route.record())
         return guard, route
     selected = client.preview_chat_target(

@@ -882,7 +882,7 @@ class CodingReceipts(JournalWriter):
                     if (
                         "budget_pool" in body or not isinstance(route, dict)
                         or set(route) != fields or not route["instance"]
-                        or (managed and (guarded_recovery or route["openrouter_quote"] is None))
+                        or (managed and route["openrouter_quote"] is None)
                         or (guarded_recovery and not route["destination_revision"])
                     ):
                         raise ValueError("Invalid budgeted interactive route")
@@ -1178,17 +1178,26 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Missing managed coding quote")
             self.managed_budget_route = route
         elif kind == "context.headless_bound":
-            route = body.get("budget_route")
             needs_route = self.budget_id is not None and not self.pool_name
             fields = {"store", "config"} | ({"budget_route"} if needs_route else set())
             if (
                 not self.headless_context or self.headless_context_binding is not None or self.provider_attempt
                 or self.closed or set(body) != fields or not all(_valid_digest(body[k]) for k in ("store", "config"))
-                or (needs_route and (not isinstance(route, dict)
-                    or set(route) != {"grant", "provider", "instance", "destination_revision"}
-                    or not MemberRoute(**route).destination_revision))
             ):
                 raise ValueError("Invalid headless context binding")
+            if needs_route:
+                route = body["budget_route"]
+                route_fields = {"grant", "provider", "instance", "destination_revision"}
+                managed = isinstance(route, dict) and "openrouter_quote" in route
+                if managed:
+                    route_fields.add("openrouter_quote")
+                if not isinstance(route, dict) or set(route) != route_fields or not route["destination_revision"]:
+                    raise ValueError("Invalid headless context route")
+                admitted = MemberRoute(**route)
+                if managed:
+                    if admitted.openrouter_quote is None:
+                        raise ValueError("Missing managed coding quote")
+                    self.managed_budget_route = admitted
             self.headless_context_binding = body
         elif kind == "response.repair_requested":
             step = body.get("step")
