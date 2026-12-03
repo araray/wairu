@@ -27,7 +27,7 @@ from typing import Any, ClassVar
 
 from wairu.credentials import provider_command_environment
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
-from wairu.plugins.patch_files import PatchDirectoryBusy, write_revision
+from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
 from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
 from wairu.sessions.local_process import BASH_PATH, MAX_OUTPUT_TAIL_LINES, shell_command_argv, valid_output_tail_lines
 from wairu.sessions.local_process import (
@@ -296,7 +296,7 @@ class ShellPlugin(WairuPlugin):
             file_path = resolve_workspace_path(path, self.allowed_dirs)
 
             data = content.encode("utf-8")
-            revision = write_revision(file_path, data, expected_revision, create_parents=True)
+            revision = await write_revision_when_ready(file_path, data, expected_revision, create_parents=True)
 
             return {
                 "written": True,
@@ -305,7 +305,7 @@ class ShellPlugin(WairuPlugin):
                 "path": str(file_path),
             }
 
-        except PatchDirectoryBusy as exc:
+        except (PatchDirectoryBusy, StalePatchTarget) as exc:
             return exc.tool_result()
         except Exception as e:
             logger.error("write_file failed for %s: %s", path, e)

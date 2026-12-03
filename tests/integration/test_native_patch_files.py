@@ -196,6 +196,128 @@ def test_headless_reports_a_busy_directory_and_accepts_a_fresh_edit(tmp_path, to
     assert summary["tool_failures"] == [{"name": tool, "error_code": "directory_busy", "exit_code": None, "count": 1}]
 
 
+@pytest.mark.parametrize(("tool", "changes_while_locked"), [
+    ("write_file", False), ("patch_file", False), ("edit_file", False), ("patch_files", False),
+    ("patch_file", True), ("patch_files", True),
+])
+def test_recorded_edit_waits_for_the_lock_and_rechecks_the_approved_revision(tmp_path, tool, changes_while_locked):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    fcntl = pytest.importorskip("fcntl")
+    pytest.importorskip("openai")
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.plugins.workspace import open_canonical_directory
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ready = tmp_path / "lock-wait-started"
+    target = workspace / "private-target.txt"
+    target.write_bytes(b"original\n")
+    sibling = workspace / "second" / "original.txt"
+    sibling.parent.mkdir()
+    sibling.write_bytes(b"original\n")
+    arguments = {"path": target.name, "expected_revision": byte_revision(b"original\n")}
+    edits = [{"old": "original", "new": "revised"}]
+    if tool == "write_file":
+        arguments["content"] = "revised\n"
+    elif tool == "patch_file":
+        arguments.update(old_string="original", new_string="revised")
+    elif tool == "edit_file":
+        arguments["edits"] = edits
+    else:
+        arguments = {"files": [{**arguments, "path": str(path.relative_to(workspace)), "edits": edits}
+                                for path in (target, sibling)]}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, request):
+            if len(self.requests) == 1:
+                return "one-approved-edit", tool, arguments
+            assert len(self.requests) == 2
+            _, reply = fixture.native_feedback(request["messages"], "one-approved-edit")
+            result = json.loads(reply[1])
+            if changes_while_locked:
+                assert result["error_code"] == "stale_target" and "Re-read" in result["error"]
+            elif tool == "patch_files":
+                assert result["status"] == "applied" and all(row["state"] == "after" for row in result["files"])
+            else:
+                assert result["revision"] == byte_revision(b"revised\n")
+            return "The approved edit was handled."
+
+    entry = f"""
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.plugins import patch_files
+from wairu.sessions import batch_patch
+
+wait = patch_files.wait_for_directory_retry
+
+async def note_wait(deadline):
+    Path({str(ready)!r}).touch()
+    return await wait(deadline)
+
+patch_files.wait_for_directory_retry = batch_patch.wait_for_directory_retry = note_wait
+main()
+"""
+    script = Script()
+    with open_canonical_directory(workspace) as fd, fixture.serve(script) as endpoint:
+        if fd is None:
+            pytest.skip("The platform does not expose directory descriptors")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                pytest.skip("The filesystem does not support directory locks")
+            raise
+        finished = Event()
+
+        def release_contender():
+            while not ready.exists():
+                if finished.wait(0.005):
+                    return False
+            assert target.read_bytes() == b"original\n"
+            assert not list(workspace.rglob(".wairu-patch-*"))
+            if tool == "patch_files":
+                with open_canonical_directory(sibling.parent) as sibling_fd:
+                    fcntl.flock(sibling_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if changes_while_locked:
+                target.write_bytes(b"other writer\n")
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        common = ["-B", "-c", entry, *flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", tool]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            release = executor.submit(release_contender)
+            try:
+                code, expired, stdout, stderr = fixture.invoke(
+                    sys.executable, [*common, "--record-turn", "-p", "Revise the workspace document."], env, workspace, 40,
+                )
+            finally:
+                finished.set()
+            assert release.result(timeout=3)
+        assert code == 0 and not expired, (stdout, stderr)
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        [settled] = [row for row in frames if row["type"] == "tool.settled"]
+        assert settled["ok"] is not changes_while_locked
+        assert settled.get("error_code") == ("stale_target" if changes_while_locked else None)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        turn = CodingReceipts(journal, str(workspace), settled["turn_id"])
+        turn.load()
+        assert len(turn.approvals) == len(turn.effects) == len(turn.results) == 1
+        assert target.read_bytes() == (b"other writer\n" if changes_while_locked else b"revised\n")
+        assert sibling.read_bytes() == (b"revised\n" if tool == "patch_files" and not changes_while_locked else b"original\n")
+        assert not list(workspace.rglob(".wairu-patch-*"))
+        assert len(script.requests) == 2 and not script.failures
+
+
 @pytest.mark.parametrize("move_and_delete", [False, True], ids=["edit", "move-delete"])
 def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, move_and_delete):
     pytest.importorskip("avui")

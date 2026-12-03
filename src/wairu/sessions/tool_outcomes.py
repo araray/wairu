@@ -355,8 +355,8 @@ def tool_error_summary(result: dict) -> dict[str, str]:
             return {"error_code": WORKSPACE_PATH_PREFIX}
         if not isinstance(payload.get("error"), str) or not payload["error"]:
             return {}
-        if code == DIRECTORY_BUSY and name in ("write_file", "patch_file", "edit_file", PATCH_FILES):
-            return {"error_code": DIRECTORY_BUSY}
+        if code in (DIRECTORY_BUSY, "stale_target") and name in ("write_file", "patch_file", "edit_file", PATCH_FILES):
+            return {"error_code": code}
         if code == WORKSPACE_PATH_PREFIX and name in ("list_dir", "grep", "glob", "read_file_lines"):
             return {"error_code": WORKSPACE_PATH_PREFIX}
     return {}

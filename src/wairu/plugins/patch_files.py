@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import hashlib
 import os
@@ -12,6 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock
+from time import monotonic
 from uuid import uuid4
 
 from wairu.plugins.text_edits import apply_text_edits, byte_revision, decode_editable
@@ -19,12 +21,15 @@ from wairu.plugins.workspace import open_canonical_directory
 
 PATCH_FILES = "patch_files"
 DIRECTORY_BUSY = "directory_busy"
+DIRECTORY_WAIT_SECONDS = 0.5
+_DIRECTORY_RETRY_INTERVAL = 0.05
 MAX_FILES = 16
 MAX_BYTES = 4 * 1024 * 1024
 MAX_DIFF_BYTES = 64 * 1024
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _PATCH_WRITER = Lock()
 _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
+_DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
 
 
 class PatchDirectoryBusy(ValueError):
@@ -32,6 +37,13 @@ class PatchDirectoryBusy(ValueError):
 
     def tool_result(self) -> dict[str, str]:
         return {"error": str(self), "error_code": DIRECTORY_BUSY}
+
+
+class StalePatchTarget(ValueError):
+    """The approved pre-image or target identity did not survive to installation."""
+
+    def tool_result(self) -> dict[str, str]:
+        return {"error": f"{self}. Re-read the target and propose a new edit for review.", "error_code": "stale_target"}
 
 
 @dataclass(frozen=True)
@@ -166,7 +178,7 @@ class _Target:
 
     def require_before(self, edit: PreparedFile):
         if self.read() != (edit.before, edit.mode):
-            raise ValueError(f"Stale file revision or mode: {self.path}")
+            raise StalePatchTarget(f"Stale file revision or mode: {self.path}")
 
     def require_writable(self, info: os.stat_result) -> None:
         # Rename checks directory permissions. Also require write access to
@@ -176,7 +188,7 @@ class _Target:
         fd = os.open(self.name(self.path.name), flags, **args)
         try:
             if not os.path.samestat(info, os.fstat(fd)):
-                raise ValueError(f"Stale file revision: {self.path}")
+                raise StalePatchTarget(f"Stale file revision: {self.path}")
         finally:
             os.close(fd)
 
@@ -257,23 +269,59 @@ def observe_write_images(observer):
         _WRITE_IMAGES.reset(token)
 
 
+@contextmanager
+def guard_directory_retry(check):
+    token = _DIRECTORY_RETRY_GUARD.set(check)
+    try:
+        yield
+    finally:
+        _DIRECTORY_RETRY_GUARD.reset(token)
+
+
+async def wait_for_directory_retry(deadline: float) -> bool:
+    """Yield without holding a writer lock and check admission before trying again."""
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return False
+    await asyncio.sleep(min(_DIRECTORY_RETRY_INTERVAL, remaining))
+    if monotonic() >= deadline:
+        return False
+    check = _DIRECTORY_RETRY_GUARD.get()
+    if check is not None and not await asyncio.to_thread(check):
+        return False
+    return monotonic() < deadline
+
+
+async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, create_parents: bool = False) -> str:
+    """Retry lock acquisition for the same bytes and original revision."""
+    deadline = None
+    while True:
+        try:
+            return write_revision(path, data, expected, create_parents=create_parents)
+        except PatchDirectoryBusy:
+            if deadline is None:
+                deadline = monotonic() + DIRECTORY_WAIT_SECONDS
+            if not await wait_for_directory_retry(deadline):
+                raise
+
+
 def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False) -> str:
     """Publish a complete image after rechecking the pinned file revision."""
-    revision = byte_revision(data)
     if not expected:
         if create_parents:
             path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-        return revision
+        return byte_revision(data)
 
     create = expected == "absent"
     with _PATCH_WRITER, ExitStack() as cleanup:
         parents = _open_write_parents({path.parent}, cleanup, create=create and create_parents)
+        revision = byte_revision(data)
         target = _Target(path, parents[path.parent])
         staged = _stage_name(uuid4().hex, 0)
         with target.open_file() as (source, before):
             if _stream_revision(source) != expected:
-                raise ValueError(f"Stale file revision: {path}")
+                raise StalePatchTarget(f"Stale file revision: {path}")
             mode = stat.S_IMODE(before.st_mode) if before is not None else None
             if before is not None:
                 target.require_writable(before)
@@ -286,7 +334,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
                     source.seek(0)
                     original = source.read(remaining + 1)
                     if len(original) > remaining or byte_revision(original) != expected:
-                        raise ValueError(f"Stale file revision: {path}")
+                        raise StalePatchTarget(f"Stale file revision: {path}")
                 observer(PreparedFile(path, original, data, mode, installed_mode=staged_mode if create else None))
 
         with target.open_file(staged) as (image, staged_info):
@@ -299,12 +347,12 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
                     not os.path.samestat(before, observed) or _stamp(before) != _stamp(observed)
                 )
             ):
-                raise ValueError(f"Stale file revision: {path}")
+                raise StalePatchTarget(f"Stale file revision: {path}")
         target.check_parent()
         try:
             target.publish(staged, create=create)
         except FileExistsError as exc:
-            raise ValueError(f"Stale file revision: {path} now exists") from exc
+            raise StalePatchTarget(f"Stale file revision: {path} now exists") from exc
     return revision
 
 
@@ -483,7 +531,7 @@ def apply_prepared_files(
                             before_install()
                         target.install(_stage_name(token, index), edit)
                     installed_targets[edit.path] = target, edit
-        except PatchDirectoryBusy as exc:
+        except (PatchDirectoryBusy, StalePatchTarget) as exc:
             failure = exc.tool_result()
         except (OSError, ValueError, RuntimeError) as exc:
             failure = {"error": str(exc)}

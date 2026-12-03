@@ -146,6 +146,41 @@ def test_pinned_writer_and_batch_respect_a_competing_directory_lock(tmp_path, re
     assert target.read_text() == "proposed"
 
 
+@pytest.mark.parametrize("cancelled", [True, False], ids=["cancel-during-wait", "admission-revoked"])
+async def test_unavailable_operator_admission_prevents_a_waiting_write(tmp_path, monkeypatch, cancelled):
+    import asyncio
+
+    fcntl = pytest.importorskip("fcntl")
+    target = tmp_path / "document"
+    target.write_bytes(b"original")
+    waiting = asyncio.Event()
+    wait = patch_files.wait_for_directory_retry
+
+    async def note_wait(deadline):
+        waiting.set()
+        return await wait(deadline)
+
+    monkeypatch.setattr(patch_files, "wait_for_directory_retry", note_wait)
+    with open_canonical_directory(tmp_path) as fd:
+        if fd is None:
+            pytest.skip("The platform does not expose directory descriptors")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                pytest.skip("The filesystem does not support directory locks")
+            raise
+        with patch_files.guard_directory_retry(lambda: False):
+            task = asyncio.create_task(patch_files.write_revision_when_ready(target, b"changed", byte_revision(b"original")))
+        await asyncio.wait_for(waiting.wait(), 2)
+        if cancelled:
+            task.cancel()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        with pytest.raises(asyncio.CancelledError if cancelled else patch_files.PatchDirectoryBusy):
+            await task
+    assert target.read_bytes() == b"original"
+
+
 def test_group_stages_existing_and_new_content_with_exact_bytes_and_modes(tmp_path, resolve):
     old = tmp_path / "script"
     new = tmp_path / "created"

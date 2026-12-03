@@ -68,7 +68,7 @@ from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
-from wairu.plugins.patch_files import observe_write_images
+from wairu.plugins.patch_files import guard_directory_retry, observe_write_images
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
@@ -275,7 +275,7 @@ from wairu.sessions.tower_findings import (
     read_plan_findings,
 )
 from wairu.sessions.tower_surveys import record_survey_call, survey_tools
-from wairu.sessions.turn_pausing import HeadlessPauseQueued, require_effect_continuation
+from wairu.sessions.turn_pausing import HeadlessPauseQueued, require_effect_continuation, require_no_pause
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
     MAX_GUIDANCE_BYTES,
@@ -1679,6 +1679,22 @@ def _invalid_handler_arguments(name):
 
 def _unconfirmed_mcp_tool(name):
     return UnsettledTurn("outcome_unknown", f"MCP tool {name!r} has no confirmed result. The remote action may already have run.")
+
+
+def _can_retry_patch_directory(receipts):
+    from wairu.sessions.turn_cancellation import CancellationQueued, require_no_cancel
+
+    try:
+        with receipts.journal.transaction() as db:
+            if receipts.cancellation_enabled:
+                require_no_cancel(db, receipts.workspace, receipts.id, "effect.started")
+            if receipts.opened.get("headless_pause"):
+                require_no_pause(db, receipts.workspace, receipts.id)
+            if isinstance(receipts, RecordedWorkerTurn):
+                receipts.worker.require_current(db)
+    except (CancellationQueued, HeadlessPauseQueued, StopBeforeDispatch, ValueError):
+        return False
+    return True
 
 
 async def _run_tool_invocation(
@@ -6845,8 +6861,9 @@ class ToolDispatcher:
             )
             if batch is not None:
                 before_install = receipts.worker.check_patch_install if isinstance(receipts, RecordedWorkerTurn) else None
-                exec_result = {"success": True, "result": await batch.commit(plan, token, receipts.journal,
-                                                                            before_install=before_install)}
+                with guard_directory_retry(partial(_can_retry_patch_directory, receipts)):
+                    payload = await batch.commit(plan, token, receipts.journal, before_install=before_install)
+                exec_result = {"success": True, "result": payload}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
             elif swarm_launch is not None:
@@ -6909,8 +6926,10 @@ class ToolDispatcher:
                     exec_result = await execute_tool(tool_def, execution_arguments)
                 finally:
                     job_wait_steering.reset(token)
-            elif capture_edit is not None:
-                with observe_write_images(capture_edit):
+            elif tool_source is None and local_edit(tool_def):
+                retry_guard = partial(_can_retry_patch_directory, receipts) if receipts else None
+                images = observe_write_images(capture_edit) if capture_edit is not None else nullcontext()
+                with guard_directory_retry(retry_guard), images:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif self.reference_dirs and tool_source is None and _foreground_file_read(tool_def):
                 from wairu.plugins.workspace import file_reference_dirs

@@ -3926,6 +3926,12 @@ In a recorded Lite session, ask Wairu to read the target files and propose one `
 
 Wairu verifies every file before installation. A move installs and verifies its destination before deleting the source, so an interruption can leave both paths present. The result labels each path `before`, `after`, or `diverged`, including after resuming an interrupted turn. Review those states when planning the next edits.
 
+Revision-pinned file edits can wait up to half a second for a busy workspace
+directory. Wairu uses the original edit approval and checks the approved
+revision after it acquires the lock. `stale_target` means the file needs a
+fresh read and edit proposal. `directory_busy` means the lock stayed busy
+past the wait. Both appear on the settled tool receipt.
+
 Use `/undo` in the terminal from the same workspace to reverse its latest recorded patch. Wairu checks the saved bytes and permissions and restores removed files or move sources when their old paths are still absent. It removes a moved destination only after verifying the restored source. If any file conflicts, Wairu preserves the group and shows the saved reverse diff. Use a fresh reviewed patch to merge with newer changes. If an undo stops between files, run `/undo` again to finish any remaining exact matches.
 
 To reverse a particular recorded file edit, open `/diff` in

@@ -60,7 +60,7 @@ from wairu.plugins.lexical_search import (
     snapshot_text,
 )
 from wairu.plugins.line_reader import LINE_BREAK_RE, MAX_TAIL_LINES, read_line_page
-from wairu.plugins.patch_files import PatchDirectoryBusy, write_revision
+from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
 from wairu.plugins.text_edits import (
     apply_text_edits,
     byte_revision,
@@ -742,10 +742,10 @@ class FilesPlugin(WairuPlugin):
         # Create-new path
         if not old_string:
             try:
-                revision = write_revision(
+                revision = await write_revision_when_ready(
                     resolved, new_string.encode("utf-8"), expected_revision, create_parents=True,
                 )
-            except PatchDirectoryBusy as exc:
+            except (PatchDirectoryBusy, StalePatchTarget) as exc:
                 return exc.tool_result()
             except (OSError, ValueError) as exc:
                 return {"error": str(exc)}
@@ -789,8 +789,8 @@ class FilesPlugin(WairuPlugin):
             }
 
         try:
-            revision = write_revision(resolved, new_content.encode("utf-8"), expected_revision)
-        except PatchDirectoryBusy as exc:
+            revision = await write_revision_when_ready(resolved, new_content.encode("utf-8"), expected_revision)
+        except (PatchDirectoryBusy, StalePatchTarget) as exc:
             return exc.tool_result()
         except (OSError, ValueError) as exc:
             return {"error": str(exc)}
@@ -870,8 +870,8 @@ class FilesPlugin(WairuPlugin):
             }
 
         try:
-            revision = write_revision(resolved, content.encode("utf-8"), expected_revision)
-        except PatchDirectoryBusy as exc:
+            revision = await write_revision_when_ready(resolved, content.encode("utf-8"), expected_revision)
+        except (PatchDirectoryBusy, StalePatchTarget) as exc:
             return exc.tool_result()
         except (OSError, ValueError) as exc:
             return {"error": str(exc)}

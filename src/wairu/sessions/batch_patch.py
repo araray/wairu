@@ -7,14 +7,19 @@ import re
 import sqlite3
 from pathlib import Path
 from threading import Event
+from time import monotonic
 
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.patch_files import (
+    DIRECTORY_BUSY,
+    DIRECTORY_WAIT_SECONDS,
     MAX_DIFF_BYTES,
     MAX_FILES,
     PATCH_FILES,
+    StalePatchTarget,
     inspect_patch_files,
     prepare_files,
+    wait_for_directory_retry,
 )
 from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.mutation_preview import MutationPreview, workspace_patch_diff
@@ -91,8 +96,19 @@ class BatchPatch:
 
     async def commit(self, plan, token, journal, *, before_install=None):
         stop = Event()
+        deadline = None
         try:
-            return await asyncio.to_thread(self._commit, plan, token, journal, stop, before_install)
+            while True:
+                result = await asyncio.to_thread(self._commit, plan, token, journal, stop, before_install)
+                if result.get("error_code") != DIRECTORY_BUSY:
+                    return result
+                if any(row["state"] != "before" for row in result["files"]):
+                    changed = StalePatchTarget("Could not confirm the approved file revisions while waiting for the patch directory")
+                    return {**result, **changed.tool_result()}
+                if deadline is None:
+                    deadline = monotonic() + DIRECTORY_WAIT_SECONDS
+                if not await wait_for_directory_retry(deadline):
+                    return result
         finally:
             stop.set()
 
