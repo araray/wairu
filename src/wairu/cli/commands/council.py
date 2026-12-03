@@ -933,8 +933,8 @@ async def preview_roster(
         require_guarded_chat(llm, stream=guarded_stream, scheduled=guarded_stream)
         ledger = BudgetLedger(journal or default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
-        limit, available = min(1200, balance["output_token_limit"]), balance["available"]
-        seats, moderator = await prepare_managed_council(llm, seats, moderator, limit)
+        available = balance["available"]
+        seats, moderator, limit = await prepare_managed_council(llm, seats, moderator, balance["output_token_limit"])
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method)
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
@@ -1556,7 +1556,16 @@ async def _continue_council(
                 control and control["action"] == "continue" and saved.pause
                 and saved.pause["seq"] == control["pause_seq"] and not saved.resolved_pause(control)
             )
-            if (managed_budget and not review_unknown and (intent is None or intent["action"] == "pass")
+            if control is None:
+                if saved.pause and (intent is None or saved.command_event(intent["operation"])):
+                    return saved.inspect()
+                if replay := saved.admit(intent, parent):
+                    return replay
+            continuing_brief = intent is None or any(
+                event["kind"] == "owner.decided" and event["body"]["operation"] == intent["operation"]
+                for event in saved.pending_events()
+            )
+            if (managed_budget and not review_unknown and continuing_brief
                     and ((control is None and saved.pause is None) or continuing_pause)):
                 from wairu.sessions.openrouter_recovery import recover_openrouter_council
 
@@ -1585,11 +1594,6 @@ async def _continue_council(
                 )
                 if accepted:
                     intent = {k: v for k, v in accepted.items() if k != "applied_sources"}
-            else:
-                if saved.pause and (intent is None or saved.command_event(intent["operation"])):
-                    return saved.inspect()
-                if replay := saved.admit(intent, parent):
-                    return replay
             opened, seals = saved.opened, saved.seals
             last = seals[-1]["body"] if seals else None
             ending = intent is not None and intent["action"] == "end"

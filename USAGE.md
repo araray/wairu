@@ -3380,11 +3380,20 @@ on that budget. With `--guarded-stream`, Wairu waits for the complete text
 stream and verifies the generation charge before publishing any ballot.
 OpenRouter seats can share a council with native guarded seats and pools.
 
+If every participant uses an exact managed OpenRouter route, the council
+uses the budget's output-token limit for each reply. The default is
+1,200. For a model that needs more reasoning space, set
+`--max-output-tokens` when creating the budget and inspect the resulting
+cap and reservation in the roster preview. Mixed and pooled rosters cap
+each reply at 1,200 tokens or the budget limit, whichever is smaller.
+
 When OpenRouter has accepted a completion but its accounting record takes
 longer to appear, Wairu briefly retries the lookup. It keeps a verified
 completion private while its charge is pending. A council with a saved
-completion can resume under the original brief. Wairu settles the
-existing generation, then validates and publishes the original response.
+completion can resume under the admitted brief, including after an approved
+source refresh. Wairu settles the existing generation, then validates and
+publishes the original response. An unchanged vote refers to its original
+charge and adds zero usage to the refreshed round.
 
 ```sh
 wairu council resume COUNCIL_ID

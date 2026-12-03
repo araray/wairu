@@ -1,5 +1,6 @@
 """Qualify a guarded council from roster preview to the exact OpenRouter account charge."""
 
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -73,7 +74,8 @@ def managed_council(tmp_path, monkeypatch):
                 after_catalog_read()
             return 200, {"data": {"id": model, "endpoints": [{
                 "model_id": model, "tag": ENDPOINT, "provider_name": PROVIDER, "context_length": 4096,
-                "max_completion_tokens": 512, "supported_parameters": ["max_tokens"], "pricing": prices,
+                "max_completion_tokens": completion.get("output_capacity", 512),
+                "supported_parameters": ["max_tokens"], "pricing": prices,
             }]}}
         assert request.headers["Authorization"] == "Bearer fixture-council-key"
         if request.url.path == "/api/v1/chat/completions":
@@ -81,7 +83,7 @@ def managed_council(tmp_path, monkeypatch):
             body = json.loads(request.content)
             expected = {"model", "messages", "stream", "max_tokens", "provider", "transforms", "plugins"}
             model = body["model"]
-            assert model in {MODEL, CRITIC, FACILITATOR} and body["max_tokens"] == 64
+            assert model in {MODEL, CRITIC, FACILITATOR} and body["max_tokens"] == completion.get("output_limit", 64)
             assert body["stream"] is completion.get("stream", False)
             if body["stream"]:
                 expected.add("stream_options")
@@ -104,14 +106,21 @@ def managed_council(tmp_path, monkeypatch):
                     assert brief["facilitator_question"]["source_text"] == "Needs rollback"
                 ballot = {"choice": "A", "rationale": "Verified scope", "strongest_objection": "Needs rollback",
                           "verification": "Check the rollback fixture"}
+                if completion.get("source_ballots"):
+                    [passage] = brief["source_passages"]
+                    quote = passage["text"].strip()
+                    ballot.update(rationale=quote, citations=[{
+                        "field": "rationale", "entry_id": passage["entry_id"], "quote": quote,
+                    }])
+            output = json.dumps(ballot)
+            if model == CRITIC and completion.get("source_ballots"):
+                output = f"```json\n{output}\n```"
             generation = f"gen-council-fixture-{len(generations) + 1}"
             generations[generation] = model
             if body["stream"]:
                 mode = completion.get("stream_mode")
                 head = {"id": generation, "object": "chat.completion.chunk", "created": 0,
                         "provider": completion["provider"], "model": completion.get("model", model)}
-                output = json.dumps(ballot)
-
                 def chunk(content, reason=None):
                     return {**head, "choices": [{"index": 0, "delta": {"content": content},
                                                  "finish_reason": reason}]}
@@ -135,7 +144,7 @@ def managed_council(tmp_path, monkeypatch):
                 return 200, events.encode(), {"Content-Type": "text/event-stream", "X-Generation-Id": header_id}
             return 200, {"id": generation, "object": "chat.completion", "created": 0,
                          "provider": completion["provider"], "model": completion.get("model", model), "choices": [{"index": 0,
-                         "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(ballot)}}],
+                         "finish_reason": "stop", "message": {"role": "assistant", "content": output}}],
                          "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}}
         assert (request.method, request.url.path) == ("GET", "/api/v1/generation")
         if on_account := completion.get("on_account"):
@@ -476,6 +485,69 @@ def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monke
     assert final["seats"][0]["attempt"] == 1 and calls[len(before):] == [("GET", "/api/v1/generation")]
     with default_journal().transaction() as db:
         assert db.execute("SELECT count(*) FROM openrouter_council_completions").fetchone()[0] == 0
+
+
+def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed_council, monkeypatch):
+    pytest.importorskip("semantiscan.indexing.passages")
+    invoke, _, _, calls, _, _, completion = managed_council
+    completion.update(output_capacity=3072, output_limit=2048, source_ballots=True)
+    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "2048")
+    assert created.exit_code == 0, created.output
+    budget = json.loads(created.stdout)["budget_id"]
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    Path("changed.txt").write_text("Original release criterion\n")
+    Path("stable.txt").write_text("Independent, unchanged criterion\n")
+    args = (
+        "council", "run", "--budget", budget, "--seat", f"voter=router-fixture:{MODEL}",
+        "--seat", f"critic=router-fixture:{CRITIC}", "--option", "A", "--option", "B",
+        "--question", "Release with the current source evidence?",
+        "--max-rounds", "2", "--review-between-rounds", "--source-workspace",
+        "--cite", "voter=changed.txt:1-1", "--cite", "critic=stable.txt:1-1",
+    )
+    preview = invoke(*args, "--preview-roster")
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["output_token_limit"] == 2048
+    assert all(seat["openrouter_quote"]["output_limit"] == 2048 for seat in roster["seats"])
+    initial = invoke(*args, "--expect-roster", roster["sha256"])
+    assert initial.exit_code == 0, initial.output
+    first = json.loads(initial.stdout)
+    assert first["status"] == "awaiting_owner"
+    assert all(row["status"] == "voted" and row["source_citations"] for row in first["seats"])
+    council = first["council_id"]
+    Path("changed.txt").write_text("Updated release criterion\n")
+    allow = ("--allow-source", "changed.txt", "--allow-source", "stable.txt")
+    comparison = json.loads(invoke("council", "sources", council, *allow).stdout)
+    [changed] = [row["entry_id"] for row in comparison["entries"] if row["status"] == "changed"]
+    grants = (*allow, "--replace", f"{changed}=1-1")
+    comparison = json.loads(invoke("council", "sources", council, *grants).stdout)
+    assert comparison["review_seats"] == ["voter"]
+    completion["account_statuses"] = [404] * 4
+    refresh = invoke(
+        "council", "review", council, "refresh", "--seal", str(comparison["seal_seq"]),
+        "--revision", str(comparison["brief_revision"]), "--comparison", comparison["comparison_sha256"], *grants,
+    )
+    assert refresh.exit_code == 1, refresh.output
+    pending = json.loads(refresh.stdout)
+    [missed] = pending["unconfirmed"]
+    assert missed["seat"] == "voter" and missed["completion_saved"]
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 3
+
+    # The accepted refresh must use its frozen source packet even if the file moves again.
+    Path("changed.txt").write_text("A still newer, unreviewed criterion\n")
+    resumed = invoke("council", "resume", council)
+    assert resumed.exit_code == 0, resumed.output
+    final = json.loads(resumed.stdout)
+    assert final["rounds"][0] == first["rounds"][0]
+    by_seat = {row["seat"]: row for row in final["seats"]}
+    assert by_seat["voter"]["completion_recovered"] is True
+    assert by_seat["critic"]["carried_from"]["round"] == 1
+    assert by_seat["critic"]["usage"] is None
+    assert by_seat["critic"]["openrouter_spend"] == first["seats"][1]["openrouter_spend"]
+    [citation] = by_seat["voter"]["source_citations"]
+    assert citation["quote_sha256"] == hashlib.sha256(b"Updated release criterion").hexdigest()
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 3
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
 
 
 def test_resume_reuses_a_facilitator_completion_then_sends_the_followup_voters(managed_council, monkeypatch):

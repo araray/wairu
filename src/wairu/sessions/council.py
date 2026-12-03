@@ -240,29 +240,38 @@ class Seat:
         raise ValueError("Use NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each council seat.")
 
 
-async def prepare_managed_council(llm, seats, facilitator, output_limit):
-    """Read configured endpoint tariffs before committing a council roster."""
+async def prepare_managed_council(llm, seats, facilitator, budget_limit):
+    """Choose the roster's output limit and read configured endpoint tariffs."""
     get_provider = getattr(llm, "get_provider", None)
-    if output_limit is None or not callable(get_provider):
-        return seats, facilitator
+    if budget_limit is None:
+        return seats, facilitator, None
+    if not callable(get_provider):
+        return seats, facilitator, min(1200, budget_limit)
 
     from llmcore.exceptions import ConfigError
 
-    async def prepare(seat):
+    def quote_operation(seat):
         if seat is None or seat.pool_name:
-            return seat
+            return None
         try:
             provider = get_provider(seat.provider)
         except ConfigError:
-            return seat  # The usual roster resolution reports unavailable routes.
+            return None  # The usual roster resolution reports unavailable routes.
         operation = getattr(provider, "prepare_managed_text_quote", None)
-        if not callable(operation):
+        return operation if callable(operation) else None
+
+    participants = [(seat, quote_operation(seat)) for seat in [*seats, facilitator]]
+    all_managed = bool(seats) and all(operation for seat, operation in participants if seat is not None)
+    output_limit = budget_limit if all_managed else min(1200, budget_limit)
+
+    async def prepare(seat, operation):
+        if operation is None:
             return seat
         quote = await operation(seat.model, output_limit)
         return replace(seat, openrouter_quote=quote.record())
 
-    quotes = await asyncio.gather(*(prepare(seat) for seat in [*seats, facilitator]))
-    return quotes[:-1], quotes[-1]
+    quotes = await asyncio.gather(*(prepare(seat, operation) for seat, operation in participants))
+    return quotes[:-1], quotes[-1], output_limit
 
 
 def parse_seats(specs: list[str], *, minimum: int = 2) -> list[Seat]:
@@ -465,6 +474,11 @@ def _ballot(
     text: str, options: list[str], *, with_sources: bool = False,
     with_requests: bool = False, can_assess: bool = False,
 ) -> dict[str, Any]:
+    if not isinstance(text, str):
+        raise ValueError("Expected ballot text")
+    text = text.strip()
+    if fenced := re.fullmatch(r"```json[ \t]*\r?\n(.*)\r?\n```", text, flags=re.IGNORECASE | re.DOTALL):
+        text = fenced[1]
     ballot = _read_object(text)
     required = ("rationale", "strongest_objection", "verification")
     fields = set(ballot) - ({"citations"} if with_sources else set())
@@ -1000,6 +1014,7 @@ async def deliberate(
         material["review_evidence"] = evidence
     council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
     output_limit = None
+    preview = previous.opened.get("roster_preview") if previous else None
     if budget_id:
         ledger = BudgetLedger(
             writer.journal if writer else default_journal(),
@@ -1007,9 +1022,13 @@ async def deliberate(
             owner_limit=(council_owner_prefix(council_id), item_budget_nusd) if item_budget_nusd is not None else None,
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
-        output_limit = min(1200, balance["output_token_limit"])
-    if previous is None:
-        seats, facilitator = await prepare_managed_council(llm, seats, facilitator, output_limit)
+        budget_limit = balance["output_token_limit"]
+        if previous is None:
+            seats, facilitator, output_limit = await prepare_managed_council(llm, seats, facilitator, budget_limit)
+        else:
+            output_limit = preview["output_token_limit"] if preview else min(1200, budget_limit)
+            if output_limit > budget_limit:
+                raise ValueError("The recorded council output limit exceeds the workspace budget's limit")
     managed = any(seat.openrouter_quote for seat in seats) or bool(facilitator and facilitator.openrouter_quote)
     if managed:
         if writer is None or not budget_id:
@@ -1021,7 +1040,6 @@ async def deliberate(
         owner_review = True
         sort_brief_keys = True
     replay_only = previous is not None and previous.needs_no_provider()
-    preview = previous.opened.get("roster_preview") if previous else None
     review_seats = (
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
@@ -1232,6 +1250,23 @@ async def deliberate(
         if seat and seat.openrouter_quote:
             ledger.discard_council_completions(db, budget_id, record["budget_owner"])
 
+    def original_billed_vote(record):
+        if not record.get("carried_from"):
+            return record
+        name = record["seat"]
+        if carried.get(name) != record:
+            raise CouncilChargeChanged("The carried council vote differs from its accepted source refresh")
+        # Chase seal links in descending sequence order to the row that incurred the charge.
+        for seal in reversed(previous.seals):
+            if record["carried_from"] != {"round": seal["body"]["round"], "seal_seq": seal["seq"]}:
+                continue
+            record = next((row for row in seal["body"]["decision"]["seats"] if row["seat"] == name), None)
+            if record is None:
+                break
+            if not record.get("carried_from"):
+                return record
+        raise CouncilChargeChanged("The carried council vote has no original sealed receipt")
+
     if poll:
         require_poll_voters(poll, seats)
 
@@ -1273,6 +1308,7 @@ async def deliberate(
             if (pooled or managed) and kind == "round.sealed":
                 def check_seal(db):
                     for record in body["decision"]["seats"]:
+                        record = original_billed_vote(record)
                         if "pool_spend" in record:
                             check_pool_charge(db, record, voting_pools[record["seat"]])
                         if managed:
