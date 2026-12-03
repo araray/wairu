@@ -264,6 +264,7 @@ LAUNCH_OPTIONS = {
     "--changes": (1, False, "Capture tracked changes against BASE, BASE..HEAD or BASE...HEAD"),
     "--staged": (0, False, "Compare the Git index with HEAD or a selected base"),
     "--unstaged": (0, False, "Compare the tracked working tree with the Git index"),
+    "--verification": (1, True, "Attach a recorded check as ASSIGNMENT/RUN_ID to a commit review"),
     "--together": (0, False, "Review the selected Git patch as one cross-file change"),
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
@@ -304,7 +305,9 @@ def _launch_flags(arguments):
         flags, rest = parser.parse_known_args(shlex.split(arguments))
     except argparse.ArgumentError as exc:
         raise ValueError(_LAUNCH_USAGE) from exc
-    flags.changes = git_review_selector(flags.changes, staged=flags.staged, unstaged=flags.unstaged)
+    flags.changes = git_review_selector(
+        flags.changes, staged=flags.staged, unstaged=flags.unstaged, verifications=flags.verification,
+    )
     manifest_selected = flags.manifest is not None
     templated = flags.template is not None
     if flags.item and not templated:
@@ -407,6 +410,7 @@ class OperatorSwarmLaunch:
             self.change_assignments = await capture_git_assignments(
                 self.workspace, self.flags.changes, paths=self.flags.change_path or (), focus=self.flags.review,
                 together=self.flags.together, staged=self.flags.staged, unstaged=self.flags.unstaged,
+                verifications=self.flags.verification,
             )
 
     async def capture_reused_assignments(self):

@@ -75,6 +75,21 @@ def verifier_runs(events: list[dict]) -> dict[str, dict]:
     return runs
 
 
+def verifier_output(run):
+    """Project a bounded diagnostic excerpt using the existing transcript mask."""
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    evidence = {"state": run["state"], "exit_code": run.get("returncode")}
+    for name in ("stdout", "stderr"):
+        text = redact_known_secrets(run.get(name) or "")
+        if text:
+            data = text.encode()
+            evidence[name] = data[-2048:].decode(errors="ignore")
+            if len(data) > 2048:
+                evidence[f"{name}_truncated"] = True
+    return evidence
+
+
 def profile_rounds(events):
     return [{"admitted_seq": event["seq"], **event["body"]} for event in events if event["kind"] == ROUND_STARTED]
 

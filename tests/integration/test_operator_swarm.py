@@ -390,6 +390,102 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
         assert not script.failures
 
 
+def test_cli_git_review_delivers_exact_verifier_results_to_each_read_only_worker(tmp_path, monkeypatch):
+    import asyncio
+    import shlex
+
+    from benchmarks import replacement
+    from wairu.repl.swarm_launch import OperatorSwarmLaunch
+    from wairu.sessions.worktrees import Worktrees
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    def git(cwd, *args):
+        return replacement.git(cwd, *args).strip()
+
+    git(workspace, "init", "-q", "-b", "main")
+    (workspace / "engine.cc").write_text("int legal_moves() { return 0; }\n")
+    (workspace / "check.py").write_text(
+        'import sys\n'
+        'if sys.argv[1] == "stalemate":\n'
+        '    print("x" * 3000)\n'
+        '    print("api_key=fixture-verifier-secret")\n'
+        '    print("position under review has legal moves a8a7 and a8b8")\n'
+        '    raise SystemExit(7)\n'
+        'print("checkmate control has no legal moves")\n'
+    )
+    git(workspace, "add", ".")
+    author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+    git(workspace, *author, "commit", "-qm", "base")
+    base = git(workspace, "rev-parse", "HEAD")
+    journal = SessionJournal(tmp_path / "shared-data/wairu/journal")
+    manager = Worktrees(journal, workspace)
+    candidate = tmp_path / "candidate"
+    assignment = manager.create(candidate, "main", ["engine.cc"])["assignment"]
+    (candidate / "engine.cc").write_text("int legal_moves() { return 2; }\n")
+    git(candidate, "add", "engine.cc")
+    git(candidate, *author, "commit", "-qm", "candidate")
+    head = git(candidate, "rev-parse", "HEAD")
+    argv = [sys.executable, "-B", "check.py"]
+    failed = manager.verify(assignment, base, head, [*argv, "stalemate"], 30)
+    passed = manager.verify(assignment, base, head, [*argv, "checkmate"], 30)
+    assert failed["state"] == "failed" and passed["state"] == "passed"
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            prompt = body["messages"][-1]["content"]
+            assert "+int legal_moves() { return 2; }" in prompt and "position under review has legal moves" in prompt
+            evidence = json.loads(prompt.rsplit("\n", 1)[-1])
+            assert (evidence["assignment"], evidence["base"], evidence["head"]) == (assignment, base, head)
+            failure, success = evidence["checks"]
+            assert failure["run"] == failed["run"] and failure["sequence"] == failed["seq"]
+            assert failure["stdout_truncated"] and "a8a7 and a8b8" in failure["stdout"]
+            assert failure["exit_code"] == 7 and failure["state"] == "failed"
+            assert success["run"] == passed["run"] and success["exit_code"] == 0
+            assert "fixture-verifier-secret" not in prompt and "[REDACTED]" in prompt
+            assert "argv" not in failure and sys.executable not in prompt
+            assert {tool["function"]["name"] for tool in body["tools"]} <= {
+                "list_dir", "glob", "grep", "read_file", "read_file_lines",
+            }
+            return "The verifier found two legal moves. GOAL_COMPLETE"
+
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["XDG_DATA_HOME"] = str(tmp_path / "shared-data")
+        cli = Path(sys.executable).with_name("wairu")
+        options = ["swarm", "run", "--changes", f"{base}..{head}", "--together", "--compare-models",
+                   "--model", f"deepseek:{replacement.MODEL}", "--model", "deepseek:deepseek-v4-pro",
+                   "--verification", f"{assignment}/{failed['run']}", "--verification", f"{assignment}/{passed['run']}"]
+        with monkeypatch.context() as preview:
+            preview.chdir(workspace)
+            preview.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+            guided = OperatorSwarmLaunch(
+                shlex.join(options[2:]), owner="review-owner", config_path=Path(flags[1]), inherited_budget=None,
+            )
+            asyncio.run(guided.capture_changes())
+        [draft] = guided.change_assignments.values()
+        assert not script.requests
+
+        def launch(arguments, expected=0):
+            code, expired, out, err = replacement.invoke(cli, [*flags[:2], *arguments], env, workspace, 45)
+            assert not expired and code == expected, (out, err, script.failures)
+            return json.loads(out) if not expected else err.decode()
+
+        report = launch([*options, "--request-id", REQUEST_ID])
+        assert report["state"] == "completed" and len(report["members"]) == 2
+        assert [member["item"] for member in report["members"]] == [draft, draft]
+        assert len(script.requests) == 2 and not script.failures
+        assert launch([*options, "--request-id", REQUEST_ID])["submission_reused"]
+        assert len(script.requests) == 2
+        assert "commit-to-commit" in launch([*options[:3], "HEAD", *options[4:]], expected=2)
+        manager.verify(assignment, base, head, [*argv, "stalemate"], 30)
+        assert "Verification is stale" in launch(options, expected=2)
+        assert [member["item"] for member in read_swarm(journal, str(workspace), report["batch_id"])["members"]] == [draft, draft]
+        assert len(script.requests) == 2
+    assert not git(workspace, "status", "--porcelain") and not git(candidate, "status", "--porcelain")
+
+
 @pytest.mark.parametrize("compare", [False, True])
 def test_cli_task_binds_requested_routes_role_and_receipt(tmp_path, compare):
     pytest.importorskip("openai")

@@ -8,12 +8,11 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, contract_digest
-from wairu.sessions.swarm_follow_up import verifier_output
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
-from wairu.sessions.worktree_verifiers import require_failure_pin, valid_check_name
+from wairu.sessions.worktree_verifiers import require_failure_pin, valid_check_name, verifier_output
 from wairu.sessions.worktrees import _OID, _exact_oid, _git
 
 _CATEGORY = "swarm-draft-check"

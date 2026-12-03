@@ -1946,6 +1946,15 @@ Git reviews accept 1–128 files, up to 48 KiB of patch per file and 384 KiB
 across the review. Use `--change-path` to review a single file or narrow a
 larger comparison. Multiple `--model` flags apply in sorted path order.
 
+Add `--verification ASSIGNMENT/RUN_ID` to either launch command to give
+reviewers a recorded worktree check for the exact commit pair. Use a
+commit-to-commit `--changes` selection. Repeat the option to select up to
+eight completed checks from the same assignment. Wairu checks that
+each receipt is current at capture time and includes its status, exit
+code, and bounded diagnostic excerpts with known secrets masked. The
+review uses the saved output and makes no new verifier invocation.
+In AVUI, **F8** shows the evidence in each captured assignment before launch.
+
 In AVUI, `/swarm` lists the conversation's recent review batches. Press **F2** to open
 a new review draft, **Enter** to inspect an existing batch, or **Esc** to chat
 while the workers run. Press **r** to refresh the list.

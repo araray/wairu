@@ -2461,6 +2461,7 @@ class REPLCommandHandler:
             "/swarm launch --manifest PATH [--preset NAME]\n"
             "A manifest can assign managed worktree IDs through member_worktrees.\n"
             "/swarm launch --changes BASE[..HEAD|...HEAD] [--staged|--unstaged] [--change-path PATH ...] [--review FOCUS]\n"
+            "  Add --verification ASSIGNMENT/RUN_ID to attach a recorded check to a commit-to-commit review.\n"
             "Add --together to keep the whole patch in one review assignment. /review uses this mode.\n"
             "Add --watch to follow the queued launch and open its roster in AVUI.\n"
             "Use --stream for fresh read-only reviews on direct routes without a workspace budget. "

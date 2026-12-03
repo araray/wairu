@@ -20,6 +20,7 @@ from wairu.sessions.swarm_submissions import (
     operator_parent,
     validate_submission,
 )
+from wairu.sessions.worktree_verifiers import verifier_output
 
 if TYPE_CHECKING:
     from wairu.sessions.swarm_view import WorkerResultRef
@@ -206,20 +207,6 @@ def _bind_verifier(journal, workspace, reviewer, run_id, recheck):
 def _verifier_feedback(pin, run):
     evidence = {key: pin[key] for key in ("check", "run", "head", "seq")}
     return {**evidence, **verifier_output(run)}
-
-
-def verifier_output(run):
-    from wairu.sessions.session_redaction import redact_known_secrets
-
-    evidence = {"state": run["state"], "exit_code": run.get("returncode")}
-    for name in ("stdout", "stderr"):
-        text = redact_known_secrets(run.get(name) or "")
-        if text:
-            data = text.encode()
-            evidence[name] = data[-2048:].decode(errors="ignore")
-            if len(data) > 2048:
-                evidence[f"{name}_truncated"] = True
-    return evidence
 
 
 def verifier_feedback_prompt(worktrees, binding, pin, instruction, *, recheck=False, draft_failure=None, workspace=None):

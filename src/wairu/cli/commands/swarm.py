@@ -280,6 +280,8 @@ def run_swarm(
                                       help="Capture tracked Git changes against a base, commit pair or merge base."),
     staged: bool = typer.Option(False, "--staged", help="Review the index against HEAD or --changes BASE."),
     unstaged: bool = typer.Option(False, "--unstaged", help="Review tracked working-tree changes against the index."),
+    verification: list[str] = typer.Option([], "--verification", metavar="ASSIGNMENT/RUN_ID",
+                                            help="Attach a recorded check for the exact committed comparison."),
     together: bool = typer.Option(False, "--together", help="Review the selected Git patch as one cross-file change."),
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
@@ -307,7 +309,7 @@ def run_swarm(
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        changes = git_review_selector(changes, staged=staged, unstaged=unstaged)
+        changes = git_review_selector(changes, staged=staged, unstaged=unstaged, verifications=verification)
         if sum((manifest is not None, changes is not None, bool(task), template is not None)) > 1:
             raise ValueError("Choose --task, --template with --item, --manifest or --changes.")
         if bool(item) != (template is not None):
@@ -363,7 +365,7 @@ def run_swarm(
             if changes is not None:
                 assignments = asyncio.run(capture_git_assignments(
                     Path(workspace), changes, paths=change_path, focus=review, together=together,
-                    staged=staged, unstaged=unstaged,
+                    staged=staged, unstaged=unstaged, verifications=verification,
                 ))
                 tasks = list(assignments.values())
                 description = "Git change review"

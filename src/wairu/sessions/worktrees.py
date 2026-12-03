@@ -780,6 +780,18 @@ class Worktrees:
             raise ValueError("Unknown verifier run for this assignment")
         return runs[run]
 
+    def review_verifications(self, assignment: str, base: str, head: str, run_ids: tuple[str, ...]) -> list[dict]:
+        """Read current completed checks for an exact committed review."""
+        with self.coordinator.claim(wait_seconds=10):
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            self._check_revisions(manifest, base, head)
+            runs = verifier_runs(events)
+            selected = [runs.get(run, {}) for run in run_ids]
+            if any(run.get("state") not in {"passed", "failed"} or "seq" not in run for run in selected):
+                raise ValueError("Choose a finished passing or failing verifier run for this assignment")
+            return _check_verifiers(events, base, head, [run["seq"] for run in selected], required=False, approving=False)
+
     def failed_writer_check(self, assignment, checkpoint, run_id):
         """Prove that a failed check applies to the settled, committed writer result."""
         [check] = self.failed_writer_checks(assignment, checkpoint, run_id=run_id)
