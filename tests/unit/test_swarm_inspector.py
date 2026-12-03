@@ -55,6 +55,34 @@ def test_watch_reads_again_when_recovery_advances_a_closed_roster(monkeypatch):
     assert seen == [stale, successor]
 
 
+def test_draft_watch_requires_the_verifier_lease_and_matching_generation(tmp_path):
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.swarm_draft_checks import _BASE_STEP, _CATEGORY, _run_id, draft_check_activity_in
+
+    journal = SessionJournal(tmp_path)
+    turn = "a" * 32
+    run = _run_id(turn, _BASE_STEP)
+    source = {"check": "regressions", "check_base": True, "base": "b" * 40}
+    verifier = JournalWriter(journal, str(tmp_path), turn, _CATEGORY, run)
+
+    def observe(generation, pin=source):
+        worker = SimpleNamespace(journal=journal, workspace=str(tmp_path), generation=generation)
+        with journal.transaction() as db:
+            return draft_check_activity_in(db, worker, turn, _BASE_STEP, pin)
+
+    with verifier.claim():
+        journal.append(stream=run, workspace=str(tmp_path), parent=turn, category=_CATEGORY,
+                       expected_tail=0, command="admit", kind="draft_check.admitted",
+                       body={"turn": turn, "step": _BASE_STEP, "calls": [], "source": source,
+                             "head": source["base"], "worker_generation": 1})
+        running = observe(1)
+        assert running["state"] == "running" and running["scope"] == "base"
+        historical = observe(2)
+        assert historical["state"] == "unconfirmed" and historical["generation"] == 1
+        assert observe(1, {**source, "check": "other"}) is None
+    assert observe(1)["state"] == "unconfirmed"
+
+
 @pytest.mark.parametrize("account", [False, True], ids=["route-cooldown", "account-cooldown"])
 async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, monkeypatch, account):
     from wairu.plugins import swarm

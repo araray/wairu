@@ -327,12 +327,13 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                     children[row["seq"]] = child
             if draft_source and row["kind"] == "tool.result":
                 body = row["body"]
-                if check := draft_check_at(db, owner.workspace, turn, body["step"], body["result"]["call_id"], draft_source):
+                if check := draft_check_at(db, owner.workspace, turn, body["step"], body["result"]["call_id"], draft_source,
+                                           timing=True):
                     draft_checks[row["seq"]] = check
             if draft_source and row["kind"] == "turn.closed" and (repair := row["body"].get("draft_repair")):
                 if not valid_draft_repair_pin(repair) or (check := draft_checks.get(repair["edit_receipt"])) is None:
                     raise ValueError("Draft repair has no matching edit in the worker timeline")
-                if any(repair[key] != value for key, value in check.items()):
+                if any(repair[key] != value for key, value in check.items() if key != "timing"):
                     raise ValueError("Draft repair differs from the worker timeline's selected check")
                 draft_repairs[row["seq"]] = repair
             try:
@@ -356,12 +357,14 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     for sequence, evidence in deliveries.items():
         entries[sequence]["inbox_delivery"] = evidence
     for sequence, check in draft_checks.items():
+        entries[sequence]["draft_check_timing"] = check.pop("timing")
         entries[sequence]["draft_check"] = check
     for sequence, repair in draft_repairs.items():
         entries[sequence]["draft_repair"] = repair
     fresh = manifest.get("fresh_draft_checks", {}).get(str(worker.member), {})
     if worker_turn.iteration == 0 and fresh.get("check_base"):
-        if base := base_check_at(db, owner.workspace, turn, fresh):
+        if base := base_check_at(db, owner.workspace, turn, fresh, timing=True):
+            entries[1]["base_check_timing"] = base.pop("timing")
             entries[1]["base_check"] = base
     return entries, receipts, tail
 
@@ -812,10 +815,16 @@ def format_swarm_worker_entry(entry):
     if entry["kind"] == "tool.result":
         details += ("\n" if details else "") + f"  Worker turn {entry['turn_id']}"
     if check := entry.get("base_check"):
+        duration = entry.get("base_check_timing", {}).get("duration_ms")
         details += ("\n" if details else "") + f"  Base check {check['check']} · {check['state']}"
+        if duration is not None:
+            details += f" · {duration / 1000:.2f} s"
         details += f"\n  Checked base {check['draft_commit']}"
     if check := entry.get("draft_check"):
+        duration = entry.get("draft_check_timing", {}).get("duration_ms")
         details += ("\n" if details else "") + f"  Draft check {check['check']} · {check['state']}"
+        if duration is not None:
+            details += f" · {duration / 1000:.2f} s"
         details += f"\n  Checked draft {check['draft_commit']}"
     if repair := entry.get("draft_repair"):
         details += ("\n" if details else "") + f"  Repair planned · failed {repair['check']} · edit #{repair['edit_receipt']}"

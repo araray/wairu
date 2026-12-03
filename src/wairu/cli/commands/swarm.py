@@ -617,7 +617,7 @@ def watch(
     wait_for_start: int | None = typer.Option(None, "--wait-for-start", min=1, max=300, metavar="SECONDS",
                                              help="Wait up to this long for the batch to be admitted."),
 ) -> None:
-    """Monitor worker requests and tools from the original workspace."""
+    """Monitor worker requests, tools and checks from the original workspace."""
     from wairu.sessions.swarm_watch import format_swarm_watch, watch_swarm
 
     def emit(snapshot):

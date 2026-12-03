@@ -629,7 +629,7 @@ def read_swarm(
     verifications = (operator or {}).get("member_verifications", {})
     for member in members:
         pos = member["ordinal"]
-        if draft_check := opened.get("fresh_draft_checks", {}).get(str(pos)):
+        if draft_check := admitted_draft_check(opened, pos):
             member["draft_check"] = draft_check
         if check := verifications.get(str(pos)):
             member["verification_feedback"] = check["verification"]

@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -58,10 +59,11 @@ def format_verified_draft(check):
     return "\n".join(lines)
 
 
-def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=False):
+def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=False, timing=False):
     """Join a check to its exact tool result and optionally read its saved text."""
     run_id = _run_id(turn_id, step)
     row = db.execute("""SELECT admitted.body, admitted.digest, json_extract(settled.body,'$.state') AS state,
+               admitted.at AS admitted_at, settled.at AS settled_at,
                CASE WHEN ? THEN settled.body END AS settlement, settled.digest AS settlement_digest
         FROM streams s JOIN events admitted ON admitted.stream=s.id AND admitted.seq=1
         LEFT JOIN events settled ON settled.stream=s.id AND settled.seq=2 AND settled.kind='draft_check.settled'
@@ -80,6 +82,12 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
             check = {"run": run_id, "check": source["check"], "draft_commit": admitted["head"], "state": state}
             if not valid_draft_check_summary(check):
                 raise ValueError("Invalid draft check coordinates or state")
+            if timing:
+                times = {"started_at": row["admitted_at"]}
+                if (settled := row["settled_at"]) is not None:
+                    elapsed = datetime.fromisoformat(settled) - datetime.fromisoformat(row["admitted_at"])
+                    times.update(settled_at=settled, duration_ms=max(0, elapsed // timedelta(milliseconds=1)))
+                check["timing"] = times
             if row["settlement"] is not None:
                 diagnostics = _event_body({"kind": "draft_check.settled", "digest": row["settlement_digest"],
                                            "body": row["settlement"]}, label="draft check settlement")
@@ -107,8 +115,32 @@ def checks_base(turn):
             and (worker.draft_check or {}).get("check_base") is True)
 
 
-def base_check_at(db, workspace, turn, source, *, output=False):
-    return draft_check_at(db, workspace, turn, _BASE_STEP, None, source, output=output)
+def base_check_at(db, workspace, turn, source, *, output=False, timing=False):
+    return draft_check_at(db, workspace, turn, _BASE_STEP, None, source, output=output, timing=timing)
+
+
+def draft_check_activity_in(db, worker, turn, step, source):
+    """Inspect the exact step's verifier without reading its diagnostic output."""
+    run_id = _run_id(turn, step)
+    row = db.execute("""SELECT a.kind,a.body,a.digest
+        FROM streams s JOIN events a ON a.stream=s.id AND a.seq=1 AND a.kind='draft_check.admitted'
+        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=?""",
+        (run_id, worker.workspace, turn, _CATEGORY)).fetchone()
+    if row is None:
+        return None
+    admission = _event_body(row, label="draft check activity")
+    calls = admission.get("calls") or ()
+    check = draft_check_at(db, worker.workspace, turn, step, calls[-1] if calls else None, source, timing=True)
+    if check is None:
+        return None
+    if type(generation := admission.get("worker_generation")) is int and generation > 0:
+        check["generation"] = generation
+        if check["state"] == "unconfirmed" and generation == worker.generation:
+            verifier = JournalWriter(worker.journal, worker.workspace, turn, _CATEGORY, run_id)
+            if verifier.claimed():
+                check["state"] = "running"
+    check["scope"] = "base" if step == _BASE_STEP else "draft"
+    return check
 
 
 def base_check_prompt(turn, prompt, *, historical):
@@ -375,7 +407,8 @@ def _check_round(turn, step, calls):
             worker.journal.append(
                 stream=run_id, workspace=worker.workspace, parent=turn.id, category=_CATEGORY,
                 expected_tail=0, command="admit", kind="draft_check.admitted",
-                body={**request, "checkpoint": checkpoint, "head": head}, before_insert=authorize,
+                body={**request, "checkpoint": checkpoint, "head": head, "worker_generation": worker.generation},
+                before_insert=authorize,
             )
         report = {"report": run["report"]} if "report" in run else {}
         result = manager._execute_verifier(head, run["argv"], run["timeout_seconds"], **report)

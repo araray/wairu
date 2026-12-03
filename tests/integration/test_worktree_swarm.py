@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -194,7 +195,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
-@pytest.mark.parametrize("case", ["follow", "automatic", "base"])
+@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch"])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
@@ -211,16 +212,24 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "commit", "-qm", "base")
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
-    check_base = case == "base"
+    check_base = case in {"base", "watch"}
+    gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     limit = 1 if case == "follow" else 2
     count = tmp_path / "check-count.txt"
     secret = "sk-" + "fixture_base_check_secret_1234567890"
+    gate_script = (
+        f"check_number = len(Path({str(count)!r}).read_text().splitlines())\n"
+        f"gate = Path({str(tmp_path)!r}) / ('allow-check-' + str(check_number))\n"
+        "while check_number <= 2 and not gate.exists():\n"
+        "    time.sleep(0.02)\n"
+    ) if case == "watch" else ""
     checker = (
-        "import json, os, sys\n"
+        "import json, os, sys, time\n"
         "from pathlib import Path\n"
         f"with Path({str(count)!r}).open('a') as log:\n"
         "    log.write('checked\\n')\n"
-        "passing = Path('source.txt').read_text().strip() == 'verified'\n"
+        + gate_script
+        + "passing = Path('source.txt').read_text().strip() == 'verified'\n"
         "if report := os.environ.get('WAIRU_VERIFIER_REPORT'):\n"
         "    Path(report).write_text(json.dumps({'version': 1, 'counters': {'faults_rejected': 9 if passing else 0}}))\n"
         "if not passing:\n"
@@ -229,7 +238,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
         "    raise SystemExit(9)\n"
     )
     profile = tmp_path / "checks.toml"
-    profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
+    timeout = 30 if case == "watch" else 10
+    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n'
                        + ('report="counters-v1"\n' if check_base else ""))
 
@@ -309,7 +319,47 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
         assert not script.requests and not count.exists()
         request = (*launch, "--draft-check", "1=candidate", *(("--check-base",) if check_base else ()),
                    "--request-id", uuid.uuid4().hex)
-        if check_base:
+        if case == "watch":
+            from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+            from wairu.sessions.swarm_watch import format_swarm_watch
+
+            journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(run, *request)
+                try:
+                    for number, (scope, gate) in enumerate(zip(("base", "draft"), gates, strict=True), 1):
+                        deadline = time.monotonic() + 20
+                        while not count.exists() or len(count.read_text().splitlines()) < number:
+                            assert not pending.done() and time.monotonic() < deadline
+                            time.sleep(0.025)
+                        [active] = journal.streams(str(origin), "swarm")
+                        batch = active["id"]
+                        snapshot = run("swarm", "watch", batch, "--once", "--json")
+                        [row] = snapshot["members"]
+                        activity = row["activity"]
+                        check = activity["draft_check"]
+                        assert snapshot["coordinator_active"] and activity["phase"] == "draft_check"
+                        assert check["check"] == "candidate" and check["scope"] == scope and check["state"] == "running"
+                        if scope == "base":
+                            assert activity["through_seq"] == 0 and "at" not in activity
+                        assert set(check["timing"]) == {"started_at"}
+                        assert not {"stdout", "stderr", "argv"}.intersection(check)
+                        assert len(script.requests) == (0 if scope == "base" else 2)
+                        label = "Baseline check" if scope == "base" else "Draft check"
+                        assert f"{label} candidate · running" in format_swarm_watch(snapshot)
+                        roster = read_swarm_roster(journal, str(origin), batch)
+                        view = project_swarm_view(batch, roster)
+                        assert any(f"{label} candidate · running" in node["detail"] for node in view["nodes"])
+                        gate.touch()
+                    started = pending.result(timeout=30)
+                finally:
+                    for gate in gates:
+                        gate.touch()
+            timeline = run("swarm", "timeline", started["batch_id"])
+            for label in ("base_check", "draft_check"):
+                [event] = [row for row in timeline["worker_events"] if label in row]
+                assert event[f"{label}_timing"]["duration_ms"] > 0
+        elif check_base:
             cut = """
 import os
 import signal
@@ -336,6 +386,12 @@ main()
             cut_after_check(*request)
             assert not script.requests and count.read_text().splitlines() == ["checked"]
             [interrupted] = run("swarm", "list")
+            watcher = run("swarm", "watch", interrupted["id"], "--once", "--json")
+            [member] = watcher["members"]
+            check = member["activity"]["draft_check"]
+            assert not watcher["coordinator_active"] and check["scope"] == "base" and check["state"] == "failed"
+            timing = check["timing"]
+            assert timing["duration_ms"] >= 0 and timing["started_at"] <= timing["settled_at"]
             resume = ("swarm", "resume", interrupted["id"], "--member", "1", "--retry-unknown")
             cut_after_check(*resume, "--generation", "1")
             assert len(script.requests) == 2 and count.read_text().splitlines() == ["checked", "checked"]

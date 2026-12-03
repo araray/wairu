@@ -2674,6 +2674,11 @@ result cursors, when available. A worker left outside a selective retry keeps
 its original generation and checkpoint. The saved results show what is in the
 journal. Use a recorded capture to inspect what arrived in the prepared input.
 
+For a checked writer, the watch and AVUI roster show the named baseline or
+draft check while its verifier owns the run. If that lease disappears before
+settlement, the outcome is unconfirmed. `swarm timeline` shows the elapsed
+time recorded for each settled check alongside its receipt.
+
 When a recorded worker runs with `--trace-workers` or
 `--trace-worker-http-bodies`, add `--recorded-captures` to watch its native
 provider attempts, context preparation and tool phases from the same terminal.

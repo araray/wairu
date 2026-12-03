@@ -28,6 +28,7 @@ from wairu.sessions.trace_context import PUBLIC_TOOLS
 _TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running", "tool.result": "settled"}
 _PHASES = {
     "model_request": "provider request", "tools": "tool group", "between_requests": "between requests",
+    "draft_check": "worktree verification",
     "finalizing": "finalizing result", "recovery": "recovery boundary", "prior_generation": "earlier generation",
 }
 _PENDING_LIMIT = 8
@@ -77,11 +78,25 @@ def _previous_tool_group(db, turn_id, request_at, step):
             **{key: group[key] for key in ("calls", "settled", "saved_results")}}
 
 
-def _worker_activity(db, worker):
+def _worker_activity(db, worker, check_source):
     turn = latest_worker_turn(db, worker)
-    if turn is None or (boundary := db.execute(LIVE_BOUNDARY, (turn["id"],)).fetchone()) is None:
+    if turn is None and not (check_source or {}).get("check_base"):
         return None
-    turn_id, sequence = turn["id"], boundary["seq"]
+    # The baseline can settle before the worker creates its first turn stream.
+    turn_id = turn["id"] if turn is not None else worker.turn_id(0)
+    boundary = db.execute(LIVE_BOUNDARY, (turn_id,)).fetchone() if turn is not None else None
+    if check_source and (boundary is None or boundary["kind"] in {"attempt.settled", "attempt.reconciled"}):
+        from wairu.sessions.swarm_draft_checks import _BASE_STEP, draft_check_activity_in
+
+        step = _BASE_STEP if boundary is None else boundary["step"]
+        if type(step) is int and (check := draft_check_activity_in(db, worker, turn_id, step, check_source)):
+            return {"turn_id": turn_id, "through_seq": turn["tail"] if turn is not None else 0,
+                    "phase": "draft_check", "draft_check": check, "recorded_at": check["timing"]["started_at"],
+                    **({"at": boundary["seq"] if boundary is not None else 1} if turn is not None else {}),
+                    **({"step": step} if step >= 0 else {})}
+    if boundary is None:
+        return None
+    sequence = boundary["seq"]
     common = {"turn_id": turn_id, "through_seq": turn["tail"], "at": sequence, "recorded_at": boundary["at"]}
     step = boundary["step"]
     if type(step) is int and step >= 0:
@@ -136,7 +151,7 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
             if not historical and (member["state"] != "started" or _stopped(db, batch, ordinal, roster["generation"])):
                 continue
             worker = roster_worker(journal, workspace, roster, member)
-            if activity := _worker_activity(db, worker):
+            if activity := _worker_activity(db, worker, member.get("draft_check")):
                 if historical:
                     activity["historical"] = True
                 result["workers"][ordinal] = activity
@@ -217,6 +232,14 @@ def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False, reco
 
 def format_worker_activity(row):
     phase = _PHASES[row["phase"]]
+    if check := row.get("draft_check"):
+        label = "Baseline check" if check["scope"] == "base" else "Draft check"
+        details = [f"{label} {check['check']}", check["state"].replace("_", " ")]
+        if (duration := check["timing"].get("duration_ms")) is not None:
+            details.append(f"{duration / 1000:.2f} s")
+        if generation := check.get("generation"):
+            details.append(f"check generation {generation}")
+        return phase, " · ".join(details)
     details = [f"{phase.capitalize()} · journal #{row['at']}"]
     if row["phase"] == "model_request":
         if route := ":".join(part for key in ("instance", "model") if (part := row.get(key))):
