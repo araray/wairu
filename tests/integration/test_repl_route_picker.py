@@ -918,6 +918,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
     from wairu.cli.commands.print_cmd import print_command
     from wairu.repl.startup_route import (
         named_route_command,
+        provider_default_command,
         read_startup_route,
         startup_route_command,
     )
@@ -1022,6 +1023,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             assert (await choose_route(session, pick)).effort == "high"
             assert "Saved startup route" in await startup_route_command(session, ["save"])
             assert "Saved route reason" in await named_route_command(session, ["save", "reason"])
+            assert "effort high" in await provider_default_command(session, ["openrouter", model, "--effort", "high"])
             startup = read_startup_route(config)
             assert startup.choice.effort == "high" and startup.listed_effort
             assert await session._chat("Read source.txt and report what it says."), capsys.readouterr().out
@@ -1042,6 +1044,8 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
                 await startup_route_command(session, ["save"])
             with pytest.raises(ValueError, match="no longer offers that saved effort"):
                 await named_route_command(session, ["use", "reason"])
+            with pytest.raises(ValueError, match="no longer offers that saved effort"):
+                await apply_route(session, provider="openrouter", default_model=True)
             assert read_startup_route(config) == startup
             assert len(fake.requests) == 2
             await apply_route(session, effort="low")
@@ -1135,17 +1139,18 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
         finally:
             await launched.cleanup()
 
-        before, before_list = len(fake.requests), len(catalog_requests)
-        levels[:] = ["low"]
-        options = {"config": config, "route": "reason", "prompt": "Use the saved route for this headless prompt."}
-        assert await asyncio.to_thread(print_command, **options) == 1
-        assert "no longer offers that saved effort" in capsys.readouterr().err
-        assert len(catalog_requests) == before_list + 1 and len(fake.requests) == before
-        levels[:] = ["high"]
-        assert await asyncio.to_thread(print_command, **options) == 0
-        assert len(catalog_requests) >= before_list + 2
-        [request] = fake.requests[before:]
-        assert request["body"]["model"] == model and request["body"]["reasoning_effort"] == "high"
+        for selection in ({"route": "reason"}, {"provider": "openrouter"}):
+            before, before_list = len(fake.requests), len(catalog_requests)
+            levels[:] = ["low"]
+            options = {**selection, "config": config, "prompt": "Use the saved route for this headless prompt."}
+            assert await asyncio.to_thread(print_command, **options) == 1
+            assert "no longer offers that saved effort" in capsys.readouterr().err
+            assert len(catalog_requests) == before_list + 1 and len(fake.requests) == before
+            levels[:] = ["high"]
+            assert await asyncio.to_thread(print_command, **options) == 0
+            assert len(catalog_requests) >= before_list + 2
+            [request] = fake.requests[before:]
+            assert request["body"]["model"] == model and request["body"]["reasoning_effort"] == "high"
 
         from wairu.repl.provider_check import check_provider
 
@@ -1171,7 +1176,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
         assert body["model"] == model and not body.get("tools")
         assert (body.get("reasoning_effort") or body.get("reasoning", {}).get("effort")) == "high"
 
-    assert not fake.failures and len(fake.requests) == (8 if record else 7)
+        assert not fake.failures and len(fake.requests) == (9 if record else 8)
 
 
 async def test_council_pins_live_openrouter_effort_and_refuses_a_changed_listing(tmp_path, monkeypatch):
@@ -1983,6 +1988,58 @@ async def test_preferred_provider_model_survives_reopen_and_stays_bound_to_desti
         config.write_text(original)
         await reopen(configured)
         assert len(fake.requests) == 2
+
+
+async def test_provider_preference_saves_effort_without_switching_or_sending(tmp_path, monkeypatch, capsys):
+    fake = Script()
+    provider, configured, preferred = "deepseek", "deepseek-chat", "deepseek-v4-flash"
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup=provider, name=provider,
+                                 adapter=provider, model=configured)
+        session = REPLSession(config_path=config, provider=provider, model=configured, enable_tui=False)
+        await session.initialize()
+        try:
+            complete = session._command_handler.registry.complete
+            command = f"/provider default {provider} {preferred}"
+            assert (f"{command} --effort", "Choose reasoning effort") in complete(f"{command} --ef")
+            assert (f"{command} --effort max", "Reasoning effort") in complete(f"{command} --effort ma")
+            await session.process_input(f"{command} --effort MAX")
+            assert current_route(session).model == configured and not fake.requests
+            await session.process_input(f"{command} --effort medium")
+            assert "Choose an effort offered for this model" in " ".join(capsys.readouterr().out.split())
+
+            await session.process_input(f"/provider {provider}")
+            route = current_route(session)
+            assert (route.model, route.effort) == (preferred, "max")
+            assert session.route_sources["effort"] == "provider default selection"
+
+            async def pick_provider(_):
+                return provider
+
+            await session.process_input(f"/model {configured}")
+            assert current_route(session).effort is None
+            assert await choose_route(session, pick_provider, provider_only=True) == route
+
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-B", "-m", "wairu.cli.main", "--config", str(config), "--provider", provider,
+                 "--preview-context", "--output-format", "json", "-p", "Preview the route."],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            preview = json.loads(result.stdout)
+            assert preview["requested_effort"] == "max"
+            assert not fake.requests
+
+            await session.process_input(f"{command} --effort default")
+            assert current_route(session).effort == "max"
+            await session.process_input(f"/provider {provider}")
+            assert current_route(session).model == preferred and current_route(session).effort is None
+            await session.process_input(f"/provider default {provider} --clear")
+            await session.process_input(f"/provider {provider}")
+            assert current_route(session).model == configured and not fake.requests
+        finally:
+            await session._llmcore.close()
 
 
 async def test_selecting_a_missing_provider_registers_it_and_uses_its_default(monkeypatch):

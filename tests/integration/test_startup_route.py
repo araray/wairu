@@ -365,7 +365,7 @@ def test_classic_terminal_preserves_the_first_draft_through_model_setup(tmp_path
     assert profile.read_bytes() == before and key.encode() not in log.read_bytes()
 
 
-@pytest.mark.parametrize("selection", ["provider-default", "split-flags"])
+@pytest.mark.parametrize("selection", ["provider-default", "preferred-effort", "explicit-default", "split-flags"])
 def test_installed_next_launch_flags_pin_the_provider_instance(tmp_path, monkeypatch, selection):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
@@ -380,7 +380,7 @@ def test_installed_next_launch_flags_pin_the_provider_instance(tmp_path, monkeyp
         env.update(TERM="xterm-256color", WAIRU_NEXT_FIXTURE_KEY=replacement.KEY)
         profile = tmp_path / "wairu.toml"
         default_model = "deepseek-v4-flash"
-        model = default_model if selection == "provider-default" else "example-team/a-model:tag"
+        model = "example-team/a-model:tag" if selection == "split-flags" else default_model
         profile.write_text(
             profile.read_text().replace(replacement.MODEL, default_model)
             .replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
@@ -391,7 +391,19 @@ def test_installed_next_launch_flags_pin_the_provider_instance(tmp_path, monkeyp
             '[routing]\nenabled=true\ndefault_pool="other"\n'
             '[routing.pools.other]\ntargets=["deepseek:deepseek-chat#fallback"]\n'
         )
-        flags = ["--provider", "alt"] if selection == "provider-default" else ["--provider", "alt", "--model", model]
+        flags = ["--provider", "alt"]
+        if selection == "split-flags":
+            flags += ["--model", model]
+        if selection in {"preferred-effort", "explicit-default", "split-flags"}:
+            profile.write_text(profile.read_text().replace(default_model, "deepseek-chat"))
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            scope = startup_route.session_provider_scope(SimpleNamespace(config_path=profile), "alt")
+            monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
+            startup_route._write_provider_default(
+                profile, "alt", startup_route.StartupRoute(RouteChoice("alt", default_model, "max"), scope),
+            )
+        if selection == "explicit-default":
+            flags += ["--effort", "default"]
         with Peer([str(entry), "--config", str(profile), *flags], env, tmp_path, 50,
                   tmp_path / "provider-default.log") as peer:
             peer.terminal(b"Enter sends")
@@ -406,9 +418,10 @@ def test_installed_next_launch_flags_pin_the_provider_instance(tmp_path, monkeyp
     [request] = fixture.requests
     assert request["path"] == "/v1/chat/completions"
     assert request["body"]["model"] == model and not fixture.failures
+    assert request["body"].get("reasoning_effort") == ("max" if selection == "preferred-effort" else None)
 
 
-@pytest.mark.parametrize("selection", ["explicit", "named", "provider-default", "split-flags", "legacy"])
+@pytest.mark.parametrize("selection", ["explicit", "named", "provider-default", "preferred-effort", "split-flags", "legacy"])
 def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, selection):
     fixture = Script(use_tool=True)
     with replacement.serve(fixture) as base:
@@ -436,7 +449,7 @@ def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, s
         profile.write_text(profile_text)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         model = {"legacy": profile_model, "split-flags": "example-team/a-model:tag"}.get(selection, instance_model)
-        effort = "max" if selection in {"explicit", "named"} else None
+        effort = "max" if selection in {"explicit", "named", "preferred-effort"} else None
         if selection == "named":
             scope = startup_route.session_provider_scope(SimpleNamespace(config_path=profile), "alt")
             monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
@@ -446,7 +459,13 @@ def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, s
             route_flags = ("--route", "DEEP")
         elif selection == "explicit":
             route_flags = ("--model", f"alt:{model}", "--effort", effort)
-        elif selection == "provider-default":
+        elif selection in {"provider-default", "preferred-effort"}:
+            if effort is not None:
+                scope = startup_route.session_provider_scope(SimpleNamespace(config_path=profile), "alt")
+                monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
+                startup_route._write_provider_default(
+                    profile, "alt", startup_route.StartupRoute(RouteChoice("alt", model, effort), scope),
+                )
             route_flags = ("--provider", "alt")
         elif selection == "legacy":
             route_flags = ("--model", model)
@@ -531,6 +550,8 @@ main()
             startup_route._write_named_route(
                 profile, "deep", startup_route.StartupRoute(RouteChoice("alt", "deepseek-chat"), scope),
             )
+        if selection == "preferred-effort":
+            startup_route._write_provider_default(profile, "alt", None)
         resumed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id, *resume_flags)
         assert resumed.returncode == 0, resumed.stderr
         assert json.loads(resumed.stdout)["response"] == "Wairu route verified."

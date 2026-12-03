@@ -16,6 +16,7 @@ from wairu.config import get_user_config_path
 from wairu.repl.model_catalog import (
     MODEL_ID,
     discovered_efforts,
+    has_current_catalog,
     provider_config_scope,
     refresh_catalogs,
     session_provider_scope,
@@ -338,7 +339,7 @@ def _read_provider_default(config_path, provider) -> StartupRoute | None:
         if row is None or (body := json.loads(row["body"])) == {}:
             return None
         route = read_route_record(body)
-        if route.choice.provider != provider or route.choice.effort is not None:
+        if route.choice.provider != provider:
             raise ValueError("Invalid provider default")
         return route
     except (FileNotFoundError, UninitializedJournal):
@@ -347,17 +348,22 @@ def _read_provider_default(config_path, provider) -> StartupRoute | None:
         raise ValueError("Could not read the saved provider default.") from None
 
 
-async def preferred_provider_model(session, client, provider) -> str | None:
-    """Use a model preference only for the provider destination it was saved against."""
+async def preferred_provider_route(session, client, provider) -> StartupRoute | None:
+    """Read the preference for this provider's configured destination."""
     scope = provider_config_scope(client, provider)
-    return await asyncio.to_thread(load_provider_model_preference, getattr(session, "config_path", None), provider, scope)
+    return await asyncio.to_thread(_matching_provider_default, getattr(session, "config_path", None), provider, scope)
 
 
-def load_provider_model_preference(config_path, provider, scope) -> str | None:
+def _matching_provider_default(config_path, provider, scope) -> StartupRoute | None:
     if scope is None:
         return None
     saved = _read_provider_default(config_path, provider)
-    return saved.choice.model if saved is not None and saved.scope == scope else None
+    return saved if saved is not None and saved.scope == scope else None
+
+
+def load_provider_model_preference(config_path, provider, scope) -> str | None:
+    saved = _matching_provider_default(config_path, provider, scope)
+    return saved.choice.model if saved is not None else None
 
 
 def _write_provider_default(config_path, provider, route):
@@ -369,8 +375,14 @@ def _write_provider_default(config_path, provider, route):
 async def provider_default_command(session, tokens) -> str:
     from wairu.credentials import configured_providers, provider_instance_name
 
+    effort = None
+    if len(tokens) == 4 and tokens[2] == "--effort" and tokens[1] != "--clear":
+        effort = tokens[3].casefold()
+        if effort not in ("default", *EFFORTS):
+            raise ValueError(f"Choose an effort from default, {', '.join(EFFORTS)}.")
+        tokens = tokens[:2]
     if len(tokens) > 2:
-        raise ValueError("Use /provider default [INSTANCE [MODEL|--clear]].")
+        raise ValueError("Use /provider default [INSTANCE [MODEL [--effort LEVEL] | --clear]].")
     provider = provider_instance_name(tokens[0] if tokens else current_route(session).provider)
     config_path = session.config_path
     configured = await asyncio.to_thread(configured_providers, session)
@@ -385,7 +397,7 @@ async def provider_default_command(session, tokens) -> str:
         if len(tokens) != 2:
             saved = await asyncio.to_thread(_read_provider_default, config_path, provider)
             if saved is not None and saved.scope == scope:
-                return f"Preferred provider model · {provider}:{saved.choice.model}"
+                return f"Preferred provider model · {saved.choice}"
             configured_default = configured[provider].get("default_model") or "adapter default"
             stale = " · Saved preference belongs to a different destination" if saved is not None else ""
             return f"Configured provider model · {provider}:{configured_default}{stale}"
@@ -393,13 +405,24 @@ async def provider_default_command(session, tokens) -> str:
         if not MODEL_ID.fullmatch(model) or not model.isprintable() or model.startswith("-"):
             raise ValueError("Enter the provider's exact chat model ID.")
         route = StartupRoute(RouteChoice(provider, model), scope)
+        if effort in EFFORTS:
+            draft = await prepare_provider_selection(session, provider)
+            try:
+                client = draft if draft is not None else session._llmcore
+                listed = effort in (discovered_efforts(session, provider, model, client) or ())
+                choice, listed = await validate_launch_route(
+                    session, client, provider, model, effort, scope=scope, listed_effort=listed,
+                )
+                route = StartupRoute(choice, scope, listed)
+            finally:
+                await close_provider_draft(session, draft)
     try:
         await asyncio.to_thread(_write_provider_default, config_path, provider, route)
     except (OSError, sqlite3.Error):
         raise ValueError("Could not update the saved provider default.") from None
     if route is None:
         return f"Cleared the preferred model for {provider}."
-    return f"Preferred provider model · {provider}:{route.choice.model}"
+    return f"Preferred provider model · {route.choice}"
 
 
 async def apply_named_route(session, route: StartupRoute) -> RouteChoice:
@@ -478,13 +501,17 @@ async def validate_launch_route(
         raise SavedProviderConfigurationChanged(
             "The saved provider configuration changed. Select the route and save it again."
         )
-    if model is None and scope is None:
-        model = await preferred_provider_model(session, client, provider)
+    if model is None and scope is None and (preferred := await preferred_provider_route(session, client, provider)):
+        model = preferred.choice.model
+        if effort is None:
+            effort, scope, listed_effort = preferred.choice.effort, preferred.scope, preferred.listed_effort
     previous = RouteChoice(provider, model or "default")
     route = _validate_route(session, client, previous, provider, model, "default")
     if effort in (None, "default"):
         return route, False
     model = route.model
+    if reason := _effort_unavailable(session, client.get_provider(provider)):
+        raise ValueError(reason)
     if scope is None:
         await discover_selected_effort(session, client, provider, model, effort)
         listed_effort = effort in effort_choices(session, provider, model, draft_client=client) and effort in (
@@ -496,7 +523,9 @@ async def validate_launch_route(
             [result] = await refresh_catalogs(session, provider, client=client)
             if result.problem:
                 raise ValueError(f"Could not verify the saved effort. {result.problem}")
-            if effort not in effort_choices(session, provider, model, draft_client=client):
+        if verify_listed_effort or has_current_catalog(session, provider, client):
+            if (effort not in (discovered_efforts(session, provider, model, client) or ())
+                    or effort not in effort_choices(session, provider, model, draft_client=client)):
                 raise ValueError("The provider catalog no longer offers that saved effort. Select the route and save it again.")
         return replace(route, effort=effort), True
     return _validate_route(session, client, previous, provider, model, effort), False

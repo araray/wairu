@@ -310,7 +310,8 @@ def run_command(
                 persona=persona,
                 engine=engine,
                 launch_textual=launch_textual,
-                **({"launch_effort": effort or "default"} if direct_launch else {}),
+                **({"launch_effort": effort or "default"}
+                   if direct_launch and (effort is not None or model is not None or provider is None) else {}),
                 **({"named_launch_route": named_launch_route} if named_launch_route is not None else {}),
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
@@ -509,10 +510,6 @@ async def _run_interactive(
             if model is None:
                 model, model_source = receipts.opened["model"], "recorded turn"
 
-    if fresh is None and receipts is None and provider is not None and model is None and launch_effort is None:
-        # A provider-only selection uses the instance default, like /provider.
-        launch_effort = "default"
-
     # F2 "Full": if the full-screen app was requested but textual is not
     # installed, degrade gracefully to the standard REPL with a clear message
     # (never crash — the minimal-deps install has no textual).
@@ -563,7 +560,9 @@ async def _run_interactive(
         provider_source = model_source = "named launch route"
     effective_provider, provider_source = _launch_setting(early_config, "default_provider", provider, provider_source)
     effective_model, model_source = _launch_setting(early_config, "default_model", model, model_source)
-    provider_default_model = launch_effort is not None and provider is not None and model is None
+    provider_default_model = provider is not None and model is None and (
+        launch_effort is not None or (fresh is None and (receipts is None or resume_route_override))
+    )
     route_sources = {"provider": provider_source, "model": model_source}
     if pool:
         route_sources = {"pool": "recorded turn" if receipts is not None else route_source}
@@ -579,7 +578,9 @@ async def _run_interactive(
     # Display welcome banner with actual values. Skipped for the full-screen
     # app — it renders its own header, and a rich banner would flash then be
     # cleared when the alternate screen takes over.
-    display_after_initialize = startup_route is not None or restore_session_route or launch_effort is not None
+    display_after_initialize = (
+        startup_route is not None or restore_session_route or launch_effort is not None or provider_default_model
+    )
     if not display_after_initialize and not (launch_textual or launch_avui):
         display_welcome(
             version=__version__,
@@ -604,6 +605,7 @@ async def _run_interactive(
         provider_keys=provider_keys,
         route_sources=route_sources,
         **({"launch_effort": launch_effort} if launch_effort is not None else {}),
+        **({"launch_provider_default": True} if provider_default_model and launch_effort is None else {}),
         **({"restore_session_route": True} if restore_session_route else {}),
         **({"startup_route": startup_route} if startup_route else {}),
         **({"startup_route_is_explicit": True} if named_launch_route is not None else {}),

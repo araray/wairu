@@ -251,6 +251,15 @@ def route_argument_completions(session, command, suffix):
             (model, "Chat model") for model in route_candidates(session, instance, configured=configured)
             if _model_token(model) and not model.startswith("-")
         )]
+    elif (command == "provider" and len(context) in (3, 4) and context[0].casefold() == "default"
+          and (instance := provider_instance_name(context[1])) in providers
+          and _model_token(context[2]) and not context[2].startswith("-")):
+        if len(context) == 3:
+            options = [("--effort", "Choose reasoning effort")]
+        elif context[3] == "--effort":
+            options = [(level, "Reasoning effort") for level in effort_choices(session, instance, context[2])]
+        else:
+            return []
     elif command in {"model", "secondary-model"} and not context:
         options = _model_options(session, fragment, providers, configured, main=command == "model")
     elif command == "model" and [word.casefold() for word in context] == ["pick"]:

@@ -676,11 +676,7 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     previous_selection = None
     try:
         await _check_gateway_profile(session, provider, client=llm)
-        if saved_scope is None:
-            if default_model and model is None:
-                from wairu.repl.startup_route import preferred_provider_model
-
-                model = await preferred_provider_model(session, llm, provider)
+        if saved_scope is None and not default_model:
             if effort in EFFORTS:
                 route = _validate_route(session, llm, previous, provider, model, "default")
                 await discover_selected_effort(session, llm, route.provider, route.model, effort)
@@ -691,9 +687,6 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
             choice, saved_listed_effort = await validate_launch_route(
                 session, llm, provider, model, effort, scope=saved_scope, listed_effort=saved_listed_effort,
             )
-            if (saved_listed_effort and has_current_catalog(session, provider, llm)
-                    and choice.effort not in effort_choices(session, provider, choice.model, draft_client=llm)):
-                raise ValueError("The provider catalog no longer offers that saved effort. Choose another with /model.")
         if remember and not bootstrapping and choice != previous:
             from wairu.repl.startup_route import capture_route
 
@@ -722,7 +715,9 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
             sources["model"] = "provider default selection"
         if effort is not None:
             sources["effort"] = selection_source
-        elif (choice.provider, choice.model) != (previous.provider, previous.model):
+        elif default_model and choice.effort is not None:
+            sources["effort"] = "provider default selection"
+        elif default_model or (choice.provider, choice.model) != (previous.provider, previous.model):
             sources.pop("effort", None)
     router = getattr(session, "_router", None)
     if router is not None:
@@ -1010,7 +1005,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 await add_provider(session, setup)
                 provider = setup.name
         if provider_only:
-            return await apply_route(session, provider=provider, default_model=True, effort="default")
+            return await apply_route(session, provider=provider, default_model=True)
         draft_client = await prepare_provider_selection(session, provider)
 
         def models():

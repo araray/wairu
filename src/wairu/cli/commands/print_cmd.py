@@ -60,6 +60,7 @@ from wairu.repl.route_picker import parse_launch_model
 from wairu.repl.startup_route import (
     SavedProviderConfigurationChanged,
     StartupRoute,
+    preferred_provider_route,
     read_named_launch_route,
     read_route_record,
     validate_launch_route,
@@ -1149,6 +1150,7 @@ async def _run_headless(
     try:
         route_options = {}
         managed_effort = None
+        preview_effort = effort
         if direct_route:
             catalog = SimpleNamespace(config_path=config, _llmcore=llmcore, _model_catalogs={})
             provider = provider or llmcore.config.get("llmcore.default_provider")
@@ -1156,8 +1158,15 @@ async def _run_headless(
                 raise ValueError("Select a provider with --provider or --model INSTANCE:MODEL")
             recovering_route = saved_route is not None and receipts is not None and direct_opening is None
             try:
-                local_model = (model or llmcore.get_provider(provider).default_model) if opening_preview else model
+                local_model = model
                 selected_effort = saved_route.choice.effort if saved_route else effort
+                if opening_preview:
+                    preview_effort = selected_effort
+                    if local_model is None:
+                        preferred = await preferred_provider_route(catalog, llmcore, provider)
+                        local_model = preferred.choice.model if preferred else llmcore.get_provider(provider).default_model
+                        if preferred and preview_effort is None:
+                            preview_effort = preferred.choice.effort
                 budgeted = bool((receipts and receipts.budget_id)
                                 or (direct_opening and direct_opening[0].get("budget_id"))
                                 or (opening_preview and opening_preview.get("budget_id")))
@@ -1169,7 +1178,9 @@ async def _run_headless(
                     catalog, llmcore, provider, local_model, None if opening_preview or managed_effort else selected_effort,
                     scope=saved_route.scope if saved_route else None,
                     listed_effort=saved_route.listed_effort if saved_route else False,
-                    verify_listed_effort=saved_route is not None and not recovering_route,
+                    verify_listed_effort=not recovering_route and (
+                        saved_route is not None or (local_model is None and selected_effort is None)
+                    ),
                 )
             except SavedProviderConfigurationChanged:
                 if recovering_route:
@@ -1403,7 +1414,7 @@ async def _run_headless(
                         system_prompt += "\n\n" + memory.block
                 return await show_opening_context(
                     dispatcher, llmcore, prompt, system_prompt, opening_preview, provider=provider, model=model,
-                    effort=saved_route.choice.effort if saved_route else effort, attachments=attachments,
+                    effort=preview_effort, attachments=attachments,
                     guidance=request_guidance, output_format=output_format, stream=stream, direct=direct_route,
                 )
             from wairu.sessions.turn_steering import SteeringAdvanced

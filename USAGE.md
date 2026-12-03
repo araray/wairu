@@ -6638,7 +6638,7 @@ When present, the CLI uses the tokenizer files in the virtual environment’s
 `share/tiktoken` directory. `TIKTOKEN_CACHE_DIR` can select another location.
 
 Type `/provider` to choose a configured provider and switch to its default
-model. Ready entries appear first. Choose an entry marked as missing to
+route. Ready entries appear first. Choose an entry marked as missing to
 enter a key or choose **From file** to import a named dotenv entry. Choose
 **Session** to keep the key in memory for this run or **Keyring** to save it
 when the system keyring is available. Enter the file path and exact variable
@@ -6768,15 +6768,25 @@ the arrows or Page Up and Page Down, Enter inserts that choice. Press Enter
 again to submit the draft. Tab completes the common prefix or the selected
 choice. Escape closes the list and keeps your draft.
 
-Use `/provider default INSTANCE MODEL` to remember a preferred chat model for a
-provider. For example, `/provider default openrouter thinkingmachines/inkling-2-mini`
-keeps the full model ID. The preference is scoped to the current configuration
-profile and provider destination. It applies to `/provider INSTANCE`, the
-provider-only picker, and direct `--provider INSTANCE` launches without a model,
-including headless Lite.
-Saving it leaves the current conversation and recorded turns as they are.
-`/provider default [INSTANCE]` shows the preference or configured model.
-`/provider default INSTANCE --clear` restores the configured model.
+Use `/provider default INSTANCE MODEL [--effort LEVEL]` to remember a preferred
+route for a provider. For example, `/provider default deepseek deepseek-v4-flash
+--effort max` saves both selections. Keep the full model ID for a provider such
+as OpenRouter, as in `/provider default openrouter thinkingmachines/inkling-2-mini`.
+The preference applies to `/provider INSTANCE`, the provider picker, and direct
+`--provider INSTANCE` launches without a model, including headless Lite. It is
+scoped to the current configuration profile and provider destination.
+
+On launch, `--effort LEVEL` overrides the saved effort and `--effort default`
+uses adapter defaults. An explicit model also uses adapter defaults unless you
+supply `--effort`. Console completion offers the effort levels Wairu knows for
+the model. For a model whose levels come from OpenRouter, fetch or refresh the
+provider's catalog before saving an effort. Wairu checks that effort against
+the catalog before sending a request in a new run.
+
+`/provider default [INSTANCE]` shows the preference or configured model. Save
+only the model to clear its preferred effort. Use `/provider default INSTANCE
+--clear` to restore the configured model. Saving applies to future route
+selections. A recorded turn uses the route admitted when it began.
 
 Use `/provider list INSTANCE [QUERY]` to search the local inventory without
 making a provider request. Each model shows its sources, including a saved

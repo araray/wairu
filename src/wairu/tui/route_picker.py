@@ -447,7 +447,7 @@ class RoutePicker:
 
     def select_provider(self, provider, *, query="", model=None, back=None):
         if self.provider_only:
-            self.apply(provider, None, "default")
+            self.apply(provider, None, None)
             return
         self.hint.set_text("Preparing provider…")
         self.pending = asyncio.create_task(self._prepare_provider(provider, model, query=query, back=back))

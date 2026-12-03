@@ -1328,11 +1328,11 @@ class REPLCommandHandler:
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider [pick]      Open the provider picker\n"
-            "/provider INSTANCE    Select that provider's preferred or configured model\n"
+            "/provider INSTANCE    Select that provider's preferred or configured route\n"
             "/provider credentials [INSTANCE]    Open key management without switching the model\n"
             "/provider list        List configured providers\n"
             "/provider list INSTANCE [QUERY]    Filter local models by name or a capability such as has:vision\n"
-            "/provider default [INSTANCE [MODEL|--clear]]    Show, save or clear a preferred model\n"
+            "/provider default [INSTANCE [MODEL [--effort LEVEL] | --clear]]    Manage a provider's preferred route\n"
             "/provider check [INSTANCE[:MODEL]]    Test the configured model catalog\n"
             "    --chat tests text. --tools tests a native tool round trip.\n"
             "    --effort LEVEL selects reasoning effort for either probe.\n"
@@ -1390,7 +1390,7 @@ class REPLCommandHandler:
                 if len(parts) == 1 and classic:
                     if setup := await prompt_provider_setup():
                         console.print(Text(await add_provider(self.session, setup)))
-                        route = await apply_route(self.session, provider=setup.name, default_model=True, effort="default")
+                        route = await apply_route(self.session, provider=setup.name, default_model=True)
                         console.print(f"Route selected · {route}", markup=False)
                 else:
                     console.print(Text(await add_provider(self.session, parts[1:])))
@@ -1428,7 +1428,7 @@ class REPLCommandHandler:
                 from wairu.credentials import provider_instance_name
 
                 provider = provider_instance_name(parts[0]) or parts[0]
-                route = await apply_route(self.session, provider=provider, default_model=True, effort="default")
+                route = await apply_route(self.session, provider=provider, default_model=True)
                 console.print(f"Route selected · {route}", markup=False)
             else:
                 raise ValueError("Use /provider [INSTANCE].")

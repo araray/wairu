@@ -271,6 +271,7 @@ class REPLSession:
         provider_keys: SessionProviderKeys | None = None,
         restore_session_route: bool = False,
         launch_effort: str | None = None,
+        launch_provider_default: bool = False,
         startup_route_is_explicit: bool = False,
         response_schema: ResponseSchema | None = None,
         scoped_instructions_default: bool = False,
@@ -312,8 +313,9 @@ class REPLSession:
         self._startup_route = startup_route
         self._startup_route_is_explicit = startup_route_is_explicit
         self._unavailable_saved_route: StartupRoute | None = None
-        self._unavailable_launch_route: tuple[str, str | None, str] | None = None
+        self._unavailable_launch_route: tuple[str, str | None, str | None] | None = None
         self._launch_effort = launch_effort
+        self._launch_provider_default = launch_provider_default
         self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
         # F5 smart router: built in initialize() from [wairu.router] +
@@ -4394,13 +4396,15 @@ class REPLSession:
                 return
             self.startup_route_notice = f"Using the configured startup route. {reason}"
 
-        if self._launch_effort is not None:
+        if self._launch_effort is not None or self._launch_provider_default:
             from wairu.repl.startup_route import apply_exact_launch_route
 
             if self.provider:
                 problem = await apply_exact_launch_route(self, self.provider, self.model, self._launch_effort)
                 if problem:
                     self._unavailable_launch_route = (self.provider, self.model, self._launch_effort)
+                elif self._launch_provider_default and self.reasoning_effort is not None:
+                    self.route_sources["effort"] = "provider default selection"
             else:
                 problem = "Choose a provider with --provider or /model."
             if problem:
