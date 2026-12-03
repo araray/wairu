@@ -8,7 +8,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from sqlite3 import Connection
+from sqlite3 import SQLITE_BUSY, Connection, OperationalError
 from typing import Callable
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
@@ -366,13 +366,20 @@ class RouteScheduler:
 
 
 async def _write(operation, *args, **kwargs):
-    # A cancelled enqueue must finish before its cleanup can retire the ticket.
-    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
+    for retry in (True, False):
+        # A cancelled enqueue must finish before its cleanup can retire the ticket.
+        task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+        except OperationalError as exc:
+            # The failed journal transaction is closed before we retry it.
+            # The caller keeps the same ticket, and no provider work runs here.
+            if not retry or (getattr(exc, "sqlite_errorcode", 0) & 0xff) != SQLITE_BUSY:
+                raise
+            await asyncio.sleep(POLL_SECONDS)
 
 
 async def shared_model_schedule(

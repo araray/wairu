@@ -50,6 +50,41 @@ def test_fifo_capacity_and_independent_routes(tmp_path):
         assert slow["active"] == 3 and slow["capacity"] == 3
 
 
+@pytest.mark.asyncio
+async def test_slot_retries_busy_journal_admission_and_release_without_repeating_request(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    schedule = scheduler.bind(batch, 1, 1, 1200)
+    attempts = {}
+
+    def busy_once(operation):
+        def run(token, *args, **kwargs):
+            calls = attempts.setdefault(operation.__name__, [])
+            calls.append(token)
+            if len(calls) == 1:
+                with journal.transaction(write=True), journal.transaction(write=True, timeout=0):
+                    pytest.fail("The conflicting writer acquired the journal lock")
+            return operation(token, *args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(scheduler, "poll", busy_once(scheduler.poll))
+    monkeypatch.setattr(scheduler, "finish", busy_once(scheduler.finish))
+    requests = []
+    async with schedule.slot("primary", "chat"):
+        requests.append("sent")
+        assert scheduler.snapshot(batch, 1)[0]["active"] == 1
+
+    assert requests == ["sent"]
+    token = attempts["poll"][0]
+    assert attempts == {"poll": [token, token], "finish": [token, token]}
+    with journal.transaction() as db:
+        rows = db.execute("SELECT id,state FROM swarm_slots").fetchall()
+    assert [tuple(row) for row in rows] == [(token, "completed")]
+
+
 def test_dispatch_pause_honors_inflight_requests_and_releases_fifo_and_account_capacity(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
