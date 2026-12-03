@@ -2089,6 +2089,7 @@ class REPLCommandHandler:
               "/council ask --question TEXT --option TEXT --option TEXT --roster-from ID|latest\n"
               "    Review a fresh vote with a saved roster. latest is scoped to this conversation.\n"
               "/council ask --question TEXT [--option TEXT ...] [--preset NAME] [--budget ID]\n"
+              "  --cite SEAT=PATH:FIRST-LAST grants a file passage. --require-citations requires a verified quote.\n"
               "    Use --swarm-evidence BATCH [--member N[@GENERATION] ...] or --finding BATCH:N@GENERATION for blind evidence.\n"
               "/council ask --finding BATCH:N@GENERATION    Choose the finding before writing the question\n"
               "/council ask --worktree ID [--verification SEQ]     Review the committed diff and verifier results\n"

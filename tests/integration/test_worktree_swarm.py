@@ -1772,6 +1772,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             refused(*review_run, "--seat", f"primary=deepseek/{fixture.MODEL}",
                     reason="The pinned reviewer profile supplies the roster")
             refused(*review_run, "--order", "concurrent", reason="The pinned reviewer profile supplies the roster")
+            refused(*review_run, "--require-citations", reason="The pinned reviewer profile supplies the roster")
             refused("worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", head,
                     "--reviewer", "fixture", "--decision", "approve", reason="Approval requires a closed council")
             count = len(script.requests)

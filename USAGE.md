@@ -6084,6 +6084,14 @@ wairu council run --method single --question 'Does the API create a game with HT
   --source-workspace --cite reviewer=chess_web/api.py:55-55 --require-citations
 ```
 
+In the AVUI council brief, set **Rationale citations** to **required**.
+Add one `SEAT=PATH:FIRST-LAST` per line under **File passages**, or grant
+verified **Worker reads**. The picker uses Git `HEAD` by default. You can
+also draft the council with `/council ask --question TEXT --option A --option B
+--preset NAME --cite SEAT=PATH:FIRST-LAST --require-citations`. Repeat `--cite`
+for the other seats. Reusing a closed council's roster keeps its citation
+requirement. Choose fresh passages for the new decision.
+
 The roster preview binds the requirement to the digest used by
 `--expect-roster`. The journal keeps that requirement through resume or
 source refresh. An abstention can omit citations. An uncited choice

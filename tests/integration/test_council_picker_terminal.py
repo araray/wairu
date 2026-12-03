@@ -22,6 +22,7 @@ def council_http(tmp_path):
     authorizations = []
     catalog = []
     estimates = []
+    citation_quote = []
     hold_prefix = threading.Event()
     prefix_seen = threading.Event()
     release_prefix = threading.Event()
@@ -67,6 +68,9 @@ def council_http(tmp_path):
                 "strongest_objection": "Reversal cost.",
                 "verification": "Run tests.",
             }
+            if east and citation_quote:
+                [source] = json.loads(wire["messages"][-1]["content"])["source_passages"]
+                ballot["citations"] = [{"field": "rationale", "entry_id": source["entry_id"], "quote": citation_quote[0]}]
             if wire.get("stream", False):
                 text = json.dumps(ballot)
                 middle = len(text) // 2
@@ -180,6 +184,7 @@ def council_http(tmp_path):
             authorizations=authorizations, catalog=catalog,
             prefix_seen=prefix_seen, release_prefix=release_prefix, coordinate_cut=coordinate_cut,
             hold_ballots=hold_ballots, ballots_waiting=ballots_waiting,
+            citation_quote=citation_quote,
         )
     finally:
         release_prefix.set()
@@ -982,6 +987,72 @@ def test_terminal_asks_a_recorded_roster_and_discloses_a_changed_destination(tmp
         assert brief["question"] == "Review new rollout" and brief["options"] == ["B", "A"]
     rows = council_http.cli("council", "list")
     assert len(rows) == 2 and rows[-1] == old
+
+
+def test_terminal_preserves_required_citations_when_reusing_a_roster(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    from wairu.sessions.council_history import read_council_decision_page
+    from wairu.sessions.journal import SessionJournal
+
+    quote = "Check the verifier before release."
+    (tmp_path / "criterion.txt").write_text(quote + "\n")
+    for command in (
+        ["init", "-q"], ["add", "criterion.txt"],
+        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+         "commit", "-qm", "Add the criterion"],
+    ):
+        subprocess.run(["git", *command], cwd=tmp_path, env=council_http.env, check=True, capture_output=True)
+    council_http.citation_quote.append(quote)
+    grants = ("critic=criterion.txt:1-1", "reader=criterion.txt:1-1")
+    original = council_http.cli(
+        "council", "run", "--question", "Previous decision", "--option", "A", "--option", "B",
+        "--seat", "critic=ab-deep:deepseek-chat", "--seat", "reader=aa-kimi:moonshot-v1-8k",
+        "--require-citations", "--cite", grants[0], "--cite", grants[1],
+    )
+    assert original["citation_policy"] == "rationale-source-v1"
+    council_http.calls.clear()
+
+    command = (f'/council ask --question "Check rollout" --option A --option B '
+               f'--roster-from {original["council_id"]}').encode()
+    down, enter = b"\x1b[B", b"\r"
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+
+    def add_missing_grants():
+        assert not council_http.calls
+        return down * 10 + enter
+
+    def approve_reviewed_roster():
+        assert not council_http.calls
+        return down + enter
+
+    def vote_closed():
+        return len(read_council_decision_page(journal, str(tmp_path), parent="owner")["decisions"]) == 1
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"],
+        council_http.env,
+        [
+            (b"Enter sends", command + enter),
+            ((b"Missing: critic, reader", b"Rationale citations \xc2\xb7 required"), add_missing_grants),
+            (b"one SEAT=PATH:FIRST-LAST per line", b"\x1b[200~" + "\n".join(grants).encode() + b"\x1b[201~" + enter),
+            (b"File passages \xc2\xb7 2 selected", down * 5 + enter),
+            ((b"Review council", b"verified source quote", b"criterion.txt"), approve_reviewed_roster),
+            (vote_closed, b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(32, 140), line_input=False,
+    )
+    [new, old] = council_http.cli("council", "list")
+    assert old["id"] == original["council_id"]
+    memo = council_http.cli("council", "show", new["id"])
+    assert memo["citation_policy"] == "rationale-source-v1"
+    assert memo["votes"] == {"A": 1, "B": 0}
+    assert [seat["status"] for seat in memo["seats"]] == ["invalid_ballot", "voted"]
+    assert len(council_http.calls) == 2
+    for _, wire in council_http.calls:
+        [source] = json.loads(wire["messages"][-1]["content"])["source_passages"]
+        assert source["text"].strip() == quote
 
 
 def test_terminal_turns_a_split_council_memo_into_an_exact_reviewed_plan(tmp_path, council_http):

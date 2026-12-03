@@ -174,6 +174,9 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     assert parse_council_draft('--question "What next?" --option A --option B --roster-from latest') == (
         CouncilDraft("What next?", ("A", "B"), roster_from="latest")
     )
+    assert parse_council_draft('--question Q --require-citations --cite "one=doc one.txt:1-2" --cite two=README.md:3-5') == (
+        CouncilDraft("Q", cite=("one=doc one.txt:1-2", "two=README.md:3-5"), require_citations=True)
+    )
     assert parse_council_draft("--question Q --swarm-evidence batch --member 2 --member 1@3") == (
         CouncilDraft("Q", swarm_evidence="batch", members=("2", "1@3"))
     )

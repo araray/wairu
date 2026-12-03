@@ -28,6 +28,7 @@ class RecordedCouncilRoster:
     pause_rounds: bool
     guarded_stream: bool
     destinations: dict[str | None, dict[str, str]]
+    require_citations: bool = False
 
 
 def council_preview_destinations(report):
@@ -53,6 +54,7 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
     from wairu.sessions.council_decision import council_quorum, method_rounds
     from wairu.sessions.council_memo import closed_council_row_in
     from wairu.sessions.council_roles import seat_roles
+    from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
 
     observed = source if isinstance(source, dict) else None
     identifier = observed["id"] if observed is not None else source
@@ -106,6 +108,7 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
     return RecordedCouncilRoster(
         identifier, tuple(seats), facilitator, roles, rounds, method, order, knowledge, quorum,
         data.get("pause_between_rounds") is True, bool(data.get("transport")), destinations,
+        require_citations=data.get("citation_policy") == RATIONALE_CITATION_POLICY,
     )
 
 

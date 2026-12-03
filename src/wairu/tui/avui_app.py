@@ -3208,9 +3208,9 @@ class WairuAvui:
                     if self._closing or (from_worktree is not None and self.turn_diff_view is not from_worktree):
                         return
                     if worktree_evidence.get("reviewer_profile_sha256"):
-                        if (initial.preset or initial.roster_from or initial.budget
+                        if (initial.preset or initial.roster_from or initial.budget or initial.cite or initial.require_citations
                                 or initial.question != WORKTREE_REVIEW_QUESTION):
-                            raise ValueError("The worktree's pinned profile supplies the reviewers, brief, and budget.")
+                            raise ValueError("The worktree's pinned profile supplies the reviewers, brief, sources and budget.")
                         if from_worktree is not None:
                             self._close_turn_diff(from_worktree)
                         command = ["/council", "run", "--preview-roster", *worktree_council_arguments(worktree_evidence)]
@@ -3283,9 +3283,11 @@ class WairuAvui:
             elif initial is not None:
                 picker.question, picker.options = initial.question, list(initial.options)
                 picker.budget = initial.budget
+                picker.cite = initial.cite
+                picker.require_citations = initial.require_citations
                 if initial.preset is not None:
                     picker.use_preset(initial.preset)
-                    preview_draft = (bool(saved_findings) or worktree_evidence is not None) and len(initial.options) >= 2
+                    preview_draft = bool(saved_findings or worktree_evidence or initial.cite) and len(initial.options) >= 2
                 elif initial.roster_from is not None:
                     from wairu.sessions.council_history import read_recorded_council_roster
 

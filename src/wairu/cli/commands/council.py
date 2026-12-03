@@ -1076,7 +1076,8 @@ async def consult_options(
             if any((question_file, question is not None, seat, option, preset, seat_role, rounds is not None,
                     order is not None, knowledge is not None, custom_quorum,
                     facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
-                    cite_search, cite_json, cite_receipt, source_ref, source_workspace, seat_seconds != 120, evidence_requests)):
+                    cite_search, cite_json, cite_receipt, source_ref, source_workspace, seat_seconds != 120,
+                    evidence_requests, require_citations)):
                 raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
             budget, expected_roster = policy["budget"], policy["roster_sha256"]
             guarded_stream = True

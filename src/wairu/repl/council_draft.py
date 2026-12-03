@@ -13,6 +13,7 @@ from wairu.workspace_instructions import read_regular_prefix
 _MAX_BRIEF_BYTES = 24 * 1024
 _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] '
           '[--preset NAME | --roster-from ID|latest] '
+          '[--cite SEAT=PATH:FIRST-LAST ...] [--require-citations] '
           '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION[#RECEIPT] ...] '
           '[--budget ID]. To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
           'For committed work, use /council ask --worktree ID [--verification SEQ].')
@@ -31,6 +32,8 @@ DRAFT_OPTIONS = {
     "--head": (1, False, "Candidate commit shown in the worktree diff"),
     "--verification": (1, True, "Include a verifier result sequence for the selected worktree"),
     "--budget": (1, False, "Use a shared workspace budget"),
+    "--cite": (1, True, "Grant SEAT=PATH:FIRST-LAST from Git HEAD"),
+    "--require-citations": (0, False, "Require a verified rationale citation for each vote"),
 }
 
 
@@ -48,6 +51,8 @@ class CouncilDraft:
     base: str | None = None
     head: str | None = None
     verifications: tuple[int, ...] = ()
+    cite: tuple[str, ...] = ()
+    require_citations: bool = False
 
 
 def swarm_council_draft(refs):
@@ -63,11 +68,15 @@ def parse_council_draft(text: str) -> CouncilDraft:
     options, preset, budget, roster_from = (), None, None, None
     batch, members, findings = None, (), ()
     worktree, base, head, verifications = None, None, None, ()
+    cite, require_citations = (), False
     pending_question = False
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-        for flag, (_, repeat, _) in DRAFT_OPTIONS.items():
-            parser.add_argument(flag, action="append" if repeat else "store")
+        for flag, (arity, repeat, _) in DRAFT_OPTIONS.items():
+            if arity == 0:
+                parser.add_argument(flag, action="store_true")
+            else:
+                parser.add_argument(flag, action="append" if repeat else "store")
         try:
             args, rest = parser.parse_known_args(shlex.split(text))
         except (argparse.ArgumentError, ValueError) as exc:
@@ -115,6 +124,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
         if not all(options) or len(set(options)) != len(options):
             raise ValueError("Enter distinct nonempty council options.")
         preset, budget, roster_from = args.preset, args.budget, args.roster_from
+        cite, require_citations = tuple(args.cite or ()), args.require_citations
     if not question and not pending_question:
         raise ValueError(_USAGE)
     question = question.replace("\r\n", "\n").replace("\r", "\n")
@@ -123,7 +133,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
     if len(question.encode("utf-8")) > _MAX_BRIEF_BYTES:
         raise ValueError("A council brief can be at most 24 KiB.")
     return CouncilDraft(question, options, preset, budget, roster_from, batch, members, findings,
-                        worktree, base, head, verifications)
+                        worktree, base, head, verifications, cite, require_citations)
 
 
 def load_worktree_council(draft):

@@ -46,7 +46,7 @@ from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, f
 from wairu.sessions.council_decision import METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
-from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
+from wairu.sessions.council_sources import freeze_evidence, require_citation_sources, scan_evidence_in_thread
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
@@ -117,7 +117,9 @@ class CouncilPicker:
         self.guarded_stream = False
         self.read_batch, self.source_ref = read_batch, source_ref
         self.source_workspace = source_workspace
+        self.cite: tuple[str, ...] = ()
         self.cite_reads = []
+        self.require_citations = False
         self.finding_batch = read_batch
         self.finding_budget = finding_budget
         self.saved_findings = saved_findings is not None
@@ -154,7 +156,9 @@ class CouncilPicker:
         self.minimum_votes, self.required_seats = prior.minimum_votes, set(prior.required_seats)
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.saved_seat_routes = dict(prior.saved_seat_routes)
+        self.cite = prior.cite
         self.cite_reads = list(prior.cite_reads)
+        self.require_citations = prior.require_citations
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
         self.finding_budget = prior.finding_budget
         self.worker_edit = prior.worker_edit
@@ -262,6 +266,7 @@ class CouncilPicker:
         self.rounds, self.method = roster.rounds, roster.method
         self.order, self.knowledge = roster.order, roster.knowledge
         self.pause_rounds, self.guarded_stream = roster.pause_rounds, roster.guarded_stream
+        self.require_citations = self.require_citations or roster.require_citations
         quorum = roster.quorum or {}
         self.minimum_votes = quorum.get("minimum_votes")
         self.required_seats = set(quorum.get("required_seats", ()))
@@ -684,6 +689,9 @@ class CouncilPicker:
                 choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
         if method:
             choices.append((f"Decision method · {method}", self.choose_method))
+        citation_label = "required" if self.require_citations else "optional"
+        choices.append((f"Rationale citations · {citation_label}", self.toggle_citations))
+        choices.append((f"File passages · {len(self.cite)} selected", self.edit_file_passages))
         title = "Council brief"
         if self.recorded_roster is not None:
             title += f" · roster from {self.recorded_roster.council_id[:8]}"
@@ -916,6 +924,17 @@ class CouncilPicker:
         self.guarded_stream = not self.guarded_stream
         self.brief()
 
+    def toggle_citations(self):
+        self.require_citations = not self.require_citations
+        self.brief()
+
+    def edit_file_passages(self):
+        def save(value):
+            self.cite = tuple(line.strip() for line in value.splitlines() if line.strip())
+            self.brief()
+
+        self.field("File passages · one SEAT=PATH:FIRST-LAST per line", "\n".join(self.cite), save, self.brief)
+
     def edit_question(self):
         def save(value):
             if not value:
@@ -1061,17 +1080,22 @@ class CouncilPicker:
             packet = swarm = blind = None
             source_budget = None
             budget = self.source_budget or self.budget
-            if self.cite_reads:
+            if self.cite or self.cite_reads:
                 packet = await scan_evidence_in_thread(
-                    freeze_evidence, None, self.cite_reads, None, [seat.name for seat in seats],
+                    freeze_evidence, self.cite, self.cite_reads, None, [seat.name for seat in seats],
                     self.source_ref or "HEAD", config_path=self.session.config_path, workspace=self.source_workspace,
                 )
+                for grant in self.cite:
+                    args.extend(("--cite", grant))
                 for grant in self.cite_reads:
                     args.extend(("--cite-read", grant))
                 if self.source_workspace:
                     args.append("--source-workspace")
                 elif self.source_ref:
                     args.extend(("--source-ref", self.source_ref))
+            if self.require_citations:
+                require_citation_sources(packet, (seat.name for seat in seats))
+                args.append("--require-citations")
             if self.findings:
                 selected_workers = sorted(self.findings)
                 selected, source_budget = await asyncio.to_thread(
@@ -1126,6 +1150,7 @@ class CouncilPicker:
                 selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors or method else None,
                 guarded_stream=guarded_stream, order=order, knowledge=knowledge,
                 quorum=quorum, decision_method=method, bind_destinations=True if method else None,
+                require_citations=self.require_citations,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
@@ -1143,6 +1168,8 @@ class CouncilPicker:
                     lines.append(f"Synthesis seat · {seats[0].name}")
             if quorum := report.get("quorum"):
                 lines.append(format_quorum(quorum))
+            if self.require_citations:
+                lines.append("Rationale citations required · each vote needs a verified source quote")
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":
@@ -1231,7 +1258,8 @@ class CouncilPicker:
                               _escape_terminal_controls(self.worktree_evidence["diff"])))
             if packet:
                 label = "workspace snapshot" if self.source_workspace else f"Git {packet['commit']}"
-                lines.extend(("", f"Worker evidence · {label}"))
+                label_kind = "Source passages" if self.cite else "Worker evidence"
+                lines.extend(("", f"{label_kind} · {label}"))
                 for seat, entries in packet["seats"].items():
                     for entry_id in entries:
                         row = packet["entries"][entry_id]
