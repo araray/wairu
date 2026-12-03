@@ -175,10 +175,14 @@ def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(c
     assert not json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"]
 
 
-def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_script):
+@pytest.mark.parametrize("hold_worker_reply", [False, True])
+def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_script, monkeypatch, hold_worker_reply):
     from wairu.sessions.swarm_receipts import read_swarm
 
     invoke, start, budget, _, wire, accounting, _ = coding
+    if hold_worker_reply:
+        monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
+    delayed = None
 
     def tool(name, call_id, arguments):
         return 200, [({"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {
@@ -186,6 +190,7 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
         }}]}, "tool_calls")]
 
     def respond(body):
+        nonlocal delayed
         names = {row["function"]["name"] for row in body.get("tools", [])}
         feedback = [row for row in body["messages"] if row["role"] == "tool"]
         if "agent_swarm" in names:
@@ -201,19 +206,58 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
             assert "read_file_lines" in names
             return tool("read_file_lines", "read", {"path": "fixture.py", "offset": 1, "limit": 1})
         assert feedback[-1]["tool_call_id"] == "read"
+        if hold_worker_reply and delayed is None:
+            delayed = router_script["unavailable_accounting"] = f"gen-tool-fixture-{len(wire)}"
         return 200, [({"content": "Line checked. GOAL_COMPLETE"}, "stop")]
 
     router_script["respond"] = respond
     command = tuple("agent_swarm,read_file_lines" if arg == "edit_file" else arg for arg in start[:-1])
     result = invoke("--swarm", *command, "Have two independent reviewers inspect fixture.py and summarize their results.")
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["response"] == "Both reviewers checked the file."
     journal, workspace = default_journal(), str(Path.cwd())
     [batch] = journal.streams(workspace, "swarm")
-    members = read_swarm(journal, workspace, batch["id"])["members"]
-    assert [member["file_reads"] for member in members] == [{"confirmed": 1, "unconfirmed": 0}] * 2
+    if hold_worker_reply:
+        from wairu.sessions.coding_receipts import CodingReceipts
+        from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+        from wairu.sessions.swarm_reads import read_receipts
+
+        assert result.exit_code == 1 and "swarm_pending" in result.output
+        assert len(wire) == 5 and delayed
+        roster = read_swarm(journal, workspace, batch["id"])
+        assert not roster.get("coding_result_sealed")
+        [parked] = [m for m in roster["members"] if m["state"] == "failed"]
+        [sibling] = [m for m in roster["members"] if m["state"] == "completed"]
+        assert parked["result"]["recovery_state"] == "budget_accounting_pending"
+        [parent] = journal.streams(workspace, "coding")
+        receipts = CodingReceipts(journal, workspace, parent["id"])
+        receipts.load()
+        assert not receipts.closed and not receipts.results
+        recovery = read_swarm_recovery(journal, workspace, batch["id"], [parked["ordinal"]])
+        [choice] = recovery["choices"]
+        assert choice["action"] == "resume" and choice["retry_unknown"] is False
+        assert "original charge" in recovery["workers"][0]["reason"]
+        [original_read] = read_receipts(journal, workspace, batch["id"], member=parked["ordinal"])
+        assert not original_read["confirmation"]
+        del router_script["unavailable_accounting"]
+        selection = f"{batch['id']} --generation 1 --member {parked['ordinal']}"
+        result = invoke(
+            "--engine", "lite", "--model", f"router-fixture:{MODEL}", "--allowed-tools", "agent_swarm,read_file_lines",
+            "--output-format", "json", "--resume-turn", parent["id"], "--swarm-retry", selection,
+        )
+        assert result.exit_code == 0, result.output
+        after = read_swarm(journal, workspace, batch["id"])
+        assert after["coding_result_sealed"] and after["generation"] == 2
+        assert after["members"][sibling["ordinal"] - 1] == sibling
+        [verified_read] = read_receipts(journal, workspace, batch["id"], member=parked["ordinal"])
+        assert verified_read["id"] == original_read["id"] and verified_read["confirmation"]
+        assert accounting.count(delayed) >= 3
+    else:
+        members = read_swarm(journal, workspace, batch["id"])["members"]
+        assert [member["file_reads"] for member in members] == [{"confirmed": 1, "unconfirmed": 0}] * 2
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["response"] == "Both reviewers checked the file."
     attempts = json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"]
-    assert len(wire) == len(accounting) == len(attempts) == 6 and all(row["state"] == "settled" for row in attempts)
+    assert (len(set(accounting)) if hold_worker_reply else len(accounting)) == len(wire) == len(attempts) == 6
+    assert all(row["state"] == "settled" for row in attempts)
     assert sum(row["owner"].startswith("coding/") for row in attempts) == 2
     assert sum(row["owner"].startswith(f"swarm/{batch['id']}/") for row in attempts) == 4
 

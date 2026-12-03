@@ -11,6 +11,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
+    WORKER_ACCOUNTING_PENDING,
     batch_retries,
     foreground_retry_mode,
     needs_fresh_reader,
@@ -46,6 +47,9 @@ def _worker_action(roster, member):
     if needs_fresh_reader(roster, member):
         action = "restart"
         reason = "Saved reads need fresh evidence. Start a new child session."
+    elif (member.get("result") or {}).get("recovery_state") == WORKER_ACCOUNTING_PENDING:
+        action = "resume"
+        reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."

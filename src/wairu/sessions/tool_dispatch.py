@@ -4819,9 +4819,10 @@ class ToolDispatcher:
 
     async def _recover_openrouter_native_reply(self, receipts, binding):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged
-        from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+        from llmcore.providers.openrouter_spending import OpenRouterAccountingPending, OpenRouterTextQuote
         from llmcore.routing.reservations import SpendUnconfirmed
         from llmcore.sessions import SessionInputPin
+        from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING
 
         recover = getattr(self._llmcore, "recover_openrouter_native_completion", None)
         if not callable(recover) or self._spend_guard is None:
@@ -4839,6 +4840,9 @@ class ToolDispatcher:
             )
         except SessionInputChanged as exc:
             raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
+        except OpenRouterAccountingPending as exc:
+            state = WORKER_ACCOUNTING_PENDING if isinstance(receipts, RecordedWorkerTurn) else "budget_unconfirmed"
+            raise UnsettledTurn(state, "The original OpenRouter reply is awaiting a verified settlement") from exc
         except (SpendUnconfirmed, OSError, ValueError, sqlite3.Error, LLMCoreError) as exc:
             raise UnsettledTurn("budget_unconfirmed", "The original OpenRouter reply is awaiting a verified settlement") from exc
 

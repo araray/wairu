@@ -18,6 +18,7 @@ from wairu.sessions.journal import (
 SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_SYNTHESIS = "saved_synthesis"
 SAVED_READ_CHECK = "saved_read_check"
+WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
 MIXED_CHECKPOINT_RESUME = 2
 
 
