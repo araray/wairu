@@ -133,6 +133,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
     args = {"description": "Operator review", "prompt_template": template or "{{item}}", "items": list(tasks)}
     if flags.draft_check:
         args["member_draft_checks"] = draft_check_options(len(tasks), flags.draft_check)
+    if flags.check_base:
+        args["check_base"] = True
     if review_commits:
         args["review_commits"] = review_commits
         if flags.require_read:
@@ -289,6 +291,7 @@ LAUNCH_OPTIONS = {
     "--item": (1, True, "Add an item to substitute into the worker template"),
     "--worktree": (1, True, "Assign an existing managed worktree as POSITION=ASSIGNMENT_ID"),
     "--draft-check": (1, True, "Run a pinned verifier check for a fresh writer as POSITION=CHECK"),
+    "--check-base": (0, False, "Run each selected draft check before the fresh writer's first model request"),
     "--model": (1, True, "Choose a worker route"),
     "--continue-worker": (2, True, "Continue a saved worker with a new assignment"),
     "--draft": (0, False, "Open an assignment draft in AVUI"),
@@ -336,6 +339,8 @@ def _launch_flags(arguments):
         raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments or explicit --item values.")
     if flags.draft_check and (manifest_selected or flags.changes is not None or flags.compare_models or flags.preset):
         raise ValueError("Use --draft-check POSITION=CHECK with fresh writable assignments.")
+    if flags.check_base and not flags.draft_check:
+        raise ValueError("Use --check-base with --draft-check POSITION=CHECK.")
     if flags.member_role and (not explicit or manifest_selected or flags.changes is not None
                               or flags.compare_models or flags.preset is not None or flags.role is not None):
         raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task or --item assignments and individual roles.")

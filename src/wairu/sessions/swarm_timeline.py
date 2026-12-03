@@ -300,6 +300,8 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
+    from wairu.sessions.swarm_draft_checks import base_check_at, draft_check_at, valid_draft_repair_pin
+
     turn = worker_turn.id
     worker = worker_turn.worker
     observed = {}
@@ -324,14 +326,10 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 if child:
                     children[row["seq"]] = child
             if draft_source and row["kind"] == "tool.result":
-                from wairu.sessions.swarm_draft_checks import draft_check_at
-
                 body = row["body"]
                 if check := draft_check_at(db, owner.workspace, turn, body["step"], body["result"]["call_id"], draft_source):
                     draft_checks[row["seq"]] = check
             if draft_source and row["kind"] == "turn.closed" and (repair := row["body"].get("draft_repair")):
-                from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
-
                 if not valid_draft_repair_pin(repair) or (check := draft_checks.get(repair["edit_receipt"])) is None:
                     raise ValueError("Draft repair has no matching edit in the worker timeline")
                 if any(repair[key] != value for key, value in check.items()):
@@ -361,6 +359,10 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entries[sequence]["draft_check"] = check
     for sequence, repair in draft_repairs.items():
         entries[sequence]["draft_repair"] = repair
+    fresh = manifest.get("fresh_draft_checks", {}).get(str(worker.member), {})
+    if worker_turn.iteration == 0 and fresh.get("check_base"):
+        if base := base_check_at(db, owner.workspace, turn, fresh):
+            entries[1]["base_check"] = base
     return entries, receipts, tail
 
 
@@ -500,7 +502,8 @@ def swarm_batch_events(db, receipt, member):
     marker = manifest.get("operator_submission", {})
     if checks := manifest.get("fresh_draft_checks"):
         operator_admission(manifest, workspace)
-        selected = [{"member": ordinal, "check": checks[str(ordinal)]["check"]}
+        selected = [{"member": ordinal, "check": checks[str(ordinal)]["check"],
+                     **({"check_base": True} if checks[str(ordinal)].get("check_base") else {})}
                     for ordinal in range(1, size + 1)
                     if (member is None or member == ordinal) and str(ordinal) in checks]
         if selected:
@@ -759,7 +762,8 @@ def format_swarm_batch_entry(entry, parent):
     if stop := _WORKER_SPEND_STOPS.get(entry.get("spend_stop")):
         lines.append(f"  {stop}")
     for draft in entry.get("draft_checks", ()):
-        lines.append(f"  Member {draft['member']} · run {draft['check']} after edits")
+        when = "at the base and after edits" if draft.get("check_base") else "after edits"
+        lines.append(f"  Member {draft['member']} · run {draft['check']} {when}")
     for check in entry.get("member_verifications", [entry]):
         if "member" in check and "verification_feedback" in check:
             lines.append(f"  Member {check['member']}" + (" · recheck after edits" if check.get("recheck") else ""))
@@ -790,6 +794,9 @@ def format_swarm_worker_entry(entry):
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
     if entry["kind"] == "tool.result":
         details += ("\n" if details else "") + f"  Worker turn {entry['turn_id']}"
+    if check := entry.get("base_check"):
+        details += ("\n" if details else "") + f"  Base check {check['check']} · {check['state']}"
+        details += f"\n  Checked base {check['draft_commit']}"
     if check := entry.get("draft_check"):
         details += ("\n" if details else "") + f"  Draft check {check['check']} · {check['state']}"
         details += f"\n  Checked draft {check['draft_commit']}"

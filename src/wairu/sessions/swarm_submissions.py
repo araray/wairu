@@ -37,7 +37,8 @@ from wairu.sessions.worktree_verifiers import valid_check_name, valid_failure_pi
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
     "model", "member_models", "role", "member_roles",
-    "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "code_index", "member_timeout_seconds",
+    "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
+    "member_timeout_seconds",
     "compare_models", "expected_destinations", "member_required_reads", "review_commits", "stream",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
@@ -248,6 +249,13 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
                 or any(check is not None and (not worktree or not valid_check_name(check))
                        for check, worktree in zip(checks, worktrees, strict=True))):
             raise ValueError("Draft checks require a named profile check for a fresh writable assignment")
+    if "check_base" in args:
+        if type(args["check_base"]) is not bool:
+            raise ValueError("The manifest check_base field must be a boolean")
+        if args["check_base"] and not args.get("member_draft_checks"):
+            raise ValueError("--check-base requires a named draft check on a fresh writable assignment")
+        if not args["check_base"]:
+            args.pop("check_base")
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if compare and per_member == "member_models":
             continue
@@ -314,6 +322,7 @@ class OperatorSubmission:
     review_commits: dict | None = None
     legacy_review_sha256: str | None = None
     member_draft_checks: list[str | None] | None = None
+    check_base: bool = False
 
     @property
     def verification_run(self):
@@ -366,7 +375,8 @@ class OperatorSubmission:
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
                    member_verifications=member_verifications, review_commits=review_commits,
-                   legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"))
+                   legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
+                   check_base=args.get("check_base") is True)
 
     def record(self):
         if self.tower_plan is not None:

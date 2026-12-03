@@ -8484,6 +8484,13 @@ for its current draft before it can finish. If it runs out of iterations
 with a saved failure, use the follow-up below. Run the full pinned profile
 on the committed candidate when you want independent verification.
 
+Add `--check-base` to run each selected check on its starting commit
+before the worker's first model request. The first request includes the
+base check's outcome and bounded diagnostics. Use `"check_base": true`
+in a manifest. The worker keeps getting checks after edits, and
+`swarm timeline` shows the base and draft results at their respective
+turn and edit receipts.
+
 #### Send a failed check back to its writer
 
 After committing a swarm writer's candidate and running its pinned verifier,

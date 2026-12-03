@@ -815,12 +815,21 @@ class SubagentRunner:
                                         repair_input=None):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
-        from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, require_repair_checkpoint
+        from wairu.sessions.swarm_draft_checks import (
+            base_check_prompt,
+            checks_base,
+            draft_repair_for_turn,
+            draft_repair_pin,
+            require_repair_checkpoint,
+        )
 
         receipts = self._recorded_worker.turn(iteration)
         async with receipts.coordinate_interactive():
             try:
                 exists = await asyncio.to_thread(receipts.load_if_started)
+                if checks_base(receipts):
+                    historical = bool(receipts.steps or receipts.inflight is not None or receipts.closed is not None)
+                    prompt = await asyncio.to_thread(base_check_prompt, receipts, prompt, historical=historical)
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
             if exists:
@@ -904,10 +913,12 @@ class SubagentRunner:
         task = f"Task: {str(description).strip()}"
         worker = self._recorded_worker
         if worker and worker.draft_check and worker.checkout and "checkpoint" not in worker.checkout.binding:
-            task += (
-                f"\n\nWairu runs the pinned draft check {worker.draft_check['check']} after successful edits. "
+            completion = (
+                "Use the base result to diagnose any failure and the results after edits to verify your repair."
+                if worker.draft_check.get("check_base") else
                 "Use its result to repair the draft and report completion after a passing check."
             )
+            task += f"\n\nWairu runs the pinned draft check {worker.draft_check['check']} after successful edits. {completion}"
         if self._fork_history and self._fork_history.get("source_id"):
             return f"Continue your previous review with this new assignment.\n\n{task}"
         if self._fork_history is not None:

@@ -1512,6 +1512,7 @@ class LocalSwarm:
                             checkout = checkout_mounts[ordinal]
                             fresh_draft_checks[str(ordinal)] = await asyncio.to_thread(
                                 pin_profile_draft_check, checkout.worktrees, checkout.binding, check,
+                                check_base=_operator_submission.check_base,
                             )
                 if verifications:
                     from wairu.sessions.swarm_follow_up import verifier_feedback_prompt

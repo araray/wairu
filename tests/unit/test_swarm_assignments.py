@@ -20,12 +20,15 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     assignment = "a" * 32
     flags = _launch_flags(
         f'--task "Review the candidate" --task "Fix the candidate" '
-        f'--worktree 2={assignment} --draft-check 2=regressions',
+        f'--worktree 2={assignment} --draft-check 2=regressions --check-base',
     )
     worktrees = worktree_options(len(flags.task), flags.worktree)
     args = _inline_submission(flags, "deepseek:fixture", flags.task, {}, member_worktrees=worktrees)
     assert args["member_worktrees"] == [None, assignment]
     assert args["member_draft_checks"] == [None, "regressions"]
+    assert args["check_base"] is True
+    with pytest.raises(ValueError, match="Use --check-base with --draft-check"):
+        _launch_flags(f'--task "Fix the candidate" --worktree 1={assignment} --check-base')
     flags.draft_check = ["1=regressions"]
     with pytest.raises(ValueError, match="named profile check for a fresh writable assignment"):
         _inline_submission(flags, "deepseek:fixture", flags.task, {}, member_worktrees=worktrees)

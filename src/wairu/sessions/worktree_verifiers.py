@@ -189,7 +189,7 @@ def _profile_check(manifest, name):
     return profile["sha256"], check
 
 
-def pin_profile_draft_check(manager, binding, check):
+def pin_profile_draft_check(manager, binding, check, *, check_base=False):
     with manager.coordinator.claim(wait_seconds=10):
         manager.check_worker_checkout(binding)
         manifest = manager._events(binding["assignment"])[0]["body"]
@@ -198,11 +198,12 @@ def pin_profile_draft_check(manager, binding, check):
             raise ValueError("A new checked writer requires an assignment at the current target commit")
         digest, _ = _profile_check(manifest, check)
     return {"assignment": binding["assignment"], "base": base, "head": base, "check": check,
-            "profile_sha256": digest}
+            "profile_sha256": digest, **({"check_base": True} if check_base else {})}
 
 
 def valid_profile_draft_pin(pin):
-    return (isinstance(pin, dict) and pin.keys() == {"assignment", "base", "head", "check", "profile_sha256"}
+    return (isinstance(pin, dict) and pin.keys() - {"check_base"} == {"assignment", "base", "head", "check", "profile_sha256"}
+            and pin.get("check_base", True) is True
             and valid_check_name(pin["check"]) and pin["base"] == pin["head"]
             and all(isinstance(pin[key], str) and re.fullmatch(pattern, pin[key])
                     for key, pattern in (("assignment", r"[0-9a-f]{32}"), ("base", r"[0-9a-f]{40}|[0-9a-f]{64}"),

@@ -194,8 +194,8 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
-@pytest.mark.parametrize("limit", [1, 2])
-def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, limit):
+@pytest.mark.parametrize("case", ["follow", "automatic", "base"])
+def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_follow_up import writer_failure_choices
@@ -211,13 +211,17 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, limit):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "commit", "-qm", "base")
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
+    check_base = case == "base"
+    limit = 1 if case == "follow" else 2
     count = tmp_path / "check-count.txt"
+    secret = "sk-" + "fixture_base_check_secret_1234567890"
     checker = (
         "from pathlib import Path\n"
         f"with Path({str(count)!r}).open('a') as log:\n"
         "    log.write('checked\\n')\n"
         "if Path('source.txt').read_text().strip() != 'verified':\n"
         "    print('Expected the text verified.')\n"
+        f"    print('authorization: Bearer {secret}', file=__import__('sys').stderr)\n"
         "    raise SystemExit(9)\n"
     )
     profile = tmp_path / "checks.toml"
@@ -233,14 +237,29 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, limit):
             messages = body["messages"]
             step = len(self.requests) - 1
             if step == 0:
-                assert "Wairu runs the pinned draft check candidate" in messages[-1]["content"]
+                task = messages[-1]["content"]
+                assert "Wairu runs the pinned draft check candidate" in task
+                if check_base:
+                    assert "Recorded base check" in task and secret not in task
+                    self.base_check = json.loads(task.splitlines()[-1])
+                    assert self.base_check["draft_commit"] == base and self.base_check["exit_code"] == 9
+                    assert self.base_check["stdout"] == "Expected the text verified.\n"
+                    assert "[REDACTED]" in self.base_check["stderr"]
+                    assert count.read_text().splitlines() == ["checked"]
                 return "read", "read_file_lines", {"path": "source.txt"}
             if step == 1:
                 read = json.loads(fixture.native_feedback(messages, "read")[-1][1])
-                return "edit", "patch_file", {"path": "source.txt", "old_string": "original", "new_string": "incomplete",
+                return "edit", "patch_file", {"path": "source.txt", "old_string": "original",
+                                              "new_string": "verified" if check_base else "incomplete",
                                               "expected_revision": read["revision"]}
             if step == 2:
                 edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
+                if check_base:
+                    passing = edit["draft_check"]
+                    assert passing["state"] == "passed" and passing["run"] != self.base_check["run"]
+                    assert any("Recorded base check" in (message.get("content") or "") and self.base_check["run"] in message["content"]
+                               for message in messages)
+                    return "Verified candidate. GOAL_COMPLETE"
                 self.failed = edit["draft_check"]
                 assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
                 assert self.failed["stdout"] == "Expected the text verified.\n"
@@ -279,8 +298,44 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, limit):
                   "--worktree", f"1={assignment}")
         assert "no check named missing" in run(*launch, "--draft-check", "1=missing", status=2)
         assert not script.requests and not count.exists()
-        request = (*launch, "--draft-check", "1=candidate", "--request-id", uuid.uuid4().hex)
-        started = run(*request)
+        request = (*launch, "--draft-check", "1=candidate", *(("--check-base",) if check_base else ()),
+                   "--request-id", uuid.uuid4().hex)
+        if check_base:
+            cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+
+original = SessionJournal.append
+
+def append(self, **kwargs):
+    sequence = original(self, **kwargs)
+    if kwargs["kind"] == "draft_check.settled":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return sequence
+
+SessionJournal.append = append
+main()
+"""
+            def cut_after_check(*args):
+                code, expired, output, error = fixture.invoke(
+                    sys.executable, ["-B", "-c", cut, *flags[:2], *args], env, origin, 45,
+                )
+                assert code == -signal.SIGKILL and not expired and not script.failures, (output, error, script.failures)
+
+            cut_after_check(*request)
+            assert not script.requests and count.read_text().splitlines() == ["checked"]
+            [interrupted] = run("swarm", "list")
+            resume = ("swarm", "resume", interrupted["id"], "--member", "1", "--retry-unknown")
+            cut_after_check(*resume, "--generation", "1")
+            assert len(script.requests) == 2 and count.read_text().splitlines() == ["checked", "checked"]
+            started = run(*resume, "--generation", "2")
+            trace = run("swarm", "timeline", started["batch_id"])
+            [entry] = [row for row in trace["worker_events"] if "base_check" in row]
+            assert entry["base_check"]["run"] == script.base_check["run"] and entry["base_check"]["state"] == "failed"
+        else:
+            started = run(*request)
         [member] = started["members"]
         assert member["draft_check"]["check"] == "candidate"
         assert member["draft_check"]["base"] == base
@@ -304,10 +359,12 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, limit):
         manifest.write_text(json.dumps({
             "description": "Operator review", "prompt_template": "{{item}}", "items": ["Draft the candidate"],
             "model": f"deepseek:{fixture.MODEL}", "member_worktrees": [assignment], "member_draft_checks": ["candidate"],
+            **({"check_base": True} if check_base else {}),
         }))
         replay = run("swarm", "run", "--manifest", str(manifest), "--request-id", request[-1])
         assert replay["submission_reused"] and replay["batch_id"] == started["batch_id"]
-        assert len(script.requests) == 5 and count.read_text().splitlines() == ["checked", "checked"]
+        assert len(script.requests) == (3 if check_base else 5)
+        assert count.read_text().splitlines() == ["checked", "checked"]
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()
