@@ -1373,6 +1373,8 @@ async def test_one_batch_spreads_workers_across_routes_and_reports_each_receipt(
             grants, result["members"], roster["members"], packet["members"], strict=True
         ):
             provider, model = grant.split("/")
+            destination = client.preview_chat_destination(f"{provider}:{model}#{provider}")
+            assert destination.status == "resolved" and destination.revision
             assert (
                 tool["requested_route"]
                 == row["requested_route"]
@@ -1381,6 +1383,7 @@ async def test_one_batch_spreads_workers_across_routes_and_reports_each_receipt(
                     "grant": grant,
                     "provider": provider,
                     "instance": provider,
+                    "destination_revision": destination.revision,
                 }
             )
             assert (
@@ -5178,7 +5181,7 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
                 await choose(provider + "-fixture")
             await fill(name)
         if method == "paired":
-            await choose("critic · deepseek/deepseek-fixture")
+            await choose("critic · deepseek:deepseek-fixture")
             await choose("Move seat earlier")
         if method == "facilitated":
             await choose("Facilitator · none")
