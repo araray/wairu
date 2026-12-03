@@ -91,3 +91,35 @@ def test_conflicting_shell_feedback_keeps_the_original_exit_and_marks_the_summar
     assert annotate_shell_test_result(timeout) is timeout
     passing = shell("1 passed in 0.50s")["result"]
     assert annotate_shell_test_result(passing) is passing
+
+
+@pytest.mark.parametrize("command,output,expected,lines", [
+    ("python -m pytest -q 2>&1 | tail -n 8", "1 failed in 0.50s", "python -m pytest -q", 8),
+    ("cd 'project tests' && .venv/bin/python3.11 -m pytest -q | tail -3", "1 failed in 0.50s",
+     "cd 'project tests' && .venv/bin/python3.11 -m pytest -q", 3),
+    ("ctest --output-on-failure | tail", CTEST, "ctest --output-on-failure", 10),
+    ("node --test --test-reporter=tap | tail -n 11", TAP, "node --test --test-reporter=tap", 11),
+])
+def test_test_retry_uses_the_runner_and_native_output_limit(command, output, expected, lines):
+    arguments = {"command": command, "timeout": 30}
+    payload = annotate_shell_test_result(shell(output)["result"], arguments=arguments)
+    assert payload["test_retry_arguments"] == {"command": expected, "timeout": 30, "output_tail_lines": lines}
+    result = {"tool_name": "run_command", "success": True, "result": payload}
+    assert 'Use this exact run_command input' in format_tool_result_content(result)
+    shorter = annotate_shell_test_result(shell(output)["result"], arguments={**arguments, "output_tail_lines": 2})
+    assert shorter["test_retry_arguments"]["output_tail_lines"] == 2
+
+
+@pytest.mark.parametrize("command", [
+    "pytest -q && echo done | tail -n 8",
+    "cd $PROJECT && pytest | tail -n 8",
+    "python -m pytest $(which fixture) | tail -n 8",
+    "pytest | tail -n 8; echo done",
+    "pytest | tail -n 3000",
+    "pytest | tail -n 0",
+    "ctest | tail -n 8",
+    "cat test.log | tail -n 8",
+])
+def test_ambiguous_or_mismatched_pipelines_keep_only_the_conflict(command):
+    payload = annotate_shell_test_result(shell("1 failed in 0.50s")["result"], arguments={"command": command})
+    assert payload["test_summary_conflicts"] == ["pytest"] and "test_retry_arguments" not in payload

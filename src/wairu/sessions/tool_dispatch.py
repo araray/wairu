@@ -214,7 +214,8 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
-    SHELL_TEST_FEEDBACK_POLICY,
+    SHELL_TEST_FEEDBACK_POLICIES,
+    SHELL_TEST_RETRY_POLICY,
     SHELL_WORKSPACE_FEEDBACK_POLICIES,
     SHELL_WORKSPACE_PATH_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
@@ -5828,7 +5829,7 @@ class ToolDispatcher:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
-                payload = self._settled_shell_feedback(receipts, shell, command, payload)
+                payload = self._settled_shell_feedback(receipts, shell, call["arguments"], payload)
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
@@ -7019,14 +7020,14 @@ class ToolDispatcher:
         )
 
     @staticmethod
-    def _settled_shell_feedback(receipts, shell, command, payload, *, workspace_matches=True):
+    def _settled_shell_feedback(receipts, shell, arguments, payload, *, workspace_matches=True):
         policy = receipts.opened.get("host_tool_validation")
-        if policy == SHELL_TEST_FEEDBACK_POLICY:
+        if policy in SHELL_TEST_FEEDBACK_POLICIES:
             from wairu.sessions.test_output import annotate_shell_test_result
 
-            payload = annotate_shell_test_result(payload)
+            payload = annotate_shell_test_result(payload, arguments=arguments if policy == SHELL_TEST_RETRY_POLICY else None)
         if workspace_matches and policy in SHELL_WORKSPACE_FEEDBACK_POLICIES:
-            payload = shell_workspace_feedback(command, payload, Path(receipts.workspace), shell.allowed_dirs)
+            payload = shell_workspace_feedback(arguments["command"], payload, Path(receipts.workspace), shell.allowed_dirs)
         return payload
 
     async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, effect_at):
@@ -7039,7 +7040,7 @@ class ToolDispatcher:
             foreground_command.reset(token)
         if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
             result = await self._collect_foreground(foreground, step, call_id, effect_at)
-            result = self._settled_shell_feedback(receipts, tool.handler.__self__, arguments["command"], result)
+            result = self._settled_shell_feedback(receipts, tool.handler.__self__, arguments, result)
             return {"success": True, "result": result}
         return admission
 
@@ -7089,7 +7090,7 @@ class ToolDispatcher:
             if preview is not None:
                 preview.finish(resource_usage)
             payload = self._settled_shell_feedback(
-                receipts, tool.handler.__self__, arguments["command"], payload, workspace_matches=workspace_matches,
+                receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,
             )
             result = self._with_shell_outputs({"success": True, "result": payload})
             result = {"tool_name": "run_command", "call_id": call_id, **result}

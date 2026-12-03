@@ -1,7 +1,11 @@
 """Recognize retained test-runner verdicts independently of the shell exit."""
 
+import json
 import re
+import shlex
+from posixpath import basename
 
+from wairu.sessions.local_process import valid_output_tail_lines
 from wairu.sessions.pytest_output import observed_pytest_output, pytest_output_rows
 from wairu.sessions.tool_outcomes import shell_exit_details
 
@@ -19,6 +23,9 @@ _NODE_TOTAL = re.compile(
     r"# todo (?P<todo>[0-9]{1,7})\n# duration_ms [0-9]+(?:\.[0-9]+)?\Z"
 )
 RUNNER_LABELS = {"pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP"}
+_TAIL_PIPE = re.compile(r"(.+?)(?: +2>&1)? *\| *tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))? *\Z")
+_SHELL_EXPANSION = re.compile(r"[\x00-\x1f\x7f$`;&|<>(){}*?\[\]~#\\]")
+_PYTHON = re.compile(r"python(?:3(?:\.[0-9]+)?)?\Z")
 
 
 def ctest_summary_counts(tail: str) -> dict[str, int]:
@@ -73,13 +80,56 @@ def conflicting_test_summaries(report: dict) -> list[str]:
     return [runner for runner in RUNNER_LABELS if runners.get(runner, {}).get("shell_exit_conflict") is True]
 
 
-def annotate_shell_test_result(payload: dict) -> dict:
+def _literal_words(statement: str) -> list[str]:
+    if _SHELL_EXPANSION.search(statement):
+        return []
+    try:
+        return shlex.split(statement)
+    except ValueError:
+        return []
+
+
+def _test_runner(words: list[str]) -> str | None:
+    program = basename(words[0])
+    if program in ("pytest", "ctest"):
+        return program
+    if _PYTHON.fullmatch(program) and words[1:3] == ["-m", "pytest"]:
+        return "pytest"
+    if program in ("node", "nodejs") and "--test" in words[1:]:
+        return "node_tap"
+    return None
+
+
+def _direct_test_retry(arguments: dict, conflicts: list[str]) -> dict | None:
+    command = arguments.get("command", "")
+    if not isinstance(command, str) or len(command) > 2048 or not (pipe := _TAIL_PIPE.fullmatch(command)):
+        return None
+    lines = int(pipe[2] or pipe[3] or "10")
+    preview = arguments.get("output_tail_lines", 0)
+    if not lines or not valid_output_tail_lines(lines) or not valid_output_tail_lines(preview):
+        return None
+    statement, *after_cd = re.split(r" +&& +", pipe[1].strip(), maxsplit=1)
+    prefix = ""
+    if after_cd:
+        cd = _literal_words(statement)
+        if len(cd) != 2 or cd[0] != "cd" or not cd[1] or cd[1].startswith("-"):
+            return None
+        prefix = f"{shlex.join(cd)} && "
+        statement = after_cd[0]
+    words = _literal_words(statement)
+    if not words or _test_runner(words) not in conflicts:
+        return None
+    return {**arguments, "command": prefix + shlex.join(words), "output_tail_lines": min(lines, preview or lines)}
+
+
+def annotate_shell_test_result(payload: dict, *, arguments: dict | None = None) -> dict:
     """Retain the tool's exit and record any conflicting visible test summary."""
     if type(payload.get("returncode")) is not int or payload["returncode"] != 0 or payload.get("timed_out"):
         return payload
     report = observed_test_output("run_command", {"success": True, "result": payload})
     if conflicts := conflicting_test_summaries(report):
-        return {**payload, "test_summary_conflicts": conflicts}
+        retry = _direct_test_retry(arguments, conflicts) if arguments is not None else None
+        return {**payload, "test_summary_conflicts": conflicts, **({"test_retry_arguments": retry} if retry else {})}
     return payload
 
 
@@ -89,11 +139,13 @@ def shell_test_result_hint(payload: dict) -> str | None:
         return None
     labels = [label for runner, label in RUNNER_LABELS.items() if runner in conflicts]
     if labels:
-        return (
+        hint = (
             f"The retained {' and '.join(labels)} output reports unsuccessful tests. "
-            "The shell exited 0. Verify using the test runner's own exit status. "
-            "Use output_tail_lines to shorten the output while keeping that status."
+            "The shell exited 0. Verify using the test runner's own exit status."
         )
+        if isinstance(retry := payload.get("test_retry_arguments"), dict):
+            return f"{hint}\nUse this exact run_command input for verification.\n{json.dumps(retry, sort_keys=True)}"
+        return f"{hint} Use output_tail_lines to shorten the output while keeping that status."
     return None
 
 
