@@ -56,9 +56,12 @@ def coding(tmp_path, monkeypatch, router_script):
         if path == f"/api/v1/model/{MODEL}":
             return 200, {"data": {"id": MODEL, "canonical_slug": MODEL}}
         if path == f"/api/v1/models/{MODEL}/endpoints":
+            if on_catalog := router_script.get("on_catalog"):
+                on_catalog()
             return 200, {"data": {"id": MODEL, "endpoints": [{
                 "model_id": MODEL, "tag": ENDPOINT, "provider_name": UPSTREAM, "context_length": 32768,
-                "max_completion_tokens": 256, "supported_parameters": ["max_tokens", "tools"],
+                "max_completion_tokens": 256,
+                "supported_parameters": router_script.get("catalog_parameters", ["max_tokens", "tools"]),
                 "pricing": {"prompt": "0.0000000356", "completion": "0.0000000815"},
             }]}}
         if path == "/api/v1/generation":

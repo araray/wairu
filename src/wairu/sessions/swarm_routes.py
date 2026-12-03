@@ -155,6 +155,9 @@ def read_member_route(record: dict) -> WorkerRoute:
     if isinstance(record, dict):
         fields = set(record)
         native = fields - {"listed_effort"}
+        if fields == {"grant", "provider", "instance", "destination_revision", "openrouter_quote"}:
+            if record["openrouter_quote"] is not None:
+                return MemberRoute(**record)
         if native in ({"grant", "provider"}, {"grant", "provider", "instance"},
                       {"grant", "provider", "instance", "destination_revision"}) and (
             "listed_effort" not in record or record["listed_effort"] is True
@@ -217,6 +220,10 @@ def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
             route = read_member_route(record)
             if isinstance(route, CodingPool) and not pooled:
                 raise ValueError("Worker pools require a pool binding")
+            if isinstance(route, MemberRoute):
+                managed = bool(opened.get("worker_transport") and opened.get("budget_id") and route.provider == "openrouter")
+                if managed != (route.openrouter_quote is not None):
+                    raise ValueError("A managed OpenRouter worker requires its admitted endpoint quote and guarded budget")
             if pos < continuing and not pinned_route(route):
                 raise ValueError("A continuing worker requires its original configured route")
             routes.append(route)

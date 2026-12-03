@@ -16,10 +16,11 @@ from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
 from wairu.sessions.recorded_provider import (
     provider_diagnostic_lines, provider_outcomes_for_turn_in, provider_summary, valid_provider_outcome,
 )
-from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.spending import BudgetLedger, format_usd, managed_charge_options
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start
+from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
@@ -128,10 +129,12 @@ def _worker_request(observation, ordinal, start, stream):
 
 def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None):
     journal, workspace = receipt.journal, receipt.workspace
+    spending = BudgetLedger(journal, workspace)
     ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest["budget_id"], starts)}
     for ordinal, origin, _, stream, _, worker in swarm_worker_turns(
         journal, db, receipt, manifest, starts, member, {},
     ):
+        managed = isinstance(worker.route, MemberRoute) and worker.route.openrouter_quote is not None
         observations = provider_outcomes_for_turn_in(db, stream) if provider_requests is not None else {}
         start = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
@@ -147,6 +150,8 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
             elif event["kind"] in ("attempt.settled", "attempt.reconciled"):
                 usage = _provider_usage(body)
                 estimate = recorded_worker_cost_estimate(body)
+                if managed and usage is None:
+                    raise ValueError("Managed OpenRouter worker reply lacks provider usage")
                 if usage is None and estimate is None:
                     continue
                 spend = body["spend"]
@@ -168,6 +173,14 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
                                    if key in charge)
                         )) or "start_sequence" in charge):
                     raise ValueError("Worker model usage does not match its spending receipt")
+                if managed:
+                    counters = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
+                    spending.check_settled(
+                        db, manifest["budget_id"], worker.owner(generation), spend["attempt"], spend["model"], counters,
+                        **managed_charge_options(worker.route, spend),
+                    )
+                    if usage.get("reported_cost_usd") != float(spend["reported_fee_usd"]):
+                        raise ValueError("Worker reported fee differs from its managed OpenRouter settlement")
                 charge.update(turn_id=stream, start_sequence=start["seq"], step=body["step"])
                 if estimate is not None:
                     charge["estimated_cost_usd"] = estimate

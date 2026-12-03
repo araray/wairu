@@ -1,0 +1,213 @@
+"""Exercise managed OpenRouter worker admission, spending, and recovery."""
+
+import asyncio
+import json
+import multiprocessing
+from pathlib import Path
+
+import pytest
+
+from tests.integration.test_openrouter_managed_coding import ENDPOINT, MODEL, coding, router_script
+from wairu.sessions.journal import default_journal
+
+
+def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_script):
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_usage import read_swarm_usage
+
+    invoke, _, budget, source, wire, accounting, _ = coding
+    source.write_text("one café\ntwo réglages\n")
+
+    def respond(body):
+        feedback = [row for row in body["messages"] if row["role"] == "tool"]
+        if len(feedback) == 2:
+            assert [json.loads(row["content"])["lines"] for row in feedback] == [["1|one café"], ["2|two réglages"]]
+            return 200, [({"content": "Both lines checked. GOAL_COMPLETE"}, "stop")]
+        arguments = json.dumps({"path": "fixture.py", "offset": len(feedback) + 1, "limit": 1})
+        return 200, [({"tool_calls": [{"index": 0, "id": "read", "type": "function",
+                                       "function": {"name": "read_file_lines", "arguments": arguments}}]}, "tool_calls")]
+
+    router_script["respond"] = respond
+    result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+                    "--task", "Inspect both lines of fixture.py and report what you find.",
+                    "--task", "Independently check both lines of fixture.py.")
+    assert result.exit_code == 0, result.output
+    batch = json.loads(result.stdout)["batch_id"]
+    journal, workspace = default_journal(), str(Path.cwd())
+    roster = read_swarm(journal, workspace, batch)
+    member, sibling = roster["members"]
+    for reviewer in (member, sibling):
+        assert reviewer["state"] == "completed", reviewer.get("result")
+        assert reviewer["file_reads"] == {"confirmed": 2, "unconfirmed": 0}
+        assert reviewer["requested_route"]["openrouter_quote"]["endpoint"] == ENDPOINT
+    reads = read_receipts(journal, workspace, batch)
+    assert len(reads) == 4 and len({row["request"] for row in reads}) == 4
+    assert {row["call"] for row in reads} == {"read"}
+    assert all(row["confirmation"]["provider"] == "openrouter" and row["confirmation"]["spend_attempt"] for row in reads)
+    assert len(wire) == len(accounting) == 6
+    usage = read_swarm_usage(journal, workspace, batch, details=True)
+    assert usage["settled"] == 6 * 357 and usage["held"] == 0 and usage["fee_calls"] == 6
+    assert usage["reported_fees_usd"] == pytest.approx(6 * 0.0000003564)
+
+    follow = invoke("swarm", "follow", member["agent_id"], "Recheck your conclusion using the saved reads.")
+    assert follow.exit_code == 0, follow.output
+    successor = read_swarm(journal, workspace, json.loads(follow.stdout)["batch_id"])
+    [continued] = successor["members"]
+    assert continued["state"] == "completed" and continued["agent_id"] == member["agent_id"]
+    assert continued["requested_route"] == member["requested_route"]
+    assert len(wire) == len(accounting) == 7
+    assert "Recheck your conclusion" in wire[-1]["messages"][-1]["content"]
+
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE spend_attempts SET receipt=json_set(receipt, '$.reported_fee_usd', '0.0000003565') "
+                   "WHERE budget=? AND attempt=?", (budget, usage["attempts"][0]["id"]))
+    with pytest.raises(ValueError, match="no matching managed generation settlement"):
+        read_swarm_usage(journal, workspace, batch, details=True)
+
+
+def test_openrouter_swarm_rejects_an_endpoint_without_native_tools(coding, router_script):
+    invoke, _, budget, _, wire, accounting, _ = coding
+    router_script["catalog_parameters"] = ["max_tokens"]
+    result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+                    "--task", "Inspect fixture.py.")
+    assert result.exit_code != 0 and "does not advertise local function tools" in " ".join(result.output.replace("│", " ").split())
+    assert not wire and not accounting
+    report = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
+    assert not report["attempts"]
+
+
+def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(coding, router_script):
+    from wairu.sessions.swarm_control import request_member_stop
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    invoke, _, budget, _, wire, accounting, _ = coding
+    journal, workspace = default_journal(), str(Path.cwd())
+    calls = 0
+
+    def stop_on_refresh():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            [batch] = journal.streams(workspace, "swarm")
+            request_member_stop(journal, workspace, batch["id"], 1, generation=1)
+
+    router_script["on_catalog"] = stop_on_refresh
+    invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}", "--task", "Inspect fixture.py.")
+    assert calls == 2 and not wire and not accounting
+    [batch] = journal.streams(workspace, "swarm")
+    [worker] = read_swarm(journal, workspace, batch["id"])["members"]
+    assert worker["result"]["cancelled"], worker.get("result")
+    assert not json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"]
+
+
+def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_script):
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    invoke, start, budget, _, wire, accounting, _ = coding
+
+    def tool(name, call_id, arguments):
+        return 200, [({"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments),
+        }}]}, "tool_calls")]
+
+    def respond(body):
+        names = {row["function"]["name"] for row in body.get("tools", [])}
+        feedback = [row for row in body["messages"] if row["role"] == "tool"]
+        if "agent_swarm" in names:
+            if not feedback:
+                return tool("agent_swarm", "swarm", {"description": "Review the fixture", "prompt_template": "Inspect {{item}}.",
+                                                     "items": ["fixture.py for reviewer one", "fixture.py for reviewer two"]})
+            [returned] = feedback
+            assert returned["tool_call_id"] == "swarm"
+            members = json.loads(returned["content"])["members"]
+            assert len(members) == 2 and all(member["ok"] for member in members)
+            return 200, [({"content": "Both reviewers checked the file."}, "stop")]
+        if not feedback:
+            assert "read_file_lines" in names
+            return tool("read_file_lines", "read", {"path": "fixture.py", "offset": 1, "limit": 1})
+        assert feedback[-1]["tool_call_id"] == "read"
+        return 200, [({"content": "Line checked. GOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    command = tuple("agent_swarm,read_file_lines" if arg == "edit_file" else arg for arg in start[:-1])
+    result = invoke("--swarm", *command, "Have two independent reviewers inspect fixture.py and summarize their results.")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["response"] == "Both reviewers checked the file."
+    journal, workspace = default_journal(), str(Path.cwd())
+    [batch] = journal.streams(workspace, "swarm")
+    members = read_swarm(journal, workspace, batch["id"])["members"]
+    assert [member["file_reads"] for member in members] == [{"confirmed": 1, "unconfirmed": 0}] * 2
+    attempts = json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"]
+    assert len(wire) == len(accounting) == len(attempts) == 6 and all(row["state"] == "settled" for row in attempts)
+    assert sum(row["owner"].startswith("coding/") for row in attempts) == 2
+    assert sum(row["owner"].startswith(f"swarm/{batch['id']}/") for row in attempts) == 4
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires a forked worker interruption")
+def test_managed_openrouter_swarm_recovers_its_settled_read_proposal(coding, router_script, monkeypatch):
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    invoke, _, budget, source, wire, accounting, _ = coding
+    command = ("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}", "--task", "Inspect fixture.py.")
+
+    def respond(body):
+        if len(wire) == 1:
+            arguments = json.dumps({"path": "fixture.py", "offset": 1, "limit": 1})
+            return 200, [({"tool_calls": [{"index": 0, "id": "read", "type": "function",
+                                           "function": {"name": "read_file_lines", "arguments": arguments}}]}, "tool_calls")]
+        assert len(wire) == 2 and any(row.get("tool_call_id") == "read" for row in body["messages"])
+        return 200, [({"content": "Read verified. GOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    context = multiprocessing.get_context("fork")
+    saved = context.Event()
+    observed = source.with_name("before-worker-cut.json")
+    require = ToolDispatcher._require_coding_settlement
+
+    async def interrupt(self, spend, receipts):
+        await require(self, spend, receipts)
+        assert isinstance(receipts, RecordedWorkerTurn) and len(wire) == len(accounting) == 1
+        observed.write_text(json.dumps({"wire": wire, "accounting": accounting, "attempt": spend["attempt"]}))
+        saved.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as cut:
+        cut.setattr(ToolDispatcher, "_require_coding_settlement", interrupt)
+        process = context.Process(target=invoke, args=command)
+        process.start()
+        try:
+            assert saved.wait(20), f"The worker did not save a settled proposal (exit {process.exitcode})"
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join(10)
+    assert process.exitcode == -9
+    stopped = json.loads(observed.read_text())
+    wire.extend(stopped["wire"])
+    accounting.extend(stopped["accounting"])
+    journal, workspace = default_journal(), str(Path.cwd())
+    [stream] = journal.streams(workspace, "swarm")
+    batch = stream["id"]
+    assert not read_receipts(journal, workspace, batch)
+
+    attempt = stopped["attempt"]
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE spend_attempts SET receipt=json_set(receipt, '$.reported_fee_usd', '0.0000003565') "
+                   "WHERE budget=? AND attempt=?", (budget, attempt))
+    invoke("swarm", "resume", batch, "--generation", "1", "--member", "1")
+    refused = read_swarm(journal, workspace, batch)
+    assert len(wire) == len(accounting) == 1 and not read_receipts(journal, workspace, batch)
+    assert refused["members"][0]["state"] == "failed" and "settlement" in refused["members"][0]["result"]["error"]
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE spend_attempts SET receipt=json_set(receipt, '$.reported_fee_usd', '0.0000003564') "
+                   "WHERE budget=? AND attempt=?", (budget, attempt))
+    resumed = invoke("swarm", "resume", batch, "--generation", str(refused["generation"]), "--member", "1")
+    assert resumed.exit_code == 0, resumed.output
+    completed = read_swarm(journal, workspace, batch)
+    assert completed["members"][0]["state"] == "completed", completed["members"][0].get("result")
+    [read] = read_receipts(journal, workspace, batch)
+    assert read["confirmation"]["spend_attempt"] and len(wire) == len(accounting) == 2

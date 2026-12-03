@@ -371,9 +371,21 @@ class SubagentsPlugin(WairuPlugin):
         preview = getattr(self._llmcore, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Model selection requires llmcore configured-target preview support")
+        target_spec = f"{instance}:{model}#{instance}"
         try:
+            get_provider = getattr(self._llmcore, "get_provider", None)
+            if guarded_stream and callable(get_provider):
+                candidate = get_provider(instance)
+                if getattr(candidate, "requires_explicit_managed_quote", False) is True:
+                    if (output_limit is None or effort is not None
+                            or getattr(self._llmcore, "supports_saved_managed_openrouter_streams", False) is not True):
+                        raise ValueError("Managed OpenRouter workers require a budget and an exact route without an effort override")
+                    destination = self._llmcore.preview_chat_destination(target_spec)
+                    if not destination.revision or (destination.instance, destination.model) != (instance, model):
+                        raise ValueError("Managed OpenRouter workers require a pinned native destination")
+                    return MemberRoute(grant, destination.provider, instance, destination.revision)
             target = preview(
-                f"{instance}:{model}#{instance}", guarded_output_tokens=output_limit,
+                target_spec, guarded_output_tokens=output_limit,
                 **({"guarded_stream": True} if guarded_stream else {}),
             )
         except ConfigError as exc:

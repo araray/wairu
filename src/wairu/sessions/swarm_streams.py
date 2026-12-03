@@ -37,7 +37,7 @@ from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evidence
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
 from wairu.sessions.swarm_retry import parent_retry_admission
-from wairu.sessions.swarm_routes import WorkerRoute
+from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.tool_outcomes import (
@@ -271,6 +271,9 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def _reset_projection(self) -> None:
         super()._reset_projection()
+        route = self.worker.route
+        if isinstance(route, MemberRoute) and route.openrouter_quote:
+            self.managed_budget_route = route
         self._attempt_generations: dict[str, int] = {}
         self._spend_keys: dict[str, str] = {}
         self._step_inputs: dict[int, dict] = {}
@@ -740,15 +743,17 @@ class RecordedWorkerTurn(CodingReceipts):
         )
 
     def check_spend(self, ledger, spend, *, db=None) -> None:
+        from wairu.sessions.spending import coding_charge_options
+
         owner = self.spend_owner(spend["attempt"])
         if self.pool is None and spend["model"] != self.worker.route.model:
             raise ValueError("The settled model differs from the recorded route")
         usage = {field: spend[field] for field in ("prompt_tokens", "completion_tokens")}
-        quote = self.pool.quote(spend) if self.pool else None
+        options = coding_charge_options(self, spend)
         if db is None:
-            ledger.require_settled(self.budget_id, owner, spend["attempt"], spend["model"], usage, quote=quote)
+            ledger.require_settled(self.budget_id, owner, spend["attempt"], spend["model"], usage, **options)
         else:
-            ledger.check_settled(db, self.budget_id, owner, spend["attempt"], spend["model"], usage, quote=quote)
+            ledger.check_settled(db, self.budget_id, owner, spend["attempt"], spend["model"], usage, **options)
 
     _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "provider", "model", "reported_model",
                      "configured_instance", "adapter_provider", "assistant_message_id")

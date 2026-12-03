@@ -3435,8 +3435,9 @@ summaries flag unmetered calls alongside their known token totals.
 ### Stream budgeted review workers
 
 In the lite REPL or AVUI, enable the guarded transport for a new read-only
-swarm. The route must be a configured Kimi or DeepSeek Chat Completions route
-with a priced model card. One granted route applies when the parent leaves the
+swarm. Choose a configured Kimi or DeepSeek Chat Completions route with a
+priced model card, or a [managed OpenRouter endpoint](#budget-openrouter-coding)
+that advertises native tools. One granted route applies when the parent leaves the
 model selection blank. With multiple grants, select a route for each member.
 
 ```text
@@ -3467,6 +3468,29 @@ for the current generation and member ordinals.
 If the original request was admitted and its reply is missing, use
 `--retry-unknown` only to authorize another send at the original input. An
 earlier hold or charge remains in the ledger.
+
+#### Use OpenRouter for a budgeted swarm
+
+Set `guarded_endpoint` on the selected provider instance. Use the same budget
+for the parent and worker rounds, or start a dedicated swarm with its own
+workspace budget.
+
+```text
+/swarm on --budget BUDGET_ID --guarded-stream --route openrouter:namespace/model
+```
+
+```sh
+wairu swarm run --budget BUDGET_ID --model openrouter:namespace/model \
+  --task 'Review tests and cite the relevant lines' \
+  --task 'Review error handling and cite the relevant lines'
+wairu swarm usage BATCH_ID --attempts
+```
+
+The roster pins each worker’s endpoint quote. A worker’s read becomes usable
+as evidence after the model receives it in a later request with a verified
+charge. A resumed worker can reuse a saved proposal and its original
+settlement. Managed OpenRouter routes use the model’s default reasoning
+settings.
 
 #### Give a reviewer a provider pool
 

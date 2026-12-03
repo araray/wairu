@@ -229,9 +229,13 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
 
 def coding_charge_options(turn, spend) -> dict:
     if route := turn.managed_budget_route:
-        return {"quote": route.openrouter_quote, "generation_sha256": spend["generation_sha256"],
-                "reported_fee_usd": spend["reported_fee_usd"]}
+        return managed_charge_options(route, spend)
     return {"quote": turn.pool.quote(spend) if turn.pool else None}
+
+
+def managed_charge_options(route, spend) -> dict:
+    return {"quote": route.openrouter_quote, "generation_sha256": spend["generation_sha256"],
+            "reported_fee_usd": spend["reported_fee_usd"]}
 
 
 def check_coding_throttle_hold(db, turn, attempt: str) -> None:

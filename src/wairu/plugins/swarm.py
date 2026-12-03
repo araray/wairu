@@ -931,10 +931,36 @@ class LocalSwarm:
         return route
 
     def _require_background_destinations(self, routes, destinations):
-        for route in set(routes):
+        for route in routes:
             if (not isinstance(route, MemberRoute) or route.grant not in destinations
                     or checked_destination(self.dispatcher._llmcore, route.target) != destinations[route.grant]):
                 raise ValueError("The approved background reviewer destination changed")
+
+    async def _prepare_managed_worker_routes(self, routes, budget_id, *, output_cap=None):
+        selections = [route for route in routes if isinstance(route, MemberRoute) and route.provider == "openrouter"]
+        if not selections:
+            return routes
+        client = self.dispatcher._llmcore
+        ledger = BudgetLedger(self.journal, str(Path.cwd().resolve()))
+        balance = await asyncio.to_thread(ledger.status, budget_id)
+        limit = balance["output_token_limit"]
+        if output_cap is not None:
+            limit = min(limit, output_cap)
+
+        async def prepare(route):
+            provider = client.get_provider(route.instance)
+            quote = await provider.prepare_managed_text_quote(route.model, limit, local_tools=True)
+            return replace(route, openrouter_quote=quote.record())
+
+        # Recovered and continued workers retain the tariff admitted on their
+        # original route. Fresh workers price each distinct route once.
+        for route in selections:
+            if route.openrouter_quote and route.openrouter_quote["output_limit"] != limit:
+                raise ValueError("The managed OpenRouter worker's admitted output cap changed")
+        fresh = {route.grant: route for route in selections if route.openrouter_quote is None}
+        prepared = dict(zip(fresh, await asyncio.gather(*(prepare(route) for route in fresh.values())), strict=True))
+        return [prepared.get(route.grant, route) if isinstance(route, MemberRoute) and route.openrouter_quote is None else route
+                for route in routes]
 
     def _pin_direct_worker_destinations(self, routes):
         preview = getattr(self.dispatcher._llmcore, "preview_chat_destination", None)
@@ -974,6 +1000,8 @@ class LocalSwarm:
         self, route: WorkerRoute, authority: str, budget_id: str | None, *, guarded_stream: bool = False,
         output_cap: int | None = None,
     ) -> WorkerRoute:
+        if isinstance(route, MemberRoute) and route.openrouter_quote and not guarded_stream:
+            raise ValueError("Continue this managed OpenRouter worker with a budget and guarded streaming")
         if authority == "parent" and not self.allow_fork:
             raise ValueError(
                 "Enable /swarm on --fork to continue a worker with inherited parent history"
@@ -1436,6 +1464,10 @@ class LocalSwarm:
                     if any(observed.get(grant) != bindings for grant, bindings in expected.items()):
                         raise ValueError("A saved worker destination changed. Choose the worker's route again.")
                 await verify_worker_efforts(self.dispatcher._llmcore, routes)
+                if guarded:
+                    routes = await self._prepare_managed_worker_routes(
+                        routes, budget_id, output_cap=workflow_review["output_limit"] if workflow_review else None,
+                    )
                 if assignments or writers:
                     target = None
                     if tower_launch:
@@ -2540,20 +2572,6 @@ class LocalSwarm:
         try:
             from wairu.sessions.tower_surveys import worker_context
 
-            guards = None
-            if budget_id:
-                ledger = BudgetLedger(self.journal, receipt.workspace)
-                guards = [
-                    await asyncio.to_thread(
-                        ledger.bind,
-                        budget_id,
-                        f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}",
-                    )
-                    for ordinal in ordinals
-                ]
-                if workflow_review:
-                    for guard in guards:
-                        guard.output_limit = min(guard.output_limit, workflow_review["output_limit"])
             histories = None
             if sources:
                 histories = [
@@ -2595,6 +2613,21 @@ class LocalSwarm:
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
                 ))
             ] if stream_origins else None
+            guards = None
+            if budget_id:
+                ledger = BudgetLedger(self.journal, receipt.workspace)
+                guards = []
+                for index, ordinal in enumerate(ordinals):
+                    worker = recorded_workers[index] if recorded_workers else None
+                    route = worker.route if worker else None
+                    check = worker.require_current if isinstance(route, MemberRoute) and route.openrouter_quote else None
+                    guard = await asyncio.to_thread(
+                        ledger.bind, budget_id, f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}",
+                        check_admission=check,
+                    )
+                    if workflow_review:
+                        guard.output_limit = min(guard.output_limit, workflow_review["output_limit"])
+                    guards.append(guard)
             schedules = None
             if schedule:
                 scheduler = RouteScheduler(self.journal, receipt.workspace)
