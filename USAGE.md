@@ -7061,7 +7061,10 @@ Use `/usage last --attempts`, `/usage turn TURN_ID --attempts`, or
 `wairu turn usage TURN_ID --attempts [--json]` for a request-by-request view.
 It shows the receipt and observed provider routes for each request, the saved
 token counts and their source, any provider-reported fee, and the verified
-workspace budget settlement. For streamed answers it also shows the elapsed
+workspace budget settlement. When the same request has a native Chat
+Completions estimate and confirmed provider counts, it displays both.
+OpenRouter's reported serving provider appears when the usage reply
+includes it. For streamed answers it also shows the elapsed
 time from host dispatch to the first nonblank assistant text. Buffered replies,
 suppressed text, and older requests without a measurement show this timing
 as unavailable. Requests without a matching usage receipt show
@@ -7069,6 +7072,10 @@ usage as unavailable. This also applies to an older request superseded by a
 resend. Use `--limit N` to set the page size (1–50, default 12) and
 `--before RECEIPT` to read older requests. Use the displayed turn ID when
 paging a completed turn while other turns are running.
+
+`wairu swarm usage BATCH --text` and `/usage swarm BATCH` also summarize
+paired input counts and the recorded input tokens and fees by serving
+provider. Add `--attempts` to see the individual request evidence.
 
 After a Darwin turn, `/usage last --attempts` shows each observed provider
 attempt, including retries, the phase, elapsed time, and available tokens and

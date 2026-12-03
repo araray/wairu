@@ -1034,6 +1034,10 @@ def turn_attempt_rows(report):
                 if model := fields.get("model"):
                     details += f" · {instance}:{model}" if instance else f" · {model}"
                 rows.append(("Model usage", details))
+                if upstream := fields.get("upstream_provider"):
+                    rows.append(("Serving provider", upstream))
+                if usage["source"] == "provider-reported" and (pair := compare_input_tokens(outcome, fields)):
+                    rows.append(("Input token comparison", format_input_comparison(pair)))
                 for key, label in (("cached_tokens", "Cache read"), ("cache_write_tokens", "Cache write"),
                                    ("reasoning_tokens", "Reasoning")):
                     if key in fields:
@@ -1110,6 +1114,41 @@ def format_native_input(estimate):
         return (f"{estimate['input_bytes']:,} B · {estimate['input_tokens']:,} tokens by character estimate"
                 f" · exchange {estimate['exchange']}")
     return None
+
+
+def compare_input_tokens(outcome, usage):
+    """Compare provider-reported input with its successful native exchange."""
+    routes = outcome.get("routes") if outcome else None
+    if not routes or not usage:
+        return None
+    route = routes[-1]
+    identity = usage.get("configured_instance") or usage.get("provider")
+    native = route.get("native_input")
+    wire = route.get("http", {})
+    if (route["outcome"] != "returned" or (route["instance"], route["model"]) != (identity, usage.get("model"))
+            or not valid_native_input(native) or wire.get("state") != "observed"
+            or wire["missing"] or wire["limited"]):
+        return None
+    successful = [row for row in wire["exchanges"] if 200 <= row.get("status_code", 0) < 300]
+    if len(successful) != 1 or successful[0] != wire["exchanges"][-1]:
+        return None
+    exchange = successful[0]
+    reported = usage.get("prompt_tokens")
+    if (exchange["outcome"] not in {"eof", "closed"} or exchange["exchange"] != native["exchange"]
+            or type(reported) is not int or reported < 0):
+        return None
+    return {"exchange": native["exchange"], "input_bytes": native["input_bytes"],
+            "estimated_input_tokens": native["input_tokens"], "reported_input_tokens": reported}
+
+
+def format_input_comparison(pair):
+    reported, estimated = pair["reported_input_tokens"], pair["estimated_input_tokens"]
+    label = f"{reported:,} provider-reported / {estimated:,} by character estimate"
+    if estimated:
+        label += f" ({reported / estimated:.2f}×)"
+    if "paired_requests" in pair:
+        label += f" · {pair['paired_requests']:,} paired requests"
+    return label
 
 
 def _valid_prepared_change(change, sequence):

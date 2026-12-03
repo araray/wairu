@@ -14,7 +14,12 @@ from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
 from wairu.sessions.recorded_provider import (
-    provider_diagnostic_lines, provider_outcomes_for_turn_in, provider_summary, valid_provider_outcome,
+    compare_input_tokens,
+    format_input_comparison,
+    provider_diagnostic_lines,
+    provider_outcomes_for_turn_in,
+    provider_summary,
+    valid_provider_outcome,
 )
 from wairu.sessions.spending import BudgetLedger, format_usd, managed_charge_options
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
@@ -127,7 +132,7 @@ def _worker_request(observation, ordinal, start, stream):
     }
 
 
-def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None):
+def _guarded_rows(db, receipt, manifest, starts, member, *, provider_requests=None, compare_input=False):
     journal, workspace = receipt.journal, receipt.workspace
     spending = BudgetLedger(journal, workspace)
     ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest["budget_id"], starts)}
@@ -135,13 +140,13 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
         journal, db, receipt, manifest, starts, member, {},
     ):
         managed = isinstance(worker.route, MemberRoute) and worker.route.openrouter_quote is not None
-        observations = provider_outcomes_for_turn_in(db, stream) if provider_requests is not None else {}
+        observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
         start = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             body = event["body"]
             if event["kind"] == "attempt.started":
                 start = event
-                if observation := observations.get(event["seq"]):
+                if provider_requests is not None and (observation := observations.get(event["seq"])):
                     generation = body.get("worker_generation")
                     admission = starts.get((ordinal, generation)) if type(generation) is int else None
                     if admission is None or admission.get("origin") != origin:
@@ -186,15 +191,17 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
                     charge["estimated_cost_usd"] = estimate
                 if usage is not None:
                     charge.update(provider_usage=usage, token_source="provider")
+                    if pair := compare_input_tokens(observations.get(start["seq"]), usage):
+                        charge["input_comparison"] = pair
     return list(ledger.values())
 
 
-def _worker_step_rows(db, receipt, manifest, starts, member, provider_requests=None):
+def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_requests=None, compare_input=False):
     journal, workspace = receipt.journal, receipt.workspace
     for ordinal, origin, iteration, stream, _, worker in swarm_worker_turns(
         journal, db, receipt, manifest, starts, member, {},
     ):
-        observations = provider_outcomes_for_turn_in(db, stream) if provider_requests is not None else {}
+        observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
         pending = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             seq, kind, body = event["seq"], event["kind"], event["body"]
@@ -204,7 +211,7 @@ def _worker_step_rows(db, receipt, manifest, starts, member, provider_requests=N
                 if (pending is not None or start.get("origin") != origin
                         or type(step) is not int or step < 0):
                     raise ValueError("Model usage has no matching worker admission")
-                if observation := observations.get(seq):
+                if provider_requests is not None and (observation := observations.get(seq)):
                     provider_requests.append(_worker_request(observation, ordinal, start, stream))
                 pending = {
                     "member": ordinal, "generation": generation,
@@ -237,6 +244,8 @@ def _worker_step_rows(db, receipt, manifest, starts, member, provider_requests=N
                     if observed:
                         pending["token_source"] = "provider"
                         pending["provider_usage"] = observed
+                        if pair := compare_input_tokens(observations.get(pending["start_sequence"]), observed):
+                            pending["input_comparison"] = pair
                 yield pending
                 pending = None
         if pending is not None:
@@ -265,6 +274,35 @@ def _legacy_rows(events, roster, starts):
         }
 
 
+def _input_comparison_totals(rows):
+    samples = [row["input_comparison"] for row in rows if "input_comparison" in row]
+    if samples:
+        return {"input_comparison": {
+            "paired_requests": len(samples),
+            **{key: sum(pair[key] for pair in samples)
+               for key in ("input_bytes", "estimated_input_tokens", "reported_input_tokens")},
+        }}
+    return {}
+
+
+def _upstream_totals(rows):
+    grouped = defaultdict(list)
+    for row in rows:
+        if upstream := row.get("provider_usage", {}).get("upstream_provider"):
+            grouped[upstream].append(row)
+    totals = []
+    for label, attempts in sorted(grouped.items()):
+        usages = [row["provider_usage"] for row in attempts]
+        fees = [usage["reported_cost_usd"] for usage in usages if "reported_cost_usd" in usage]
+        totals.append({
+            "provider": label, "reports": len(usages),
+            "input_tokens": sum(usage["prompt_tokens"] for usage in usages),
+            **({"reported_fees_usd": nonnegative_usd(sum(fees)), "fee_calls": len(fees)} if fees else {}),
+            **_input_comparison_totals(attempts),
+        })
+    return totals
+
+
 def _totals(rows: list[dict], metered: bool) -> dict:
     samples = [row["usage"] for row in rows if row["usage"] is not None]
     sources = Counter(row.get("token_source", "ledger" if row["source"] == "ledger" else "recorded")
@@ -280,6 +318,8 @@ def _totals(rows: list[dict], metered: bool) -> dict:
         "usage_entries": len(rows), "usage_samples": len(samples),
         "token_sources": dict(sources),
         "partial_entries": sum(row.get("partial", False) for row in rows),
+        **_input_comparison_totals(rows),
+        **({"upstream_providers": upstreams} if (upstreams := _upstream_totals(rows)) else {}),
         **({"reported_fees_usd": nonnegative_usd(sum(fees)), "fee_calls": len(fees)} if fees else {}),
         **({"estimated_cost_usd": nonnegative_usd(sum(estimates)), "priced_calls": len(estimates)} if estimates else {}),
         **({"cached_input_tokens": sum(cached), "cached_input_samples": len(cached)} if cached else {}),
@@ -320,15 +360,16 @@ def format_assignment_outcomes(states: dict[str, int]) -> str:
     return " · ".join(f"{states[state]:,} {label}" for state, label in _ASSIGNMENT_LABELS.items() if states.get(state))
 
 
-def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_requests=None):
+def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_requests=None, compare_input=False):
     events, manifest, roster, starts = swarm_batch_events(db, receipt, member)
     latest = roster[-1]["generation"]
     if generation is not None and (type(generation) is not int or not 1 <= generation <= latest):
         raise ValueError("Unknown generation in this swarm")
     budget = manifest.get("budget_id")
+    observation_options = {"provider_requests": provider_requests, "compare_input": compare_input}
     rows = (
-        _guarded_rows(db, receipt, manifest, starts, member, provider_requests) if budget is not None else
-        [*_worker_step_rows(db, receipt, manifest, starts, member, provider_requests), *_legacy_rows(events, roster, starts)]
+        _guarded_rows(db, receipt, manifest, starts, member, **observation_options) if budget is not None else
+        [*_worker_step_rows(db, receipt, manifest, starts, member, **observation_options), *_legacy_rows(events, roster, starts)]
     )
     return {
         "through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget,
@@ -346,7 +387,9 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
     with journal.transaction() as db:
         db.execute("BEGIN")
         receipt = swarm_reader(journal, db, workspace, batch)
-        identity, rows = _batch_usage_in(db, receipt, member, generation, provider_requests=provider_requests)
+        identity, rows = _batch_usage_in(
+            db, receipt, member, generation, provider_requests=provider_requests, compare_input=True,
+        )
     metered = identity["budget_id"] is not None
     groups = defaultdict(list)
     selected = []
@@ -594,6 +637,16 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     if assignments := format_assignment_outcomes(report.get("assignments", {})):
         lines.append(f"Assignments · {assignments}")
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
+    if pair := report.get("input_comparison"):
+        lines.append(f"Input token comparison · {format_input_comparison(pair)}")
+    upstreams = report.get("upstream_providers", ())
+    for upstream in upstreams[:row_limit]:
+        text = f"Served by {upstream['provider']} · {upstream['input_tokens']:,} input tokens · {upstream['reports']:,} reports"
+        if fees := format_reported_fees(upstream.get("reported_fees_usd"), upstream.get("fee_calls", 0), upstream["reports"]):
+            text += f" · fees {fees}"
+        if pair := upstream.get("input_comparison"):
+            text += f" · {format_input_comparison(pair)}"
+        lines.append(text)
     members = report["members"]
     routes = report.get("routes", ())
     attempts = report.get("attempts", ())
@@ -616,6 +669,10 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             label += f" · worker result #{row['result_sequence']}"
         if row["usage"] is not None:
             label += f" · {row['usage']['input_tokens']:,} in / {row['usage']['output_tokens']:,} out"
+        if upstream := row.get("provider_usage", {}).get("upstream_provider"):
+            label += f" · served by {upstream}"
+        if pair := row.get("input_comparison"):
+            label += f" · input {format_input_comparison(pair)}"
         if (fee := row.get("provider_usage", {}).get("reported_cost_usd")) is not None:
             label += f" · provider fee ${fee:.6f} USD"
         if (estimate := row.get("estimated_cost_usd")) is not None:
@@ -627,6 +684,6 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             lines.append(f"  Member {row['member']} · g{row['generation']} · turn {row['turn_id']} "
                          f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
             lines.extend(f"    {line}" for line in provider_diagnostic_lines(provider_summary(row)))
-    if row_limit is not None and max(len(members), len(routes), len(attempts), len(requests)) > row_limit:
+    if row_limit is not None and max(len(members), len(routes), len(attempts), len(requests), len(upstreams)) > row_limit:
         lines.append(f"Showing up to {row_limit:,} rows per section. Filter by member or generation for more.")
     return "\n".join(lines)

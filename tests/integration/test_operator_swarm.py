@@ -96,8 +96,18 @@ def test_worker_stops_before_another_openrouter_request_at_its_observed_cost_lim
         if mime == "application/json":
             parsed = json.loads(content)
             parsed["usage"]["cost"] = 0.006
+            parsed["provider"] = "Fixture Upstream"
             return mime, json.dumps(parsed)
-        return mime, content.replace('"total_tokens": 25', '"total_tokens": 25, "cost": 0.006')
+        lines = []
+        for line in content.splitlines(keepends=True):
+            if line.startswith("data: {"):
+                frame = json.loads(line[6:])
+                if frame.get("usage"):
+                    frame["usage"]["cost"] = 0.006
+                    frame["provider"] = "Fixture Upstream"
+                    line = "data: " + json.dumps(frame) + "\n"
+            lines.append(line)
+        return mime, "".join(lines)
 
     monkeypatch.setattr(fixture, "completion", reported_fee)
     script = Review()
@@ -146,6 +156,18 @@ main()
             assert db.execute("SELECT count(*) FROM events WHERE kind='attempt.started'").fetchone()[0] == 1
         usage = run("swarm", "usage", report["batch_id"], "--attempts")
         assert usage["reported_fees_usd"] == 0.006 and len(usage["provider_requests"]) == 1
+        [attempt] = usage["attempts"]
+        comparison = usage["input_comparison"]
+        assert comparison["paired_requests"] == 1
+        assert comparison["reported_input_tokens"] == attempt["usage"]["input_tokens"]
+        assert comparison["estimated_input_tokens"] == usage["provider_requests"][0]["routes"][0]["native_input"]["input_tokens"]
+        assert attempt["provider_usage"]["upstream_provider"] == "Fixture Upstream"
+        assert usage["upstream_providers"] == [
+            {"provider": "Fixture Upstream", "reports": 1, "input_tokens": attempt["usage"]["input_tokens"],
+             "reported_fees_usd": 0.006, "fee_calls": 1, "input_comparison": comparison}
+        ]
+        plain = run("swarm", "usage", report["batch_id"], "--member", "1", "--generation", "1")
+        assert plain["input_comparison"] == comparison and plain["upstream_providers"] == usage["upstream_providers"]
         timeline = run("swarm", "timeline", report["batch_id"], "--member", "1")
         assert [e["spend_stop"] for e in timeline["batch_events"] if "spend_stop" in e] == ["worker_cost_limit"]
 

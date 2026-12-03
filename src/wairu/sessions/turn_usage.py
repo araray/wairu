@@ -40,10 +40,13 @@ def capture_model_usage(reply):
     metadata = getattr(reply.assistant, "metadata", None)
     metadata = metadata if isinstance(metadata, Mapping) else {}
     fields = provider_tool_usage_fields(reply.usage)
+    observed = saved_provider_usage(metadata)
     if charge := getattr(reply.usage, "openrouter_spend", None):
         fields["reported_cost_usd"] = float(charge["reported_fee_usd"])
+        if upstream := (observed or {}).get("upstream_provider"):
+            fields["upstream_provider"] = upstream
         return {"version": 1, "source": "provider-reported", "fields": fields}
-    if observed := saved_provider_usage(metadata):
+    if observed:
         # Avoid mixing local counts or cache estimates into a provider sample.
         route = {key: fields[key] for key in ("provider", "configured_instance", "model", "reported_model") if key in fields}
         return {"version": 1, "source": "provider-reported", "fields": {**route, **observed}}

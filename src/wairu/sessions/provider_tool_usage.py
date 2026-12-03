@@ -15,11 +15,14 @@ PROVIDER_TOOLS = frozenset({"read_image", "describe_image", "ocr", "transcribe",
 _ROUTE_FIELDS = ("provider", "configured_instance", "model", "reported_model")
 _COUNT_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
 _ROUTE_LABEL = re.compile(r"[\w./:@+-]{1,240}")
+_UPSTREAM_PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,79}")
 
 
 def _valid_field(key, value):
     if key in _ROUTE_FIELDS:
         return isinstance(value, str) and bool(_ROUTE_LABEL.fullmatch(value))
+    if key == "upstream_provider":
+        return isinstance(value, str) and bool(_UPSTREAM_PROVIDER.fullmatch(value))
     if key in _COUNT_FIELDS:
         return type(value) is int and 0 <= value < 2**63
     if key == "cache_write_in_prompt":
@@ -39,7 +42,7 @@ def normalize_provider_usage(raw):
     if (not isinstance(raw, Mapping) or type(raw.get("version")) is not int or raw["version"] != 1
             or not all(_valid_field(key, raw.get(key)) for key in ("prompt_tokens", "completion_tokens"))):
         return None
-    return {key: raw[key] for key in (*_COUNT_FIELDS, "cache_write_in_prompt", "reported_cost_usd")
+    return {key: raw[key] for key in (*_COUNT_FIELDS, "cache_write_in_prompt", "reported_cost_usd", "upstream_provider")
             if _valid_field(key, raw.get(key))}
 
 

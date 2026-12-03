@@ -404,3 +404,24 @@ def test_late_http_progress_advances_only_the_bound_open_exchange():
     observation.observe_response_progress(SimpleNamespace(**{**progress, "fragments": 900}))
     assert len(publications) == previous
     assert provider_activity_fields(publications[-1])["http_transfer"]["response_bytes"] == 4100
+
+
+def test_input_comparison_uses_only_the_successful_native_exchange():
+    from wairu.sessions.recorded_provider import compare_input_tokens, format_input_comparison
+
+    usage = {"configured_instance": "route", "model": "fixture", "prompt_tokens": 200}
+    failed = {"exchange": 1, "outcome": "closed", "status_code": 429}
+    completed = {"exchange": 2, "outcome": "eof", "status_code": 200}
+    wire = {"state": "observed", "missing": 0, "limited": False, "exchanges": [failed, completed]}
+    native = {"version": 1, "exchange": 2, "input_bytes": 200, "input_tokens": 50}
+    route = {"instance": "route", "model": "fixture", "outcome": "returned", "http": wire, "native_input": native}
+    rejected_route = {**route, "instance": "fallback", "outcome": "error"}
+    request = {"routes": [rejected_route, route]}
+    pair = compare_input_tokens(request, usage)
+    assert pair == {"exchange": 2, "input_bytes": 200, "estimated_input_tokens": 50, "reported_input_tokens": 200}
+    assert "(4.00×)" in format_input_comparison(pair)
+    assert compare_input_tokens(request, {**usage, "configured_instance": "fallback"}) is None
+    assert compare_input_tokens({"routes": [route, rejected_route]}, usage) is None
+    assert compare_input_tokens({"routes": [{**route, "native_input": {**native, "exchange": 1}}]}, usage) is None
+    ambiguous = {**wire, "exchanges": [{**failed, "status_code": 200}, completed]}
+    assert compare_input_tokens({"routes": [{**route, "http": ambiguous}]}, usage) is None
