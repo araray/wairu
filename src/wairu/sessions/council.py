@@ -216,6 +216,11 @@ class Seat:
             return {f"{self.adapter}:{self.model}#{self.instance}": self.destination_revision}
         return {}
 
+    def model_identity(self) -> tuple[str | None, str | None]:
+        if self.openrouter_quote:
+            return "openrouter", self.openrouter_quote.get("canonical_model") or self.model
+        return self.adapter, self.model
+
     @classmethod
     def from_spec(cls, spec: str) -> Seat:
         name, _, route = spec.partition("=")
@@ -250,7 +255,7 @@ async def prepare_managed_council(llm, seats, facilitator, output_limit):
         if not callable(operation):
             return seat
         quote = await operation(seat.model, output_limit)
-        return replace(seat, openrouter_quote=asdict(quote))
+        return replace(seat, openrouter_quote=quote.record())
 
     quotes = await asyncio.gather(*(prepare(seat) for seat in [*seats, facilitator]))
     return quotes[:-1], quotes[-1]
@@ -326,7 +331,7 @@ def council_roster(
                   bind_destinations=bind_destinations, live_efforts=live_efforts)
     pinned = [pin(seat) for seat in seats]
     moderator = pin(facilitator) if facilitator else None
-    if decision_method == "paired" and len({(seat.adapter, seat.model) for seat in pinned}) != 2:
+    if decision_method == "paired" and len({seat.model_identity() for seat in pinned}) != 2:
         raise ValueError("Paired synthesis needs two distinct configured model identities")
     participants = [(seat, method_calls(decision_method, index, rounds), "voter") for index, seat in enumerate(pinned)]
     if moderator:
@@ -378,7 +383,7 @@ def council_roster(
             "tariff_provider": quote.provider if quote else None,
         })
         if role == "voter":
-            voting_candidates.setdefault((seat.adapter, seat.model), []).append(seat.name)
+            voting_candidates.setdefault(seat.model_identity(), []).append(seat.name)
             voting_routes.add((seat.instance, seat.model))
     projection = {
         "schema": "wairu.council.roster.v1",
@@ -632,7 +637,9 @@ async def _ask(
         record["destination_revision"] = expected
     if seat.openrouter_quote:
         proof = getattr(usage, "openrouter_spend", None)
-        if not proof or reported != seat.model or (provider, model, instance) != (seat.adapter, seat.model, seat.instance):
+        billed = seat.openrouter_quote.get("canonical_model") or seat.model
+        if (not proof or proof.get("billed_model", seat.model) != billed or reported not in (seat.model, billed)
+                or (provider, model, instance) != (seat.adapter, seat.model, seat.instance)):
             return {**record, "status": "budget_unconfirmed"}
         record["openrouter_spend"] = proof
         record["usage"]["token_source"] = "provider"
@@ -1180,8 +1187,10 @@ async def deliberate(
         }:
             return
         try:
+            billed = seat.openrouter_quote.get("canonical_model") or seat.model
             if (not isinstance(proof, dict) or proof.get("charge_basis") != seat.openrouter_quote["charge_basis"]
-                    or record["reported_model"] != seat.model or record["configured_instance"] != seat.instance
+                    or proof.get("billed_model", seat.model) != billed
+                    or record["reported_model"] not in (seat.model, billed) or record["configured_instance"] != seat.instance
                     or record["resolved"] != f"{seat.adapter}:{seat.model}"
                     or record["destination_revision"] != seat.destination_revision):
                 raise ValueError("The recorded council reply lacks its managed charge")

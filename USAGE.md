@@ -3292,8 +3292,8 @@ wairu budget quote BUDGET_ID openrouter:z-ai/glm-5.3-flash --endpoint relace/fp4
 
 This compares a full-window text reservation and the budget's output cap
 against the current balance. Each token rate rounds up to a billionth of a
-dollar before multiplication. The report identifies the public catalog as
-its source and records no spending attempt.
+dollar before multiplication. The report includes the model's canonical
+billing ID from the public catalog and records no spending attempt.
 
 For a buffered OpenRouter council, set one exact endpoint tag per configured
 provider instance. For example, add this to the profile used for the review.
@@ -3305,11 +3305,12 @@ api_key_env_var = "OPENROUTER_API_KEY"
 guarded_endpoint = "relace/fp4"
 ```
 
-Preview the roster and compare its full reservation with the available
-balance. Use an exact model ID that agrees with both the gateway response
-and generation accounting. When you are ready to spend, rerun with
-`--expect-roster DIGEST` in place of `--preview-roster`. The digest covers
-the endpoint, price revision, configured route and token cap.
+Preview the roster with the model's public API ID and compare its full
+reservation with the available balance. The roster also shows the billed
+model when the catalog assigns a different canonical ID. When you are
+ready to spend, rerun with `--expect-roster DIGEST` in place of
+`--preview-roster`. The digest covers the exact endpoint, model revision,
+tariff, configured route and token cap.
 
 ```sh
 wairu council run --method single --budget BUDGET_ID --question-file migration.md \

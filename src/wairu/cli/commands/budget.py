@@ -107,15 +107,16 @@ async def _quote_openrouter(model, endpoint, output_limit):
     from llmcore.exceptions import ProviderError
 
     try:
-        from llmcore.providers.openrouter_endpoint_prices import read_endpoint_prices
+        from llmcore.providers.openrouter_endpoint_prices import read_canonical_model, read_endpoint_prices
         from llmcore.providers.openrouter_spending import OpenRouterTextQuote
     except ImportError:
         raise ValueError("This llmcore build lacks OpenRouter endpoint quotes") from None
     try:
+        canonical = await read_canonical_model(model)
         catalog = await read_endpoint_prices(model)
-    except ProviderError:
-        raise ValueError("Could not verify the public OpenRouter endpoint catalog") from None
-    return OpenRouterTextQuote.from_catalog(catalog, model, endpoint, output_limit)
+    except ProviderError as exc:
+        raise ValueError(exc.message) from None
+    return OpenRouterTextQuote.from_catalog(catalog, model, endpoint, output_limit, canonical_model=canonical)
 
 
 async def _quote_pool(config, name, balance):

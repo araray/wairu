@@ -10,6 +10,7 @@ from tests.integration.test_repl_account_balance import intercept_requests
 from wairu.cli.main import app
 
 MODEL = "vendor/model"
+CANONICAL = f"{MODEL}-20260826"
 CRITIC = "vendor/critic"
 FACILITATOR = "vendor/facilitator"
 ENDPOINT = "upstream/fp4"
@@ -37,12 +38,19 @@ def managed_council(tmp_path, monkeypatch):
     calls = []
     prices = {"prompt": "0.0000000356", "completion": "0.0000000815"}
     billing = {"is_byok": False, "total_cost": 0.0000003564}
-    completion = {"provider": PROVIDER, "http_status": 200}
+    completion = {"provider": PROVIDER, "http_status": 200, "canonical": {}}
     generations = {}
 
     def respond(request):
         calls.append((request.method, request.url.path))
         assert request.url.host == "openrouter.ai"
+        if request.url.path.startswith("/api/v1/model/"):
+            requested = request.url.path.removeprefix("/api/v1/model/")
+            assert requested in {MODEL, CRITIC, FACILITATOR}
+            assert request.method == "GET" and "Authorization" not in request.headers
+            if before_model_read := completion.get("on_model"):
+                before_model_read()
+            return 200, {"data": {"id": requested, "canonical_slug": completion["canonical"].get(requested, requested)}}
         if request.url.path.endswith("/endpoints"):
             model = request.url.path.removeprefix("/api/v1/models/").removesuffix("/endpoints")
             assert model in {MODEL, CRITIC, FACILITATOR}
@@ -82,7 +90,8 @@ def managed_council(tmp_path, monkeypatch):
                          "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}}
         assert (request.method, request.url.path) == ("GET", "/api/v1/generation")
         generation = request.url.params["id"]
-        return 200, {"data": {"id": generation, "model": generations[generation], "provider_name": PROVIDER,
+        model = generations[generation]
+        return 200, {"data": {"id": generation, "model": completion["canonical"].get(model, model), "provider_name": PROVIDER,
                              "cancelled": False, "native_tokens_prompt": 90, "native_tokens_completion": 20, **billing}}
 
     intercept_requests(monkeypatch, respond)
@@ -123,7 +132,7 @@ def test_managed_roster_rejects_a_repriced_endpoint_then_publishes_its_exact_cha
     [attempt] = account["attempts"]
     assert attempt["settled"] == 357 and attempt["state"] == "settled"
     assert attempt["receipt"]["openrouter_generation_sha256"] == ballot["openrouter_spend"]["openrouter_generation_sha256"]
-    assert [(method, path) for method, path in calls if "endpoints" not in path] == [
+    assert [(method, path) for method, path in calls if not path.startswith(("/api/v1/model/", "/api/v1/models/"))] == [
         ("POST", "/api/v1/chat/completions"), ("GET", "/api/v1/generation"),
     ]
     assert "gen-council-fixture" not in json.dumps(memo)
@@ -184,7 +193,7 @@ def test_pause_during_catalog_recheck_fences_spend_admission(managed_council):
     invoke, command, budget, calls, _, _, completion = managed_council
 
     def pause_open_council():
-        if len(calls) == 2:
+        if len(calls) == 4:
             [active] = recorded_councils()
             writer = JournalWriter(default_journal(), str(Path.cwd()), "local-cli", "council", active["id"])
             pause_council(writer, 1, 1, 0)
@@ -195,7 +204,7 @@ def test_pause_during_catalog_recheck_fences_spend_admission(managed_council):
     memo = json.loads(result.output)
     assert memo["status"] == "paused"
     assert not any(event["kind"] == "round.sealed" for event in memo["events"])
-    assert len(calls) == 2 and all(method == "GET" for method, _ in calls)
+    assert len(calls) == 4 and all(method == "GET" for method, _ in calls)
     assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
 
 
@@ -203,7 +212,7 @@ def test_endpoint_repricing_between_roster_and_dispatch_never_reserves(managed_c
     invoke, command, budget, calls, prices, _, completion = managed_council
 
     def reprice():
-        if len(calls) == 2:
+        if len(calls) == 4:
             prices["prompt"] = "0.00000005"
 
     completion["on_catalog"] = reprice
@@ -211,5 +220,70 @@ def test_endpoint_repricing_between_roster_and_dispatch_never_reserves(managed_c
     assert result.exit_code == 1, result.output
     memo = json.loads(result.output)
     assert memo["recommendation"] is None and memo["seats"][0]["status"] == "budget_denied"
-    assert len(calls) == 2 and all(method == "GET" for method, _ in calls)
+    assert len(calls) == 4 and all(method == "GET" for method, _ in calls)
+    assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
+
+
+@pytest.mark.parametrize("wire_model", [MODEL, CANONICAL])
+def test_catalog_canonical_model_matches_the_billed_generation(managed_council, wire_model):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    completion["canonical"][MODEL] = CANONICAL
+    completion["model"] = wire_model
+    preview = invoke(*command, "--preview-roster")
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.output)["roster_preview"]
+    assert roster["seats"][0]["openrouter_quote"]["canonical_model"] == CANONICAL
+
+    result = invoke(*command, "--expect-roster", roster["sha256"])
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.output)
+    [ballot] = memo["seats"]
+    assert ballot["reported_model"] == wire_model and ballot["openrouter_spend"]["billed_model"] == CANONICAL
+    [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert attempt["settled"] == 357 and attempt["receipt"]["model"] == MODEL
+    assert attempt["receipt"]["billed_model"] == CANONICAL
+    before_reopen = list(calls)
+    assert json.loads(invoke("council", "show", memo["council_id"]).output) == memo
+    assert calls == before_reopen
+
+
+def test_catalog_canonical_revision_change_is_fenced_before_spend(managed_council):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    completion["canonical"][MODEL] = CANONICAL
+
+    def change_revision():
+        if len(calls) == 3:
+            completion["canonical"][MODEL] = f"{MODEL}-20261002"
+
+    completion["on_model"] = change_revision
+    result = invoke(*command)
+    assert result.exit_code == 1, result.output
+    memo = json.loads(result.output)
+    assert memo["seats"][0]["status"] == "budget_denied"
+    assert len(calls) == 4 and all(method == "GET" for method, _ in calls)
+    assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
+
+
+def test_generation_reporting_an_unpinned_revision_does_not_publish(managed_council):
+    invoke, command, budget, calls, _, billing, completion = managed_council
+    completion["canonical"][MODEL] = CANONICAL
+    billing["model"] = f"{MODEL}-20261002"
+    result = invoke(*command)
+    assert result.exit_code == 1, result.output
+    memo = json.loads(result.output)
+    assert memo["seats"][0]["status"] == "budget_unconfirmed" and memo["recommendation"] is None
+    [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert attempt["state"] == "unknown" and attempt["receipt"]["openrouter_generation_sha256"]
+    assert calls.count(("POST", "/api/v1/chat/completions")) == calls.count(("GET", "/api/v1/generation")) == 1
+
+
+def test_paired_workflow_refuses_two_aliases_of_the_same_model(managed_council):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    completion["canonical"].update({MODEL: CANONICAL, CRITIC: CANONICAL})
+    command = (*("paired" if value == "single" else value for value in command),
+               "--seat", f"critic=router-fixture:{CRITIC}", "--preview-roster")
+    result = invoke(*command)
+    diagnostic = " ".join(result.output.replace("│", " ").split())
+    assert result.exit_code == 2 and "distinct configured model identities" in diagnostic, result.output
+    assert all(method == "GET" for method, _ in calls)
     assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []

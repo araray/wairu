@@ -436,13 +436,15 @@ class BudgetLedger:
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
             raise ValueError("Invalid USD reservation")
-        fields = asdict(quote)
-        if "charge_basis" in fields:
+        if hasattr(quote, "charge_basis"):
             from llmcore.providers.openrouter_spending import OpenRouterTextQuote
 
             if (not isinstance(quote, OpenRouterTextQuote) or not quote.configured_instance
                     or quote.provider != "openrouter" or not quote.endpoint or not quote.serving_provider):
                 raise ValueError("A managed OpenRouter attempt requires a quote with a configured instance")
+            fields = quote.record()
+        else:
+            fields = asdict(quote)
         if fields.get("configured_instance") is None:
             fields.pop("configured_instance", None)
         encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"))
@@ -597,13 +599,15 @@ class BudgetLedger:
             if (quote is None or not generation_sha256 or not record or record.get("charge_basis") != actual["charge_basis"]
                     or record.get("openrouter_generation_sha256") != generation_sha256
                     or record.get("model") != model or record.get("usage") != usage or "reported_fee_usd" not in record
+                    or record.get("billed_model") != actual.get("canonical_model")
                     or (reported_fee_usd is not None and record["reported_fee_usd"] != reported_fee_usd)):
                 raise ValueError("The saved provider reply has no matching managed generation settlement")
         elif generation_sha256 is not None or reported_fee_usd is not None or record != {"model": model, "usage": usage}:
             raise ValueError("The saved provider reply has no matching within-budget settlement")
-        if quote is not None:
-            if managed and actual != quote:
+        if quote is not None and managed:
+            if actual != quote:
                 raise ValueError("The charge differs from the exact managed endpoint quote")
+        elif quote is not None:
             limit = actual.pop("output_limit", None)
             expected = {key: value for key, value in quote.items() if key != "output_limit"}
             if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:

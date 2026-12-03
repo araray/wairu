@@ -110,6 +110,8 @@ def method_calls(method: str | None, seat_index: int, rounds: int) -> int:
 
 def model_identity(record: dict) -> tuple[str, str]:
     adapter, _, model = record["resolved"].partition(":")
+    if proof := record.get("openrouter_spend"):
+        return "openrouter", proof.get("billed_model") or record.get("reported_model") or model
     return adapter, record.get("reported_model") or model
 
 

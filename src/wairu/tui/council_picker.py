@@ -1170,10 +1170,13 @@ class CouncilPicker:
                 effort = f" · effort {row['effort']}" if row.get("effort") else ""
                 quote = row.get("openrouter_quote")
                 endpoint = f" · endpoint {quote['endpoint']}" if quote else ""
+                canonical = quote.get("canonical_model") if quote else None
                 lines.append(
                     f"{row['name']} ({row['role']}) · {row['instance']}:{row['model']}{effort}"
                     f" · adapter {row['adapter']}{endpoint} · {price}/attempt"
                 )
+                if canonical and canonical != row["model"]:
+                    lines.append(f"  Billed model · {canonical}")
             ceiling = report["one_attempt_total_nusd"]
             lines.extend(
                 [

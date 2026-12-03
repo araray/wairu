@@ -1,7 +1,6 @@
 """Exercise public quotes and managed generation receipts through Wairu's budget ledger."""
 
 import json
-from dataclasses import asdict
 
 import pytest
 from typer.testing import CliRunner
@@ -31,6 +30,9 @@ def managed(tmp_path, monkeypatch):
     def respond(request):
         requests.append(str(request.url))
         assert request.method == "GET" and request.content == b""
+        if request.url.path == f"/api/v1/model/{MODEL}":
+            assert "Authorization" not in request.headers
+            return 200, {"data": {"id": MODEL, "canonical_slug": f"{MODEL}-20260826"}}
         if request.url.path == f"/api/v1/models/{MODEL}/endpoints":
             assert "Authorization" not in request.headers
             return 200, {"data": {"id": MODEL, "endpoints": [endpoint_data]}}
@@ -53,13 +55,14 @@ def test_budget_quote_can_check_one_endpoint_without_admitting_spend(managed):
     report = json.loads(result.output)
     assert report["quote_source"] == "openrouter_public_catalog" and not report["fits_available_funds"]
     assert report["quote"]["endpoint"] == ENDPOINT and report["ceiling"] == 10_528
+    assert report["quote"]["canonical_model"] == f"{MODEL}-20260826"
     assert report["quote"]["input_nusd"] == 36 and report["quote"]["output_nusd"] == 82
     endpoint["pricing"]["request"] = "0.001"
     rejected = runner.invoke(app, command)
     diagnostic = " ".join(rejected.output.replace("│", " ").split())
     assert rejected.exit_code == 2 and "unsupported request or reasoning fee" in diagnostic
     status = runner.invoke(app, ["budget", "show", budget, "--attempts"])
-    assert json.loads(status.output)["attempts"] == [] and len(requests) == 2
+    assert json.loads(status.output)["attempts"] == [] and len(requests) == 4
 
 
 async def test_managed_generation_settlement_reopens_the_bound_attempt(tmp_path, managed):
@@ -108,7 +111,7 @@ async def test_managed_generation_settlement_reopens_the_bound_attempt(tmp_path,
         receipt = balance["attempts"][0]["receipt"]
         assert receipt["reported_fee_usd"] == "0.0000003564" and receipt["openrouter_generation_sha256"] == generation
         assert "gen-fixture-vote" not in json.dumps(balance)
-        proof = {"attempt": "vote", "model": MODEL, "prompt_tokens": 10, "completion_tokens": 3, "quote": asdict(quote)}
+        proof = {"attempt": "vote", "model": MODEL, "prompt_tokens": 10, "completion_tokens": 3, "quote": quote.record()}
         with pytest.raises(ValueError, match="no matching managed generation"):
             await guard.require_settled(**proof)
         await guard.require_settled(**proof, generation_sha256=generation)
