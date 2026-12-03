@@ -16,7 +16,7 @@ from wairu.sessions.swarm_source import reviewed_commits
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     _selected_verification_run,
-    bound_verifications,
+    admitted_draft_check,
     operator_manifest,
     operator_parent,
     validate_submission,
@@ -188,17 +188,25 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
     )
 
 
+def _source_draft_check(journal, workspace, pin):
+    batch, ordinal = member_ref(pin["source_id"])
+    opening = operator_manifest(journal, workspace, batch)
+    if opening and (check := admitted_draft_check(opening, ordinal)):
+        return check
+    raise ValueError("The writer's admitted draft check is unavailable")
+
+
 def _bind_verifier(journal, workspace, reviewer, run_id, recheck):
     from wairu.sessions.worktrees import Worktrees
 
-    marker, _, row, _ = reviewer
+    _, _, row, pin = reviewer
     if not (worktree := row.get("worktree")):
         raise ValueError("Verifier feedback requires a continued writable worker")
     draft = row["result"].get("failed_draft")
     if draft:
         if not recheck or run_id != draft["failure"]["run"]:
             raise ValueError("Select the writer's sealed failed draft run with recheck enabled (--recheck)")
-        failure = bound_verifications(marker)[str(row["ordinal"])]["verification"]
+        failure = _source_draft_check(journal, workspace, pin)
     else:
         checkpoint = row["result"]["worktree_checkpoint"]
         failure, _ = Worktrees(journal, Path(workspace)).failed_writer_check(worktree["assignment"], checkpoint, run_id)
@@ -242,15 +250,15 @@ def writer_failure_choices(journal, workspace, ref):
     if (worker_result_ref(ref.batch, ref.ordinal, member) != ref or not can_follow_review(member, allow_failed_draft=True)
             or not (worktree := member.get("worktree"))):
         raise ValueError("Open the current writable worker result to choose a failed check")
-    marker, _, settled, pin = _settled_reviewer(journal, workspace, member["agent_id"], allow_failed_draft=True)
+    _, _, settled, pin = _settled_reviewer(journal, workspace, member["agent_id"], allow_failed_draft=True)
     if pin != saved_reviewer(member).pin:
         raise ValueError("The writer advanced. Open its latest result to choose a failed check.")
     if draft := settled["result"].get("failed_draft"):
         from wairu.sessions.swarm_draft_checks import read_failed_draft_in
 
+        check = _source_draft_check(journal, workspace, pin)
         with journal.transaction() as db:
             db.execute("BEGIN")
-            check = bound_verifications(marker)[str(settled["ordinal"])]["verification"]
             evidence = read_failed_draft_in(db, workspace, draft, check)
         return saved_reviewer(settled), [(draft, {**draft["failure"], **evidence["diagnostics"]})]
     checks = Worktrees(journal, Path(workspace)).failed_writer_checks(

@@ -160,15 +160,65 @@ def valid_failure_pin(value):
                     for key, size in lengths.items()))
 
 
-def require_failure_pin(db, journal, binding, pin):
+def _verifier_events(db, journal, binding, pin):
     row = db.execute("SELECT category FROM streams WHERE id=? AND workspace=?",
                      (pin["assignment"], binding["common"])).fetchone()
     if row is None:
         raise ValueError("The pinned verifier assignment is unavailable")
-    events = list(journal.replay_in(db, binding["common"], row["category"], pin["assignment"]))
+    return list(journal.replay_in(db, binding["common"], row["category"], pin["assignment"]))
+
+
+def require_failure_pin(db, journal, binding, pin):
+    events = _verifier_events(db, journal, binding, pin)
     profile = events[0]["body"].get("verification_profile") if events else None
     validate_profile(profile)
     run = failed_check(events, profile, pin["base"], pin["head"], pin["run"])
     if failure_pin(pin["assignment"], run) != pin:
         raise ValueError("The pinned verifier receipt changed before launch")
     return run
+
+
+def _profile_check(manifest, name):
+    profile = manifest.get("verification_profile")
+    if profile is None:
+        raise ValueError("A draft check requires a pinned verifier profile on the selected worktree")
+    validate_profile(profile)
+    check = next((item for item in profile["checks"] if item["name"] == name), None)
+    if check is None:
+        raise ValueError(f"The pinned verifier profile has no check named {name}")
+    return profile["sha256"], check
+
+
+def pin_profile_draft_check(manager, binding, check):
+    with manager.coordinator.claim(wait_seconds=10):
+        manager.check_worker_checkout(binding)
+        manifest = manager._events(binding["assignment"])[0]["body"]
+        base = binding["base"]
+        if manager._ref(manifest["target"]) != base:
+            raise ValueError("A new checked writer requires an assignment at the current target commit")
+        digest, _ = _profile_check(manifest, check)
+    return {"assignment": binding["assignment"], "base": base, "head": base, "check": check,
+            "profile_sha256": digest}
+
+
+def valid_profile_draft_pin(pin):
+    return (isinstance(pin, dict) and pin.keys() == {"assignment", "base", "head", "check", "profile_sha256"}
+            and valid_check_name(pin["check"]) and pin["base"] == pin["head"]
+            and all(isinstance(pin[key], str) and re.fullmatch(pattern, pin[key])
+                    for key, pattern in (("assignment", r"[0-9a-f]{32}"), ("base", r"[0-9a-f]{40}|[0-9a-f]{64}"),
+                                         ("profile_sha256", r"[0-9a-f]{64}"))))
+
+
+def require_draft_verifier(db, journal, binding, pin):
+    """Resolve a command from the enrolled profile or the exact failed check receipt."""
+    if not valid_profile_draft_pin(pin):
+        return require_failure_pin(db, journal, binding, pin)
+    events = _verifier_events(db, journal, binding, pin)
+    manifest = events[0]["body"]
+    digest, check = _profile_check(manifest, pin["check"])
+    head = binding.get("checkpoint", {}).get("head", binding["base"])
+    if (binding["assignment"], manifest["base"], binding["base"], head, digest) != (
+        pin["assignment"], pin["base"], pin["base"], pin["head"], pin["profile_sha256"],
+    ):
+        raise ValueError("The worktree or pinned verifier check changed before launch")
+    return check

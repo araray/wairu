@@ -8438,6 +8438,24 @@ your account. A configured build or test command can execute the
 candidate's code with your environment and OS permissions. Use a profile
 whose executables and candidate code you trust.
 
+#### Verify a writer's draft as it edits
+
+Choose a named check from the profile supplied when you created the worktree.
+
+```sh
+wairu swarm run --task "Fix the failing regression." --model "$route" \
+  --worktree "1=$assignment" --draft-check "1=regressions"
+```
+
+AVUI accepts the same arguments with `/swarm run`. A swarm manifest can
+set `"member_draft_checks": ["regressions", null]` alongside its
+`member_worktrees` list, with one entry per fresh assignment. Wairu runs the
+selected check on a detached snapshot after a successful edit round and
+returns bounded diagnostics to the writer. The writer needs a passing check
+for its current draft before it can finish. If it runs out of iterations
+with a saved failure, use the follow-up below. Run the full pinned profile
+on the committed candidate when you want independent verification.
+
 #### Send a failed check back to its writer
 
 After committing a swarm writer's candidate and running its pinned verifier,

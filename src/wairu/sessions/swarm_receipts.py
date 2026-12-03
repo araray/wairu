@@ -141,13 +141,16 @@ class SwarmReceipts(JournalWriter):
                         raise ValueError("A failed draft requires an admitted writer recheck")
                     worker_settlement(member_worktrees(manifest)[ordinal - 1], body["result"], draft_failure=seal)
                     read_failed_draft_in(db, self.workspace, seal, pin, publisher=(self.id, ordinal))
-            if verifications:
-                from wairu.sessions.worktree_verifiers import require_failure_pin
+            if kind == "batch.opened" and (verifications or body.get("fresh_draft_checks")):
+                from wairu.sessions.worktree_verifiers import require_draft_verifier
+
+                for position, pin in body.get("fresh_draft_checks", {}).items():
+                    require_draft_verifier(db, self.journal, worktrees[int(position) - 1], pin)
 
                 for position, check in verifications.items():
                     i = int(position) - 1
                     pin = check["verification"]
-                    require_failure_pin(db, self.journal, worktrees[i], pin)
+                    require_draft_verifier(db, self.journal, worktrees[i], pin)
                     if seal := check.get("draft_failure"):
                         from wairu.sessions.swarm_draft_checks import read_failed_draft_in
 
@@ -615,6 +618,8 @@ def read_swarm(
     verifications = (operator or {}).get("member_verifications", {})
     for member in members:
         pos = member["ordinal"]
+        if draft_check := opened.get("fresh_draft_checks", {}).get(str(pos)):
+            member["draft_check"] = draft_check
         if check := verifications.get(str(pos)):
             member["verification_feedback"] = check["verification"]
             if check.get("recheck"):

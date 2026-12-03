@@ -12,7 +12,7 @@ from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
-from wairu.sessions.worktree_verifiers import require_failure_pin, valid_check_name, verifier_output
+from wairu.sessions.worktree_verifiers import require_draft_verifier, valid_check_name, verifier_output
 from wairu.sessions.worktrees import _OID, _exact_oid, _git
 
 _CATEGORY = "swarm-draft-check"
@@ -241,7 +241,7 @@ def _check_round(turn, step, calls):
         worker.require_current(db)
         if worktree_owner(db, source["assignment"]) != (worker.batch, worker.member):
             raise ValueError("The draft check no longer belongs to this writer")
-        return require_failure_pin(db, worker.journal, binding, source)
+        return require_draft_verifier(db, worker.journal, binding, source)
 
     with stream.claim():
         with manager.coordinator.claim(wait_seconds=10):

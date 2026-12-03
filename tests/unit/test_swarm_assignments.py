@@ -13,6 +13,24 @@ from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_view import swarm_batch_report
 
 
+def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
+    from wairu.repl.swarm_launch import _inline_submission, _launch_flags
+    from wairu.sessions.swarm_submissions import worktree_options
+
+    assignment = "a" * 32
+    flags = _launch_flags(
+        f'--task "Review the candidate" --task "Fix the candidate" '
+        f'--worktree 2={assignment} --draft-check 2=regressions',
+    )
+    worktrees = worktree_options(len(flags.task), flags.worktree)
+    args = _inline_submission(flags, "deepseek:fixture", flags.task, {}, member_worktrees=worktrees)
+    assert args["member_worktrees"] == [None, assignment]
+    assert args["member_draft_checks"] == [None, "regressions"]
+    flags.draft_check = ["1=regressions"]
+    with pytest.raises(ValueError, match="named profile check for a fresh writable assignment"):
+        _inline_submission(flags, "deepseek:fixture", flags.task, {}, member_worktrees=worktrees)
+
+
 async def test_template_assignment_reopens_expanded_text_and_preserves_old_item_links(tmp_path):
     from wairu.sessions.journal import SessionJournal
 

@@ -51,6 +51,7 @@ from wairu.sessions.swarm_submissions import (
     bootstrap_route,
     check_inline_template,
     continuation_routes,
+    draft_check_options,
     fresh_routes,
     operator_manifest,
     operator_swarm,
@@ -222,6 +223,7 @@ def _submit_operator(
         args.pop("stream", None)
         args.pop("resume_verifications", None)
         args.pop("review_commits", None)
+        args.pop("member_draft_checks", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -292,6 +294,8 @@ def run_swarm(
                                     help="Use a common route, or repeat once per assignment."),
     worktree: list[str] = typer.Option([], "--worktree", metavar="POSITION=ASSIGNMENT_ID",
                                        help="Give a numbered --task or --item an existing managed worktree."),
+    draft_check: list[str] = typer.Option([], "--draft-check", metavar="POSITION=CHECK",
+                                          help="Run a pinned verifier check after edits by the selected fresh writer."),
     role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for explicit or Git review assignments."),
     member_role: list[str] = typer.Option([], "--member-role", metavar="POSITION=ROLE_ID",
                                           help="Give a numbered --task or --item a Grimoire review role."),
@@ -328,6 +332,8 @@ def run_swarm(
             raise ValueError("--change-path, --review and --together require --changes.")
         if worktree and (not (task or item) or compare_models):
             raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments or explicit --item values.")
+        if draft_check and not worktree:
+            raise ValueError("Use --draft-check POSITION=CHECK with a fresh --worktree assignment.")
         if member_role and (not (task or item) or compare_models or preset is not None or role is not None):
             raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task or --item assignments and individual roles.")
         if not (changes is not None or task or item) and (model or role is not None or compare_models):
@@ -395,6 +401,8 @@ def run_swarm(
                 args["member_roles"] = role_options(len(tasks), member_role)
             if worktree:
                 args["member_worktrees"] = worktree_options(len(tasks), worktree)
+            if draft_check:
+                args["member_draft_checks"] = draft_check_options(len(tasks), draft_check)
             args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout, stream=stream)
         else:
             raise ValueError("Use --task, --template with --item, --manifest or --changes.")

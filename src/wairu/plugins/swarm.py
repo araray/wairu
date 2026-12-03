@@ -1501,6 +1501,16 @@ class LocalSwarm:
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
                         target=target, goal_handoff=_goal_handoff,
                     )
+                fresh_draft_checks = {}
+                if _operator_submission and _operator_submission.member_draft_checks:
+                    from wairu.sessions.worktree_verifiers import pin_profile_draft_check
+
+                    for ordinal, check in enumerate(_operator_submission.member_draft_checks, len(sources) + 1):
+                        if check is not None:
+                            checkout = checkout_mounts[ordinal]
+                            fresh_draft_checks[str(ordinal)] = await asyncio.to_thread(
+                                pin_profile_draft_check, checkout.worktrees, checkout.binding, check,
+                            )
                 if verifications:
                     from wairu.sessions.swarm_follow_up import verifier_feedback_prompt
 
@@ -1685,6 +1695,7 @@ class LocalSwarm:
                         **({"code_index_grant": index_reader.grant} if index_reader else {}),
                         **({"review_commits": commits, "review_source_receipts": REVIEW_SOURCE_RECEIPTS} if commits else {}),
                         **worktree_manifest,
+                        **({"fresh_draft_checks": fresh_draft_checks} if fresh_draft_checks else {}),
                         **nested,
                         **(
                             {"continuations": sources, "member_prompts": prompts} if sources else {}
@@ -1773,6 +1784,7 @@ class LocalSwarm:
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
                     verifications=verifications,
+                    fresh_draft_checks=fresh_draft_checks,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2182,6 +2194,7 @@ class LocalSwarm:
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
                     verifications=bound_verifications(manifest.get("operator_submission", {})),
+                    fresh_draft_checks=manifest.get("fresh_draft_checks"),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2512,6 +2525,7 @@ class LocalSwarm:
         worktree_scope: tuple[list, list[dict]] | None = None,
         worktree_system: str | None = None,
         verifications: dict | None = None,
+        fresh_draft_checks: dict | None = None,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -2528,6 +2542,7 @@ class LocalSwarm:
         self._active_batch = (receipt, budget_id)
         draft_checks = {int(position): check["verification"] for position, check in (verifications or {}).items()
                         if check.get("recheck")}
+        draft_checks.update({int(position): pin for position, pin in (fresh_draft_checks or {}).items()})
         self._active_peers = bool(
             (nested_peers and not nested_parent) or (inboxes and inboxes[0].peers and inboxes[0].peers.grant)
         )

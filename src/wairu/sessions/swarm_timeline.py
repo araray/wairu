@@ -498,6 +498,13 @@ def swarm_batch_events(db, receipt, member):
         raise ValueError("Unknown member in this swarm")
     roster, starts = _batch_timeline(rows, size, batch)
     marker = manifest.get("operator_submission", {})
+    if checks := manifest.get("fresh_draft_checks"):
+        operator_admission(manifest, workspace)
+        selected = [{"member": ordinal, "check": checks[str(ordinal)]["check"]}
+                    for ordinal in range(1, size + 1)
+                    if (member is None or member == ordinal) and str(ordinal) in checks]
+        if selected:
+            roster[0]["draft_checks"] = selected
     if "verification" in marker:
         operator = operator_admission(manifest, workspace)
         roster[0]["verification_feedback"] = operator["verification"]
@@ -751,6 +758,8 @@ def format_swarm_batch_entry(entry, parent):
         lines.append(f"  Member start · batch #{entry['start_sequence']}")
     if stop := _WORKER_SPEND_STOPS.get(entry.get("spend_stop")):
         lines.append(f"  {stop}")
+    for draft in entry.get("draft_checks", ()):
+        lines.append(f"  Member {draft['member']} · run {draft['check']} after edits")
     for check in entry.get("member_verifications", [entry]):
         if "member" in check and "verification_feedback" in check:
             lines.append(f"  Member {check['member']}" + (" · recheck after edits" if check.get("recheck") else ""))

@@ -32,6 +32,7 @@ from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     check_inline_template,
     comparison_routes,
+    draft_check_options,
     read_submission,
     role_options,
     validate_submission,
@@ -130,6 +131,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
     if template is not None:
         check_inline_template(template, tasks)
     args = {"description": "Operator review", "prompt_template": template or "{{item}}", "items": list(tasks)}
+    if flags.draft_check:
+        args["member_draft_checks"] = draft_check_options(len(tasks), flags.draft_check)
     if review_commits:
         args["review_commits"] = review_commits
         if flags.require_read:
@@ -285,6 +288,7 @@ LAUNCH_OPTIONS = {
     "--template": (1, False, "Define the shared instruction with a literal {{item}} placeholder"),
     "--item": (1, True, "Add an item to substitute into the worker template"),
     "--worktree": (1, True, "Assign an existing managed worktree as POSITION=ASSIGNMENT_ID"),
+    "--draft-check": (1, True, "Run a pinned verifier check for a fresh writer as POSITION=CHECK"),
     "--model": (1, True, "Choose a worker route"),
     "--continue-worker": (2, True, "Continue a saved worker with a new assignment"),
     "--draft": (0, False, "Open an assignment draft in AVUI"),
@@ -330,6 +334,8 @@ def _launch_flags(arguments):
         raise ValueError("Use --reuse BATCH as the source of assignments for a fresh draft.")
     if flags.worktree and (not explicit or manifest_selected or flags.changes is not None or flags.compare_models):
         raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments or explicit --item values.")
+    if flags.draft_check and (manifest_selected or flags.changes is not None or flags.compare_models or flags.preset):
+        raise ValueError("Use --draft-check POSITION=CHECK with fresh writable assignments.")
     if flags.member_role and (not explicit or manifest_selected or flags.changes is not None
                               or flags.compare_models or flags.preset is not None or flags.role is not None):
         raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task or --item assignments and individual roles.")

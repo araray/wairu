@@ -902,6 +902,12 @@ class SubagentRunner:
     def _initial_message(self, description: str) -> str:
         """Frame the delegated task as the worker's first user message."""
         task = f"Task: {str(description).strip()}"
+        worker = self._recorded_worker
+        if worker and worker.draft_check and worker.checkout and "checkpoint" not in worker.checkout.binding:
+            task += (
+                f"\n\nWairu runs the pinned draft check {worker.draft_check['check']} after successful edits. "
+                "Use its result to repair the draft and report completion after a passing check."
+            )
         if self._fork_history and self._fork_history.get("source_id"):
             return f"Continue your previous review with this new assignment.\n\n{task}"
         if self._fork_history is not None:

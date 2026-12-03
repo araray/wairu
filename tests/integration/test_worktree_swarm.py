@@ -194,6 +194,127 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, limit):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_follow_up import writer_failure_choices
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_view import worker_result_ref
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "config", "user.name", "fixture")
+    fixture.git(origin, "config", "user.email", "fixture@example.invalid")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "commit", "-qm", "base")
+    base = fixture.git(origin, "rev-parse", "HEAD").strip()
+    count = tmp_path / "check-count.txt"
+    checker = (
+        "from pathlib import Path\n"
+        f"with Path({str(count)!r}).open('a') as log:\n"
+        "    log.write('checked\\n')\n"
+        "if Path('source.txt').read_text().strip() != 'verified':\n"
+        "    print('Expected the text verified.')\n"
+        "    raise SystemExit(9)\n"
+    )
+    profile = tmp_path / "checks.toml"
+    profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
+                       f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            step = len(self.requests) - 1
+            if step == 0:
+                assert "Wairu runs the pinned draft check candidate" in messages[-1]["content"]
+                return "read", "read_file_lines", {"path": "source.txt"}
+            if step == 1:
+                read = json.loads(fixture.native_feedback(messages, "read")[-1][1])
+                return "edit", "patch_file", {"path": "source.txt", "old_string": "original", "new_string": "incomplete",
+                                              "expected_revision": read["revision"]}
+            if step == 2:
+                edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
+                self.failed = edit["draft_check"]
+                assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
+                assert self.failed["stdout"] == "Expected the text verified.\n"
+                return "Candidate ready. GOAL_COMPLETE"
+            if step == 3:
+                prompt = messages[-1]["content"]
+                assert ("Recorded failed draft check" if limit == 1 else "still fails on the latest edited draft") in prompt
+                evidence = json.loads(prompt.splitlines()[-1])
+                assert evidence["run"] == self.failed["run"] and evidence["diagnostics"]["exit_code"] == 9
+                edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
+                return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete", "new_string": "verified",
+                                                "expected_revision": edit["revision"]}
+            assert step == 4
+            repair = json.loads(fixture.native_feedback(messages, "repair")[-1][1])
+            assert repair["draft_check"]["state"] == "passed"
+            assert fixture.git(checkout, "rev-parse", "HEAD").strip() == base
+            assert fixture.git(checkout, "diff", "--cached").strip() == ""
+            return "Verified candidate. GOAL_COMPLETE"
+
+    script = Writer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                          f"\n[wairu.subagents]\nmax_iterations_per_child={limit}\n")
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args, status=0):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 45)
+            assert code == status and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
+            return json.loads(output) if output else error.decode()
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
+                         "--verifier-profile", str(profile))["assignment"]
+        launch = ("swarm", "run", "--task", "Draft the candidate", "--model", f"deepseek:{fixture.MODEL}",
+                  "--worktree", f"1={assignment}")
+        assert "no check named missing" in run(*launch, "--draft-check", "1=missing", status=2)
+        assert not script.requests and not count.exists()
+        request = (*launch, "--draft-check", "1=candidate", "--request-id", uuid.uuid4().hex)
+        started = run(*request)
+        [member] = started["members"]
+        assert member["draft_check"]["check"] == "candidate"
+        assert member["draft_check"]["base"] == base
+        if limit == 1:
+            seal = member["result"]["failed_draft"]
+            assert member["state"] == "failed" and seal["failure"]["run"] == script.failed["run"]
+            journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+            roster = read_swarm(journal, str(origin), started["batch_id"], include_result_sequences=True)
+            ref = worker_result_ref(started["batch_id"], 1, roster["members"][0])
+            _, [(selected, _)] = writer_failure_choices(journal, str(origin), ref)
+            assert selected == seal
+            follow = ("swarm", "follow", member["agent_id"], "Fix the failed draft", "--verification", script.failed["run"])
+            assert "--recheck" in run(*follow, status=2)
+            settled = run(*follow, "--recheck")
+            assert settled["members"][0]["agent_id"] == member["agent_id"]
+        else:
+            settled = started
+        assert settled["state"] == "completed"
+        assert settled["members"][0]["result"]["worktree_checkpoint"]["head"] == base
+        manifest = tmp_path / "swarm.json"
+        manifest.write_text(json.dumps({
+            "description": "Operator review", "prompt_template": "{{item}}", "items": ["Draft the candidate"],
+            "model": f"deepseek:{fixture.MODEL}", "member_worktrees": [assignment], "member_draft_checks": ["candidate"],
+        }))
+        replay = run("swarm", "run", "--manifest", str(manifest), "--request-id", request[-1])
+        assert replay["submission_reused"] and replay["batch_id"] == started["batch_id"]
+        assert len(script.requests) == 5 and count.read_text().splitlines() == ["checked", "checked"]
+        commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
+        run(*commit, "--apply", run(*commit)["sha256"])
+        head = fixture.git(checkout, "rev-parse", "HEAD").strip()
+        assert run("worktree", "verify-profile", assignment, "--base", base, "--head", head)["state"] == "passed"
+        assert (origin / "source.txt").read_text() == "original\n"
+
+
 @pytest.mark.parametrize("surface", ["cli", "recheck-recovery", "recheck-failed", "recheck-continue", "avui"])
 def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture

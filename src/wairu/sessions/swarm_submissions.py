@@ -32,11 +32,12 @@ from wairu.sessions.swarm_routes import (
 )
 from wairu.sessions.swarm_source import reviewed_commits, valid_review_commits
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
+from wairu.sessions.worktree_verifiers import valid_check_name, valid_failure_pin, valid_profile_draft_pin
 
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
     "model", "member_models", "role", "member_roles",
-    "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
+    "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "code_index", "member_timeout_seconds",
     "compare_models", "expected_destinations", "member_required_reads", "review_commits", "stream",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
@@ -134,6 +135,10 @@ def worktree_options(count: int, options: list[str]) -> list[str | None]:
     """Map one-based fresh assignment positions to explicit managed worktrees."""
     return _positioned_options(count, options, "worktree", "--worktree POSITION=ASSIGNMENT_ID with a full managed worktree ID",
                                ASSIGNMENT_ID.fullmatch)
+
+
+def draft_check_options(count: int, options: list[str]) -> list[str | None]:
+    return _positioned_options(count, options, "draft check", "--draft-check POSITION=CHECK", valid_check_name)
 
 
 def role_options(count: int, options: list[str]) -> list[str | None]:
@@ -237,6 +242,12 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         not valid_review_commits(args["review_commits"]) or not items or instructions or "member_worktrees" in args
     ):
         raise ValueError("Committed source requires exact base and head commits on fresh read-only assignments.")
+    if "member_draft_checks" in args:
+        checks, worktrees = args["member_draft_checks"], args.get("member_worktrees")
+        if (not isinstance(checks, list) or not worktrees or len(checks) != len(items) or not any(checks)
+                or any(check is not None and (not worktree or not valid_check_name(check))
+                       for check, worktree in zip(checks, worktrees, strict=True))):
+            raise ValueError("Draft checks require a named profile check for a fresh writable assignment")
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if compare and per_member == "member_models":
             continue
@@ -302,6 +313,7 @@ class OperatorSubmission:
     member_verifications: dict | None = None
     review_commits: dict | None = None
     legacy_review_sha256: str | None = None
+    member_draft_checks: list[str | None] | None = None
 
     @property
     def verification_run(self):
@@ -329,9 +341,7 @@ class OperatorSubmission:
         if stream and (budget or worktrees or readers is not None or args.get("resume_agent_ids")):
             raise ValueError("--stream requires fresh read-only operator assignments without a workspace budget")
         if verification is not None:
-            from wairu.sessions.worktree_verifiers import valid_failure_pin
-
-            if (not valid_failure_pin(verification) or args.get("items") or len(source_pins or ()) != 1
+            if (not _valid_verifier_pin(verification, draft_failure) or args.get("items") or len(source_pins or ()) != 1
                     or worktrees != (verification["assignment"],)):
                 raise ValueError("Verifier feedback requires one continued writable worker")
             request["verification"] = verification
@@ -356,7 +366,7 @@ class OperatorSubmission:
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
                    member_verifications=member_verifications, review_commits=review_commits,
-                   legacy_review_sha256=legacy_review_sha256)
+                   legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"))
 
     def record(self):
         if self.tower_plan is not None:
@@ -390,8 +400,14 @@ def bound_verifications(marker):
 
 
 def admitted_draft_check(manifest, ordinal):
+    if source := manifest.get("fresh_draft_checks", {}).get(str(ordinal)):
+        return source
     check = bound_verifications(manifest.get("operator_submission", {})).get(str(ordinal), {})
     return check["verification"] if check.get("recheck") else None
+
+
+def _valid_verifier_pin(pin, draft_failure):
+    return valid_failure_pin(pin) or (draft_failure is not None and valid_profile_draft_pin(pin))
 
 
 def _validate_draft_failure(draft, verification, recheck):
@@ -403,8 +419,6 @@ def _validate_draft_failure(draft, verification, recheck):
 
 
 def _validate_member_verifications(body, marker):
-    from wairu.sessions.worktree_verifiers import valid_failure_pin
-
     checks = marker["member_verifications"]
     if (marker["version"] != 4 or not marker.get("source_pins") or not isinstance(checks, dict) or not checks
             or marker.keys() & {"verification", "recheck", "draft_failure"}):
@@ -416,7 +430,7 @@ def _validate_member_verifications(body, marker):
     for position, check in checks.items():
         binding = bindings[int(position) - 1]
         if (not isinstance(check, dict) or check.keys() - {"verification", "recheck", "draft_failure"}
-                or not valid_failure_pin(pin := check.get("verification"))
+                or not _valid_verifier_pin(pin := check.get("verification"), check.get("draft_failure"))
                 or ("recheck" in check and check["recheck"] is not True)
                 or not binding or binding["assignment"] != pin["assignment"]
                 or (binding.get("checkpoint") or {}).get("head") != pin["head"]):
@@ -444,14 +458,14 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if "model_comparison" in body or "member_required_reads" in body:
+        if body.keys() & {"model_comparison", "member_required_reads", "fresh_draft_checks"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         return None
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
         from wairu.sessions.tower_missions import validate_launch
 
-        if "model_comparison" in body or "member_required_reads" in body:
+        if body.keys() & {"model_comparison", "member_required_reads", "fresh_draft_checks"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -487,11 +501,9 @@ def operator_admission(body, workspace):
     if "recheck" in marker and (marker["recheck"] is not True or "verification" not in marker):
         raise ValueError("Invalid writer recheck admission")
     if "verification" in marker:
-        from wairu.sessions.worktree_verifiers import valid_failure_pin
-
         pin = marker["verification"]
         bindings = member_worktrees(body)
-        if (not valid_failure_pin(pin) or len(bindings) != 1 or not (binding := bindings[0])
+        if (not _valid_verifier_pin(pin, marker.get("draft_failure")) or len(bindings) != 1 or not (binding := bindings[0])
                 or binding["assignment"] != pin["assignment"]
                 or (binding.get("checkpoint") or {}).get("head") != pin["head"]
                 or len(continuation_records(body)) != 1):
@@ -502,6 +514,15 @@ def operator_admission(body, workspace):
             raise ValueError("The successor checkout differs from the sealed failed draft")
     if "member_verifications" in marker:
         _validate_member_verifications(body, marker)
+    if "fresh_draft_checks" in body:
+        checks = body["fresh_draft_checks"]
+        bindings = member_worktrees(body)
+        fresh = {str(ordinal): binding for ordinal, binding in enumerate(bindings, 1) if binding and "checkpoint" not in binding}
+        if (marker["version"] != 4 or not isinstance(checks, dict) or not checks or checks.keys() - fresh.keys()
+                or any(not valid_profile_draft_pin(pin) or (pin["assignment"], pin["base"]) != (
+                    fresh[position]["assignment"], fresh[position]["base"],
+                ) for position, pin in checks.items())):
+            raise ValueError("Invalid pinned profile check for a fresh writer")
     if marker["version"] == 3:
         if not valid_reader_grants(workspace, marker["readers"]) or body.get("policy", {}).get("readers") != marker["readers"]:
             raise ValueError("The background swarm exceeds its admitted reader scope")
