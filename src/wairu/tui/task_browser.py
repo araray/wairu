@@ -559,6 +559,8 @@ class TaskBrowser(Stack):
         elif self.launch_swarm is not None and not self.focused_launch:
             back = "Esc swarms"
         actions = [back, "Enter details"]
+        if self.council_targets:
+            actions.append("v council")
         if self.has_review_tree:
             actions.append("n tree")
         if self.retry_targets:
@@ -587,8 +589,6 @@ class TaskBrowser(Stack):
             actions.append("m message")
         if self.follow_targets:
             actions.append("f follow up")
-        if self.council_targets:
-            actions.append("v council")
         self.hint.set_text(" · ".join(actions))
 
     def _worker_detail(self, position):
@@ -670,7 +670,7 @@ class TaskBrowser(Stack):
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
         council = " · v council" if self.review_result is not None and result.state == "completed" else ""
         draft = " · a draft" if self.draft_findings is not None and result.state == "completed" else ""
-        self.hint.set_text(f"{pages} · x assignment · d compare · t timeline{edits}{council}{draft} · Esc roster")
+        self.hint.set_text(f"{pages}{council} · x assignment · d compare · t timeline{edits}{draft} · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):
