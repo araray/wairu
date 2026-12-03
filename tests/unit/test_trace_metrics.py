@@ -112,3 +112,50 @@ def test_recent_metrics_keep_catalog_binding_and_conversation_scope(tmp_path, mo
     text = inspect_trace_command("metrics --recent", conversation="owner")
     assert "replaced · binding changed" in text and "review-seat:visible-model" in text
     assert "other-model" not in text and "replaced-model" not in text
+
+
+def test_accounting_timing_measures_lookups_and_only_same_capture_recovery(tmp_path):
+    def lookup(at, source, status, milliseconds):
+        return {
+            "journal_seq": at, "step": 0, "source": source, "status_code": status,
+            "outcome": "received" if status == 200 else "refused", "lookup_ns": milliseconds * MS,
+        }
+
+    def capture(path, run, rows, gaps=0):
+        events = [(0, "run.started", {"turn": "d" * 32}), *rows]
+        events.append((80, "run.closed", {"dropped": gaps}))
+        with path.open("w") as stream:
+            for sequence, (elapsed, kind, fields) in enumerate(events, 1):
+                if kind is not None:
+                    stream.write(json.dumps({
+                        "schema": "wairu.trace.v3", "run": run * 32, "seq": sequence,
+                        "kind": kind, "elapsed_ns": elapsed * MS, **fields,
+                    }) + "\n")
+
+    original, successor, shareable = (tmp_path / name for name in ("original", "successor", "shareable"))
+    capture(original, "1", [
+        (10, "accounting.lookup", lookup(1, "dispatch", 404, 2)),
+        (20, "accounting.lookup", lookup(1, "recovery", 404, 3)),
+        (45, "accounting.lookup", lookup(1, "recovery", 200, 4)),
+        (50, "accounting.lookup", lookup(2, "dispatch", 404, 3)),
+        (52, None, {}),
+        (60, "accounting.lookup", lookup(2, "recovery", 200, 2)),
+        (65, "accounting.lookup", lookup(3, "dispatch", 404, 2)),
+    ], gaps=1)
+    capture(successor, "2", [(5, "accounting.lookup", lookup(3, "recovery", 200, 1))])
+    export_shareable_trace(original, shareable)
+    report = inspect_trace_metrics([original, successor, shareable])
+    assert report["accounting"] == {
+        "native": {"lookups": 7, "sources": {"dispatch": 3, "recovery": 4}, "http_status": {"200": 3, "404": 4}},
+        "shareable": {"lookups": 6, "sources": {"dispatch": 3, "recovery": 3}, "http_status": {"200": 2, "404": 4}},
+    }
+    assert report["timing"]["accounting_lookup"]["measured"] == 7
+    assert report["timing"]["accounting_lookup"]["sum_ns"] == 17 * MS
+    assert report["timing"]["accounting_recovery"] == {
+        "measured": 1, "unmeasured": 3, "min_ns": 35 * MS, "p50_ns": 35 * MS, "p95_ns": 35 * MS,
+        "max_ns": 35 * MS, "sum_ns": 35 * MS,
+    }
+    assert "adopted_replies" not in report
+    text = inspect_trace_command(f"metrics {shlex.join([str(original), str(successor)])}")
+    assert "Native OpenRouter accounting · 7 lookups · 3 dispatch · 4 recovery" in text
+    assert "p95 35.0 ms" in text

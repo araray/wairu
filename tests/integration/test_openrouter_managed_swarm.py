@@ -217,13 +217,17 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
                 if row.get("trace", {}).get("type") == "accounting.lookup" and row["generation"] == 2]
     assert lookup["link"] == "verified" and lookup["attempt_at"] == origin["sequence"]
     assert lookup["trace"]["status_code"] == 200 and lookup["trace"]["source"] == "recovery"
-    captures = [json.loads(invoke("trace", "context", str(path)).stdout) for path in trace_dir.glob("*.jsonl")]
+    paths = sorted(trace_dir.glob("*.jsonl"))
+    captures = [json.loads(invoke("trace", "context", str(path)).stdout) for path in paths]
     [original] = [attempt["reply_adoption"] for capture in captures for attempt in capture["attempts"]
                   if "reply_adoption" in attempt]
     [successor] = [adoption for capture in captures for adoption in capture.get("earlier_reply_adoptions", ())]
     assert original == successor
     assert original["request_sequence"] == origin["sequence"] and original["request_generation"] == 1
     assert original["settled_nano_usd"] == 357 and original["usage"]["completion_tokens"] == 32
+    metrics = json.loads(invoke("trace", "metrics", *map(str, paths)).stdout)["adopted_replies"]
+    assert metrics["requests"] == metrics["with_provider_observation"] == 1
+    assert metrics["usage"] == original["usage"] and metrics["settled_nano_usd"] == 357
     assert len(wire) == 2 and len(accounting) == 3
 
 

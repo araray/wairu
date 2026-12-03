@@ -127,6 +127,9 @@ class TraceAdoptions:
             adoption = {
                 "request_sequence": sequence, "adoption_sequence": item["reply_sequence"], "step": step,
                 "usage": usage, "settled_nano_usd": amount, "reported_fee_usd": spend["reported_fee_usd"],
+                "route": {"provider": route.provider, "configured_instance": route.instance,
+                          "model": route.model, "destination_revision": route.destination_revision,
+                          "reasoning_effort": route.openrouter_quote.get("reasoning_effort")},
                 **({"request_generation": generation} if worker else {}),
             }
             if candidates:

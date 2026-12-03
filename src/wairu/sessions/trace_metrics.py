@@ -6,6 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from wairu.sessions.spending import format_usd
 from wairu.sessions.trace_catalog import RecordedTrace, recorded_traces
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_follow import TraceSourceChanged, open_capture
@@ -14,7 +15,9 @@ from wairu.sessions.trace_timing import _LABELS, TraceTiming
 _MAX_CAPTURES = 16
 _MAX_BYTES = 64 * 1024 * 1024
 _ROUTE_KEYS = ("provider", "configured_instance", "model", "destination_revision")
+_ADOPTED_ROUTE_KEYS = (*_ROUTE_KEYS, "reasoning_effort")
 _TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "cached_prompt_tokens")
+_SETTLED_KEYS = ("prompt_tokens", "completion_tokens")
 _USAGE = "Use /trace metrics FILE [FILE ...] or /trace metrics --recent [--limit N]."
 
 
@@ -61,6 +64,73 @@ class _AttemptMetrics:
         }
 
 
+def _adopted_totals(replies):
+    return {
+        "requests": len(replies),
+        "with_provider_observation": sum(observed for _, observed in replies),
+        "usage": {key: sum(reply["usage"][key] for reply, _ in replies) for key in _SETTLED_KEYS},
+        "settled_nano_usd": sum(reply["settled_nano_usd"] for reply, _ in replies),
+    }
+
+
+class _AdoptedReplyMetrics:
+    def __init__(self):
+        self.requests = {}
+        self.conflicts = set()
+
+    def observe(self, report):
+        for attempt in report.get("provider_attempts", ()):
+            if adoption := attempt.get("reply_adoption"):
+                self._observe(report["turn_id"], adoption, observed=True)
+        for adoption in report.get("earlier_reply_adoptions", ()):
+            self._observe(report["turn_id"], adoption, observed=False)
+
+    def _observe(self, turn, adoption, *, observed):
+        key = turn, adoption["request_sequence"]
+        if key in self.conflicts:
+            return
+        previous, prior_observed = self.requests.get(key, (adoption, False))
+        if previous != adoption:
+            del self.requests[key]
+            self.conflicts.add(key)
+        else:
+            self.requests[key] = adoption, observed or prior_observed
+
+    def report(self):
+        if not (self.requests or self.conflicts):
+            return None
+        grouped = defaultdict(list)
+        replies = list(self.requests.values())
+        for adoption, observed in replies:
+            grouped[tuple(adoption["route"][key] for key in _ADOPTED_ROUTE_KEYS)].append((adoption, observed))
+        routes = [
+            {**dict(zip(_ADOPTED_ROUTE_KEYS, identity, strict=True)), **_adopted_totals(rows)}
+            for identity, rows in grouped.items()
+        ]
+        routes.sort(key=lambda row: (-row["requests"], *(row[key] or "" for key in _ADOPTED_ROUTE_KEYS)))
+        return {
+            **_adopted_totals(replies),
+            "conflicting_requests": len(self.conflicts),
+            "routes": routes,
+        }
+
+
+class _AccountingMetrics:
+    def __init__(self):
+        self.lookups = 0
+        self.statuses, self.sources = Counter(), Counter()
+
+    def observe(self, rows):
+        for row in rows:
+            self.lookups += row["lookups"]
+            self.statuses.update(row["http_status"])
+            self.sources.update(row["sources"])
+
+    def report(self):
+        return {"lookups": self.lookups, "sources": dict(sorted(self.sources.items())),
+                "http_status": dict(sorted(self.statuses.items()))}
+
+
 def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
     """Read bounded extents and preserve unavailable, interrupted and redacted evidence."""
     if conversation is None:
@@ -74,6 +144,8 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
         scope = "recent conversation captures"
     captures = []
     attempts = {kind: _AttemptMetrics() for kind in ("native", "shareable")}
+    accounting = defaultdict(_AccountingMetrics)
+    adopted = _AdoptedReplyMetrics()
     phases, routes = defaultdict(list), defaultdict(_AttemptMetrics)
     runs, files = set(), set()
     remaining = _MAX_BYTES
@@ -95,7 +167,7 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
                     capture["state"] = "byte_limit"
                     continue
                 remaining -= info.st_size
-                report = read_trace_report(stream, on_record=timing.observe, extent=info.st_size)
+                report = read_trace_report(stream, on_record=timing.observe, extent=info.st_size, local_replies=True)
         except TraceSourceChanged:
             capture["state"] = "binding_changed"
             continue
@@ -111,12 +183,17 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
             if run is None:
                 capture["state"] = "invalid"
                 continue
+            # A registered capture can verify settlement even if a copy
+            # has already supplied the same run's wire observations.
+            adopted.observe(report)
             if run in runs:
                 capture["state"] = "duplicate"
                 continue
             runs.add(run)
         files.add(identity)
         kind = "shareable" if portable else "native"
+        if rows := report.get("accounting"):
+            accounting[kind].observe(rows)
         observations = report["attempts"] if portable else report.get("provider_attempts", ())
         coverage = report["capture"] if portable else report.get("provider_capture", {})
         missing = coverage.get("missing_provider_observations" if portable else "missing_observations")
@@ -141,9 +218,12 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
             phases[key].extend(span[1] - span[0] if span else None for _, span in windows)
     route_rows = [stats.route(identity) for identity, stats in routes.items()]
     route_rows.sort(key=lambda row: (-row["attempts"], *(row[key] or "" for key in _ROUTE_KEYS)))
+    settlements = adopted.report()
     return {
         "schema": "wairu.trace.metrics.v1", "scope": scope, "captures": captures,
         "provider_attempts": {kind: stats.report() for kind, stats in attempts.items()},
+        **({"accounting": {kind: stats.report() for kind, stats in sorted(accounting.items())}} if accounting else {}),
+        **({"adopted_replies": settlements} if settlements is not None else {}),
         "timing": {key: _distribution(phases[key]) for key in _LABELS if phases[key]},
         "routes": route_rows,
     }
@@ -161,6 +241,22 @@ def _timing_text(values):
 def _outcome_text(stats):
     detail = " · ".join(f"{count:,} {name.replace('_', ' ')}" for name, count in stats["outcomes"].items())
     return f"{stats['attempts']:,} attempts" + (f" · {detail}" if detail else "")
+
+
+def _route_label(row):
+    route = f"{row['configured_instance'] or row['provider'] or 'unknown'}:{row['model'] or 'unknown'}"
+    if row["destination_revision"]:
+        route += f" · destination {row['destination_revision'][:8]}"
+    if effort := row.get("reasoning_effort"):
+        route += f" · effort {effort}"
+    return route
+
+
+def _adopted_text(row):
+    usage = row["usage"]
+    label = "reply" if row["requests"] == 1 else "replies"
+    return (f"{row['requests']:,} {label} · {usage['prompt_tokens']:,} input · "
+            f"{usage['completion_tokens']:,} output · {format_usd(row['settled_nano_usd'])} settled")
 
 
 def format_trace_metrics(report):
@@ -189,16 +285,28 @@ def format_trace_metrics(report):
                          f" · {stats['fallback_attempts']:,} fallback attempts{redaction}")
             if stats["statuses"]:
                 lines.append("  " + " · ".join(f"HTTP {status} ({count:,})" for status, count in stats["statuses"].items()))
+    for kind, stats in report.get("accounting", {}).items():
+        sources = " · ".join(f"{count:,} {name}" for name, count in stats["sources"].items())
+        lines.append(f"{kind.capitalize()} OpenRouter accounting · {stats['lookups']:,} lookups · {sources}")
+        if stats["http_status"]:
+            lines.append("  " + " · ".join(f"HTTP {status} ({count:,})" for status, count in stats["http_status"].items()))
+    if settlements := report.get("adopted_replies"):
+        lines.append(f"Verified saved replies · {_adopted_text(settlements)}")
+        if earlier_only := settlements["requests"] - settlements["with_provider_observation"]:
+            lines.append(f"  {earlier_only:,} linked to requests outside the selected captures")
+        if conflicts := settlements["conflicting_requests"]:
+            lines.append(f"  {conflicts:,} conflicting requests omitted")
+        if len(settlements["routes"]) == 1:
+            lines.append(f"  {_route_label(settlements['routes'][0])}")
+        else:
+            lines.extend(f"  {_route_label(row)} · {_adopted_text(row)}" for row in settlements["routes"])
     if report["timing"]:
         lines.append("Observed timing distributions")
         lines.extend(f"  {_LABELS[key]} · {_timing_text(stats)}" for key, stats in report["timing"].items())
     if report["routes"]:
         lines.append("Native routes · resolution to finish")
         for row in report["routes"]:
-            route = f"{row['configured_instance'] or row['provider'] or 'unknown'}:{row['model'] or 'unknown'}"
-            if row["destination_revision"]:
-                route += f" · destination {row['destination_revision'][:8]}"
-            lines.append(f"  {route} · {_outcome_text(row)} · {_timing_text(row['resolution_to_finish'])}")
+            lines.append(f"  {_route_label(row)} · {_outcome_text(row)} · {_timing_text(row['resolution_to_finish'])}")
             tokens = [
                 f"{values['total']:,} {label} ({values['reported']}/{row['attempts']} reported)"
                 for key, label in zip(_TOKEN_KEYS, ("input", "output", "cached input"), strict=True)

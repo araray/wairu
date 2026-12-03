@@ -4183,7 +4183,10 @@ private capture into model requests, time to first streamed text, provider
 adapter time, approval waits, and tool invocations. The wall time merges
 overlapping windows, while combined time adds each measured duration. First
 text timing in a private capture requires a closing observation for that
-request. The report separates unmeasured windows and time
+request. OpenRouter accounting timing shows the duration of individual lookups
+and the interval from a pending dispatch lookup to a successful recovery lookup
+in the same capture. Recovery that spans files has no single measured interval.
+The report surfaces unmeasured windows and time
 outside known categories. Omit `--tree` for JSON with the longest windows and
 their capture-relative offsets.
 Use `/trace timing latest` for this conversation's latest saved capture. In
@@ -4207,6 +4210,13 @@ unmeasured windows separately. Route rows cover resolution through finish
 and group attempts by configured instance, model and destination revision
 when known. Route rows show provider-reported token counts and coverage.
 Returned adapter attempts can still belong to a turn that later failed.
+
+For registered private captures, the metrics include verified saved replies,
+their native token counts and the settled amount by route and quoted effort.
+An original capture and its resume count the same settled request once. A
+resume can contribute a verified reply even when the original capture is
+outside the selection. The report also shows the original provider outcomes
+and counts accounting lookups by source and HTTP status.
 
 The report marks interrupted, replaced, missing and duplicate captures.
 Shareable exports contribute their own outcome counts and keep their timings

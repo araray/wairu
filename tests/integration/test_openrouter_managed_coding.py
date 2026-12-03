@@ -348,6 +348,16 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     assert successor["earlier_reply_adoptions"] == [adopted["reply_adoption"]]
     assert adopted["reply_adoption"]["request_sequence"] == original_at
     assert adopted["reply_adoption"]["settled_nano_usd"] == 357
+    combined = json.loads(invoke("trace", "metrics", str(dispatch_trace), str(recovered_trace)).stdout)
+    settled = combined["adopted_replies"]
+    assert settled["requests"] == settled["with_provider_observation"] == 1
+    assert settled["usage"] == adopted["usage"] and settled["settled_nano_usd"] == 357
+    assert settled["routes"][0]["configured_instance"] == "router-fixture"
+    assert combined["provider_attempts"]["native"]["attempts"] == 2
+    assert combined["provider_attempts"]["native"]["outcomes"]["unconfirmed"] == 1
+    only_resume = json.loads(invoke("trace", "metrics", str(recovered_trace)).stdout)["adopted_replies"]
+    assert only_resume["requests"] == 1 and only_resume["with_provider_observation"] == 0
+    assert only_resume["settled_nano_usd"] == 357
     replay_trace = source.with_name("accounting-replayed.jsonl")
     replay = invoke(*resume, "--trace-file", str(replay_trace), "--trace-http")
     assert replay.exit_code == 0 and len(wire) == 2
@@ -376,6 +386,8 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0, 0, 0, 0))
     invoke, start, budget, source, wire, accounting, _ = coding
     target = router_script["unavailable_accounting"] = "gen-tool-fixture-1"
+    router_script.update(reasoning={"supported_efforts": ["low"]},
+                         catalog_parameters=["max_tokens", "tools", "reasoning"])
     trace = source.with_name("accounting-in-band.jsonl")
 
     def publish_charge(generation):
@@ -385,7 +397,7 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
             del router_script["unavailable_accounting"]
 
     router_script["on_accounting"] = publish_charge
-    result = invoke(*start, "--trace-file", str(trace), "--trace-http")
+    result = invoke(*start, "--effort", "low", "--trace-file", str(trace), "--trace-http")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["response"] == "Updated the file."
     assert source.read_text() == "answer = 1\n" and len(wire) == 2
@@ -422,6 +434,12 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     copy.chmod(0o600)
     copied = json.loads(invoke("trace", "context", str(copy)).stdout)
     assert "reply_adoption" not in copied["attempts"][0]
+    metrics = json.loads(invoke("trace", "metrics", str(copy), str(trace)).stdout)
+    assert [row["state"] for row in metrics["captures"]] == ["read", "duplicate"]
+    assert metrics["adopted_replies"]["requests"] == 1
+    assert metrics["adopted_replies"]["routes"][0]["reasoning_effort"] == "low"
+    assert metrics["accounting"]["native"]["lookups"] == 6
+    assert metrics["timing"]["accounting_recovery"]["measured"] == 1
     outside = trace.parent / "other-workspace"
     outside.mkdir()
     with monkeypatch.context() as foreign:

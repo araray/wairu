@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
 
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_tool_calls import TraceBoundary, ToolTraceCall, observed_call, observed_interval
 
@@ -16,6 +17,8 @@ _LABELS = {
     "provider_adapter": "Provider adapter windows",
     "approval_wait": "Approval waits",
     "tool_invocation": "Tool invocations",
+    "accounting_lookup": "OpenRouter accounting lookups",
+    "accounting_recovery": "OpenRouter accounting recovery within a capture",
 }
 
 
@@ -43,6 +46,7 @@ class TraceTiming:
         self.clock_invalid = False
         self.opening = self.closing = None
         self.host, self.provider, self.tools = {}, {}, {}
+        self.accounting_lookups, self.accounting_recoveries = [], {}
 
     def observe(self, row):
         if self.clock_invalid:
@@ -63,6 +67,8 @@ class TraceTiming:
         elif kind == "provider.observation":
             phases = self.provider.setdefault(row["provider_attempt"], {})
             _record_once(phases, row["phase"], boundary)
+        elif kind == ACCOUNTING_LOOKUP:
+            self._accounting_lookup(row, boundary)
         elif kind in _HOST_ATTEMPT and type(attempt := row.get("attempt")) is int and attempt > 0:
             group = self.host.setdefault(attempt, {})
             _record_once(group, kind, boundary)
@@ -75,6 +81,20 @@ class TraceTiming:
                 _record_once(group, "first_stream_text", sample)
         elif (call := observed_call(row)) is not None:
             self.tools.setdefault(call, ToolTraceCall(call)).observe(row, self.gaps)
+
+    def _accounting_lookup(self, row, boundary):
+        request, elapsed = row["journal_seq"], row["lookup_ns"]
+        span = None
+        if boundary is not None and elapsed <= boundary.elapsed_ns:
+            span = boundary.elapsed_ns - elapsed, boundary.elapsed_ns
+        self.accounting_lookups.append((f"Request #{request} · {row['source']} lookup", span))
+        if row["source"] == "dispatch":
+            if row.get("status_code") == 404 or row["outcome"] == "timed_out":
+                _record_once(self.accounting_recoveries.setdefault(request, {}), "pending", boundary)
+        else:
+            recovery = self.accounting_recoveries.setdefault(request, {})
+            if row["outcome"] == "received":
+                _record_once(recovery, "received", boundary)
 
     def _host_windows(self):
         if self.clock_invalid:
@@ -105,6 +125,17 @@ class TraceTiming:
                 groups["approval_wait"].append((reference, windows["approval_wait_ns"]))
             if any(kind.startswith("effect.") for kind in call.boundaries):
                 groups["tool_invocation"].append((reference, windows["invocation_ns"]))
+        if self.accounting_lookups:
+            groups["accounting_lookup"] = list(self.accounting_lookups)
+        else:
+            del groups["accounting_lookup"]
+        if self.accounting_recoveries:
+            groups["accounting_recovery"] = [
+                (f"Request #{at}", observed_interval(row.get("pending"), row.get("received")))
+                for at, row in self.accounting_recoveries.items()
+            ]
+        else:
+            del groups["accounting_recovery"]
         return groups
 
     def report(self, trace):
