@@ -786,12 +786,19 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
     workspace = str(tmp_path.resolve())
     journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
 
+    def served_decision(question, revision, *, carry=None):
+        ballot = decision(question, revision, carry=carry)
+        ballot["seats"][1]["resolved"] = "provider-private:model-author"
+        ballot["seats"][2]["resolved"] = "provider-private:model-maintainer"
+        ballot["support"] = {ballot["recommendation"]: {"distinct_routes": 2, "distinct_model_identities": 2}}
+        return ballot
+
     async def seal():
         older = None
         for parent, question in (("owner", "Older review question"), ("owner", "Newer review question"),
                                  ("peer", "Another conversation question")):
             writer = JournalWriter(journal, workspace, parent, "council")
-            ballot = decision(question, 1)
+            ballot = served_decision(question, 1)
             if question == "Older review question":
                 ballot["seats"][1]["ballot"]["strongest_objection"] = "Earlier author objection"
             await writer.record("open", "council.opened", {"conversation_id": parent, "question": question,
@@ -804,7 +811,7 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
             rounds = [ballot]
             if question == "Older review question":
                 older = writer.id
-                revised = decision(question, 2, carry=1)
+                revised = served_decision(question, 2, carry=1)
                 revised["seats"][1]["ballot"]["strongest_objection"] = "Latest rollout objection"
                 reviewer = revised["seats"][0]
                 reviewer["carried_from"]["seal_seq"] = first_seal
@@ -818,6 +825,7 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
     exported = council_http.cli("council", "ballots", older, "author-private", "--json")
     assert exported["round"] == 2 and exported["seal_seq"] == 6
     assert [vote["label"] for vote in exported["seats"]] == ["author-private"]
+    assert exported["recommendation_sensitivity"]["minimum_omitted_seats"] == 1
     run_terminal_case(
         [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"],
         council_http.env,
@@ -827,7 +835,8 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
             (b"Enter sends", b"Which verifier should I use?\x1b[15~"),
             (b"Council history", b"\x1b[B\r"),
             ((b"Tab to scroll memo", b"Older review question"), b"\x1b[F\x1b[A\r"),
-            ((b"ballots \xc2\xb7 round 2/2", b"Carried from round 1", b"source seal #4"), b"\x1b[B\r"),
+            ((b"ballots \xc2\xb7 round 2/2", b"Recommendation sensitivity", b"Carried from round 1", b"source seal #4"),
+             b"\x1b[B\r"),
             (b"Latest rollout objection", b"["),
             (b"Earlier author", b"\x1b"),
             (b"Tab to scroll memo", b"\r"),

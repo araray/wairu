@@ -5629,6 +5629,13 @@ and verified return or carry receipt. A return can link to its request and
 attempt. A carry links to its earlier seal. Late replies and votes in an
 unsealed round stay in the live council view.
 
+When an ordinary vote produces a recommendation, the private ballot view and
+memo show the smallest number of supporting seats whose absence could invalidate
+that recommendation. They identify seats and groups served by the same recorded model
+whose absence would change the outcome. The calculation keeps the remaining
+votes and original quorum fixed. JSON lists each scenario, the remaining
+counts, and the checks that fail.
+
 ### Bring a council decision into chat
 
 Use `/council discuss` to draft a question about the latest sealed decision in

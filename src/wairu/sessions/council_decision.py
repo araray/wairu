@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 
 def council_quorum(policy: dict, seats: list[str]) -> dict:
     """Validate a preset's quorum and freeze required seats in roster order."""
@@ -113,6 +115,100 @@ def model_identity(record: dict) -> tuple[str, str]:
     if proof := record.get("openrouter_spend"):
         return "openrouter", proof.get("billed_model") or record.get("reported_model") or model
     return adapter, record.get("reported_model") or model
+
+
+def voting_support(agreeing: list[dict], minimum: int, required: list[str]) -> dict:
+    """Evaluate the ordinary voting rules with a fixed roster quorum."""
+    seats = {row["seat"] for row in agreeing}
+    routes = len({row["resolved"] for row in agreeing})
+    models = len({model_identity(row) for row in agreeing})
+    missing = [seat for seat in required if seat not in seats]
+    checks = {
+        "minimum_votes": len(agreeing) >= minimum,
+        "required_seats": not missing,
+        "serving_routes": routes >= 2,
+        "model_diversity": models >= 2,
+    }
+    return {
+        "votes": len(agreeing), "distinct_routes": routes, "distinct_model_identities": models,
+        "missing_required_seats": missing, "failed_checks": [name for name, passed in checks.items() if not passed],
+    }
+
+
+def sealed_recommendation_sensitivity(decision: dict, *, seat_ids: dict) -> dict | None:
+    """Recheck an ordinary recommendation after omitting some sealed support."""
+    choice = decision["recommendation"]
+    if choice is None or decision.get("decision_stage") or decision["status"] != "advisory":
+        return None
+    records = decision["seats"]
+    agreeing = [row for row in records if row["status"] == "voted" and row["ballot"]["choice"] == choice]
+    for row in agreeing:
+        resolved = row.get("resolved")
+        adapter, _, model = resolved.partition(":") if isinstance(resolved, str) else ("", "", "")
+        if not adapter or not model:
+            return {"status": "unavailable"}
+    policy = decision.get("quorum", {})
+    minimum = policy.get("minimum_votes", len(records) // 2 + 1)
+    required = policy.get("required_seats", [])
+    baseline = voting_support(agreeing, minimum, required)
+    sealed = decision.get("support", {}).get(choice, {})
+    counts = ("distinct_routes", "distinct_model_identities")
+    if baseline["failed_checks"] or any(sealed.get(key) != baseline[key] for key in counts):
+        return {"status": "unavailable"}
+
+    by_model: dict[tuple[str, str], list[str]] = {}
+    for row in agreeing:
+        by_model.setdefault(model_identity(row), []).append(row["seat"])
+
+    def omit(seats: list[str]) -> dict:
+        support = voting_support([row for row in agreeing if row["seat"] not in seats], minimum, required)
+        support["missing_required_seats"] = [seat_ids[seat] for seat in support["missing_required_seats"]]
+        return {"omitted_seats": [seat_ids[seat] for seat in seats], **support}
+
+    count = len(agreeing)
+    # To erase diversity, retain just the largest group and omit all other supporters.
+    route_sizes = Counter(row["resolved"] for row in agreeing)
+    smallest_loss = min(count - minimum + 1,
+                        count - max(route_sizes.values()),
+                        count - max(map(len, by_model.values())))
+    return {
+        "status": "available", "minimum_votes": minimum,
+        "minimum_omitted_seats": 1 if required else smallest_loss,
+        "seat_omissions": [omit([row["seat"]]) for row in agreeing],
+        "model_omissions": [omit(seats) for seats in by_model.values()],
+    }
+
+
+def sensitivity_explanation(report: dict, *, seat_label=str) -> list[str]:
+    """Describe the omissions that would invalidate the sealed recommendation."""
+    if report["status"] == "unavailable":
+        return ["Recommendation sensitivity unavailable for this seal."]
+    minimum = report["minimum_votes"]
+    loss = report["minimum_omitted_seats"]
+    seats = "seat" if loss == 1 else "seats"
+    lines = [f"Recommendation sensitivity · At least {loss} supporting {seats} would have to be absent "
+             f"with the recorded quorum fixed at {minimum} votes."]
+    for group, omissions in (("seat", report["seat_omissions"]), ("model", report["model_omissions"])):
+        blocked = [row for row in omissions if row["failed_checks"]]
+        if not blocked:
+            lines.append(f"Every single {group} omission preserves the recommendation.")
+        for row in blocked:
+            if group == "model" and len(row["omitted_seats"]) == 1:
+                continue  # Already explained by the identical seat omission.
+            names = ", ".join(seat_label(seat) for seat in row["omitted_seats"])
+            failed = row["failed_checks"]
+            reasons = []
+            if "minimum_votes" in failed:
+                reasons.append(f"{row['votes']} votes · need {minimum}")
+            if "required_seats" in failed:
+                reasons.append("missing required support from " + ", ".join(map(seat_label, row["missing_required_seats"])))
+            if "serving_routes" in failed:
+                reasons.append("fewer than 2 serving routes")
+            if "model_diversity" in failed:
+                reasons.append("fewer than 2 model identities")
+            subject = f"Without {names}" if group == "seat" else f"Without the model serving {names}"
+            lines.append(" · ".join([subject, *reasons]))
+    return lines
 
 
 def validate_method_inputs(method, packet, seats, facilitator) -> None:

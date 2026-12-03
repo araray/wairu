@@ -1379,6 +1379,80 @@ def test_recorded_preset_quorum(tmp_path, monkeypatch, minimum, verifier, peer, 
     assert len(provider.calls) == (8 if owner_review else 4)
 
 
+@pytest.mark.parametrize("required", [False, True])
+def test_sealed_recommendation_explains_omitted_seats_and_model_aliases(tmp_path, monkeypatch, required):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    flags = ["--record", "--require-seat", "verifier"] if required else ["--record"]
+    outcomes = {"p:a": ("A", "a", "same-model"), "p:b": ("A", "b", "same-model"), "q:c": ("A", "c"),
+                "r:d": ("A", "d"), "q:e": ("B", "e")}
+    if required:
+        outcomes = {f"{route}#{route.partition(':')[0]}": reply for route, reply in outcomes.items()}
+    run, provider = run_council(
+        tmp_path, monkeypatch, ["one=p/a", "two=p/b", "peer=q/c", "verifier=r/d", "dissent=q/e"],
+        outcomes, *flags,
+    )
+    assert run.exit_code == 0, (run.output, run.exception)
+    decision = json.loads(run.stdout)
+    assert decision["recommendation"] == "A"
+    assert decision["support"]["A"]["distinct_routes"] == 4
+    assert decision["support"]["A"]["distinct_model_identities"] == 3
+    cli = CliRunner()
+    ident = decision["council_id"]
+    ballots = cli.invoke(app, ["council", "ballots", ident, "--json"])
+    assert ballots.exit_code == 0, (ballots.output, ballots.exception)
+    sensitivity = json.loads(ballots.stdout)["recommendation_sensitivity"]
+    assert sensitivity["minimum_votes"] == 3
+    assert sensitivity["minimum_omitted_seats"] == (1 if required else 2)
+    assert [row["omitted_seats"] for row in sensitivity["seat_omissions"]] == [[1], [2], [3], [4]]
+    assert [row["failed_checks"] for row in sensitivity["seat_omissions"]] == [
+        [], [], [], ["required_seats"] if required else [],
+    ]
+    assert sensitivity["seat_omissions"][-1]["missing_required_seats"] == ([4] if required else [])
+    aliases, *_ = sensitivity["model_omissions"]
+    assert aliases == {"omitted_seats": [1, 2], "votes": 2, "distinct_routes": 2, "distinct_model_identities": 2,
+                       "missing_required_seats": [], "failed_checks": ["minimum_votes"]}
+
+    private = cli.invoke(app, ["council", "memo", ident, "--format", "json"])
+    assert private.exit_code == 0, private.output
+    assert json.loads(private.stdout)["rounds"][0]["recommendation_sensitivity"] == sensitivity
+    public = cli.invoke(app, ["council", "memo", ident, "--format", "json", "--shareable"])
+    assert public.exit_code == 0, public.output
+    assert "recommendation_sensitivity" not in json.loads(public.stdout)["rounds"][0]
+    for args in (["ballots", ident], ["memo", ident]):
+        rendered = cli.invoke(app, ["council", *args])
+        assert rendered.exit_code == 0, rendered.output
+        assert "Without the model serving one, two · 2 votes · need 3" in rendered.stdout
+        if required:
+            assert "Without verifier · missing required support from verifier" in rendered.stdout
+        else:
+            assert "Every single seat omission preserves the recommendation." in rendered.stdout
+    filtered = cli.invoke(app, ["council", "ballots", ident, "one"])
+    assert filtered.exit_code == 0, filtered.output
+    assert "Without the model serving one, Seat 2 · 2 votes · need 3" in filtered.stdout
+    assert len(provider.calls) == 5
+
+
+def test_sealed_recommendation_can_depend_on_one_distinct_model(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    run, _ = run_council(
+        tmp_path, monkeypatch, ["one=p/a", "two=p/b", "three=p/c", "four=q/d", "dissent=q/e"],
+        {"p:a": ("A", "a", "shared"), "p:b": ("A", "b", "shared"), "p:c": ("A", "c", "shared"),
+         "q:d": ("A", "d"), "q:e": ("B", "e")}, "--record",
+    )
+    assert run.exit_code == 0, run.output
+    decision = json.loads(run.stdout)
+    report = CliRunner().invoke(app, ["council", "ballots", decision["council_id"], "--json"])
+    assert report.exit_code == 0, report.output
+    sensitivity = json.loads(report.stdout)["recommendation_sensitivity"]
+    assert sensitivity["minimum_omitted_seats"] == 1
+    assert sensitivity["seat_omissions"][-1] == {
+        "omitted_seats": [4], "votes": 3, "distinct_routes": 3, "distinct_model_identities": 1,
+        "missing_required_seats": [], "failed_checks": ["model_diversity"],
+    }
+
+
 def test_explicit_roster_quorum_pins_a_draft_and_recording(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))

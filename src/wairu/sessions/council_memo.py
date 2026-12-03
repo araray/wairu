@@ -7,7 +7,13 @@ import json
 import re
 from uuid import UUID
 
-from wairu.sessions.council_decision import METHODS, quorum_explanation, sealed_quorum_evidence
+from wairu.sessions.council_decision import (
+    METHODS,
+    quorum_explanation,
+    sealed_quorum_evidence,
+    sealed_recommendation_sensitivity,
+    sensitivity_explanation,
+)
 from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
@@ -204,10 +210,15 @@ def format_council_ballots(report):
     ]
     recommendation = options.get(report["recommendation"])
     lines.append(f"Outcome · {report['status']}" + (f" · Recommendation {recommendation}" if recommendation else ""))
+    names = {vote["seat"]: vote["label"] for vote in report["seats"]}
+
+    def seat_label(number):
+        return names.get(number, f"Seat {number}")
+
     if quorum := report.get("quorum"):
-        names = {vote["seat"]: vote["label"] for vote in report["seats"]}
-        lines.extend(quorum_explanation(quorum, option_label=options.__getitem__,
-                                        seat_label=lambda number: names.get(number, f"Seat {number}")))
+        lines.extend(quorum_explanation(quorum, option_label=options.__getitem__, seat_label=seat_label))
+    if sensitivity := report.get("recommendation_sensitivity"):
+        lines.extend(sensitivity_explanation(sensitivity, seat_label=seat_label))
     for vote in report["seats"]:
         name = f"Seat {vote['seat']} · {vote['label']}"
         stance = options.get(vote["choice"], vote["status"].replace("_", " "))
@@ -363,6 +374,8 @@ def _project_ballot_rounds(rounds, seals, options, *, shareable):
             summary["quorum"] = quorum
         if not shareable:
             summary.update(question=decision["question"], seal_seq=at, seal_sha256=contract_digest(seal))
+            if sensitivity := sealed_recommendation_sensitivity(decision, seat_ids=seats):
+                summary["recommendation_sensitivity"] = sensitivity
             facilitator = decision.get("facilitation") or {}
             if failure := _provider_failure(facilitator):
                 summary["facilitator_failure"] = failure
@@ -535,6 +548,10 @@ def format_council_memo(report: dict) -> str:
         if quorum := decision.get("quorum"):
             names = {vote["seat"]: _md(vote.get("label", f"Seat {vote['seat']}")) for vote in decision["seats"]}
             lines.extend(quorum_explanation(quorum, option_label=options.__getitem__, seat_label=names.__getitem__))
+            lines.append("")
+        if sensitivity := decision.get("recommendation_sensitivity"):
+            names = {vote["seat"]: _md(vote["label"]) for vote in decision["seats"]}
+            lines.extend(f"- {line}" for line in sensitivity_explanation(sensitivity, seat_label=names.__getitem__))
             lines.append("")
         if failure := decision.get("facilitator_failure"):
             lines.extend((f"**Facilitator** {format_provider_failure(failure)}", ""))

@@ -36,10 +36,10 @@ from wairu.sessions.council_decision import (
     decision_stage,
     method_calls,
     method_rounds,
-    model_identity,
     record_method_outcome,
     terminal_seal,
     validate_method_inputs,
+    voting_support,
 )
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
@@ -2012,26 +2012,24 @@ def summarize_round(
     support = {}
     pooled = any(seat.pool_name for seat in seats)
     minimum = quorum["minimum_votes"] if quorum else len(seats) // 2 + 1
+    required = quorum["required_seats"] if quorum else []
     for option in options:
         agreeing = [
             r for r in records if r["status"] == "voted" and r["ballot"]["choice"] == option
         ]
-        resolved = {r["resolved"] for r in agreeing}
-        model_ids = {model_identity(r) for r in agreeing}
+        gate = voting_support(agreeing, minimum, required)
         support[option] = {
-            "distinct_routes": len(resolved),
-            "distinct_model_identities": len(model_ids),
+            "distinct_routes": gate["distinct_routes"],
+            "distinct_model_identities": gate["distinct_model_identities"],
             "route_only_seats": [r["seat"] for r in agreeing if not r.get("reported_model")],
         }
-        missing = []
         if quorum:
-            agreeing_seats = {r["seat"] for r in agreeing}
-            missing = [name for name in quorum["required_seats"] if name not in agreeing_seats]
-            support[option].update(votes_short=max(0, minimum - votes[option]), missing_required_seats=missing)
-        diverse = len(resolved) >= 2 and len(model_ids) >= 2
+            support[option].update(votes_short=max(0, minimum - votes[option]),
+                                   missing_required_seats=gate["missing_required_seats"])
+        diverse = gate["distinct_routes"] >= 2 and gate["distinct_model_identities"] >= 2
         if (pooled or quorum) and votes[option] >= minimum and not diverse:
             support[option]["diversity_shortfall"] = True
-        if votes[option] >= minimum and not missing and diverse:
+        if not gate["failed_checks"]:
             recommendation = option
     return {
         "schema": "wairu.council.round.v1",

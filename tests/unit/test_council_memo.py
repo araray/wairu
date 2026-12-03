@@ -88,6 +88,7 @@ async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
     await writer.record("memo", "council.closed", closed)
 
     private = read_council_memo(journal, workspace, writer.id)
+    assert private["rounds"][0]["recommendation_sensitivity"] == {"status": "unavailable"}
     assert private["source"] == {"id": writer.id, "memo_seq": 4, "memo_sha256": contract_digest(closed)}
     assert private["known_usage"] == {"input_tokens": 9, "output_tokens": 3, "usage_samples": 1}
     assert [entry["seal_seq"] for entry in private["rounds"]] == [2, 3]
