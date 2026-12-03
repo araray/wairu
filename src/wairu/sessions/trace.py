@@ -1210,9 +1210,15 @@ def inspect_trace(
     on_record: Callable[[dict], None] | None = None,
     extent: int | None = None,
     prefix: TracePrefix | None = None,
+    local_replies: bool = False,
 ) -> dict:
     """Summarize a partial or closed run without echoing untrusted file contents."""
     projection = TraceProjection(include_context=include_context)
+    adoptions = None
+    if local_replies:
+        from wairu.sessions.trace_adoption import TraceAdoptions
+
+        adoptions = TraceAdoptions()
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         while extent is None or extent > 0:
             bound = _RECORD_LIMIT + 1 if extent is None else min(extent, _RECORD_LIMIT + 1)
@@ -1227,7 +1233,10 @@ def inspect_trace(
                 prefix.add(line)
             if on_record is not None:
                 on_record(row)
-    return projection.snapshot()
+            if adoptions is not None:
+                adoptions.observe(row)
+        report = projection.snapshot()
+        return adoptions.augment(report, os.fstat(stream.fileno())) if adoptions is not None else report
 
 
 def inspect_context_diff(path: Path, left: str, right: str, *, against: Path | None = None) -> dict:
@@ -1236,14 +1245,15 @@ def inspect_context_diff(path: Path, left: str, right: str, *, against: Path | N
     return compare_contexts(report, left, right, against=other)
 
 
-def inspect_context_progression(path: Path | BinaryIO, *, extent: int | None = None) -> dict:
+def inspect_context_progression(path: Path | BinaryIO, *, extent: int | None = None, local_replies: bool = False) -> dict:
     from wairu.sessions.trace_context import context_progression
 
-    return context_progression(inspect_trace(path, extent=extent, include_context=True))
+    return context_progression(inspect_trace(path, extent=extent, include_context=True, local_replies=local_replies))
 
 
 def format_trace(summary: dict) -> str:
     from wairu.sessions.recorded_provider import format_native_input
+    from wairu.sessions.trace_adoption import format_reply_adoption
 
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
@@ -1269,6 +1279,7 @@ def format_trace(summary: dict) -> str:
         lines.append(format_darwin_timeline(timeline))
     if accounting := summary.get("accounting"):
         lines.append(format_accounting(accounting))
+    lines.extend(format_reply_adoption(reply) for reply in summary.get("earlier_reply_adoptions", ()))
     instructions = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("instruction_bindings", ())}
     pressure = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("pressure_bindings", ())}
     retries = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("context_retry_bindings", ())}
@@ -1287,6 +1298,8 @@ def format_trace(summary: dict) -> str:
         target = f"{instance}/{attempt['model']}" if attempt["model"] else instance
         timing = f" · {attempt['duration_ns'] / 1_000_000:.1f} ms" if attempt["duration_ns"] is not None else ""
         lines.append(f"{host} · route {attempt['route_ordinal']} · {target} · {attempt['outcome']}{timing}")
+        if adoption := attempt.get("reply_adoption"):
+            lines.append(f"  {format_reply_adoption(adoption)}")
         if at := instructions.get(attempt["attempt"]):
             lines.append(f"  Workspace instructions · journal sequence {at}")
         if at := pressure.get(attempt["attempt"]):

@@ -4576,6 +4576,14 @@ contains metadata only. Use `trace diff` to inspect a particular pair.
 Only allowlisted built-in tool names appear. Incomplete capture is shown
 explicitly, including unobserved positions and unavailable comparisons.
 
+For a private trace registered in the current workspace, the context report
+shows a managed OpenRouter reply as settled when Wairu has adopted it and
+verified its original charge. It shows the provider's initial observation
+alongside the confirmed token counts and fee. When a resumed turn adopts an
+earlier reply, the successor capture links to that request. Use the original
+capture to review its prepared context. The same details appear in AVUI
+`/trace browse`.
+
 With preparation provenance available, the private report shows message sources
 and where history policy, context budgets, item limits or tool repairs changed
 the input. A native assistant request and its contiguous results are counted as

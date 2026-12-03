@@ -271,6 +271,7 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     assert blocked_lookup["http_status"] == {"404": 2}
     assert blocked_lookup["sources"] == {"dispatch": 1, "recovery": 1}
     assert len(capture["provider_attempts"]) == len(wire)
+    assert all("reply_adoption" not in attempt for attempt in capture["provider_attempts"])
     held = json.loads(invoke("budget", "show", budget, "--attempts").output)
     [pending_charge] = [attempt for attempt in held["attempts"] if attempt["id"] == key]
     assert pending_charge["state"] == "unknown" and pending_charge["completion_saved"] is True
@@ -314,6 +315,8 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     if missing == 2:
         reconciled = invoke("budget", "reconcile", budget, key)
         assert reconciled.exit_code == 0, reconciled.output
+        captured = json.loads(invoke("trace", "show", str(dispatch_trace)).stdout)
+        assert all("reply_adoption" not in attempt for attempt in captured["provider_attempts"])
         text = invoke("turn", "recovery", turn["id"]).output
         assert "Saved OpenRouter reply ready to recover" in text
         lookups = len(accounting)
@@ -337,10 +340,19 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     events = journal.events(workspace, "coding", turn["id"])
     assert sum(row["kind"] == "attempt.reconciled" for row in events) == 1
     assert sum(row["kind"] == "effect.started" for row in events) == 1
+    original = json.loads(invoke("trace", "context", str(dispatch_trace)).stdout)
+    [adopted] = [attempt for attempt in original["attempts"] if attempt.get("reply_adoption")]
+    assert adopted["outcome"] == "settled" and adopted["provider_outcome"] == "unconfirmed"
+    assert adopted["usage"] == {"prompt_tokens": 500, "completion_tokens": 32}
+    successor = json.loads(invoke("trace", "context", str(recovered_trace)).stdout)
+    assert successor["earlier_reply_adoptions"] == [adopted["reply_adoption"]]
+    assert adopted["reply_adoption"]["request_sequence"] == original_at
+    assert adopted["reply_adoption"]["settled_nano_usd"] == 357
     replay_trace = source.with_name("accounting-replayed.jsonl")
     replay = invoke(*resume, "--trace-file", str(replay_trace), "--trace-http")
     assert replay.exit_code == 0 and len(wire) == 2
-    assert "accounting" not in json.loads(invoke("trace", "show", str(replay_trace)).stdout)
+    replayed = json.loads(invoke("trace", "show", str(replay_trace)).stdout)
+    assert "accounting" not in replayed and "earlier_reply_adoptions" not in replayed
 
 
 def test_accounting_trace_exposes_authentication_refusal_without_retry(coding, router_script):
@@ -378,7 +390,8 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     assert json.loads(result.stdout)["response"] == "Updated the file."
     assert source.read_text() == "answer = 1\n" and len(wire) == 2
     assert accounting == [target] * 5 + ["gen-tool-fixture-2"]
-    first, second = json.loads(invoke("trace", "show", str(trace)).stdout)["accounting"]
+    captured = json.loads(invoke("trace", "show", str(trace)).stdout)
+    first, second = captured["accounting"]
     assert first["sources"] == {"dispatch": 1, "recovery": 4} and first["http_status"] == {"404": 4, "200": 1}
     assert second["sources"] == {"dispatch": 1} and second["http_status"] == {"200": 1}
     report = json.loads(invoke("budget", "show", budget, "--attempts").output)
@@ -388,6 +401,40 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     events = journal.events(workspace, "coding", turn["id"])
     assert sum(row["kind"] == "attempt.reconciled" for row in events) == 1
     assert sum(row["kind"] == "effect.started" for row in events) == 1
+    assert captured["provider_attempts"][0]["outcome"] == "unconfirmed"
+    adoption = captured["provider_attempts"][0]["reply_adoption"]
+    assert adoption["usage"] == {"prompt_tokens": 500, "completion_tokens": 32}
+    assert adoption["settled_nano_usd"] == report["attempts"][0]["settled"] == 357
+    assert "reply_adoption" not in captured["provider_attempts"][1]
+    rendered = invoke("trace", "context", str(trace), "--tree")
+    assert rendered.exit_code == 0 and "Saved reply adopted" in rendered.output
+
+    from wairu.sessions.trace_follow import start_trace_follow
+    from wairu.tui.trace_browser import read_browser_snapshot
+
+    _, followed = start_trace_follow(trace)
+    assert followed.report["provider_attempts"][0]["reply_adoption"] == adoption
+    browser, _ = read_browser_snapshot(trace)
+    assert browser["provider_attempts"][0]["reply_adoption"] == adoption
+
+    copy = trace.with_name("unregistered-copy.jsonl")
+    copy.write_bytes(trace.read_bytes())
+    copy.chmod(0o600)
+    copied = json.loads(invoke("trace", "context", str(copy)).stdout)
+    assert "reply_adoption" not in copied["attempts"][0]
+    outside = trace.parent / "other-workspace"
+    outside.mkdir()
+    with monkeypatch.context() as foreign:
+        foreign.chdir(outside)
+        foreign_view = json.loads(invoke("trace", "context", str(trace)).stdout)
+    assert "reply_adoption" not in foreign_view["attempts"][0]
+
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE spend_attempts SET receipt=json_set(receipt, '$.reported_fee_usd', '0.0000003565') "
+                   "WHERE budget=? AND attempt=?", (budget, report["attempts"][0]["id"]))
+    altered = json.loads(invoke("trace", "context", str(trace)).stdout)["attempts"][0]
+    assert altered["outcome"] == "unconfirmed" and "reply_adoption" not in altered
+    assert len(wire) == 2 and len(accounting) == 6
 
 
 def test_extended_budget_wait_recovers_original_reply_past_the_first_poll_sequence(coding, router_script, monkeypatch):

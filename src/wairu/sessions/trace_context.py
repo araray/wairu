@@ -646,6 +646,9 @@ def context_progression(report, *, last=None):
         ) if key in attempt}}
         item["adapter_entry_observed"] = "adapter_entered" in attempt["phases"]
         item["usage"] = {key: attempt[key] for key in _USAGE_FIELDS if key in attempt}
+        if adoption := attempt.get("reply_adoption"):
+            item.update(outcome="settled", provider_outcome=attempt["outcome"], usage=adoption["usage"],
+                        reply_adoption=adoption)
         if "draft_context" in attempt:
             item["draft_context"] = attempt["draft_context"]
         if (sequence := pressure.get(attempt.get("attempt"))) is not None:
@@ -679,6 +682,7 @@ def context_progression(report, *, last=None):
         "missing_capture_events": report["missing_events"],
         "missing_provider_observations": capture.get("missing_observations", 0),
         "unavailable_provider_calls": capture.get("unavailable_calls", []),
+        **({"earlier_reply_adoptions": report["earlier_reply_adoptions"]} if "earlier_reply_adoptions" in report else {}),
         **({"omitted_prefix": omitted} if omitted else {}),
         "attempts": rows,
     }
@@ -686,6 +690,7 @@ def context_progression(report, *, last=None):
 
 def format_context_progression(report, *, capture_state=None):
     from wairu.sessions.recorded_provider import format_native_input
+    from wairu.sessions.trace_adoption import format_reply_adoption
 
     state = capture_state or ("closed" if report["capture_closed"] else "open or interrupted")
     lines = [f"Context progression · capture {state}"]
@@ -700,10 +705,13 @@ def format_context_progression(report, *, capture_state=None):
         lines.append(f"Calls without provider observations · {len(report['unavailable_provider_calls'])}")
     if report.get("draft_context_tracked") and not any("draft_context" in row for row in report["attempts"]):
         lines.append("Tracked draft · no recorded adapter comparison in this view")
+    lines.extend(format_reply_adoption(reply) for reply in report.get("earlier_reply_adoptions", ()))
     for row in report["attempts"]:
         provider = row.get("configured_instance") or row.get("provider") or "unknown provider"
         lines.append(f"Attempt {row['number']} · host call {row['attempt']} · {provider} · "
                      f"{row.get('model') or 'unknown model'} · {row['outcome']}")
+        if adoption := row.get("reply_adoption"):
+            lines.append(f"  {format_reply_adoption(adoption)} · provider observation {row['provider_outcome']}")
         if sequence := row.get("pressure_sequence"):
             lines.append(f"  Launch pressure decision · turn sequence {sequence}")
         requests = row.get("http", {}).get("requests", ())
@@ -742,7 +750,7 @@ def format_context_progression(report, *, capture_state=None):
                     ))
         if draft := row.get("draft_context"):
             lines.extend(_format_draft_difference(draft))
-        if usage := row["usage"]:
+        if (usage := row["usage"]) and not adoption:
             parts = (f"{usage[key]:,} {label}" for key, label in zip(
                 _USAGE_FIELDS, ("prompt", "completion", "cached prompt"), strict=True,
             ) if key in usage)

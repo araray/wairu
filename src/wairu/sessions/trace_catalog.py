@@ -161,7 +161,7 @@ class RecordedTrace:
     def show(self):
         try:
             with open_capture(self.path, binding=self.binding) as (stream, info):
-                return format_trace(inspect_trace(stream, extent=info.st_size))
+                return format_trace(inspect_trace(stream, extent=info.st_size, local_replies=True))
         except OSError:
             raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
 
@@ -180,7 +180,9 @@ class RecordedTrace:
 
         try:
             with open_capture(self.path, binding=self.binding) as (stream, info):
-                return format_context_progression(inspect_context_progression(stream, extent=info.st_size))
+                return format_context_progression(
+                    inspect_context_progression(stream, extent=info.st_size, local_replies=True),
+                )
         except OSError:
             raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
 
@@ -297,6 +299,22 @@ def find_council_capture(journal, workspace, council, run) -> RecordedTrace:
     if not captures:
         raise ValueError("The registered capture is unavailable for this council and workspace")
     return captures[0]
+
+
+def registered_model_capture_in(db, workspace, report):
+    """Find the exact coding or worker capture registered to this workspace."""
+    category = _WORKER_CATEGORY if report.get("worker") else _CATEGORY
+    row = db.execute(
+        "SELECT parent FROM streams WHERE id=? AND workspace=? AND category=?",
+        (report["run"], workspace, category),
+    ).fetchone()
+    if row is None:
+        return None
+    captures = _catalog(db, workspace, row["parent"], category=category, run=report["run"],
+                        turn=report["turn_id"], limit=1)
+    if captures and captures[0].binding.worker == report.get("worker"):
+        return captures[0]
+    return None
 
 
 def workflow_model_captures_in(db, workspace, scope, *, limit=16):

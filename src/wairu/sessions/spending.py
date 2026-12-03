@@ -912,13 +912,13 @@ class BudgetLedger:
                                reported_fee_usd=reported_fee_usd)
 
     def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None,
-                      reported_fee_usd=None):
-        """Verify within the caller's transaction, including approval writes."""
+                      reported_fee_usd=None) -> int:
+        """Verify within the caller's transaction and return the settled amount in nanoUSD."""
         if any(type(count) is not int or count < 0 for count in usage.values()):
             raise ValueError("Invalid saved provider usage")
         self._budget(db, budget)
         row = db.execute(
-            "SELECT state, receipt, quote FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+            "SELECT state, receipt, quote, amount FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
             (budget, attempt, owner),
         ).fetchone()
         if not row or row["state"] != "settled":
@@ -943,6 +943,7 @@ class BudgetLedger:
             expected = {key: value for key, value in quote.items() if key != "output_limit"}
             if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:
                 raise ValueError("The charge differs from the recorded pool tariff or configured instance")
+        return int(row["amount"])
 
 
 class BudgetGuard:

@@ -18,6 +18,7 @@ from wairu.host.job_access import plain_output
 from wairu.sessions.journal import default_journal
 from wairu.sessions.trace import TracePrefix
 from wairu.sessions.trace_accounting import format_accounting
+from wairu.sessions.trace_adoption import format_reply_adoption
 from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, context_progression, format_context_diff, format_context_progression
 from wairu.sessions.trace_council_inputs import (
@@ -50,7 +51,7 @@ def read_browser_snapshot(path: Path, *, binding=None) -> tuple[dict, tuple[int,
     prefix = TracePrefix()
     with open_capture(path, binding=binding) as (stream, info):
         snapshot = read_trace_report(stream, include_context=True, on_record=timing.observe,
-                                     extent=info.st_size, prefix=prefix)
+                                     extent=info.st_size, prefix=prefix, local_replies=True)
     return timing.augment(snapshot), prefix.checkpoint()
 
 
@@ -256,7 +257,8 @@ class TraceBrowser(Stack):
         self.tool_calls = {} if self.portable else {f"call:{item['call']}": item for item in report.get("tool_calls", ())}
         overview = ["darwin"] if "darwin_timeline" in report else []
         accounting = ["accounting"] if report.get("accounting") else []
-        self.row_keys = [*overview, *self.attempt_indices, *accounting, *self.effects, *self.tool_calls]
+        context = ["context"] if report.get("earlier_reply_adoptions") else []
+        self.row_keys = [*overview, *self.attempt_indices, *context, *accounting, *self.effects, *self.tool_calls]
         self.row_positions = {key: index for index, key in enumerate(self.row_keys)}
 
     def _initial_detail(self):
@@ -266,6 +268,9 @@ class TraceBrowser(Stack):
         elif self.attempts:
             self.detail_attempt = (next(iter(self.attempt_indices)), None)
             self._show_attempt()
+        elif self.report.get("earlier_reply_adoptions"):
+            self.detail_overview = "context"
+            self._show_overview()
         elif self.report.get("accounting"):
             self.detail_overview = "accounting"
             self._show_overview()
@@ -452,9 +457,13 @@ class TraceBrowser(Stack):
                 label = "Darwin iterations"
             elif key == "accounting":
                 label = f"OpenRouter accounting · {sum(row['lookups'] for row in self.report['accounting'])} lookups"
+            elif key == "context":
+                label = "Saved replies from earlier requests"
             elif key in self.attempt_indices:
                 index = self.attempt_indices[key]
-                label = f"{self._route(index)} · {self.attempts[index]['outcome']}"
+                attempt = self.attempts[index]
+                outcome = "settled" if attempt.get("reply_adoption") else attempt["outcome"]
+                label = f"{self._route(index)} · {outcome}"
             elif key in self.effects:
                 label = describe_effect_link(self.effects[key])
             else:
@@ -616,7 +625,9 @@ class TraceBrowser(Stack):
             ("prompt_tokens", "input tokens"), ("cached_prompt_tokens", "cached input tokens"),
             ("completion_tokens", "output tokens"),
         ) if key in item]
-        if usage:
+        if adoption := item.get("reply_adoption"):
+            sections.append(format_reply_adoption(adoption))
+        elif usage:
             sections.append("Reported usage · " + " · ".join(usage))
         selector = str(index + 1)
         if "http" in item:
@@ -644,7 +655,7 @@ class TraceBrowser(Stack):
         elif key in ("next", "previous"):
             self.page_start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate(reset=True)
-        elif key in {"darwin", "accounting"}:
+        elif key in {"darwin", "accounting", "context"}:
             self.detail_overview = key
             self.detail_tool = self.detail_attempt = None
             self._show_overview()

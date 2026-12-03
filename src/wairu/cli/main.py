@@ -760,7 +760,7 @@ def trace(
             report = inspect_http_retention(path, left)
             typer.echo(format_http_retention(report) if tree else json.dumps(report, indent=2))
         elif action == "show" and left is None and right is None:
-            summary = read_trace_report(path)
+            summary = read_trace_report(path, local_replies=True)
             typer.echo(format_trace_report(summary) if tree else json.dumps(summary, indent=2))
         elif action == "follow" and left is None and right is None and not tree:
             from wairu.sessions.trace_follow import follow_trace
@@ -838,7 +838,7 @@ def trace(
         elif action == "context" and left is None and right is None:
             from wairu.sessions.trace_context import format_context_progression
 
-            report = inspect_context_progression(path)
+            report = inspect_context_progression(path, local_replies=True)
             typer.echo(format_context_progression(report) if tree else json.dumps(report, indent=2))
         elif action == "tools" and right is None:
             surfaces = inspect_tool_surfaces(read_trace_report(path, include_context=True), left)

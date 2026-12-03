@@ -46,11 +46,14 @@ class TraceBinding:
     council_id: str | None = None
     workflow_model: dict | None = None
 
-    def verify(self, stream, info):
+    def verify_file(self, info):
         if (info.st_dev, info.st_ino) != (self.device, self.inode):
             raise TraceSourceChanged("Recorded trace file was replaced")
         if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
             raise TraceSourceChanged("Recorded trace file is no longer private")
+
+    def verify(self, stream, info):
+        self.verify_file(info)
         header = TraceProjection()
         header.accept_line(stream.readline(_RECORD_LIMIT + 1))
         if (header.run_id, header.turn_id, header.worker, header.council_id, header.workflow_model) != (
@@ -95,7 +98,7 @@ class TraceFollower:
     """Keep one projection and byte cursor, with only a short-lived read descriptor."""
 
     def __init__(self, path: Path, *, binding: TraceBinding | None = None, include_context=True, on_record=None,
-                 nofollow=False):
+                 nofollow=False, local_replies=False):
         try:
             self.path = path.expanduser().absolute()
         except RuntimeError as exc:
@@ -106,6 +109,11 @@ class TraceFollower:
         self.timing = TraceTiming()
         self.binding = binding
         self.nofollow = nofollow
+        self.adoptions = None
+        if local_replies:
+            from wairu.sessions.trace_adoption import TraceAdoptions
+
+            self.adoptions = TraceAdoptions()
         self.identity: tuple[int, int] | None = None
         self.header = b""
         self.tail: tuple[int, bytes] | None = None
@@ -138,6 +146,8 @@ class TraceFollower:
         timed = include_timing or state in ("closed", "interrupted")
         if include_report and (self.published_sequence != self.projection.seq or (timed and not self.published_timing)):
             report = self.projection.snapshot()
+            if self.adoptions is not None:
+                self.adoptions.augment(report, info)
             if timed:
                 self.timing.augment(report)
             self.published_sequence = self.projection.seq
@@ -165,6 +175,8 @@ class TraceFollower:
             self.offset += len(raw)
             if self.on_record is not None:
                 self.on_record(row)
+            if self.adoptions is not None:
+                self.adoptions.observe(row)
         return self.offset < extent
 
     def _state(self, stream):
@@ -183,7 +195,7 @@ class TraceFollower:
 
 
 def start_trace_follow(path: Path, *, binding: TraceBinding | None = None) -> tuple[TraceFollower, TraceFollowUpdate]:
-    follower = TraceFollower(path, binding=binding)
+    follower = TraceFollower(path, binding=binding, local_replies=True)
     return follower, follower.poll()
 
 

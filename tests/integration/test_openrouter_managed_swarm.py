@@ -217,6 +217,14 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
                 if row.get("trace", {}).get("type") == "accounting.lookup" and row["generation"] == 2]
     assert lookup["link"] == "verified" and lookup["attempt_at"] == origin["sequence"]
     assert lookup["trace"]["status_code"] == 200 and lookup["trace"]["source"] == "recovery"
+    captures = [json.loads(invoke("trace", "context", str(path)).stdout) for path in trace_dir.glob("*.jsonl")]
+    [original] = [attempt["reply_adoption"] for capture in captures for attempt in capture["attempts"]
+                  if "reply_adoption" in attempt]
+    [successor] = [adoption for capture in captures for adoption in capture.get("earlier_reply_adoptions", ())]
+    assert original == successor
+    assert original["request_sequence"] == origin["sequence"] and original["request_generation"] == 1
+    assert original["settled_nano_usd"] == 357 and original["usage"]["completion_tokens"] == 32
+    assert len(wire) == 2 and len(accounting) == 3
 
 
 def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(coding, router_script):
@@ -247,7 +255,9 @@ def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(c
 def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_script, monkeypatch, hold_worker_reply):
     from wairu.sessions.swarm_receipts import read_swarm
 
-    invoke, start, budget, _, wire, accounting, _ = coding
+    invoke, start, budget, source, wire, accounting, _ = coding
+    dispatch_trace = source.with_name("parent-before-worker-adoption.jsonl")
+    resume_trace = source.with_name("parent-after-worker-adoption.jsonl")
     if hold_worker_reply:
         monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
         monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0,))
@@ -281,7 +291,9 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
 
     router_script["respond"] = respond
     command = tuple("agent_swarm,read_file_lines" if arg == "edit_file" else arg for arg in start[:-1])
-    result = invoke("--swarm", *command, "Have two independent reviewers inspect fixture.py and summarize their results.")
+    capture = ("--trace-file", str(dispatch_trace), "--trace-workers") if hold_worker_reply else ()
+    result = invoke("--swarm", *capture, *command,
+                    "Have two independent reviewers inspect fixture.py and summarize their results.")
     journal, workspace = default_journal(), str(Path.cwd())
     [batch] = journal.streams(workspace, "swarm")
     if hold_worker_reply:
@@ -311,6 +323,7 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
         result = invoke(
             "--engine", "lite", "--model", f"router-fixture:{MODEL}", "--allowed-tools", "agent_swarm,read_file_lines",
             "--output-format", "json", "--resume-turn", parent["id"], "--swarm-retry", selection,
+            "--trace-file", str(resume_trace), "--trace-workers",
         )
         assert result.exit_code == 0, result.output
         after = read_swarm(journal, workspace, batch["id"])
@@ -319,6 +332,19 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
         [verified_read] = read_receipts(journal, workspace, batch["id"], member=parked["ordinal"])
         assert verified_read["id"] == original_read["id"] and verified_read["confirmation"]
         assert accounting.count(delayed) >= 3
+        before = [
+            json.loads(invoke("trace", "show", str(path)).stdout)
+            for path in dispatch_trace.with_name(dispatch_trace.name + ".workers").glob("*.jsonl")
+        ]
+        assert len(before) == 2
+        [parked_capture] = [capture for capture in before if capture["worker"]["member"] == parked["ordinal"]]
+        [sibling_capture] = [capture for capture in before if capture["worker"]["member"] == sibling["ordinal"]]
+        assert all("reply_adoption" not in attempt for attempt in sibling_capture["provider_attempts"])
+        [adoption] = [attempt["reply_adoption"] for attempt in parked_capture["provider_attempts"]
+                      if "reply_adoption" in attempt]
+        [successor_path] = resume_trace.with_name(resume_trace.name + ".workers").glob("*.jsonl")
+        successor = json.loads(invoke("trace", "context", str(successor_path)).stdout)
+        assert successor["earlier_reply_adoptions"] == [adoption]
     else:
         members = read_swarm(journal, workspace, batch["id"])["members"]
         assert [member["file_reads"] for member in members] == [{"confirmed": 1, "unconfirmed": 0}] * 2

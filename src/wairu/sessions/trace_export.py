@@ -361,7 +361,7 @@ def _read_shareable(stream, extent=None):
 
 def read_trace_report(
     path: Path | BufferedReader, *, include_context: bool = False, on_record: Callable[[dict], None] | None = None,
-    extent: int | None = None, prefix: TracePrefix | None = None,
+    extent: int | None = None, prefix: TracePrefix | None = None, local_replies: bool = False,
 ) -> dict:
     """Open a native trace or an exported report from the same entry point."""
     if extent is not None and extent < 0:
@@ -369,7 +369,8 @@ def read_trace_report(
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         if stream.peek(max(map(len, _PREFIXES))).startswith(_PREFIXES):
             return _read_shareable(stream, extent)
-        return inspect_trace(stream, include_context=include_context, on_record=on_record, extent=extent, prefix=prefix)
+        return inspect_trace(stream, include_context=include_context, on_record=on_record, extent=extent, prefix=prefix,
+                             local_replies=local_replies)
 
 
 def format_trace_report(report: dict) -> str:
