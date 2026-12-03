@@ -82,6 +82,75 @@ def test_openrouter_swarm_rejects_an_endpoint_without_native_tools(coding, route
     assert not report["attempts"]
 
 
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires a forked worker interruption")
+def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_loss(coding, router_script):
+    from llmcore.api import LLMCore
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    if not hasattr(LLMCore, "recover_openrouter_native_completion"):
+        pytest.skip("Requires delayed native OpenRouter recovery")
+    invoke, _, budget, source, wire, accounting, _ = coding
+    journal, workspace = default_journal(), str(Path.cwd())
+    context = multiprocessing.get_context("fork")
+    ready = context.Event()
+    stalled = context.Event()
+    sent = source.with_name("worker-requests-before-kill.json")
+
+    def respond(body):
+        if len(wire) == 1:
+            args = json.dumps({"path": "fixture.py", "offset": 1, "limit": 1})
+            return 200, [({"tool_calls": [{"index": 0, "id": "inspect", "type": "function",
+                                           "function": {"name": "read_file_lines", "arguments": args}}]}, "tool_calls")]
+        assert len(wire) == 2
+        [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
+        assert feedback["tool_call_id"] == "inspect" and "answer = 0" in feedback["content"]
+        return 200, [({"content": "Source verified. GOAL_COMPLETE"}, "stop")]
+
+    def cut_after_stage(generation):
+        if generation != "gen-tool-fixture-2":
+            return
+        with journal.transaction() as db:
+            [row] = db.execute("SELECT attempt, draft FROM openrouter_native_completions")
+        draft = json.loads(row["draft"])
+        assert draft["finish_reason"] == "stop" and draft["tool_results"][0]["call_id"] == "inspect"
+        sent.write_text(json.dumps({"wire": wire, "accounting": accounting, "charge": row["attempt"]}))
+        ready.set()
+        stalled.wait()
+
+    router_script.update(respond=respond, on_accounting=cut_after_stage)
+    command = ("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}", "--task", "Inspect fixture.py.")
+    worker = context.Process(target=invoke, args=command)
+    worker.start()
+    try:
+        assert ready.wait(25), f"The final worker reply was not staged (exit {worker.exitcode})"
+    finally:
+        if worker.is_alive():
+            worker.kill()
+        worker.join(10)
+    assert worker.exitcode == -9
+    del router_script["on_accounting"]
+    before = json.loads(sent.read_text())
+    wire.extend(before["wire"])
+    accounting.extend(before["accounting"])
+    [stream] = journal.streams(workspace, "swarm")
+    batch = stream["id"]
+    [original_read] = read_receipts(journal, workspace, batch)
+    assert not original_read["confirmation"]
+
+    resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "1", "--retry-unknown")
+    assert resumed.exit_code == 0, resumed.output
+    [member] = read_swarm(journal, workspace, batch)["members"]
+    assert member["state"] == "completed" and member["result"]["summary"] == "Source verified."
+    assert len(wire) == 2 and accounting[-1] == "gen-tool-fixture-2"
+    [checked_read] = read_receipts(journal, workspace, batch)
+    assert checked_read["id"] == original_read["id"]
+    assert checked_read["confirmation"]["spend_attempt"] == before["charge"]
+    report = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    assert report["held"] == 0 and report["settled"] == 714
+    assert all("/generation/1/" in attempt["owner"] for attempt in report["attempts"])
+
+
 def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(coding, router_script):
     from wairu.sessions.swarm_control import request_member_stop
     from wairu.sessions.swarm_receipts import read_swarm

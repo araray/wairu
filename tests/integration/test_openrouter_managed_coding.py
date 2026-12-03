@@ -67,6 +67,10 @@ def coding(tmp_path, monkeypatch, router_script):
         if path == "/api/v1/generation":
             generation = request.url.params["id"]
             accounting.append(generation)
+            if on_accounting := router_script.get("on_accounting"):
+                on_accounting(generation)
+            if router_script.get("unavailable_accounting") == generation:
+                return 404, {"error": {"message": "Accounting is still pending"}}
             return 200, {"data": {"id": generation, "model": MODEL, "provider_name": UPSTREAM, "cancelled": False,
                                   "native_tokens_prompt": 500, "native_tokens_completion": 32, **billing}}
         assert (request.method, path) == ("POST", "/api/v1/chat/completions")
@@ -191,6 +195,62 @@ def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resu
     rows = journal.events(workspace, "coding", turn["id"])
     assert sum(row["kind"] == "attempt.reconciled" for row in rows) == 1
     assert sum(row["kind"] == "effect.started" for row in rows) == 1
+
+
+@pytest.mark.parametrize("missing", [1, 2], ids=["native-proposal", "final-with-feedback"])
+def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, router_script, monkeypatch, missing):
+    from llmcore.api import LLMCore
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    if not hasattr(LLMCore, "recover_openrouter_native_completion"):
+        pytest.skip("Requires delayed native OpenRouter recovery")
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
+    invoke, start, budget, source, wire, accounting, _ = coding
+    unavailable = router_script["unavailable_accounting"] = f"gen-tool-fixture-{missing}"
+    stopped = invoke(*start)
+    assert stopped.exit_code == 1 and "budget_unconfirmed" in stopped.output
+    assert len(wire) == missing and accounting[-1] == unavailable
+    expected = "answer = 0\n" if missing == 1 else "answer = 1\n"
+    assert source.read_text() == expected
+
+    journal, workspace = default_journal(), str(Path.cwd())
+    [turn] = journal.streams(workspace, "coding")
+    receipt = CodingReceipts(journal, workspace, turn["id"])
+    receipt.load()
+    key = receipt.recoverable_provider_attempt["completion"]["key"]
+    with journal.transaction() as db:
+        [draft] = db.execute("SELECT draft FROM openrouter_native_completions WHERE attempt=?", (key,))
+    staged = json.loads(draft["draft"])
+    assert staged["finish_reason"] == ("tool_calls" if missing == 1 else "stop")
+    if missing == 2:
+        [feedback] = [message for message in staged["suffix"] if message["role"] == "tool"]
+        assert feedback["tool_call_id"] == "edit"
+
+    resume = ("--engine", "lite", "--model", f"router-fixture:{MODEL}", "--resume-turn", turn["id"],
+              "--output-format", "json", "--allowed-tools", "edit_file")
+    blocked = invoke(*resume)
+    assert blocked.exit_code == 1 and "budget_unconfirmed" in blocked.output
+    assert len(wire) == missing and source.read_text() == expected
+    del router_script["unavailable_accounting"]
+    if missing == 2:
+        reconciled = invoke("budget", "reconcile", budget, key)
+        assert reconciled.exit_code == 0, reconciled.output
+        lookups = len(accounting)
+    resumed = invoke(*resume)
+    assert resumed.exit_code == 0, resumed.output
+    assert json.loads(resumed.output)["response"] == "Updated the file."
+    assert source.read_text() == "answer = 1\n" and len(wire) == 2
+    if missing == 2:
+        assert len(accounting) == lookups
+    ledger = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    assert ledger["settled"] == 714 and ledger["held"] == 0
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM openrouter_native_completions").fetchone()[0] == 0
+    events = journal.events(workspace, "coding", turn["id"])
+    assert sum(row["kind"] == "attempt.reconciled" for row in events) == 1
+    assert sum(row["kind"] == "effect.started" for row in events) == 1
+    replay = invoke(*resume)
+    assert replay.exit_code == 0 and len(wire) == 2
 
 
 @pytest.mark.parametrize("alter_charge", [False, True])

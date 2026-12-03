@@ -4790,6 +4790,8 @@ class ToolDispatcher:
         receipts.check_pending(allow_saved_completion=True)
         binding = attempt["completion"]
         saved = await read_bound_saved_completion(self._llmcore, binding, self._session_id)
+        if saved is None and binding.get("spend") and receipts.managed_budget_route is not None:
+            saved = await self._recover_openrouter_native_reply(receipts, binding)
         if saved is not None:
             if binding.get("spend"):
                 self._recorded_spending(saved, binding["key"], receipts)
@@ -4798,6 +4800,31 @@ class ToolDispatcher:
             if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.native_stream:
                 self._verify_worker_reply(receipts.worker.route, saved.usage)
         return (attempt, saved) if saved else None
+
+    async def _recover_openrouter_native_reply(self, receipts, binding):
+        from llmcore.exceptions import LLMCoreError, SessionInputChanged
+        from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+        from llmcore.routing.reservations import SpendUnconfirmed
+        from llmcore.sessions import SessionInputPin
+
+        recover = getattr(self._llmcore, "recover_openrouter_native_completion", None)
+        if not callable(recover) or self._spend_guard is None:
+            return None
+        route = receipts.managed_budget_route
+        guard = self._spend_guard
+        if isinstance(receipts, RecordedWorkerTurn):
+            # Selective recovery keeps the original request's generation and charge.
+            guard = guard.ledger.bind(guard.budget, receipts.spend_owner(binding["key"]))
+        try:
+            return await recover(
+                SessionInputPin(**binding["session"]), binding["key"], spend_guard=guard,
+                quote=OpenRouterTextQuote.from_record(route.openrouter_quote),
+                destination_revision=route.destination_revision,
+            )
+        except SessionInputChanged as exc:
+            raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
+        except (SpendUnconfirmed, OSError, ValueError, sqlite3.Error, LLMCoreError) as exc:
+            raise UnsettledTurn("budget_unconfirmed", "The original OpenRouter reply is awaiting a verified settlement") from exc
 
     async def _confirmed_completion_session(self, saved):
         from llmcore.exceptions import LLMCoreError

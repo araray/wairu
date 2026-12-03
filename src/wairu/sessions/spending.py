@@ -594,7 +594,13 @@ class BudgetLedger:
         completion = {"response": response, "reported_model": reported_model, "destination_revision": destination_revision}
         return self._bind_openrouter_generation(budget, owner, attempt, generation_id, completion=completion)
 
-    def _bind_openrouter_generation(self, budget, owner, attempt, generation_id, *, completion=None):
+    def stage_openrouter_native_completion(self, budget, owner, attempt, generation_id, pending):
+        """Atomically bind a terminal native reply and its accounting lookup."""
+        return self._bind_openrouter_generation(
+            budget, owner, attempt, generation_id, native_completion=pending,
+        )
+
+    def _bind_openrouter_generation(self, budget, owner, attempt, generation_id, *, completion=None, native_completion=None):
         from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, generation_fingerprint
 
         generation = generation_fingerprint(generation_id)
@@ -629,7 +635,67 @@ class BudgetLedger:
                     ON CONFLICT(budget, attempt) DO NOTHING""", (budget, attempt, generation_id))
                 if completion is not None:
                     staged = self._stage_council_completion(db, budget, owner, attempt, generation, completion)
+                elif native_completion is not None:
+                    staged = self._stage_openrouter_native(db, row, generation, native_completion)
         return generation, staged
+
+    @staticmethod
+    def _stage_openrouter_native(db, attempt_row, generation, pending):
+        key = attempt_row["attempt"]
+        quote = json.loads(attempt_row["quote"])
+        if (pending.get("version") != 1 or pending.get("generation") != generation or pending.get("key") != key
+                or pending.get("quote") != quote or quote.get("local_tools") is not True):
+            raise ValueError("The pending native reply differs from its managed spending attempt")
+        encoded = json.dumps(pending, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(encoded) > 2 * 1024 * 1024:
+            return False
+        budget, owner = attempt_row["budget"], attempt_row["owner"]
+        fingerprint = contract_digest([budget, owner, key, pending])
+        db.execute("""CREATE TABLE IF NOT EXISTS openrouter_native_completions (
+            budget TEXT NOT NULL, attempt TEXT NOT NULL, draft TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(budget, attempt),
+            FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+        db.execute("INSERT INTO openrouter_native_completions VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+                   (budget, key, encoded, fingerprint))
+        row = db.execute(
+            "SELECT digest FROM openrouter_native_completions WHERE budget=? AND attempt=?", (budget, key),
+        ).fetchone()
+        if row["digest"] != fingerprint:
+            raise ValueError("The attempt already has a different pending native reply")
+        return True
+
+    def read_openrouter_native_completion(self, budget, owner, key):
+        """Read the unpublished reply and its scoped accounting state in one snapshot."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            if not _has_table(db, "openrouter_native_completions"):
+                return None
+            row = db.execute("""SELECT p.draft,p.digest,a.receipt,a.quote,a.state,g.generation_id
+                FROM openrouter_native_completions p JOIN spend_attempts a USING (budget,attempt)
+                LEFT JOIN openrouter_pending_charges g USING (budget,attempt)
+                WHERE p.budget=? AND p.attempt=? AND a.owner=?""", (budget, key, owner)).fetchone()
+            if row is None:
+                return None
+            pending = json.loads(row["draft"])
+            receipt = json.loads(row["receipt"])
+            if (contract_digest([budget, owner, key, pending]) != row["digest"]
+                    or pending.get("generation") != receipt.get("openrouter_generation_sha256")
+                    or pending.get("quote") != json.loads(row["quote"])):
+                raise ValueError("The pending native reply no longer matches its bound generation")
+            if row["state"] == "settled":
+                return pending, None, receipt
+            if row["state"] != "unknown" or not row["generation_id"]:
+                raise ValueError("The pending native reply has no eligible accounting receipt")
+            return pending, row["generation_id"], None
+
+    def discard_openrouter_native_completion(self, budget, owner, key):
+        with self.journal.transaction(write=True) as db:
+            self._budget(db, budget)
+            if _has_table(db, "openrouter_native_completions"):
+                db.execute("""DELETE FROM openrouter_native_completions WHERE budget=? AND attempt=?
+                    AND EXISTS (SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=? AND owner=? AND state='settled')""",
+                    (budget, key, budget, key, owner))
 
     def _stage_council_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
         parts = owner.split("/", 2)
@@ -858,6 +924,19 @@ class BudgetGuard:
         if cancelled:
             raise asyncio.CancelledError
         return result
+
+    async def stage_openrouter_native_completion(self, key, generation_id, pending):
+        _, cancelled = await _finish_spend_write(asyncio.to_thread(
+            self.ledger.stage_openrouter_native_completion, self.budget, self.owner, key, generation_id, pending,
+        ))
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def read_openrouter_native_completion(self, key):
+        return await asyncio.to_thread(self.ledger.read_openrouter_native_completion, self.budget, self.owner, key)
+
+    async def discard_openrouter_native_completion(self, key):
+        await asyncio.to_thread(self.ledger.discard_openrouter_native_completion, self.budget, self.owner, key)
 
     async def finish(self, attempt, *, usage, model, charge=None):
         options = {"charge": charge} if charge is not None else {}
