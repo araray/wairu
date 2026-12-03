@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import signal
 import socket
 import sys
 from pathlib import Path
@@ -32,6 +33,8 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.verified_goals import read_verified_goal
 
 _VERIFIER = """\
+import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -40,7 +43,11 @@ state, entered = map(Path, sys.argv[1:])
 entered.touch()
 while state.read_text() == "hold":
     time.sleep(0.02)
-assert state.read_text() == "pass" and Path("answer.py").read_text() == "value = 2\\n"
+passed = state.read_text() == "pass" and Path("answer.py").read_text() == "value = 2\\n"
+if report := os.getenv("WAIRU_VERIFIER_REPORT"):
+    if state.read_text() != "missing":
+        Path(report).write_text(json.dumps({"version": 1, "counters": {"tests_passed": int(passed)}}))
+assert passed or state.read_text() == "missing", "Expected value 2, authorization: Bearer sk-test-fixture-only-for-redaction"
 """
 
 
@@ -61,13 +68,15 @@ def candidate(plan_host, request):
         ("syntax", [sys.executable, "-c", "compile(open('answer.py').read(), 'answer.py', 'exec')"]),
         ("behavior", [sys.executable, "check.py", str(state), str(entered)]),
     ]
-    if getattr(request, "param", None) == "independent-check":
+    mode = getattr(request, "param", None)
+    if mode == "independent-check":
         gate = workspace.parent / "smoke-state"
         gate.write_text("pass")
         checks.append(("smoke", [sys.executable, "-c",
                                  "from pathlib import Path; import sys; assert Path(sys.argv[1]).read_text() == 'pass'", str(gate)]))
     profile.write_text("version = 1\n" + "".join(
         f'\n[[checks]]\nname = "{name}"\nargv = {json.dumps(argv)}\ntimeout_seconds = 30\n'
+        + ('report = "counters-v1"\ngoal_feedback = "diagnostics"\n' if mode == "diagnostics" and name == "behavior" else "")
         for name, argv in checks
     ))
 
@@ -331,6 +340,7 @@ async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waiv
 
 @pytest.mark.parametrize("repair", [True, False], ids=["repair", "unchanged"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
+@pytest.mark.parametrize("candidate", [None, "diagnostics"], indirect=True, ids=["status", "diagnostics"])
 async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair, fresh):
     workspace, connect, model, transport, _, _ = plan_host
     cli, assignment, checkout, _, _ = candidate
@@ -338,6 +348,7 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
     budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
     sent = []
     discarded = "Earlier worker transcript marker."
+    deliver_diagnostics = assignment["verification_profile"]["checks"][1].get("goal_feedback") == "diagnostics"
 
     def answer(body):
         messages = body["messages"]
@@ -355,14 +366,27 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
                 _, _, handoff = latest.partition("Previous round handoff (host evidence):\n")
                 proof = json.loads(handoff)
                 assert proof["previous_round"] == 1
-                assert proof["verification"] == {"state": "failed", "checks": [
-                    {"name": "syntax", "state": "passed"}, {"name": "behavior", "state": "failed"},
-                ]}
+                verification = proof["verification"]
+                assert verification["state"] == "failed"
+                checks = verification["checks"]
                 assert len(inputs) == 1 and discarded not in json.dumps(messages)
                 assert not transport.native_feedback(messages, "first-edit")
             else:
                 assert "Previous candidate verifier checks:\n- syntax: passed\n- behavior: failed" in latest
-            assert "Traceback" not in latest and str(workspace.parent) not in latest
+                _, _, evidence = latest.partition("Previous check evidence:\n")
+                checks = json.loads(evidence) if evidence else []
+            if deliver_diagnostics:
+                syntax, behavior = checks
+                assert syntax == {"name": "syntax", "state": "passed"}
+                assert behavior["counters"] == {"tests_passed": 0}
+                assert behavior["diagnostics"]["exit_code"] == 1
+                assert "Expected value 2, authorization: Bearer [REDACTED]" in behavior["diagnostics"]["stderr"]
+                assert "sk-test-fixture" not in latest
+            else:
+                if fresh:
+                    assert checks == [{"name": "syntax", "state": "passed"}, {"name": "behavior", "state": "failed"}]
+                assert "Traceback" not in latest
+            assert str(workspace.parent) not in latest
             if repair and not transport.native_feedback(messages, "repair"):
                 return "repair", "patch_file", {"path": "answer.py", "old_string": "value = 0", "new_string": "value = 2"}
         return "Candidate prepared for review. GOAL_COMPLETE"
@@ -391,12 +415,17 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         assert settled[1]["handoff"] == {"source_id": f"{settled[0]['batch']}/1", "generation": settled[0]["generation"]}
         assert first["content_sha256"] in sent[-1]
     assert first["state"] == "failed" and first["checks"][1]["state"] == "failed"
+    if deliver_diagnostics:
+        assert first["checks"][1]["counters"] == {"tests_passed": 0}
+        assert "worker_feedback" not in json.dumps(history) and "Expected value 2" not in json.dumps(history)
     local_receipt = await asyncio.to_thread(cli, "goal", "checks", first["id"], "behavior", "--session", session)
     assert local_receipt["seq"] == first["checks"][1]["seq"] and "AssertionError" in local_receipt["stderr"]
     hidden = await asyncio.to_thread(cli, "goal", "checks", first["id"], "behavior", "--session", "different-session", code=2)
     assert "no receipt" in hidden
     if repair:
         assert second["state"] == "passed" and second["content_sha256"] != first["content_sha256"]
+        if deliver_diagnostics:
+            assert second["checks"][1]["counters"] == {"tests_passed": 1}
     else:
         assert second["state"] == "candidate_unchanged" and second["previous"] == first["id"]
         assert settled[1]["blocker"] == {"code": "candidate_unchanged", "verification": second["id"]}
@@ -537,6 +566,89 @@ app()
     assert proof["state"] == "unconfirmed"
     assert [(row["name"], row["state"]) for row in proof["checks"]] == [("syntax", "passed"), ("behavior", "unconfirmed")]
     assert round_["blocker"] == {"code": "unconfirmed", "verification": proof["id"]}
+
+
+@pytest.mark.parametrize("candidate", ["diagnostics"], indirect=True)
+async def test_goal_candidate_cannot_pass_without_its_required_report(plan_host, candidate):
+    _, _, model, transport, _, _ = plan_host
+    cli, assignment, _, state, _ = candidate
+    state.write_text("missing")
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    model.answer = lambda _: "GOAL_COMPLETE"
+    run = await asyncio.to_thread(
+        cli, "goal", "run", goal["at"], "--session", session, "--rounds", "2", "--route", f"deepseek/{transport.MODEL}",
+        "--budget", budget["budget_id"], "--verify-rounds", code=1,
+    )
+    assert run["outcome"] == "blocked"
+    round_ = run["goal"]["execution"]["round"]
+    assert round_["ordinal"] == 1
+    verification = round_["verification"]
+    assert verification["state"] == "unavailable"
+    assert verification["checks"][1]["report_error"] == "missing"
+    local = await asyncio.to_thread(cli, "goal", "checks", verification["id"], "behavior", "--session", session)
+    assert local["returncode"] == 0 and local["state"] == "unavailable"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="stops a real coordinator after round admission")
+@pytest.mark.parametrize("candidate", ["diagnostics"], indirect=True)
+async def test_goal_reopens_the_exact_pending_diagnostic_prompt(plan_host, candidate):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    later_inputs = []
+
+    def answer(body):
+        messages = body["messages"]
+        latest = [row["content"] for row in messages if row["role"] == "user" and "Accepted plan:" in row["content"]][-1]
+        if "Round 1 of 2" in latest:
+            return "Candidate ready for the baseline check. GOAL_COMPLETE"
+        later_inputs.append(latest)
+        if not transport.native_feedback(messages, "repair"):
+            return "repair", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+        return "Candidate ready for review. GOAL_COMPLETE"
+
+    model.answer = answer
+    saved = workspace.parent / "pending-prompt.json"
+    cut = """\
+import json, os, signal, sys
+from pathlib import Path
+from wairu.cli.main import app
+from wairu.sessions import goal_runner
+saved = Path(sys.argv.pop(1))
+prepare = goal_runner.prepare_round
+def stop_after_admission(*args, **kwargs):
+    goal, arguments = prepare(*args, **kwargs)
+    if goal['execution']['round']['ordinal'] == 2:
+        saved.write_text(json.dumps(arguments['prompt_template']))
+        os.kill(os.getpid(), signal.SIGKILL)
+    return goal, arguments
+goal_runner.prepare_round = stop_after_admission
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, str(saved), *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "2", "--route", f"deepseek/{transport.MODEL}", "--budget", budget["budget_id"], "--fresh-rounds",
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 30)
+        assert child.returncode == -signal.SIGKILL, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert later_inputs == []
+    pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    round_ = pending["execution"]["round"]
+    assert round_["state"] == "pending" and round_["ordinal"] == 2
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
+    assert result["outcome"] == "ready_for_review"
+    latest = later_inputs[0]
+    assert latest == "Task: " + json.loads(saved.read_text()).replace("{{item}}", assignment["assignment"])
+    assert "Expected value 2, authorization: Bearer [REDACTED]" in latest
+    assert (checkout / "answer.py").read_text() == "value = 2\n"
 
 
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):

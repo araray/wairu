@@ -551,6 +551,13 @@ Each check starts from a fresh copy, and the assignment stays available for
 your review and commit.
 
 If a check fails, the next worker round receives the check names and outcomes.
+Set `goal_feedback = "diagnostics"` on a check in `checks.toml` before creating
+the worktree to include its failed exit code and redacted output. Apply this
+setting to checks whose output you want sent to the worker's model. Wairu
+includes up to 2 KiB from each saved stream and identifies the original
+check receipt. Checks with `report = "counters-v1"` also report their measured
+counts in goal status and in the next round's instructions.
+
 Passing checks stop the runner at `ready_for_review`. An unchanged failing
 candidate, changed checkout or interrupted check stops at `blocked` with a
 reason in goal status. The original cap and verifier policy carry across rearm.
@@ -574,7 +581,8 @@ Use the same flags with `/goal run AT` in a recorded AVUI or ACP session.
 Each round opens a fresh worker conversation in the assigned worktree. After
 a failing check, the next worker receives the accepted plan, exact candidate
 identity and named check outcomes. `--fresh-rounds` enables candidate
-verification. As with other verified goals, commit and verify a passing
+verification with the same check reporting settings as `--verify-rounds`.
+As with other verified goals, commit and verify a passing
 candidate to complete the goal. [Fresh rounds contract](docs/FRESH_GOAL_ROUNDS.md)
 
 ##### Waive a goal criterion

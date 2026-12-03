@@ -7,6 +7,7 @@ import stat
 import tomllib
 from pathlib import Path
 
+from wairu.git_environment import repository_environment
 from wairu.sessions.journal import contract_digest
 
 PROFILED_WORKTREE_CATEGORY = "worktree-profiled"
@@ -17,6 +18,7 @@ _PROFILE_FILE_LIMIT = 32_768
 _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 COUNTER_REPORT = "counters-v1"
 COUNTER_REPORT_ENV = "WAIRU_VERIFIER_REPORT"
+GOAL_DIAGNOSTICS = "diagnostics"
 _COUNTER_NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _REPORT_BYTES = 8192
 
@@ -51,6 +53,28 @@ def read_verifier_counters(path: Path) -> dict:
     return report["counters"]
 
 
+def verifier_environment(directory: Path, report=None):
+    env = repository_environment()
+    env.pop(COUNTER_REPORT_ENV, None)
+    path = directory / "report.json" if report == COUNTER_REPORT else None
+    if path is not None:
+        env[COUNTER_REPORT_ENV] = str(path)
+    return env, path
+
+
+def collect_verifier_counters(result, path):
+    if path is None or result["state"] not in ("passed", "failed"):
+        return
+    try:
+        result["counters"] = read_verifier_counters(path)
+    except FileNotFoundError:
+        result["report_error"] = "missing"
+    except (OSError, ValueError, RecursionError):
+        result["report_error"] = "invalid"
+    if result["state"] == "passed" and "report_error" in result:
+        result["state"] = "unavailable"
+
+
 def _profile_payload(document):
     if set(document) != {"version", "checks"} or type(document["version"]) is not int or document["version"] != 1:
         raise ValueError("A verifier profile requires version = 1 and an ordered checks array")
@@ -60,10 +84,12 @@ def _profile_payload(document):
     seen = set()
     fields = {"name", "argv", "timeout_seconds"}
     for check in checks:
-        if not isinstance(check, dict) or not fields <= check.keys() <= fields | {"report"}:
+        if not isinstance(check, dict) or not fields <= check.keys() <= fields | {"report", "goal_feedback"}:
             raise ValueError("Each verifier check requires name, argv and timeout_seconds")
         if "report" in check and check["report"] != COUNTER_REPORT:
             raise ValueError("The verifier report must use counters-v1")
+        if "goal_feedback" in check and check["goal_feedback"] != GOAL_DIAGNOSTICS:
+            raise ValueError("Goal check feedback must use diagnostics")
         name, argv, timeout = check["name"], check["argv"], check["timeout_seconds"]
         if not valid_check_name(name) or name in seen:
             raise ValueError("Verifier check names must be unique lowercase identifiers")
@@ -111,7 +137,7 @@ def verifier_runs(events: list[dict]) -> dict[str, dict]:
     return runs
 
 
-def _counter_evidence(run):
+def counter_evidence(run):
     if valid_verifier_counters(run.get("counters")):
         return {"counters": run["counters"]}
     if run.get("report_error") in ("missing", "invalid"):
@@ -119,11 +145,15 @@ def _counter_evidence(run):
     return {}
 
 
+def format_verifier_counters(counters):
+    return " · ".join(f"{value:,} {name.replace('_', ' ')}" for name, value in sorted(counters.items()))
+
+
 def verifier_output(run):
     """Project a bounded diagnostic excerpt using the existing transcript mask."""
     from wairu.sessions.session_redaction import redact_known_secrets
 
-    evidence = {"state": run["state"], "exit_code": run.get("returncode"), **_counter_evidence(run)}
+    evidence = {"state": run["state"], "exit_code": run.get("returncode"), **counter_evidence(run)}
     for name in ("stdout", "stderr"):
         text = redact_known_secrets(run.get(name) or "")
         if text:
@@ -146,7 +176,7 @@ def round_summary(profile, admission, runs, *, superseded=False):
         name = check["name"]
         run = by_name.get(name, {})
         checks.append({"name": name, "state": run.get("state", "pending"),
-                       **{key: run[key] for key in ("run", "seq") if key in run}, **_counter_evidence(run)})
+                       **{key: run[key] for key in ("run", "seq") if key in run}, **counter_evidence(run)})
     states = {check["state"] for check in checks}
     if superseded:
         state = "superseded"

@@ -502,8 +502,16 @@ def format_verified_goal(goal):
         if stop := execution.get("stop"):
             lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")
         if candidate := round_.get("verification"):
+            from wairu.sessions.worktree_verifiers import format_verifier_counters
+
             lines.append(f"Candidate checks {candidate['state']} · {candidate['id']}")
-            lines.extend(f"  {check['name']} · {check['state']}" for check in candidate["checks"])
+            for check in candidate["checks"]:
+                details = f"  {check['name']} · {check['state']}"
+                if counters := check.get("counters"):
+                    details += f" · {format_verifier_counters(counters)}"
+                if error := check.get("report_error"):
+                    details += f" · {error} counter report"
+                lines.append(details)
         if blocker := round_.get("blocker"):
             lines.append(f"Goal blocked · {blocker['code']}")
     evidence = goal.get("evidence", {})

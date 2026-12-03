@@ -13,6 +13,7 @@ from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
 from wairu.sessions.worktree_verifiers import (
+    format_verifier_counters,
     require_draft_verifier,
     valid_check_name,
     valid_verifier_counters,
@@ -53,7 +54,7 @@ def valid_verified_draft(check):
 def format_verified_draft(check):
     lines = [f"Verified draft · {check['check']} · passed · {check['draft_commit'][:12]}"]
     if counters := check.get("counters"):
-        lines.append(" · ".join(f"{value:,} {name.replace('_', ' ')}" for name, value in sorted(counters.items())))
+        lines.append(format_verifier_counters(counters))
     return "\n".join(lines)
 
 

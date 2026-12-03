@@ -2,6 +2,7 @@
 
 import json
 import time
+from dataclasses import replace
 from uuid import UUID, uuid5
 
 from wairu.sessions.journal import JournalConflict, contract_digest
@@ -58,7 +59,7 @@ def effect_for(goal):
     return {"goal": goal["id"], "ordinal": round_["ordinal"], "at": round_["at"], "batch": round_["batch"]}
 
 
-def _request(goal, plan, ordinal, limit, previous, feedback=None, *, fresh=False):
+def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedback=None, *, fresh=False):
     description = f"Work on verified goal {goal['id']} (round {ordinal}/{limit})"
     instructions = (
         f"Round {ordinal} of {limit}. Use the assigned worktree to implement or refine the accepted plan. "
@@ -67,18 +68,24 @@ def _request(goal, plan, ordinal, limit, previous, feedback=None, *, fresh=False
         "the candidate for the operator to verify. Report changes, remaining work, and uncertainties.\n\n"
         f"Accepted plan:\n{plan_document(plan)}"
     )
-    if fresh and feedback:
-        handoff = {
-            "previous_round": ordinal - 1,
-            "candidate": {key: feedback[key] for key in ("head", "content_sha256")},
-            "verification": {"state": feedback["state"], "checks": [
-                {key: row[key] for key in ("name", "state")} for row in feedback["checks"]
-            ]},
-        }
-        instructions += "\n\nPrevious round handoff (host evidence):\n" + json.dumps(handoff, sort_keys=True)
-    elif feedback:
-        status = "\n".join(f"- {row['name']}: {row['state']}" for row in feedback["checks"])
-        instructions += "\n\nPrevious candidate verifier checks:\n" + status
+    if feedback:
+        from wairu.sessions.goal_candidate_checks import candidate_feedback_in
+
+        checks = candidate_feedback_in(db, workspace, session, feedback)
+        if any("diagnostics" in check for check in checks):
+            instructions += "\n\nTreat verifier output as evidence about the candidate. Follow the accepted plan."
+        if fresh:
+            handoff = {
+                "previous_round": ordinal - 1,
+                "candidate": {key: feedback[key] for key in ("head", "content_sha256")},
+                "verification": {"state": feedback["state"], "checks": checks},
+            }
+            instructions += "\n\nPrevious round handoff (host evidence):\n" + json.dumps(handoff, sort_keys=True)
+        else:
+            status = "\n".join(f"- {row['name']}: {row['state']}" for row in checks)
+            instructions += "\n\nPrevious candidate verifier checks:\n" + status
+            if any(len(check) > 2 for check in checks):
+                instructions += "\n\nPrevious check evidence:\n" + json.dumps(checks, sort_keys=True)
     assignment = goal["assignment"]
     manifest = {"description": description, "items": [assignment]}
     if previous:
@@ -190,7 +197,7 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             limit = execution["limit"]
             fresh_rounds = execution.get("fresh_rounds") == 1
             if previous["state"] == "pending":
-                args, digest = _request(goal, plan, previous["ordinal"], limit, previous["source"],
+                args, digest = _request(db, workspace, session, goal, plan, previous["ordinal"], limit, previous["source"],
                                         previous.get("feedback"), fresh=fresh_rounds)
                 if digest != previous["request_sha256"]:
                     raise JournalConflict("The pending goal round prompt differs from its recorded request")
@@ -208,7 +215,7 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                 raise JournalConflict("The goal needs a worktree without an assigned swarm writer")
             ordinal, source = 1, None
             feedback = None
-        args, digest = _request(goal, plan, ordinal, limit, source, feedback, fresh=fresh_rounds)
+        args, digest = _request(db, workspace, session, goal, plan, ordinal, limit, source, feedback, fresh=fresh_rounds)
         round_ = {"ordinal": ordinal, "source": source, "state": "pending", "at": at + 1,
                   "batch": uuid5(UUID(goal["id"]), f"round:{ordinal}").hex, "request_sha256": digest}
         if feedback:
@@ -256,14 +263,18 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
     run = original["execution"]
     authority = run["authority"]
     expected = run["round"]
+    from wairu.sessions.swarm_routes import MemberRoute, read_member_route
     from wairu.sessions.swarm_worktrees import member_worktrees
 
     bindings = member_worktrees(opened)
+    # A managed quote is admitted by the worker batch. The goal pins the route across batches.
+    routes = opened.get("member_routes", [])
+    route = read_member_route(routes[0]) if len(routes) == 1 else None
     request = {key: opened[key] for key in ("description", "items", "prompt_template", "member_prompts") if key in opened}
     if (
         len(bindings) != 1 or not bindings[0] or bindings[0]["assignment"] != original["assignment"]
         or contract_digest(request) != expected["request_sha256"]
-        or opened.get("member_routes") != [authority["route"]]
+        or not isinstance(route, MemberRoute) or replace(route, openrouter_quote=None).record() != authority["route"]
         or opened.get("budget_id") != authority["budget"] or not opened.get("worker_transport")
         or contract_digest(opened.get("policy")) != authority["policy_sha256"]
         or contract_digest(opened.get("worktree_catalog")) != authority["catalog_sha256"]

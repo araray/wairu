@@ -34,19 +34,18 @@ from wairu.sessions.worktree_retirement import (
     worktree_owner,
 )
 from wairu.sessions.worktree_verifiers import (
-    COUNTER_REPORT,
-    COUNTER_REPORT_ENV,
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
     VERIFIER_FINISHED,
     VERIFIER_STARTED,
+    collect_verifier_counters,
     check_profile_receipts,
     failed_check,
     failure_pin,
     profile_rounds,
-    read_verifier_counters,
     round_summary,
     validate_profile,
+    verifier_environment,
     verifier_runs,
 )
 
@@ -981,12 +980,8 @@ class Worktrees:
         with tempfile.TemporaryDirectory(prefix="wairu-verify-", ignore_cleanup_errors=True) as storage:
             checkout = Path(storage) / "checkout"
             hooks = Path(storage) / "hooks"
-            report_path = Path(storage) / "report.json"
             hooks.mkdir()
-            env = repository_environment()
-            env.pop(COUNTER_REPORT_ENV, None)
-            if report == COUNTER_REPORT:
-                env[COUNTER_REPORT_ENV] = str(report_path)
+            env, report_path = verifier_environment(Path(storage), report)
 
             def unchanged() -> bool:
                 current = _exact_oid(_git(checkout, "rev-parse", "--verify", "HEAD").stdout)
@@ -1016,16 +1011,10 @@ class Worktrees:
                 state = "failed"
             else:
                 state = "passed" if preserved else "snapshot_changed"
-            if report == COUNTER_REPORT and preserved and not result["timed_out"]:
-                try:
-                    result["counters"] = read_verifier_counters(report_path)
-                except FileNotFoundError:
-                    result["report_error"] = "missing"
-                except (OSError, ValueError, RecursionError):
-                    result["report_error"] = "invalid"
-                if state == "passed" and "report_error" in result:
-                    state = "unavailable"
-            return {**result, "state": state}
+            result["state"] = state
+            if preserved:
+                collect_verifier_counters(result, report_path)
+            return result
 
     def _changed_paths(self, manifest, base, head, *, require_changes=True):
         changed = _git(self.origin, "diff", *_PATH_DIFF, base, head, "--").stdout

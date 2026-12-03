@@ -10,13 +10,20 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid5
 
-from wairu.git_environment import repository_environment
 from wairu.plugins.builtin.shell import run_local_command
 from wairu.sessions.goal_rounds import GoalDeadlineReached, deadline_reached
 from wairu.sessions.journal import JournalConflict, JournalWriter
 from wairu.sessions.swarm_worktrees import member_worktrees, worker_settlement
+from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.verified_goals import GoalRevisionChanged, _goal_in, _require_plan
 from wairu.sessions.worktree_retirement import require_active_assignment
+from wairu.sessions.worktree_verifiers import (
+    GOAL_DIAGNOSTICS,
+    collect_verifier_counters,
+    counter_evidence,
+    verifier_environment,
+    verifier_output,
+)
 from wairu.sessions.worktrees import (
     _VERIFIER_PREVIEW_LIMIT,
     Worktrees,
@@ -149,30 +156,30 @@ async def _run_check(writer, goal, check, context):
     name = check["name"]
     admission = {"name": name}
     if deadline_reached(goal["execution"]):
-        return "deadline_reached", None
+        return {"state": "deadline_reached"}, None
     deadline = goal["execution"].get("deadline")
     with tempfile.TemporaryDirectory(prefix="wairu-goal-check-", ignore_cleanup_errors=True) as directory:
         checkout = Path(directory) / "candidate"
         try:
             inputs = await _inspect(_capture, worktrees, binding, manifest, checkpoint, proof["base"], checkout)
         except CandidateChanged:
-            return "candidate_changed", None
+            return {"state": "candidate_changed"}, None
         except (OSError, RuntimeError, ValueError):
-            return "unavailable", None
+            return {"state": "unavailable"}, None
         try:
             await writer.record(f"start/{name}", "candidate.check.started", admission, before_insert=lambda db: _authorize(
                 db, writer.workspace, writer.parent, goal, check_deadline=True,
             ))
         except GoalDeadlineReached:
-            return "deadline_reached", None
+            return {"state": "deadline_reached"}, None
         timeout = check["timeout_seconds"]
         remaining = deadline - time.time() if deadline is not None else timeout
+        env, report = verifier_environment(Path(directory), check.get("report"))
         try:
             if remaining <= 0:
                 raise GoalDeadlineReached("The goal execution deadline elapsed before the verifier started")
             result = await run_local_command(check["argv"], timeout_seconds=min(timeout, remaining),
-                                             output_limit=_VERIFIER_PREVIEW_LIMIT, cwd=checkout,
-                                             env=repository_environment())
+                                             output_limit=_VERIFIER_PREVIEW_LIMIT, cwd=checkout, env=env)
         except GoalDeadlineReached:
             result = {"state": "deadline_reached"}
         except (OSError, ValueError) as exc:
@@ -184,8 +191,15 @@ async def _run_check(writer, goal, check, context):
                 result["state"] = "snapshot_changed"
             else:
                 result["state"] = "passed" if result["returncode"] == 0 else "failed"
+                collect_verifier_counters(result, report)
+                if result["state"] == "failed" and check.get("goal_feedback") == GOAL_DIAGNOSTICS:
+                    diagnostic = {**result}
+                    for stream in ("stdout", "stderr"):
+                        text = diagnostic[stream].replace(str(checkout) + os.sep, "")
+                        diagnostic[stream] = text.replace(directory, "[verifier directory]")
+                    result["worker_feedback"] = verifier_output(diagnostic)
         seq = await writer.record(f"finish/{name}", "candidate.check.finished", {**admission, **result})
-    return result["state"], seq
+    return result, seq
 
 
 async def verify_worker_candidate(journal, workspace, session, goal, sealed):
@@ -220,10 +234,12 @@ async def verify_worker_candidate(journal, workspace, session, goal, sealed):
         name = check["name"]
         if previous := check_rows.get(name):
             seq = previous["seq"]
-            status = previous["body"]["state"] if previous["kind"] == "candidate.check.finished" else "unconfirmed"
+            result = previous["body"] if previous["kind"] == "candidate.check.finished" else {"state": "unconfirmed"}
         else:
-            status, seq = await _run_check(writer, goal, check, context)
-        checks.append({"name": name, "state": status, **({"seq": seq} if seq is not None else {})})
+            result, seq = await _run_check(writer, goal, check, context)
+        status = result["state"]
+        checks.append({"name": name, "state": status, **counter_evidence(result),
+                       **({"seq": seq} if seq is not None else {})})
         if status not in {"passed", "failed"}:
             return {"id": identifier, **proof, "state": status, "checks": checks}
     try:
@@ -235,12 +251,36 @@ async def verify_worker_candidate(journal, workspace, session, goal, sealed):
     return {"id": identifier, **proof, "state": status, "checks": checks}
 
 
+def candidate_feedback_in(db, workspace, session, feedback):
+    """Resolve opt-in worker diagnostics from the prior candidate's exact receipts."""
+    checks = []
+    for check in feedback["checks"]:
+        projection = {"name": check["name"], "state": check["state"], **counter_evidence(check)}
+        if check["state"] == "failed" and "seq" in check:
+            row = db.execute("""
+                SELECT events.kind, events.digest, events.body FROM events JOIN streams ON streams.id=events.stream
+                WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=?
+                  AND events.seq=? AND events.kind='candidate.check.finished'
+                """, (feedback["id"], workspace, session, _CATEGORY, check["seq"])).fetchone()
+            if row is None:
+                raise JournalConflict("The previous goal check receipt is unavailable")
+            body = _event_body(row, label="goal candidate check")
+            if {"name": body.get("name"), "state": body.get("state"), **counter_evidence(body)} != projection:
+                raise JournalConflict("The previous goal check differs from its saved outcome")
+            if diagnostics := body.get("worker_feedback"):
+                projection.update(diagnostics=diagnostics, verification=feedback["id"], receipt=check["seq"])
+        checks.append(projection)
+    return checks
+
+
 def _read_checks(writer):
     with writer.journal.transaction() as db:
-        if db.execute("SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category=?",
-                      (writer.id, writer.workspace, writer.parent, writer.category)).fetchone():
-            return list(writer.journal.replay_in(db, writer.workspace, writer.category, writer.id))
-    return []
+        rows = db.execute("""
+            SELECT events.seq, events.kind, events.digest, events.body FROM events JOIN streams ON streams.id=events.stream
+            WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=? ORDER BY events.seq
+            """, (writer.id, writer.workspace, writer.parent, writer.category))
+        return [{"seq": row["seq"], "kind": row["kind"], "body": _event_body(row, label="goal candidate check")}
+                for row in rows]
 
 
 def read_candidate_check(journal, workspace, session, identifier, name):
