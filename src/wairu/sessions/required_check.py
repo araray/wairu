@@ -20,7 +20,10 @@ DEFERRED_CHECKPOINT_EVIDENCE_VERSION = 4
 POST_REJECTION_CHECK_EVIDENCE_VERSION = 5
 POST_STALL_CHECK_EVIDENCE_VERSION = 6
 FILE_READINESS_CHECK_EVIDENCE_VERSION = 7
-POST_STALL_CHECK_EVIDENCE_VERSIONS = (POST_STALL_CHECK_EVIDENCE_VERSION, FILE_READINESS_CHECK_EVIDENCE_VERSION)
+GATED_CHECKPOINT_EVIDENCE_VERSION = 8
+POST_STALL_CHECK_EVIDENCE_VERSIONS = (
+    POST_STALL_CHECK_EVIDENCE_VERSION, FILE_READINESS_CHECK_EVIDENCE_VERSION, GATED_CHECKPOINT_EVIDENCE_VERSION,
+)
 POST_REJECTION_CHECK_EVIDENCE_VERSIONS = (POST_REJECTION_CHECK_EVIDENCE_VERSION, *POST_STALL_CHECK_EVIDENCE_VERSIONS)
 DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS = (
     DEFERRED_CHECKPOINT_EVIDENCE_VERSION, *POST_REJECTION_CHECK_EVIDENCE_VERSIONS,
@@ -120,7 +123,9 @@ def valid_check_tail_lines(value: object) -> bool:
     return type(value) is int and 1 <= value <= MAX_OUTPUT_TAIL_LINES
 
 
-def required_check_evidence_version(turn_version: int) -> int:
+def required_check_evidence_version(turn_version: int, checkpoints=()) -> int:
+    if turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("require_ready") for row in checkpoints):
+        return GATED_CHECKPOINT_EVIDENCE_VERSION
     if turn_version in RESERVED_CHECK_TURN_VERSIONS:
         return FILE_READINESS_CHECK_EVIDENCE_VERSION
     if turn_version in CHECK_REMINDER_VERSIONS:
@@ -132,6 +137,8 @@ def valid_required_check_evidence(opening: dict) -> bool:
     policy = opening.get("required_check_evidence")
     if type(policy) is not int:
         return False
+    if policy == GATED_CHECKPOINT_EVIDENCE_VERSION:
+        return opening.get("version") in READY_CHECKPOINTS_TURN_VERSIONS
     if policy in POST_REJECTION_CHECK_EVIDENCE_VERSIONS:
         return opening.get("version") in RESERVED_CHECK_TURN_VERSIONS
     if policy == DEFERRED_CHECKPOINT_EVIDENCE_VERSION:
@@ -193,13 +200,17 @@ def valid_ready_file_evidence(evidence: object, names: list[str]) -> bool:
 def valid_checkpoints(value: object, tool_round_limit: int, required_command: object) -> bool:
     if not isinstance(value, list) or not 1 <= len(value) <= 8:
         return False
+    required = {"after_rounds", "command"}
+    allowed = required | CHECKPOINT_READINESS_FIELDS | {"require_ready"}
     previous = -2
     for row in value:
-        if (not isinstance(row, dict) or row.keys() not in (
-                    {"after_rounds", "command"}, {"after_rounds", "command", "ready_after"}, {"after_rounds", "command", "ready_files"})
+        if (not isinstance(row, dict) or not required <= row.keys() <= allowed
                 or not valid_check_after_rounds(step := row["after_rounds"], tool_round_limit)
                 or step < previous + 2 or not valid_check_command(row["command"])
                 or row["command"] == required_command):
+            return False
+        readiness = CHECKPOINT_READINESS_FIELDS & row.keys()
+        if len(readiness) > 1 or ("require_ready" in row and (row["require_ready"] is not True or not readiness)):
             return False
         if "ready_after" in row and (
             not step or not valid_check_command(row["ready_after"])
@@ -224,7 +235,8 @@ def reserved_check_fields(protocol: object, tool_round_limit: int, required_comm
                 "[wairu.protocol] checkpoints needs one to eight entries with after_rounds and a smoke command "
                 "distinct from the required check. Leave an ordinary round between deadlines and before the final check. "
                 "Optional ready_after needs a distinct readiness command. Optional ready_files needs one to eight "
-                "unique relative file paths. Either readiness option needs a positive after_rounds deadline."
+                "unique relative file paths. Either readiness option needs a positive after_rounds value. "
+                "Use require_ready=true with one readiness option to wait for that evidence."
             )
         fields["checkpoints"] = [dict(row) for row in protocol["checkpoints"]]
     if "check_after_rounds" in protocol:

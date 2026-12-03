@@ -69,6 +69,7 @@ from wairu.sessions.required_check import (
     CHECKPOINT_READINESS_FIELDS,
     DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
     FILE_READINESS_CHECK_EVIDENCE_VERSION,
+    GATED_CHECKPOINT_EVIDENCE_VERSION,
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
@@ -689,8 +690,12 @@ class CodingReceipts(JournalWriter):
                         or not valid_checkpoints(body.get("checkpoints"), limit, body.get("required_check"))
                         or (version in READY_CHECKPOINTS_TURN_VERSIONS) != any(
                             CHECKPOINT_READINESS_FIELDS & row.keys() for row in body["checkpoints"]
-                        ) or (any("ready_files" in row for row in body["checkpoints"])
-                              and body.get("required_check_evidence") != FILE_READINESS_CHECK_EVIDENCE_VERSION)):
+                        ) or (any(row.get("require_ready") for row in body["checkpoints"])
+                              != (body.get("required_check_evidence") == GATED_CHECKPOINT_EVIDENCE_VERSION))
+                        or (any("ready_files" in row for row in body["checkpoints"])
+                              and body.get("required_check_evidence") not in (
+                                  FILE_READINESS_CHECK_EVIDENCE_VERSION, GATED_CHECKPOINT_EVIDENCE_VERSION,
+                              ))):
                     raise ValueError("Invalid recorded verification checkpoints")
             if version in HEADLESS_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
@@ -2747,7 +2752,7 @@ class CodingReceipts(JournalWriter):
                     version = RESERVED_INTERACTIVE_CHECK_TURN_VERSION
             else:
                 version = INTERACTIVE_REQUIRED_CHECK_TURN_VERSION
-            body["required_check_evidence"] = required_check_evidence_version(version)
+            body["required_check_evidence"] = required_check_evidence_version(version, body.get("checkpoints", ()))
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         local_followup = submission if isinstance(submission, Followup) else None
@@ -3012,6 +3017,8 @@ class CodingReceipts(JournalWriter):
                 event = self.checkpoint_allocations.get(deadline, {})
                 step = event.get("step")
                 check = {"after_rounds": deadline, "result": smoke_check_report(self, step, row["command"])}
+                if row.get("require_ready"):
+                    check["require_ready"] = True
                 if "ready_after" in row:
                     check["ready_command_sha256"] = contract_digest({"command": row["ready_after"]})
                 if "ready_files" in row:
@@ -3050,15 +3057,16 @@ class CodingReceipts(JournalWriter):
             return None
         deadline = row["after_rounds"]
         candidate = {"step": step}
+        needs_readiness = step < deadline or row.get("require_ready") is True
         if "ready_after" in row:
-            if step < deadline:
+            if needs_readiness:
                 ready = readiness_result_sequence(self, step - 1, row["ready_after"])
                 if ready is None:
                     return None
                 candidate["ready_result_sequence"] = ready
             candidate["after_rounds"] = deadline
         elif "ready_files" in row:
-            if step < deadline:
+            if needs_readiness:
                 names = row["ready_files"]
                 evidence = observe_ready_files(self.workspace, names) if observe_files else file_evidence
                 if not valid_ready_file_evidence(evidence, names):

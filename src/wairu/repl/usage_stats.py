@@ -1480,7 +1480,9 @@ def _checkpoints(report):
 
 def _checkpoint_row(checkpoint):
     summary = f"after {checkpoint['after_rounds']} tool rounds"
-    if (step := checkpoint.get("step")) is not None and step > checkpoint["after_rounds"]:
+    step = checkpoint.get("step")
+    gated = checkpoint.get("require_ready") is True
+    if step is not None and step > checkpoint["after_rounds"] and not gated:
         summary = f"at step {step}, deferred from round {checkpoint['after_rounds']}"
     elif "ready_command_sha256" in checkpoint:
         if ready := checkpoint.get("ready_result_sequence"):
@@ -1488,19 +1490,26 @@ def _checkpoint_row(checkpoint):
         elif "step" in checkpoint:
             summary = f"at round deadline {checkpoint['after_rounds']}"
         else:
-            summary = f"after a passing readiness check or {checkpoint['after_rounds']} tool rounds"
+            summary = "after a passing readiness check"
+            if not gated:
+                summary += f" or {checkpoint['after_rounds']} tool rounds"
     elif count := checkpoint.get("ready_files_count"):
         if observed := checkpoint.get("ready_files_observed"):
             summary = f"at step {checkpoint['step']} after observing {observed} readiness files"
         elif step is not None:
             summary = f"at round deadline {checkpoint['after_rounds']}"
         else:
-            summary = f"when {count} readiness files are present or after {checkpoint['after_rounds']} tool rounds"
+            files = "1 readiness file is" if count == 1 else f"{count} readiness files are"
+            summary = f"when {files} present"
+            if not gated:
+                summary += f" or after {checkpoint['after_rounds']} tool rounds"
+    if gated and step is not None and step > checkpoint["after_rounds"]:
+        summary += f" · target round {checkpoint['after_rounds']}"
     if sequence := checkpoint.get("sequence"):
         summary += f" · requested at journal #{sequence}"
     else:
         summary += " · no request recorded"
-    if result := checkpoint.get("result"):
+    if (result := checkpoint.get("result")) and (not gated or step is not None):
         summary += f" · {required_check_summary(result)}"
         if result_sequence := result.get("result_sequence"):
             summary += f" · shell result #{result_sequence}"

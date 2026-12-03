@@ -2759,15 +2759,18 @@ def test_recorded_avui_recovers_a_cancelled_summary_without_repeating_verificati
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
-def test_avui_recovers_a_file_ready_checkpoint_at_opening(workspace, monkeypatch):
+@pytest.mark.parametrize("gated", [False, True])
+def test_avui_recovers_a_file_ready_checkpoint_at_opening(workspace, monkeypatch, gated):
     import shlex
 
     python = shlex.quote(sys.executable)
     smoke = f"{python} startup.py"
     config = workspace / "fixture.toml"
     original = config.read_text()
+    require_ready = ", require_ready=true" if gated else ""
     config.write_text(original + '\n[wairu.protocol]\nfinish_after_check=true\n'
-                      + f'checkpoints=[{{after_rounds=3, command={json.dumps(smoke)}, ready_files=["answer.py"]}}]\n')
+                      + f'checkpoints=[{{after_rounds=3, command={json.dumps(smoke)}, '
+                        f'ready_files=["answer.py"]{require_ready}}}]\n')
     (workspace / "early-check").write_text("files-opening")
     (workspace / "startup.py").write_text(
         'from pathlib import Path\n'
@@ -2801,7 +2804,8 @@ def test_avui_recovers_a_file_ready_checkpoint_at_opening(workspace, monkeypatch
     turn.load()
     assert (workspace / "startup-effects").read_text() == "once\n"
     assert turn.closed["required_check"]["status"] == "passed"
-    assert turn.status()["checkpoints"][0]["ready_files_observed"] == 1
+    [checkpoint] = turn.status()["checkpoints"]
+    assert checkpoint["ready_files_observed"] == 1 and checkpoint.get("require_ready", False) is gated
 
 
 def test_recorded_avui_verifies_after_two_denials_and_owner_restart(workspace, monkeypatch):

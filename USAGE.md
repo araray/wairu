@@ -10266,6 +10266,14 @@ or unsupported observation leaves the deadline in effect. Choose one
 readiness option for each checkpoint. The exact checkpoint command still
 goes through the normal approval path.
 
+Add `require_ready = true` to either readiness option when running the
+check before its inputs are ready would be unhelpful. Wairu keeps working
+past `after_rounds` and requests the first pending check once its readiness
+evidence is available. Supply `after_rounds` as a target for schedule order
+and reporting. If readiness never arrives in time for a repair round, the
+final verifier retains its reserved slot. `wairu turn usage ID --json`
+reports `require_ready` and the evidence from any admitted check.
+
 When the selected verifier covers the whole task, set
 `finish_after_check = true` under `[wairu.protocol]` and reserve the final
 round. An early checkpoint still leaves ordinary tools available. A later
