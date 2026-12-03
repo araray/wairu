@@ -7,6 +7,7 @@ from time import sleep
 
 from wairu.host.job_access import plain_output
 from wairu.sessions.council_decision import active_seats, terminal_seal
+from wairu.sessions.council_memo import COMPLETION_ISSUES
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
@@ -66,6 +67,7 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 row["source_seal_sequence"] = entry["source_seal_sequence"]
         if "attempt" in entry:
             row["attempt"] = entry["attempt"]
+        row.update({key: entry[key] for key in ("finish_reason", "completion_issue") if key in entry})
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
             row.update(provider_activity_fields(summary))
@@ -177,5 +179,7 @@ def format_council_watch(snapshot):
         details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if "provider_outcome" in row:
             details.append(row["provider_outcome"].replace("_", " "))
+        if message := COMPLETION_ISSUES.get(row.get("completion_issue")):
+            details.append(message)
         lines.append(" · ".join(details))
     return plain_output("\n".join(lines))

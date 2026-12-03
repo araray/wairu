@@ -21,6 +21,10 @@ _SEAT_STATES = {
 }
 _CITATION_FIELDS = {"rationale", "strongest_objection", "verification"}
 _VOTE_TEXT = ("rationale", "strongest_objection", "verification")
+COMPLETION_ISSUES = {
+    "output_limit": "Provider reported a token limit before returning a valid reply",
+    "empty_response": "Provider returned no response text",
+}
 
 
 def closed_council_row_in(db, workspace: str, council_id: str):
@@ -341,6 +345,8 @@ def _project_ballot_rounds(rounds, seals, options, *, shareable):
             facilitator = decision.get("facilitation") or {}
             if failure := _provider_failure(facilitator):
                 summary["facilitator_failure"] = failure
+            if (issue := facilitator.get("completion_issue")) in COMPLETION_ISSUES:
+                summary["facilitator_completion_issue"] = issue
         history.append(summary)
     return history
 
@@ -409,6 +415,10 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
         vote["label"] = name
         if failure := _provider_failure(row):
             vote["provider_failure"] = failure
+        if (issue := row.get("completion_issue")) in COMPLETION_ISSUES:
+            vote["completion_issue"] = issue
+        if (finish := row.get("finish_reason")) in ("stop", "length"):
+            vote["finish_reason"] = finish
         if route := row.get("resolved"):
             vote["resolved_route"] = route
         if ballot:
@@ -501,6 +511,8 @@ def format_council_memo(report: dict) -> str:
             lines.append("")
         if failure := decision.get("facilitator_failure"):
             lines.extend((f"**Facilitator** {format_provider_failure(failure)}", ""))
+        if message := COMPLETION_ISSUES.get(decision.get("facilitator_completion_issue")):
+            lines.extend((f"**Facilitator** {message}", ""))
         for vote in decision["seats"]:
             name = f"Seat {vote['seat']}"
             if "label" in vote:
@@ -516,6 +528,8 @@ def format_council_memo(report: dict) -> str:
                 lines.append(f"  - **Served by** {_md(route)}")
             if failure := vote.get("provider_failure"):
                 lines.append(f"  - {format_provider_failure(failure)}")
+            if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
+                lines.append(f"  - {message}")
             if ballot := vote.get("ballot"):
                 lines.extend(f"  - **{title}** {_md(ballot[key])}" for key, title in
                              zip(_VOTE_TEXT, ("Rationale", "Objection", "Verification"), strict=True))

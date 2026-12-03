@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from wairu.sessions.council_memo import COMPLETION_ISSUES
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import valid_provider_summary
 from wairu.sessions.trace import _COUNCIL_KINDS, _COUNCIL_STATUSES
@@ -121,8 +122,13 @@ class CouncilTimeline:
         if phase == "returned" and (start := self.starts.get(scope)) is not None:
             entry["start_sequence"] = start
             self.entries[start]["return_sequence"] = sequence
-        if phase == "returned" and valid_provider_summary(diagnostics := record.get("provider_diagnostics")):
-            entry["provider_diagnostics"] = diagnostics
+        if phase == "returned":
+            if valid_provider_summary(diagnostics := record.get("provider_diagnostics")):
+                entry["provider_diagnostics"] = diagnostics
+            if (finish := record.get("finish_reason")) in ("stop", "length"):
+                entry["finish_reason"] = finish
+            if isinstance(issue := record.get("completion_issue"), str) and issue in COMPLETION_ISSUES:
+                entry["completion_issue"] = issue
         if phase == "carried":
             carried = record.get("carried_from") or {}
             prior = self._prior(carried.get("seal_seq"), "round.sealed")

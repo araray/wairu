@@ -3395,6 +3395,10 @@ source refresh. Wairu settles the existing generation, then validates and
 publishes the original response. An unchanged vote refers to its original
 charge and adds zero usage to the refreshed round.
 
+If a returned ballot or facilitator reply fails validation, `council watch`
+and the private memo distinguish a provider-reported output limit from an
+empty response. The diagnostic follows a saved reply through `council resume`.
+
 ```sh
 wairu council resume COUNCIL_ID
 ```

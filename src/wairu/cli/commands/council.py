@@ -38,7 +38,7 @@ from wairu.sessions.council_blind import (
 from wairu.sessions.council_decision import council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
-from wairu.sessions.council_memo import format_council_discussion, format_council_memo, read_council_memo
+from wairu.sessions.council_memo import COMPLETION_ISSUES, format_council_discussion, format_council_memo, read_council_memo
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import (
@@ -2164,6 +2164,8 @@ def _serving_route_lines(record: dict) -> list[str]:
     reported = record.get("reported_model")
     if reported and reported != resolved.partition(":")[2]:
         lines.append(f"  Provider-reported model · {reported}")
+    if message := COMPLETION_ISSUES.get(record.get("completion_issue")):
+        lines.append(f"  {message}")
     return lines
 
 

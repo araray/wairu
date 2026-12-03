@@ -115,6 +115,8 @@ def managed_council(tmp_path, monkeypatch):
             output = json.dumps(ballot)
             if model == CRITIC and completion.get("source_ballots"):
                 output = f"```json\n{output}\n```"
+            output = completion.get("output", output)
+            finish_reason = completion.get("finish_reason", "stop")
             generation = f"gen-council-fixture-{len(generations) + 1}"
             generations[generation] = model
             if body["stream"]:
@@ -125,10 +127,10 @@ def managed_council(tmp_path, monkeypatch):
                     return {**head, "choices": [{"index": 0, "delta": {"content": content},
                                                  "finish_reason": reason}]}
 
-                trailer = {**chunk("", "stop"), "usage": {
+                trailer = {**chunk("", finish_reason), "usage": {
                     "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
                 }}
-                frames = [chunk(output[:16]), chunk(output[16:]), chunk("", "stop")]
+                frames = [chunk(output[:16]), chunk(output[16:]), chunk("", finish_reason)]
                 if mode != "missing_usage":
                     frames.append(trailer)
                 if mode == "wrong_id":
@@ -144,7 +146,7 @@ def managed_council(tmp_path, monkeypatch):
                 return 200, events.encode(), {"Content-Type": "text/event-stream", "X-Generation-Id": header_id}
             return 200, {"id": generation, "object": "chat.completion", "created": 0,
                          "provider": completion["provider"], "model": completion.get("model", model), "choices": [{"index": 0,
-                         "finish_reason": "stop", "message": {"role": "assistant", "content": output}}],
+                         "finish_reason": finish_reason, "message": {"role": "assistant", "content": output}}],
                          "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}}
         assert (request.method, request.url.path) == ("GET", "/api/v1/generation")
         if on_account := completion.get("on_account"):
@@ -548,6 +550,53 @@ def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed
     assert citation["quote_sha256"] == hashlib.sha256(b"Updated release criterion").hexdigest()
     assert calls.count(("POST", "/api/v1/chat/completions")) == 3
     assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
+
+
+@pytest.mark.parametrize(("stream", "delay", "finish", "reply", "issue"), [
+    (False, False, "length", '{"choice":', "output_limit"),
+    (True, True, "length", "", "output_limit"),
+    (True, False, "stop", "", "empty_response"),
+    (False, False, "stop", '{"other": true}', None),
+], ids=["buffered-truncated", "streamed-recovered", "streamed-empty", "invalid-json-contract"])
+def test_managed_ballot_keeps_finish_reason_and_charge(managed_council, monkeypatch, stream, delay, finish, reply, issue):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    completion.update(stream=stream, output=reply, finish_reason=finish)
+    if stream:
+        command = (*command, "--guarded-stream")
+    if delay:
+        monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+        completion["account_statuses"] = [404] * 4
+    result = invoke(*command)
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.stdout)
+    if delay:
+        assert report["unconfirmed"][0]["completion_saved"]
+        result = invoke("council", "resume", report["council_id"])
+        assert result.exit_code == 1, result.output
+        report = json.loads(result.stdout)
+    [seat] = report["seats"]
+    assert report["recommendation"] is None
+    assert seat["status"] == "invalid_ballot" and "ballot" not in seat
+    assert seat["finish_reason"] == finish
+    assert seat.get("completion_issue") == issue
+    assert seat.get("completion_recovered", False) is delay
+    snapshot = invoke("council", "watch", report["council_id"], "--once", "--json")
+    assert snapshot.exit_code == 0, snapshot.output
+    [activity] = json.loads(snapshot.stdout)["seats"]
+    assert activity["finish_reason"] == finish and activity.get("completion_issue") == issue
+    timeline = invoke("council", "timeline", report["council_id"])
+    assert timeline.exit_code == 0, timeline.output
+    [returned] = [event for event in json.loads(timeline.stdout)["events"] if event["kind"] == "seat.returned"]
+    assert returned["finish_reason"] == finish and returned.get("completion_issue") == issue
+    memo = invoke("council", "memo", report["council_id"], "--format", "json")
+    assert memo.exit_code == 0, memo.output
+    [vote] = json.loads(memo.stdout)["rounds"][0]["seats"]
+    assert vote["finish_reason"] == finish and vote.get("completion_issue") == issue
+    public = invoke("council", "memo", report["council_id"], "--format", "json", "--shareable")
+    assert public.exit_code == 0 and "finish_reason" not in public.stdout and "completion_issue" not in public.stdout
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    budget_status = json.loads(invoke("budget", "show", budget).stdout)
+    assert budget_status["settled"] == 357 and budget_status["held"] == 0
 
 
 def test_resume_reuses_a_facilitator_completion_then_sends_the_followup_voters(managed_council, monkeypatch):

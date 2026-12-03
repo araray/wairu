@@ -13,6 +13,7 @@ from pathlib import Path
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
+from wairu.sessions.council_memo import COMPLETION_ISSUES
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT,
     HEADLESS_COMPACTION_SKIPPED,
@@ -946,6 +947,8 @@ def format_timeline_entry(entry):
         if entry.get(key):
             lines.append(f"  {label} · " + ", ".join(f"#{sequence}" for sequence in entry[key]))
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
+    if message := COMPLETION_ISSUES.get(entry.get("completion_issue")):
+        lines.append(f"  {message}")
     for observation in entry.get("observed_in", ()):
         label = _OBSERVATIONS[observation["kind"]]
         line = f"  Capture {observation['capture']} · {label}"

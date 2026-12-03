@@ -604,9 +604,14 @@ class BudgetLedger:
         generation, _ = self._bind_openrouter_generation(budget, owner, attempt, generation_id)
         return generation
 
-    def stage_openrouter_completion(self, budget, owner, attempt, generation_id, response, reported_model, destination_revision):
+    def stage_openrouter_completion(self, budget, owner, attempt, generation_id, response, reported_model,
+                                    destination_revision, *, finish_reason=None):
         """Bind a verified completion to its original council opening before accounting."""
         completion = {"response": response, "reported_model": reported_model, "destination_revision": destination_revision}
+        if finish_reason is not None:
+            if finish_reason not in ("stop", "length"):
+                raise ValueError("Unsupported OpenRouter text finish reason")
+            completion["finish_reason"] = finish_reason
         return self._bind_openrouter_generation(budget, owner, attempt, generation_id, completion=completion)
 
     def stage_openrouter_native_completion(self, budget, owner, attempt, generation_id, pending):
@@ -949,10 +954,11 @@ class BudgetGuard:
         active = _OPENROUTER_ACCOUNTING.get()
         return bool(active and active[0] == attempt and active[2])
 
-    async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision):
+    async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision,
+                                          *, finish_reason=None):
         result, cancelled = await _finish_spend_write(asyncio.to_thread(
             self.ledger.stage_openrouter_completion, self.budget, self.owner,
-            attempt, generation_id, response, reported_model, destination_revision,
+            attempt, generation_id, response, reported_model, destination_revision, finish_reason=finish_reason,
         ))
         self.openrouter_completion_staged = result[1]
         if cancelled:

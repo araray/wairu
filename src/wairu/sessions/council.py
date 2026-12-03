@@ -670,6 +670,8 @@ async def _ask(
             return {**record, "status": "budget_unconfirmed"}
         record["openrouter_spend"] = proof
         record["usage"]["token_source"] = "provider"
+        if (finish := getattr(usage, "finish_reason", None)) in ("stop", "length"):
+            record["finish_reason"] = finish
     if seat.pool:
         try:
             charge = getattr(usage, "spend_attempt_id", None)
@@ -700,6 +702,14 @@ async def _ask(
     return {**record, "status": "returned"}
 
 
+def _completion_issue(record):
+    if record.get("finish_reason") == "length":
+        return {"completion_issue": "output_limit"}
+    if isinstance(record["response"], str) and not record["response"].strip():
+        return {"completion_issue": "empty_response"}
+    return {}
+
+
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False) -> dict:
     if record["status"] != "returned":
         return record
@@ -714,7 +724,7 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
             bind_citations(ballot.pop("citations", []), entries) if entries is not None else None
         )
     except (TypeError, ValueError, RecursionError):
-        return {**record, "status": "invalid_ballot"}
+        return {**record, "status": "invalid_ballot", **_completion_issue(record)}
     return {
         **record,
         "status": "abstained" if ballot["choice"] is None else "voted",
@@ -839,6 +849,8 @@ async def _facilitate(
     receipt["challenges"] = []
     if reply["status"] == "returned":
         receipt.update(_facilitator_plan(reply["response"], prior, number, choose_order=choose_order))
+        if receipt["status"] == "invalid_challenges":
+            receipt.update(_completion_issue(reply))
     elif choose_order:
         receipt["voting_order"] = _voting_order(ordinals, reply["status"])
     return receipt
