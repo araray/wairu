@@ -44,7 +44,13 @@ def _write_capture(path, data):
         recorder.close(130)
 
 
-def test_generation_lookup_reads_only_the_fee_for_one_retained_exchange(tmp_path, monkeypatch):
+@pytest.fixture
+def write_capture(monkeypatch):
+    monkeypatch.setattr("wairu.sessions.trace_body_reaper.ensure_reaper", lambda _root: None)
+    return _write_capture
+
+
+def test_generation_lookup_reads_only_the_fee_for_one_retained_exchange(tmp_path, monkeypatch, write_capture):
     pytest.importorskip("llmcore.providers.openrouter_generation")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -57,7 +63,7 @@ def test_generation_lookup_reads_only_the_fee_for_one_retained_exchange(tmp_path
     profile = tmp_path / "profile.toml"
     profile.write_text(profile_text)
     path = tmp_path / "private trace.jsonl"
-    _write_capture(path, _event(identifier) + b'data: {"id":"partial-tail')
+    write_capture(path, _event(identifier) + b'data: {"id":"partial-tail')
     requests = []
     status = 200
 
@@ -113,7 +119,7 @@ def test_buffered_generation_identity_requires_a_complete_chat_completion():
     assert _generation_from_body({"state": "prefix"}, body) == ("generation_unobserved", None)
 
 
-def test_reconcile_a_historical_hold_from_a_retained_exchange(tmp_path, monkeypatch):
+def test_reconcile_a_historical_hold_from_a_retained_exchange(tmp_path, monkeypatch, write_capture):
     from decimal import Decimal
 
     from llmcore.providers.openrouter_endpoint_prices import OpenRouterEndpointPrice
@@ -143,8 +149,8 @@ def test_reconcile_a_historical_hold_from_a_retained_exchange(tmp_path, monkeypa
         db.execute("DROP TABLE openrouter_pending_charges")
 
     path, mismatch = tmp_path / "retained.jsonl", tmp_path / "wrong.jsonl"
-    _write_capture(path, _event(generation))
-    _write_capture(mismatch, _event("gen-different"))
+    write_capture(path, _event(generation))
+    write_capture(mismatch, _event("gen-different"))
     requests = []
 
     def respond(request):
