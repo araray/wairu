@@ -226,6 +226,26 @@ class TestSubagentRunner:
         assert len(calls) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("first_reply", "continues"), [
+        ("NEEDS_ESCALATION is unnecessary. I can finish the remaining repair.", True),
+        ("The repair is blocked.\n\nNEEDS_ESCALATION: A fixture is missing.", False),
+        ("The repair is blocked.\n\nNEEDS_ESCALATION", False),
+    ])
+    async def test_worker_only_escalates_on_a_final_directive(self, first_reply, continues):
+        class RepairModel(MockLLMCore):
+            async def chat(self, **kwargs):
+                self.final_text = first_reply if self.chat_count == 0 else "Repaired. GOAL_COMPLETE"
+                return await super().chat(**kwargs)
+
+        runner = SubagentRunner(
+            RepairModel(), parent_session_id="parent", tool_entries=_entries(_mk_tool("read_file")), max_iterations=2,
+        )
+        result = await runner.run("Repair the failing test")
+        assert result.ok is continues
+        assert result.iterations == (2 if continues else 1)
+        assert result.error == (None if continues else "subagent requested escalation")
+
+    @pytest.mark.asyncio
     async def test_worker_cannot_call_non_allowlisted_tool(self):
         write_called = {"n": 0}
 

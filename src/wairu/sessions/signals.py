@@ -36,6 +36,10 @@ def token_regex(token: str) -> re.Pattern[str]:
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _GOAL_COMPLETE_RE = token_regex(GOAL_COMPLETE)
 _NEEDS_ESCALATION_RE = token_regex(NEEDS_ESCALATION)
+_WORKER_ESCALATION_RE = re.compile(
+    rf"(?:\A|\n)[ \t]*{re.escape(NEEDS_ESCALATION)}(?:[ \t]*:[ \t]*(?P<reason>[^\r\n]+))?\Z",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,12 @@ def strip_think_blocks(text: str | None) -> str:
 def strip_worker_control_tokens(text: str | None) -> str:
     """Keep the visible part of an incomplete worker reply."""
     return _NEEDS_ESCALATION_RE.sub("", _GOAL_COMPLETE_RE.sub("", strip_think_blocks(text))).strip()
+
+
+def worker_escalation(text: str | None) -> str | None:
+    """Return the final worker escalation reason, or None for ordinary prose."""
+    match = _WORKER_ESCALATION_RE.search(strip_think_blocks(text))
+    return (match["reason"] or "").strip() if match else None
 
 
 def parse_control_signal(text: str | None) -> ControlSignal:

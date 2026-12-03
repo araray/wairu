@@ -56,9 +56,9 @@ from wairu.sessions.signals import (
     NEEDS_ESCALATION as _ESCALATE_MARKER,
 )
 from wairu.sessions.signals import (
-    parse_control_signal,
     strip_worker_control_tokens,
     token_regex as _token_regex,
+    worker_escalation,
 )
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
@@ -93,7 +93,6 @@ RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task", "agent_
 #: convention already used by the dispatcher's tool-results continuation.
 
 _COMPLETE_RE = _token_regex(_COMPLETE_MARKER)
-_ESCALATE_RE = _token_regex(_ESCALATE_MARKER)
 
 #: Risk levels a subagent may run unattended by default (no requested subset).
 _DEFAULT_ALLOWED_RISK: frozenset[str] = frozenset({"low"})
@@ -715,9 +714,10 @@ class SubagentRunner:
                     result.terminal_output_pin = worker_output
                 break
             complete = bool(_COMPLETE_RE.search(text))
-            escalate = bool(_ESCALATE_RE.search(text))
+            escalation = worker_escalation(text)
+            escalate = escalation is not None
             if escalate and turn.tool_round_limit_reached is not None and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY:
-                escalate = bool(parse_control_signal(text).escalation_message)
+                escalate = bool(escalation)
             if required_reads and complete:
                 result.read_evidence = turn.read_evidence
                 if not result.read_evidence:
