@@ -15,6 +15,7 @@ from wairu.sessions.trace_links import inspect_effect_link, select_effect_link
 from wairu.sessions.trace_timeline import (
     focus_coding_timeline,
     format_timeline,
+    format_timeline_entry,
     inspect_conversation_timeline,
     inspect_timeline,
     project_coding_timeline,
@@ -169,6 +170,25 @@ async def test_native_timeline_refresh_keeps_request_selected_after_new_capture(
     assert view.count == 4 and view.report["journal_tail"] == 3
     assert view.selection.cursor_key == 2
     assert view.report["events"][view.selection.cursor_key - len(view.report["captures"])]["sequence"] == 2
+
+
+def test_timeline_labels_mixed_feedback_and_keeps_result_content_private():
+    feedback = {"private-file-call": "private excerpt", "private-shell-call": "private log"}
+    projected = sum(len(content) for content in feedback.values())
+    body = {"step": 1, "original_bytes": 12000, "projected_bytes": projected, "feedback": feedback,
+            "saved_text_calls": ["private-file-call"]}
+    entries, _, _ = project_coding_timeline([
+        {"seq": 5, "kind": "feedback.offloaded", "body": body},
+        {"seq": 6, "kind": "feedback.offloaded", "body": {**body, "original_bytes": True}},
+    ])
+    expected = {"original_bytes": 12000, "projected_bytes": projected, "projected_results": 2,
+                "file_results": 1, "shell_results": 1}
+    assert entries[5]["feedback_offload"] == expected
+    assert "feedback_offload" not in entries[6]
+    rendered = format_timeline_entry(entries[5])
+    assert "File and shell feedback offloaded" in rendered
+    assert f"12,000 → {projected:,} bytes · 1 file result · 1 shell result" in rendered
+    assert "private" not in json.dumps(entries) + rendered
 
 
 def test_native_timeline_measures_linked_approval_and_invocation_boundaries():

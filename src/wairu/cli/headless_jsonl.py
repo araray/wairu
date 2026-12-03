@@ -26,6 +26,7 @@ from wairu.sessions.tool_outcomes import (
     EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
+    feedback_offload_metadata,
     shell_result_summary,
     tool_error_summary,
     tool_outcome_ok,
@@ -455,11 +456,8 @@ class CodingFrames:
             })
         elif kind == "feedback.compacted":
             self.emit("context.feedback_compacted", step=body["step"], projected_results=len(body["feedback"]), **origin)
-        elif kind == "feedback.offloaded":
-            self.emit("context.feedback_offloaded", step=body["step"], projected_results=len(body["feedback"]),
-                      original_bytes=body["original_bytes"], projected_bytes=body["projected_bytes"], **origin,
-                      **({"file_results": len(body["saved_text_calls"])} if body.get("saved_text_calls") else {}),
-                      **({"reader": "owner"} if body.get("reader") == "owner" else {}))
+        elif kind == "feedback.offloaded" and (offload := feedback_offload_metadata(body)):
+            self.emit("context.feedback_offloaded", step=body["step"], **origin, **offload)
         elif kind == "attempt.throttled_retry":
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,
                       retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin,

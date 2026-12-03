@@ -38,6 +38,7 @@ from wairu.sessions.recorded_provider import (
     provider_outcomes_for_turn_in,
     provider_summary,
 )
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, format_saved_text_range, saved_text_pages_in
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     TOOL_CYCLE_STALL_REASONS,
@@ -46,6 +47,8 @@ from wairu.sessions.tool_outcomes import (
     TOOL_READ_CYCLE_STALLED,
     TOOL_READ_STALLED,
     TOOL_SYNTHESIS_EMPTY,
+    feedback_offload_metadata,
+    format_feedback_offload,
     format_tool_proposal_issue,
     shell_detached,
     shell_exit_details,
@@ -101,7 +104,7 @@ _CODING_LABELS = {
     "check.checkpoint": "Early verification checkpoint requested",
     "check.finish": "Final answer requested after a passing check",
     "feedback.compacted": "Feedback compacted",
-    "feedback.offloaded": "Shell feedback offloaded",
+    "feedback.offloaded": "Feedback offloaded",
     "context.pressure": "History compaction decision",
     HEADLESS_COMPACTION_EVENT: "Headless history compacted",
     HEADLESS_COMPACTION_SKIPPED: "Headless history compaction skipped",
@@ -222,6 +225,8 @@ def _journal_timeline(journal, workspace, stream, category, needed):
                 entries, receipts, tail = project_coding_timeline(
                     journal.replay_in(db, workspace, category, stream), needed,
                 )
+                if category == "coding":
+                    _project_saved_text_ranges(db, journal, workspace, stream, entries)
                 for sequence, result in provider_outcomes_for_turn_in(db, stream).items():
                     if sequence in entries:
                         entries[sequence]["provider_diagnostics"] = provider_summary(result)
@@ -258,6 +263,20 @@ def _journal_timeline(journal, workspace, stream, category, needed):
         return council.entries, {}, tail, workflow
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc
+
+
+def _project_saved_text_ranges(db, journal, workspace, stream, entries):
+    targets = {sequence: entry for sequence, entry in entries.items()
+               if entry["kind"] == "tool.result" and entry.get("tool") == SAVED_TEXT_READ_TOOL
+               and entry.get("outcome") == "succeeded"}
+    if not targets:
+        return
+    pages = saved_text_pages_in(db, journal, workspace, stream)
+    for sequence, entry in targets.items():
+        if page := pages.get(sequence):
+            entry["saved_text_page"] = page
+        else:
+            entry["saved_text_page_unavailable"] = True
 
 
 def project_coding_timeline(rows, needed=()):
@@ -361,8 +380,10 @@ def project_coding_timeline(rows, needed=()):
                 entry["outcome"] = "answer incomplete"
             if body.get("tool_stop") == TOOL_SYNTHESIS_EMPTY:
                 entry["outcome"] = "final reply remained empty"
-        elif kind == "feedback.offloaded" and body.get("reader") == "owner":
-            entry["outcome"] = "retained output available to the operator"
+        elif kind == "feedback.offloaded" and (offload := feedback_offload_metadata(body)):
+            entry["feedback_offload"] = offload
+            if offload.get("reader") == "owner":
+                entry["outcome"] = "retained output available to the operator"
         elif kind == "tools.stalled":
             if body.get("reason") == TOOL_READ_STALLED:
                 entry["stall_reason"] = TOOL_READ_STALLED
@@ -875,6 +896,9 @@ def format_timeline_capture(capture):
 
 def format_timeline_entry(entry):
     label = _LABELS[entry["kind"]]
+    if offload := entry.get("feedback_offload"):
+        label = ("File and shell feedback offloaded" if offload["file_results"] and offload["shell_results"]
+                 else "File feedback offloaded" if offload["file_results"] else "Shell feedback offloaded")
     if entry.get("stall_reason") == TOOL_READ_STALLED:
         label = "Unchanged local reads stopped the loop"
     elif entry.get("stall_reason") == TOOL_MIXED_STALLED:
@@ -901,6 +925,12 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if offload:
+        lines.append(f"  {format_feedback_offload(offload)}")
+    if page := entry.get("saved_text_page"):
+        lines.append(f"  {format_saved_text_range(page)}")
+    elif entry.get("saved_text_page_unavailable"):
+        lines.append("  Historical text range evidence unavailable")
     if evidence := entry.get("read_evidence"):
         lines.append(f"  Required reads · {evidence['covered']}/{evidence['total']} ranges verified")
     if limit := entry.get("tool_round_limit_reached"):

@@ -30,7 +30,9 @@ from wairu.sessions.recorded_provider import (
     provider_activity_in,
     read_first_stream_text_in,
 )
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, format_saved_text_range, saved_text_pages_in
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.tool_outcomes import format_feedback_offload
 from wairu.sessions.turn_cancellation import cancellation_receipt
 from wairu.sessions.turn_pausing import pause_receipt_in
 from wairu.sessions.turn_steering import steering_receipts
@@ -231,6 +233,7 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
     previous_steering = []
     previous_cancellation = None
     previous_pause = None
+    text_pages, text_checked_through = {}, 0
     jobs = ProcessJobs(journal, workspace, stream["parent"] or f"headless-{turn.id}")
     trace_watch = None
     if captures or recorded_captures:
@@ -253,6 +256,16 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
                             job = _owned_shell_job(jobs, turn.id, frame, frame.get("job_id"))
                             if usage := job.get("resource_usage"):
                                 frame["resource_usage"] = usage
+                            if frame.get("name") == SAVED_TEXT_READ_TOOL and frame["ok"] and frame["executed"]:
+                                if text_checked_through < cursor:
+                                    with journal.transaction() as db:
+                                        db.execute("BEGIN")
+                                        text_pages = saved_text_pages_in(db, journal, workspace, turn.id, through=tail)
+                                        text_checked_through = tail
+                                if page := text_pages.get(cursor):
+                                    frame["saved_text_page"] = page
+                                else:
+                                    frame["saved_text_page_unavailable"] = True
                     emit({**base, "type": "receipt", "sequence": cursor, "recorded_at": event["at"], "events": frames})
         active = (projection.terminal not in ("closed", "archived")
                   and not (projection.headless_cancellation and projection.terminal == "cancelled") and turn.claimed())
@@ -414,6 +427,12 @@ def format_watch_record(record):
                 for title in ("before", "after", "watermark"):
                     if (field := f"{title}_{unit}") in event:
                         label += f" · {title} {event[field]:,} estimated {unit}"
+        if event["type"] == "context.feedback_offloaded":
+            label += f" · {format_feedback_offload(event)}"
+        if page := event.get("saved_text_page"):
+            label += f" · {format_saved_text_range(page)}"
+        elif event.get("saved_text_page_unavailable"):
+            label += " · historical text range evidence unavailable"
         for field, title in (("request_elapsed_us", "request"), ("approval_wait_us", "approval"),
                              ("approval_to_effect_us", "approval to effect"),
                              ("effect_to_result_us", "effect to result")):

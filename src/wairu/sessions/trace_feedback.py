@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
-from wairu.sessions.tool_outcomes import compact_search_feedback
+from wairu.sessions.saved_text_reads import format_saved_text_range
+from wairu.sessions.tool_outcomes import compact_search_feedback, feedback_offload_metadata
 from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, _match, _number
 
 _PROJECTIONS = {"feedback.offloaded", "feedback.compacted", "context.retry.prepared"}
@@ -157,6 +158,16 @@ def verify_feedback_basis(basis, entry, entries, receipts):
                     or not isinstance(mapping, dict) or not isinstance(projection := mapping.get(saved.get("call_id")), str)):
                 raise ValueError("Prepared feedback lacks the selected projection receipt")
             selected["projection_sequence"] = cursor
+            if kind == "feedback.offloaded" and feedback_offload_metadata(body):
+                file_result = saved["call_id"] in body.get("saved_text_calls", ())
+                if file_result and saved.get("tool_name") == "read_file" and saved.get("local_text_read") is True:
+                    selected["projection_kind"] = "file_offload"
+                elif not file_result and saved.get("tool_name") == "run_command":
+                    selected["projection_kind"] = "shell_offload"
+                if "projection_kind" in selected:
+                    selected["projection_bytes"] = len(projection.encode())
+        if page := result.get("saved_text_page"):
+            selected["saved_text_page"] = page
         if search := _search_basis(saved, projection, row["verified_search"]):
             selected["search"] = search
         verified.append(selected)
@@ -190,12 +201,17 @@ def format_feedback_route(feedback):
         if row.get("position") is not None:
             line += f" · input {row['position']} after call {row['request_position']}"
         if cursor := row.get("projection_sequence"):
-            line += f" · projection #{cursor}"
+            label = {"file_offload": "file offload", "shell_offload": "shell offload"}.get(row.get("projection_kind"), "projection")
+            line += f" · {label} #{cursor}"
+            if "projection_bytes" in row:
+                line += f" · {row['projection_bytes']:,} projected bytes"
         if "prepared_excerpts" in (search := row.get("search", {})):
             line += f" · {search['prepared_excerpts']} of {search['recorded_excerpts']} search excerpts"
             if references := search.get("revision_pinned_references"):
                 line += f" · {references} revision-pinned references"
         lines.append(line)
+        if row["status"] == "matched" and (page := row.get("saved_text_page")):
+            lines.append(f"        {format_saved_text_range(page)}")
         if "prepared_excerpts" in search:
             for hit in search["hits"]:
                 span = f" · lines {hit['lines'][0]}–{hit['lines'][1]}" if "lines" in hit else ""

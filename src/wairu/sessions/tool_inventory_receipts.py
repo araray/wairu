@@ -12,7 +12,7 @@ from uuid import UUID
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
 from wairu.sessions.test_output import format_test_output_rows, observed_test_output
 from wairu.sessions.recorded_provider import provider_outcomes_in
-from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, format_saved_text_range
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 from wairu.sessions.tool_outcomes import (
@@ -416,10 +416,7 @@ def tool_execution_lines(execution):
             details.extend(f"{name.replace('_', ' ')} #{seq}" for name, seq in call["receipts"].items())
             yield f"  {call['ordinal']}. {call['tool']} · " + " · ".join(details)
             if page := call.get("saved_text_page"):
-                origin = (f"cut #{page['context_cut_sequence']}" if "context_cut_sequence" in page
-                          else f"offload #{page['feedback_offload_sequence']}")
-                yield (f"     Historical bytes {page['start']:,}–{page['end']:,} · "
-                       f"source #{page['source_result_sequence']} · {origin}")
+                yield f"     {format_saved_text_range(page)}"
             timing = ((label, call[key]) for key, label in (
                 ("approval_wait_us", "approval wait"), ("effect_to_result_us", "effect to result"),
             ) if key in call)

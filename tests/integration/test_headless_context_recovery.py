@@ -468,9 +468,11 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
 
 def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path):
     from benchmarks import replacement as fixture
+    from wairu.cli.turn_watch import format_watch_record, watch_turn
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.tool_inventory_receipts import read_tool_inventory, valid_tool_execution
+    from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -526,6 +528,7 @@ next_main()
         )
         profile.write_text(base + "offload_file_feedback=true\n")
         args = [*flags[:2], "--output-format", "jsonl", "--model", f"openrouter:{fixture.MODEL}"]
+        opening_trace, resumed_trace = tmp_path / "file-before.jsonl", tmp_path / "file-resumed.jsonl"
         code, expired, output, error = fixture.invoke(
             entry, [*args, "--record-turn", "--preview-context", "-p", "Recover original source evidence."],
             env, workspace, 40,
@@ -534,7 +537,8 @@ next_main()
         preview = json.loads(output.splitlines()[-1])["result"]
         assert preview["offload_file_feedback"] and "read_saved_text" in preview["tools"]
         code, expired, output, error = fixture.invoke(
-            sys.executable, ["-c", cut, *args, "--record-turn", "-p", "Recover original source evidence."],
+            sys.executable, ["-c", cut, *args, "--record-turn", "--trace-context", "--trace-file", str(opening_trace),
+                             "-p", "Recover original source evidence."],
             env, workspace, 40,
         )
         assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (output, error, script.failures)
@@ -543,7 +547,8 @@ next_main()
         profile.write_text(base)
         source.write_text("CHANGED after process loss\n")
         code, expired, output, error = fixture.invoke(
-            entry, [*args, "--resume-turn", offload["turn_id"]], env, workspace, 40,
+            entry, [*args, "--resume-turn", offload["turn_id"], "--trace-context", "--trace-file", str(resumed_trace)],
+            env, workspace, 40,
         )
         assert code == 0 and not expired and len(script.requests) == 3 and not script.failures, (output, error, script.failures)
         frames = list(map(json.loads, output.splitlines()))
@@ -571,6 +576,32 @@ next_main()
         usage = json.loads(output)
         assert usage["file_feedback_offload"]["saved_bytes"] == offload["original_bytes"] - offload["projected_bytes"]
         assert "shell_feedback_offload" not in usage
+
+        timeline = inspect_timeline([opening_trace, resumed_trace], journal=journal, workspace=str(workspace))
+        events = {row["sequence"]: row for row in timeline["events"]}
+        assert events[offload["at"]]["feedback_offload"] == {key: offload[key] for key in (
+            "original_bytes", "projected_bytes", "projected_results", "file_results", "shell_results",
+        )}
+        assert events[page["result_sequence"]]["saved_text_page"] == page
+        prepared = [item for event in timeline["events"] for observed in event.get("observed_in", ())
+                    for route in observed.get("routes", ())
+                    for item in route.get("prepared_feedback", {}).get("selection", ())]
+        file_feedback = next(item for item in prepared if item["result_sequence"] == page["source_result_sequence"])
+        assert (file_feedback["status"], file_feedback["projection_kind"], file_feedback["projection_bytes"]) == (
+            "matched", "file_offload", offload["projected_bytes"],
+        )
+        recovered_range = next(item for item in prepared if item["result_sequence"] == page["result_sequence"])
+        assert recovered_range["status"] == "matched" and recovered_range["saved_text_page"] == page
+        text = format_timeline(timeline)
+        assert "File feedback offloaded" in text and "Historical bytes" in text
+
+        watched = []
+        watch_turn(journal, str(workspace), turn.id, watched.append, after=offload["at"] - 1, once=True)
+        by_sequence = {row["sequence"]: row for row in watched if row["type"] == "receipt"}
+        assert "1 file result" in format_watch_record(by_sequence[offload["at"]])
+        read = by_sequence[page["result_sequence"]]
+        assert read["events"][0]["saved_text_page"] == page and "Historical bytes" in format_watch_record(read)
+        assert all(private not in json.dumps([timeline, watched]) for private in ("source.txt", "ORIGINAL-MIDDLE", "CHANGED"))
 
 
 @pytest.mark.parametrize(("reopen", "reader"), [

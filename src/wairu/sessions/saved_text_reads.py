@@ -255,6 +255,25 @@ def _projected_cut(attempt):
     return attempt.get("rolling_cut_sequence", attempt.get("pressure_sequence"))
 
 
+def format_saved_text_range(page):
+    origin = (f"cut #{page['context_cut_sequence']}" if "context_cut_sequence" in page
+              else f"offload #{page['feedback_offload_sequence']}")
+    return (f"Historical bytes {page['start']:,}–{page['end']:,} · "
+            f"source #{page['source_result_sequence']} · {origin}")
+
+
+def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
+    """Read verified range links from the same journal snapshot as the caller."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    turn = CodingReceipts(journal, workspace, turn_id)
+    try:
+        turn.load_in(db, through=through)
+    except ValueError:
+        return {}
+    return {page["result_sequence"]: page for page in turn.saved_text_pages.values()}
+
+
 def saved_text_tool_definition(handler, *, numbered=False, file_feedback=False):
     source = "read_file or read_file_lines" if numbered else "read_file"
     selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"

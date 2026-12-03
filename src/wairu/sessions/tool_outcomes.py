@@ -250,6 +250,30 @@ def offload_shell_feedback_from_config(section: object) -> int | None:
     return FINAL_SHELL_OFFLOAD_POLICY if policy else None
 
 
+def feedback_offload_metadata(body):
+    """Report the size and kind of an offload without exposing result text."""
+    projection, files = body.get("feedback"), body.get("saved_text_calls", [])
+    original, projected = body.get("original_bytes"), body.get("projected_bytes")
+    if (not isinstance(projection, dict) or not projection or not isinstance(files, list)
+            or any(not isinstance(call, str) or call not in projection for call in files)
+            or len(set(files)) != len(files)
+            or type(original) is not int or type(projected) is not int or not 0 < projected < original < 2**63
+            or any(not isinstance(content, str) for content in projection.values())
+            or projected != sum(len(content.encode()) for content in projection.values())):
+        return None
+    return {
+        "original_bytes": original, "projected_bytes": projected, "projected_results": len(projection),
+        "file_results": len(files), "shell_results": len(projection) - len(files),
+        **({"reader": "owner"} if body.get("reader") == "owner" and not files else {}),
+    }
+
+
+def format_feedback_offload(metadata):
+    counts = [f"{count:,} {name} {'result' if count == 1 else 'results'}"
+              for name in ("file", "shell") if (count := metadata.get(f"{name}_results", 0))]
+    return f"{metadata['original_bytes']:,} → {metadata['projected_bytes']:,} bytes · " + " · ".join(counts)
+
+
 def tool_limit_notice(limit: int) -> str:
     return f"Tool round limit reached ({limit}). The final request had tools disabled."
 
