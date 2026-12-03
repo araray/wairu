@@ -652,7 +652,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
     from wairu.plugins.swarm import LocalSwarm
-    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     settings = config.get("wairu", {})
@@ -665,7 +665,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
         plugins = [("files", FilesPlugin)]
     if tower_survey_only:
         plugins = []
-    names = (_READERS | WORKTREE_EDITS if operator_writers else WORKTREE_READS | WORKTREE_EDITS) if worktrees else _READERS
+    names = (_READERS | WORKTREE_EDITS if operator_writers else WORKTREE_TOOLS) if worktrees else _READERS
     for name, plugin_type in plugins:
         section = settings.get("plugins", {}).get(name, {})
         if worktrees and name == "files":

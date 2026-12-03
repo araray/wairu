@@ -116,7 +116,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
             instruction = next(message["content"] for message in messages if message["role"] == "system")
             assert "Read the assigned source before editing" in instruction
             assert "Your editable paths are ['source.txt']" in instruction
-            assert names <= {"read_file_lines", "patch_file", "edit_file", "patch_files"}
+            assert names <= {"glob", "grep", "read_file_lines", "patch_file", "edit_file", "patch_files"}
             if any("Inspect your saved checkout" in user for user in users):
                 if pair := fixture.native_feedback(messages, "follow-read"):
                     assert "writer output" in pair[-1][1]
@@ -1478,7 +1478,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
                 return call, "agent_swarm", args
             if not any("Work on part writer." in user for user in users):
                 return "Observed the surrounding files. GOAL_COMPLETE"
-            expected = {"read_file_lines", "patch_file", "edit_file"}
+            expected = {"glob", "grep", "read_file_lines", "patch_file", "edit_file"}
             if guarded:
                 expected |= {"patch_files", "team_task_list", "team_task_update"}
             assert names == expected
@@ -1805,7 +1805,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             item, = [item for item in items if f"Fix managed item {item}." in users]
             steps = self.steps[item]
             steps.append(len(steps))
-            assert names == {"read_file_lines", "patch_file", "edit_file", "patch_files"}
+            assert names == {"glob", "grep", "read_file_lines", "patch_file", "edit_file", "patch_files"}
             edit_tool = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "edit_file")
             edit_items = edit_tool["parameters"]["properties"]["edits"]["items"]
             assert set(edit_items["properties"]) == {"old", "new"} and edit_items["required"] == ["old"]

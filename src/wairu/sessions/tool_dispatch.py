@@ -4265,6 +4265,15 @@ class ToolDispatcher:
             if worker_turn and cached and not recovered:
                 if checkout := worker_turn.worker.checkout:
                     await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
+                    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
+
+                    edits = WORKTREE_EDITS | {PATCH_FILES}
+                    if (any(call["name"] in WORKTREE_SEARCHES for call in tool_calls)
+                            and not any(call["name"] in edits for call in tool_calls)):
+                        await self._verify_worker_read_feedback(
+                            worker_turn, _round, tool_entries, tool_calls, round_results, guarded=guarded_worker,
+                            checkout=checkout,
+                        )
                 else:
                     await self._verify_worker_read_feedback(
                         worker_turn, _round, tool_entries, tool_calls, round_results, guarded=guarded_worker,
@@ -5236,11 +5245,16 @@ class ToolDispatcher:
         """Bind recovery to the exact messages that will prefix the next model request."""
         return (await saved_history(self._llmcore, self._session_id))["digest"]
 
-    async def _verify_worker_read_feedback(self, turn, step, entries, calls, results, *, guarded):
+    async def _verify_worker_read_feedback(self, turn, step, entries, calls, results, *, guarded, checkout=None):
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.sessions.swarm_worktrees import WORKTREE_SEARCHES
+
         numbered_reads = []
         for call, result in zip(calls, results, strict=True):
             key = turn.call_key(step, call["id"])
             name = call["name"]
+            if checkout is not None and name not in WORKTREE_SEARCHES:
+                continue
             local = turn.effects.get(key, {}).get("proof") == {"local_read": True}
             if guarded and not local and name not in WORKER_RECHECKED_READS:
                 continue
@@ -5250,7 +5264,14 @@ class ToolDispatcher:
             if name not in WORKER_REPEATABLE_READS:
                 raise UnsettledTurn("worker_read_unverifiable", f"Restart the worker to refresh {name} evidence")
             definition, source = self._resolve_tool(name, entries)
-            if not self._is_tool_allowed(name) or not self._local_read_eligible(definition, source, turn):
+            if checkout is not None:
+                handler = getattr(definition, "handler", None)
+                owner = getattr(handler, "__self__", None)
+                trusted = (type(owner) is FilesPlugin and getattr(owner, "worker_checkout", None) is checkout
+                           and handler.__func__ is getattr(FilesPlugin, name) and not definition.requires_approval)
+            else:
+                trusted = self._local_read_eligible(definition, source, turn)
+            if not self._is_tool_allowed(name) or not trusted:
                 raise UnsettledTurn("contract_changed", f"Current policy blocks rechecking {name}")
             if name == "read_file_lines":
                 numbered_reads.append((call, result))

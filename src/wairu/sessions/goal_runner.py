@@ -31,7 +31,7 @@ from wairu.sessions.swarm_parent import recorded_swarm_result
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
 from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+from wairu.sessions.swarm_worktrees import WORKTREE_SEARCHES, WORKTREE_TOOLS
 from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.sessions.verified_goals import (
     GoalConversationBusy,
@@ -68,7 +68,7 @@ async def _while_busy(journal, workspace, session, at, local_idle, submission=No
 
 
 async def _runtime(client, journal, workspace, session, assignment, route, budget, config, *,
-                   worktree_catalog_digest=None, worker_capture=None):
+                   worktree_catalog_digest=None, worker_capture=None, search=True):
     instance, model, _ = split_worker_route(route)
     section = config.get("wairu", {})
     settings = workspace_plugin_config(section.get("plugins")).get("files", {})
@@ -78,7 +78,8 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
     worker = SubagentsPlugin(section.get("subagents", {}))
     await files.initialize()
     await worker.initialize()
-    tools = [tool for tool in files.get_tools() if tool.name in WORKTREE_READS | WORKTREE_EDITS]
+    names = WORKTREE_TOOLS if search else WORKTREE_TOOLS - WORKTREE_SEARCHES
+    tools = [tool for tool in files.get_tools() if tool.name in names]
     catalog = RuneCatalog(None, tool_policy=section.get("grimoire", {}).get("tool_policy"), register_runes=False)
     catalog.register_plugin("wairu", tools)
     persona = default_persona_name(config)
@@ -100,7 +101,7 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
     _, worktree_catalog = worker.worktree_scope(admitted_digest=worktree_catalog_digest)
     return swarm, {"route": {**resolved.record(), "destination_revision": destination}, "budget": budget,
                    "store": storage_binding(client), "policy_sha256": contract_digest(policy),
-                   "catalog_sha256": contract_digest(worktree_catalog)}
+                   "catalog_sha256": contract_digest(worktree_catalog), **({"worktree_search": 1} if search else {})}
 
 
 async def _drive_round(swarm, journal, workspace, session, goal, arguments):
@@ -175,6 +176,7 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
             swarm, authority = await _runtime(
                 client, journal, workspace, session, goal["assignment"], route, budget, config,
                 worktree_catalog_digest=catalog, worker_capture=worker_capture,
+                search=saved_authority is None or saved_authority.get("worktree_search") == 1,
             )
             if saved_authority is not None:
                 if "compaction" in saved_authority:

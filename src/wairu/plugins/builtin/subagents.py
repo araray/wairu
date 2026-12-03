@@ -47,7 +47,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route
 from wairu.sessions.swarm_scheduling import MemberSchedule
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS, WORKTREE_SEARCHES, WORKTREE_TOOLS
 from wairu.sessions.usage import nonnegative_usd
 from wairu.subagents import (
     MemberObserver,
@@ -542,7 +542,7 @@ class SubagentsPlugin(WairuPlugin):
         parent_entries = parent.list_tool_entries()
         entries = freeze_readers([
             (td, None) for td, source in parent_entries
-            if source is None and td.name in WORKTREE_READS | WORKTREE_EDITS
+            if source is None and td.name in WORKTREE_TOOLS
             and td.execution_target != "remote"
             and type(getattr(td.handler, "__self__", None)) is FilesPlugin
             and td.handler.__func__ is getattr(FilesPlugin, td.name)
@@ -556,13 +556,28 @@ class SubagentsPlugin(WairuPlugin):
         catalog = []
         for schema, (td, _) in zip(reader_catalog(entries), entries, strict=True):
             owner = td.handler.__self__
-            catalog.append({
+            policy = {
                 "schema": schema, "approval": td.requires_approval,
                 "roots": sorted(str(Path(root).expanduser().resolve()) for root in owner.allowed_dirs),
                 "max_read_size": owner.max_read_size,
-            })
-        if admitted == catalog or (admitted_digest and contract_digest(catalog) == admitted_digest):
-            return entries, catalog
+            }
+            if td.name in WORKTREE_SEARCHES:
+                policy["search_timeout"] = owner.search_timeout
+                policy["max_results"] = owner.max_grep_results if td.name == "grep" else owner.max_glob_results
+            catalog.append(policy)
+
+        def recorded_scope():
+            if admitted is None and admitted_digest is None:
+                return None
+            for scope in (list(zip(entries, catalog, strict=True)),
+                          [pair for pair in zip(entries, catalog, strict=True) if pair[0][0].name not in WORKTREE_SEARCHES]):
+                schemas = [row for _, row in scope]
+                if (admitted is None or admitted == schemas) and (admitted_digest is None or contract_digest(schemas) == admitted_digest):
+                    return [entry for entry, _ in scope], schemas
+            return None
+
+        if saved := recorded_scope():
+            return saved
         if ("edit_file" in names and (allowed is None or PATCH_FILES in allowed)
                 and (not self._allow_tools or PATCH_FILES in self._allow_tools)
                 and not any(td.name == PATCH_FILES for td, _ in parent_entries)
@@ -572,7 +587,7 @@ class SubagentsPlugin(WairuPlugin):
             policy, = [row for row in catalog if row["schema"]["name"] == "edit_file"]
             entries.append(patch)
             catalog.append({**policy, "schema": reader_catalog([patch])[0]})
-        return entries, catalog
+        return recorded_scope() or (entries, catalog)
 
     @staticmethod
     def _mount_worktree(checkout, entries, catalog):
@@ -585,6 +600,12 @@ class SubagentsPlugin(WairuPlugin):
             owner.worker_checkout = checkout
             owner.allowed_dirs = policy["roots"]
             owner.max_read_size = policy["max_read_size"]
+            if td.name in WORKTREE_SEARCHES:
+                owner.search_timeout = policy["search_timeout"]
+                if td.name == "grep":
+                    owner.max_grep_results = policy["max_results"]
+                else:
+                    owner.max_glob_results = policy["max_results"]
             mounted_tool = BatchPatch(owner, checkout.root).definition() if patch is not None else replace(
                 td, handler=getattr(owner, td.name),
             )

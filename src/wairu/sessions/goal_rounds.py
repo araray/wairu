@@ -59,7 +59,8 @@ def effect_for(goal):
     return {"goal": goal["id"], "ordinal": round_["ordinal"], "at": round_["at"], "batch": round_["batch"]}
 
 
-def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedback=None, *, fresh=False, baseline=None):
+def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedback=None, *,
+             fresh=False, baseline=None, search=False):
     description = f"Work on verified goal {goal['id']} (round {ordinal}/{limit})"
     instructions = (
         f"Round {ordinal} of {limit}. Use the assigned worktree to implement or refine the accepted plan. "
@@ -68,6 +69,8 @@ def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedb
         "the candidate for the operator to verify. Report changes, remaining work, and uncertainties.\n\n"
         f"Accepted plan:\n{plan_document(plan)}"
     )
+    if search:
+        instructions += "\n\nWhen available, use grep or glob to locate relevant lines or paths before reading larger files."
     if baseline:
         from wairu.sessions.goal_candidate_checks import candidate_feedback_in
 
@@ -212,7 +215,8 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                 return goal, None
             if previous["state"] == "pending":
                 args, digest = _request(db, workspace, session, goal, plan, previous["ordinal"], limit, previous["source"],
-                                        previous.get("feedback"), fresh=fresh_rounds, baseline=previous.get("baseline"))
+                                        previous.get("feedback"), fresh=fresh_rounds, baseline=previous.get("baseline"),
+                                        search=authority.get("worktree_search") == 1)
                 if digest != previous["request_sha256"]:
                     raise JournalConflict("The pending goal round prompt differs from its recorded request")
                 if submission is not None:
@@ -251,7 +255,7 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             event, args = "goal.baseline.opened", None
         else:
             args, digest = _request(db, workspace, session, goal, plan, ordinal, limit, source, feedback,
-                                    fresh=fresh_rounds, baseline=baseline)
+                                    fresh=fresh_rounds, baseline=baseline, search=authority.get("worktree_search") == 1)
             round_["request_sha256"] = digest
             if baseline:
                 round_.update(baseline=baseline, baseline_input=previous["baseline_input"])

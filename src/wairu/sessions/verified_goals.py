@@ -66,6 +66,8 @@ def _goal_in(db, workspace, session):
 
 def _version(body):
     execution = body.get("execution", {})
+    if "worktree_search" in execution.get("authority", {}):
+        return 8
     if "compaction" in execution.get("authority", {}):
         return 7
     if "baseline" in execution:

@@ -851,6 +851,86 @@ app()
     assert entry["exact_read_pages"] == 1 and entry["after_tokens"] < entry["before_tokens"]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cuts the coordinator after its scoped search result")
+@pytest.mark.parametrize("changed", [False, True], ids=["recover", "stale"])
+async def test_verified_goal_uses_checkout_search_evidence(plan_host, candidate, changed):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    secret = workspace / "outside.txt"
+    secret.write_text("Only the operator can see this file.\n")
+    requests = []
+
+    def answer(body):
+        messages = body["messages"]
+        names = {tool["function"]["name"] for tool in body["tools"]}
+        assert {"glob", "grep", "patch_file"} <= names
+        requests.append(messages)
+        if len(requests) == 1:
+            return [
+                ("files", "glob", {"pattern": "*.py", "path": ".", "max_results": 1}),
+                ("outside", "grep", {"pattern": ".", "path": str(secret)}),
+                ("match", "grep", {"pattern": "value = 1", "include": "answer.py", "view": "grouped"}),
+            ]
+        assert not changed
+        page = json.loads(transport.native_feedback(messages, "files")[-1][1])
+        assert page["matches"] == [str(checkout / "answer.py")] and page["next_search"]["cursor"]
+        assert "outside the admitted worktree" in transport.native_feedback(messages, "outside")[-1][1]
+        match = json.loads(transport.native_feedback(messages, "match")[-1][1])
+        [file] = match["files"]
+        assert file["file"] == str(checkout / "answer.py")
+        assert file["matches"][0]["content"] == "value = 1"
+        assert secret.read_text().strip() not in json.dumps(messages)
+        if not transport.native_feedback(messages, "patch"):
+            return "patch", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2",
+                                           "expected_revision": file["revision"]}
+        return "Repaired the candidate. GOAL_COMPLETE"
+
+    model.answer = answer
+    cut = """\
+import os
+from wairu.cli.main import app
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_search(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'tool.result' and kwargs['result'].get('call_id') == 'match':
+        os._exit(74)
+RecordedWorkerTurn.add = stop_after_search
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"], "--verify-rounds",
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 35)
+        assert child.returncode == 74, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert len(requests) == 1
+    pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    if changed:
+        (checkout / "answer.py").write_text("value = 7\n")
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session, code=1 if changed else 0)
+    batch = result["goal"]["execution"]["round"]["batch"]
+    if changed:
+        assert result["outcome"] in ("failed", "pending") and len(requests) == 1
+        status = await asyncio.to_thread(cli, "swarm", "status", batch)
+        assert "worker_source_changed" in status["members"][0]["result"]["error"]
+        assert (checkout / "answer.py").read_text() == "value = 7\n"
+    else:
+        assert result["outcome"] == "ready_for_review" and len(requests) == 3
+        assert (checkout / "answer.py").read_text() == "value = 2\n"
+        timeline = await asyncio.to_thread(cli, "swarm", "timeline", batch)
+        assert any(row.get("tool") == "grep" for row in timeline["worker_events"])
+
+
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):
     workspace, connect, model, transport, _, _ = plan_host
     cli, assignment, _, _, _ = candidate
@@ -1130,7 +1210,7 @@ async def test_goal_run_recovers_round_and_keeps_one_scoped_writer(plan_host, ca
         assert "# Update the answer" in latest
         expected = {"read_file_lines", "patch_file", "edit_file"}
         if cut_at != "before_dispatch":
-            expected.add("patch_files")
+            expected.update(("glob", "grep", "patch_files"))
         assert {row["function"]["name"] for row in body["tools"]} == expected
         if "Round 2 of 2" in latest:
             assert transport.native_feedback(messages, "goal-edit")
@@ -1166,6 +1246,10 @@ async def hold_launch(*args, **kwargs):
     hold()
 
 if marker.name == "before_dispatch":
+    runtime = goal_runner._runtime
+    async def without_search(*args, **kwargs):
+        return await runtime(*args, **{**kwargs, "search": False})
+    goal_runner._runtime = without_search
     scope = SubagentsPlugin.worktree_scope
     def edit_only(self, **options):
         tools, catalog = scope(self, **options)

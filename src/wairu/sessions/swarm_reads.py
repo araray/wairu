@@ -200,7 +200,7 @@ def verify_buffered_feedback(worker, calls, results):
 def verify_worktree_feedback(checkout, calls, results):
     """Validate the last recorded file image per path before resending a round."""
     from wairu.plugins.patch_files import PATCH_FILES, inspect_patch_files
-    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES, WORKTREE_TOOLS
 
     def inspect_path(path, *, write):
         return checkout.resolve(path, [], write=write, inspect_entry=True)
@@ -213,23 +213,40 @@ def verify_worktree_feedback(checkout, calls, results):
             manifest = [{key: value for key, value in row.items() if key != "state"} for row in rows]
             if inspect_patch_files(manifest, None, inspect_path) != rows:
                 raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
+            for row in rows:
+                latest.pop(inspect_path(row["path"], write=True), None)
             continue
-        if name not in WORKTREE_READS | WORKTREE_EDITS or not result["success"]:
+        if name not in WORKTREE_TOOLS or not result["success"]:
             continue
         try:
             if not isinstance(page, dict):
                 raise ValueError
             if page.get("error"):
                 continue
+            if name in WORKTREE_SEARCHES:
+                root = checkout.resolve(call["arguments"].get("path", "."), [])
+                if str(root) != page.get("path") or not root.exists():
+                    raise ValueError
+                matches = ((path, None) for path in page["matches"]) if name == "glob" else (
+                    (hit["file"], hit["revision"]) for hit in page.get("files", page.get("matches", []))
+                )
+                for path, revision in matches:
+                    resolved = checkout.resolve(path, [])
+                    if str(resolved) != path or (resolved != root and not resolved.is_relative_to(root)):
+                        raise ValueError
+                    if revision is not None or resolved not in latest:
+                        latest[resolved] = revision
+                continue
             resolved = checkout.resolve(call["arguments"]["path"], [], write=name in WORKTREE_EDITS)
             if str(resolved) != page.get("path") or not page.get("revision"):
                 raise ValueError
             latest[resolved] = page["revision"]
-        except (OSError, ValueError) as exc:
+        except (KeyError, OSError, TypeError, ValueError) as exc:
             raise UnsettledTurn("worker_source_changed", "The recorded worktree effect no longer matches its path") from exc
     for path, revision in latest.items():
         try:
-            if file_revision(path) == revision:
+            unchanged = path.is_file() if revision is None else file_revision(path) == revision
+            if unchanged:
                 continue
         except OSError:
             pass

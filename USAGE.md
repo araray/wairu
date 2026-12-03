@@ -639,6 +639,11 @@ policy and any saved cuts. `swarm timeline` shows the measured pressure and
 the exact read pages kept by each cut. `swarm receipt` can still open the
 original tool result. [Worker compaction options](#compact-recorded-swarm-worker-history)
 
+Fresh verified goal workers can use `glob` and `grep` in their assigned
+checkout when the workspace and persona permit them. A grep hit carries
+the file revision for a targeted read or guarded patch. Search paths use
+the worktree root and the existing assignment grants.
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the
