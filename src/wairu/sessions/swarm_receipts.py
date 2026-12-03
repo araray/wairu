@@ -131,16 +131,27 @@ class SwarmReceipts(JournalWriter):
         def admit(db):
             if kind == "member.result":
                 verify_member_read_result(db, self, body)
-                if seal := body["result"].get("failed_draft"):
-                    from wairu.sessions.swarm_draft_checks import read_failed_draft_in
+                result = body["result"]
+                if "verified_draft" in result or result.get("failed_draft"):
+                    from wairu.sessions.swarm_draft_checks import passing_draft_in, read_failed_draft_in
 
                     opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                     manifest = json.loads(opening["body"])
                     ordinal = body["ordinal"]
                     if not (pin := admitted_draft_check(manifest, ordinal)):
-                        raise ValueError("A failed draft requires an admitted writer recheck")
-                    worker_settlement(member_worktrees(manifest)[ordinal - 1], body["result"], draft_failure=seal)
-                    read_failed_draft_in(db, self.workspace, seal, pin, publisher=(self.id, ordinal))
+                        raise ValueError("A draft verdict requires an admitted writer check")
+                    binding = member_worktrees(manifest)[ordinal - 1]
+                    if "verified_draft" in result:
+                        checkpoint = worker_settlement(binding, result)
+                        start = db.execute("SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
+                                           (self.id, f"{self.generation}:start-{ordinal}")).fetchone()
+                        origin = json.loads(start["body"]).get("stream_origin") if start else None
+                        if (type(origin) is not int or result.get("failed_draft")
+                                or passing_draft_in(db, self, ordinal, origin, pin) != (checkpoint, result["verified_draft"])):
+                            raise ValueError("The writer's verification differs from its settled draft")
+                    elif seal := result.get("failed_draft"):
+                        worker_settlement(binding, result, draft_failure=seal)
+                        read_failed_draft_in(db, self.workspace, seal, pin, publisher=(self.id, ordinal))
             if kind == "batch.opened" and (verifications or body.get("fresh_draft_checks")):
                 from wairu.sessions.worktree_verifiers import require_draft_verifier
 
@@ -728,6 +739,14 @@ def read_swarm(
                     if not worktrees or not worktrees[body["ordinal"] - 1]:
                         raise ValueError("A read-only member cannot settle a worktree")
                     worker_settlement(worktrees[body["ordinal"] - 1], result)
+                if "verified_draft" in result:
+                    from wairu.sessions.swarm_draft_checks import valid_verified_draft
+
+                    check = admitted_draft_check(opened, body["ordinal"])
+                    verdict = result["verified_draft"]
+                    if (not valid_verified_draft(verdict) or not check or verdict["check"] != check["check"]
+                            or not result.get("worktree_checkpoint") or result.get("failed_draft")):
+                        raise ValueError("Invalid saved writer verification")
                 if "failed_draft" in result:
                     if not worktrees or not worktrees[body["ordinal"] - 1] or not admitted_draft_check(opened, body["ordinal"]):
                         raise ValueError("A failed draft requires an admitted writer recheck")

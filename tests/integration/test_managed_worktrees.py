@@ -702,6 +702,38 @@ def test_unqualified_verifier_outcomes_remain_inspectable(workspace, tmp_path, s
     assert (path / "left.txt").read_text() == "new file contents\n"
 
 
+def test_profile_counter_report_preserves_only_admitted_results(workspace, tmp_path, monkeypatch):
+    inherited = tmp_path / "inherited.json"
+    monkeypatch.setenv("WAIRU_VERIFIER_REPORT", str(inherited))
+    prelude = "import os; from pathlib import Path; p = Path(os.environ['WAIRU_VERIFIER_REPORT']); "
+    report = '{"version": 1, "counters": {"tests_passed": 2}}'
+    duplicate = '{"version": 1, "counters": {"tests_passed": 2, "tests_passed": 3}}'
+    checks = [
+        ("legacy", "import os; assert 'WAIRU_VERIFIER_REPORT' not in os.environ", False),
+        ("missing", prelude + "assert not p.exists()", True),
+        ("duplicate", prelude + f"p.write_text({duplicate!r})", True),
+        ("symlink", prelude + "p.symlink_to('untrusted.json')", True),
+        ("failed", prelude + f"p.write_text({report!r}); raise SystemExit(3)", True),
+    ]
+    profile = tmp_path / "checks.toml"
+    profile.write_text("version = 1\n" + "".join(
+        f"\n[[checks]]\nname = {json.dumps(name)}\nargv = {json.dumps([sys.executable, '-c', script])}\ntimeout_seconds = 10\n"
+        + ('report = "counters-v1"\n' if structured else "") for name, script, structured in checks
+    ))
+    path = tmp_path / "candidate"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
+    head = write_commit(path, "left.txt", "candidate\n")
+    result = call("verify-profile", assignment["assignment"], "--base", assignment["base"], "--head", head)
+    assert result.exit_code == 1
+    legacy, missing, duplicate, symlink, failed = json.loads(result.output)["checks"]
+    assert legacy["state"] == "passed" and "counters" not in legacy and "report_error" not in legacy
+    assert (missing["state"], missing["report_error"]) == ("unavailable", "missing")
+    for invalid in (duplicate, symlink):
+        assert (invalid["state"], invalid["report_error"]) == ("unavailable", "invalid")
+    assert failed["state"] == "failed" and failed["counters"] == {"tests_passed": 2}
+    assert not inherited.exists()
+
+
 def kill_before_verifier_receipt(origin, journal, args):
     cut = """
 import os

@@ -8466,6 +8466,14 @@ your account. A configured build or test command can execute the
 candidate's code with your environment and OS permissions. Use a profile
 whose executables and candidate code you trust.
 
+Set `report = "counters-v1"` on a check whose verifier can record measured
+counts. Wairu supplies a temporary path in `WAIRU_VERIFIER_REPORT`. Have the
+verifier write a UTF-8 JSON object such as
+`{"version":1,"counters":{"tests_passed":25,"faults_rejected":9}}` to that
+path. An exit-zero check needs a valid report before it can pass. A failed
+check can include counts with its diagnostics. `worktree verify-profile`
+returns the counts in each check's JSON object.
+
 #### Verify a writer's draft as it edits
 
 Choose a named check from the profile supplied when you created the worktree.
@@ -8490,6 +8498,10 @@ base check's outcome and bounded diagnostics. Use `"check_base": true`
 in a manifest. The worker keeps getting checks after edits, and
 `swarm timeline` shows the base and draft results at their respective
 turn and edit receipts.
+
+`wairu swarm result BATCH MEMBER` and the AVUI result view show the passing
+check, verified draft, and any measured counts above the worker's summary.
+`wairu swarm status` includes this evidence as `result.verified_draft`.
 
 #### Send a failed check back to its writer
 

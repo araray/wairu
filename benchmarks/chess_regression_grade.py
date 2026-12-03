@@ -145,9 +145,11 @@ def _run_pytest(fault):
 
 
 def _probe(fault):
+    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""}
+    env.pop("WAIRU_VERIFIER_REPORT", None)
     result = subprocess.run(
         [sys.executable, "-B", str(Path(__file__).resolve()), "--probe", fault],
-        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        env=env,
         capture_output=True, text=True, timeout=9,
     )
     lines = result.stdout.strip().splitlines()
@@ -196,5 +198,11 @@ if __name__ == "__main__":
         _run_pytest(sys.argv[2])
     else:
         result = grade()
+        if (destination := os.environ.get("WAIRU_VERIFIER_REPORT")) and result["probes"]:
+            clean, *faults = result["probes"]
+            counters = {"fault_probes": len(faults), "faults_rejected": sum(row["state"] == "rejected" for row in faults)}
+            if type(clean.get("passed")) is int:
+                counters["tests_passed"] = clean["passed"]
+            Path(destination).write_text(json.dumps({"version": 1, "counters": counters}) + "\n", encoding="utf-8")
         print(json.dumps(result))
         sys.exit(0 if result["state"] == "passed" else 1)

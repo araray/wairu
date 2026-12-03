@@ -381,6 +381,7 @@ class WorkerResultPage:
     count: int
     text: str
     usage_detail: str = ""
+    verified_draft: dict | None = None
 
     @property
     def label(self) -> str:
@@ -389,11 +390,16 @@ class WorkerResultPage:
     def record(self) -> dict:
         return {"schema": _RESULT_SCHEMA, **self.ref.coordinates(), "state": self.state,
                 "page": self.number, "page_count": self.count, "text": self.text,
-                **({"usage_detail": self.usage_detail} if self.usage_detail else {})}
+                **({"usage_detail": self.usage_detail} if self.usage_detail else {}),
+                **({"verified_draft": self.verified_draft} if self.verified_draft is not None else {})}
 
     @property
     def display_text(self) -> str:
-        return f"{self.usage_detail}\n\n{self.text}" if self.usage_detail else self.text
+        from wairu.sessions.swarm_draft_checks import format_verified_draft
+
+        evidence = format_verified_draft(self.verified_draft) if self.verified_draft is not None else ""
+        summary = f"Worker summary\n{self.text}" if evidence else self.text
+        return "\n\n".join(filter(None, (evidence, self.usage_detail, summary)))
 
     def quote(self) -> str:
         """Quote the reviewed page as evidence in an operator's draft."""
@@ -416,7 +422,13 @@ def decode_worker_result_page(data: dict, ref: WorkerResultRef, page: int) -> Wo
     if (not isinstance(usage, str) or len(usage) > 320 or _CONTROL.search(usage)
             or "\n" in usage or "\t" in usage or (usage and page != 1)):
         raise ValueError("The host returned invalid worker usage details.")
-    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"], usage)
+    verdict = data.get("verified_draft")
+    if "verified_draft" in data:
+        from wairu.sessions.swarm_draft_checks import valid_verified_draft
+
+        if page != 1 or data["state"] != "completed" or not valid_verified_draft(verdict):
+            raise ValueError("The host returned an invalid verified draft.")
+    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"], usage, verdict)
 
 
 def worker_result_ref(batch: str, ordinal: int, attempt: dict) -> WorkerResultRef | None:
@@ -465,7 +477,8 @@ def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> Worker
     offset = (page - 1) * _RESULT_PAGE_CHARS
     return WorkerResultPage(ref, attempt["state"], page, count,
                             output[offset:offset + _RESULT_PAGE_CHARS] or "The worker saved no report text.",
-                            _worker_cost_summary(attempt["result"]) if page == 1 else "")
+                            _worker_cost_summary(attempt["result"]) if page == 1 else "",
+                            attempt["result"].get("verified_draft") if page == 1 else None)
 
 
 def select_worker_attempt(roster: dict, ordinal: int, generation: int | None) -> tuple[dict, dict]:

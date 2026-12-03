@@ -34,6 +34,8 @@ from wairu.sessions.worktree_retirement import (
     worktree_owner,
 )
 from wairu.sessions.worktree_verifiers import (
+    COUNTER_REPORT,
+    COUNTER_REPORT_ENV,
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
     VERIFIER_FINISHED,
@@ -42,6 +44,7 @@ from wairu.sessions.worktree_verifiers import (
     failed_check,
     failure_pin,
     profile_rounds,
+    read_verifier_counters,
     round_summary,
     validate_profile,
     verifier_runs,
@@ -927,10 +930,11 @@ class Worktrees:
                 self._verify(
                     assignment, base, head, check["argv"], check["timeout_seconds"], run,
                     profile_fields={"round": round_id, "profile_sha256": digest, "check": name},
+                    report=check.get("report"),
                 )
             return round_summary(profile, admission, verifier_runs(self._events(assignment)))
 
-    def _verify(self, assignment, base, head, argv, timeout, run, *, profile_fields=None):
+    def _verify(self, assignment, base, head, argv, timeout, run, *, profile_fields=None, report=None):
         if not _ASSIGNMENT_ID.fullmatch(run):
             raise ValueError("A verifier run ID must be 32 lowercase hexadecimal characters")
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
@@ -938,7 +942,7 @@ class Worktrees:
         if not argv or not argv[0] or any("\x00" in arg for arg in argv) or not 1 <= timeout <= 3600:
             raise ValueError("Choose verifier arguments and a timeout of 1 to 3600 seconds")
         request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout,
-                   **(profile_fields or {})}
+                   **(profile_fields or {}), **({"report": report} if report else {})}
         lease_id = uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:verify:{self.workspace}:{assignment}:{run}")
         lease = JournalWriter(self.journal, self.workspace, "", _CATEGORY, lease_id.hex)
         with lease.claim():
@@ -962,7 +966,7 @@ class Worktrees:
                 admitted = self._append(
                     manifest, events[-1]["seq"], f"verify:{run}", VERIFIER_STARTED, request,
                 )
-            result = self._execute_verifier(head, argv, timeout)
+            result = self._execute_verifier(head, argv, timeout, **({"report": report} if report else {}))
             with self.coordinator.claim(wait_seconds=10):
                 tail = self._events(assignment)[-1]["seq"]
                 seq = self._append(
@@ -970,14 +974,19 @@ class Worktrees:
                 )
         return {**request, "admitted_seq": admitted, "seq": seq, **result}
 
-    def _execute_verifier(self, head: str, argv: list[str], timeout: int) -> dict[str, Any]:
+    def _execute_verifier(self, head: str, argv: list[str], timeout: int, *, report=None) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import run_local_command
 
         empty = {"returncode": None, "stdout": "", "stderr": "", "timed_out": False}
         with tempfile.TemporaryDirectory(prefix="wairu-verify-", ignore_cleanup_errors=True) as storage:
             checkout = Path(storage) / "checkout"
             hooks = Path(storage) / "hooks"
+            report_path = Path(storage) / "report.json"
             hooks.mkdir()
+            env = repository_environment()
+            env.pop(COUNTER_REPORT_ENV, None)
+            if report == COUNTER_REPORT:
+                env[COUNTER_REPORT_ENV] = str(report_path)
 
             def unchanged() -> bool:
                 current = _exact_oid(_git(checkout, "rev-parse", "--verify", "HEAD").stdout)
@@ -993,7 +1002,7 @@ class Worktrees:
                     raise ValueError("The verifier could not get the exact tracked snapshot")
                 result = asyncio.run(run_local_command(
                     argv, timeout_seconds=timeout, output_limit=_VERIFIER_PREVIEW_LIMIT,
-                    cwd=checkout, env=repository_environment(),
+                    cwd=checkout, env=env,
                 ))
             except (OSError, ValueError) as exc:
                 return {**empty, "state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
@@ -1007,6 +1016,15 @@ class Worktrees:
                 state = "failed"
             else:
                 state = "passed" if preserved else "snapshot_changed"
+            if report == COUNTER_REPORT and preserved and not result["timed_out"]:
+                try:
+                    result["counters"] = read_verifier_counters(report_path)
+                except FileNotFoundError:
+                    result["report_error"] = "missing"
+                except (OSError, ValueError, RecursionError):
+                    result["report_error"] = "invalid"
+                if state == "passed" and "report_error" in result:
+                    state = "unavailable"
             return {**result, "state": state}
 
     def _changed_paths(self, manifest, base, head, *, require_changes=True):

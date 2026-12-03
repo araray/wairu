@@ -2578,9 +2578,11 @@ class LocalSwarm:
                     if draft_check:
                         from wairu.sessions.swarm_draft_checks import verified_checkpoint
 
-                        result.worktree_checkpoint = await asyncio.to_thread(
+                        checkpoint, verification = await asyncio.to_thread(
                             verified_checkpoint, checkout, receipt, ordinal, stream_origins[ordinal], draft_check,
                         )
+                        result.worktree_checkpoint = checkpoint
+                        result.verified_draft = verification
                     else:
                         result.worktree_checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
                 except (OSError, ValueError) as exc:

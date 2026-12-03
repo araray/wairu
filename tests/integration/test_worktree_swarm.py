@@ -216,17 +216,22 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     count = tmp_path / "check-count.txt"
     secret = "sk-" + "fixture_base_check_secret_1234567890"
     checker = (
+        "import json, os, sys\n"
         "from pathlib import Path\n"
         f"with Path({str(count)!r}).open('a') as log:\n"
         "    log.write('checked\\n')\n"
-        "if Path('source.txt').read_text().strip() != 'verified':\n"
+        "passing = Path('source.txt').read_text().strip() == 'verified'\n"
+        "if report := os.environ.get('WAIRU_VERIFIER_REPORT'):\n"
+        "    Path(report).write_text(json.dumps({'version': 1, 'counters': {'faults_rejected': 9 if passing else 0}}))\n"
+        "if not passing:\n"
         "    print('Expected the text verified.')\n"
-        f"    print('authorization: Bearer {secret}', file=__import__('sys').stderr)\n"
+        f"    print('authorization: Bearer {secret}', file=sys.stderr)\n"
         "    raise SystemExit(9)\n"
     )
     profile = tmp_path / "checks.toml"
     profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
-                       f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
+                       f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n'
+                       + ('report="counters-v1"\n' if check_base else ""))
 
     class Writer:
         def __init__(self):
@@ -244,6 +249,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     self.base_check = json.loads(task.splitlines()[-1])
                     assert self.base_check["draft_commit"] == base and self.base_check["exit_code"] == 9
                     assert self.base_check["stdout"] == "Expected the text verified.\n"
+                    assert self.base_check["counters"] == {"faults_rejected": 0}
                     assert "[REDACTED]" in self.base_check["stderr"]
                     assert count.read_text().splitlines() == ["checked"]
                 return "read", "read_file_lines", {"path": "source.txt"}
@@ -257,9 +263,10 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 if check_base:
                     passing = edit["draft_check"]
                     assert passing["state"] == "passed" and passing["run"] != self.base_check["run"]
+                    assert passing["counters"] == {"faults_rejected": 9}
                     assert any("Recorded base check" in (message.get("content") or "") and self.base_check["run"] in message["content"]
                                for message in messages)
-                    return "Verified candidate. GOAL_COMPLETE"
+                    return "Ten faults rejected. GOAL_COMPLETE"
                 self.failed = edit["draft_check"]
                 assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
                 assert self.failed["stdout"] == "Expected the text verified.\n"
@@ -355,6 +362,13 @@ main()
             settled = started
         assert settled["state"] == "completed"
         assert settled["members"][0]["result"]["worktree_checkpoint"]["head"] == base
+        verified = settled["members"][0]["result"]["verified_draft"]
+        assert verified["check"] == "candidate" and verified["state"] == "passed"
+        if check_base:
+            assert verified["counters"] == {"faults_rejected": 9}
+            code, expired, raw, _ = fixture.invoke(cli, [*flags[:2], "swarm", "result", settled["batch_id"], "1"], env, origin, 45)
+            assert code == 0 and not expired
+            assert b"9 faults rejected" in raw and b"Worker summary\nTen faults rejected." in raw
         manifest = tmp_path / "swarm.json"
         manifest.write_text(json.dumps({
             "description": "Operator review", "prompt_template": "{{item}}", "items": ["Draft the candidate"],
@@ -368,7 +382,10 @@ main()
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()
-        assert run("worktree", "verify-profile", assignment, "--base", base, "--head", head)["state"] == "passed"
+        committed = run("worktree", "verify-profile", assignment, "--base", base, "--head", head)
+        assert committed["state"] == "passed"
+        if check_base:
+            assert committed["checks"][0]["counters"] == {"faults_rejected": 9}
         assert (origin / "source.txt").read_text() == "original\n"
 
 

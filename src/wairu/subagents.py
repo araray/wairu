@@ -166,6 +166,7 @@ class SubagentResult:
     transcript: dict[str, Any] | None = None
     worktree_checkpoint: dict[str, Any] | None = None
     failed_draft: dict[str, Any] | None = None
+    verified_draft: dict[str, Any] | None = None
     cancelled: bool = False
     recovery_state: str | None = None
     timed_out: bool = False
@@ -192,6 +193,8 @@ class SubagentResult:
             payload["worktree_checkpoint"] = self.worktree_checkpoint
         if self.failed_draft is not None:
             payload["failed_draft"] = self.failed_draft
+        if self.verified_draft is not None:
+            payload["verified_draft"] = self.verified_draft
         if self.last_service is not None:
             payload["last_service"] = self.last_service
         if self.cancelled:

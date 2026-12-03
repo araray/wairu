@@ -12,7 +12,12 @@ from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
-from wairu.sessions.worktree_verifiers import require_draft_verifier, valid_check_name, verifier_output
+from wairu.sessions.worktree_verifiers import (
+    require_draft_verifier,
+    valid_check_name,
+    valid_verifier_counters,
+    verifier_output,
+)
 from wairu.sessions.worktrees import _OID, _check_committed_content, _exact_oid, _git
 
 _CATEGORY = "swarm-draft-check"
@@ -20,7 +25,9 @@ _BASE_STEP = -1
 _EDITS = WORKTREE_EDITS | {PATCH_FILES}
 _STATES = frozenset({"passed", "failed", "timed_out", "snapshot_changed", "unavailable", "unconfirmed"})
 _STREAMS = ("stdout", "stderr")
-_DIAGNOSTIC_FIELDS = {"state", "exit_code", *_STREAMS, *(f"{name}_truncated" for name in _STREAMS)}
+_DIAGNOSTIC_FIELDS = {
+    "state", "exit_code", "counters", "report_error", *_STREAMS, *(f"{name}_truncated" for name in _STREAMS)
+}
 
 
 def _run_id(turn_id, step):
@@ -33,6 +40,21 @@ def valid_draft_check_summary(check):
             and isinstance(check["run"], str) and re.fullmatch(r"[0-9a-f]{32}", check["run"]) is not None
             and isinstance(check["draft_commit"], str) and _OID.fullmatch(check["draft_commit"]) is not None
             and isinstance(check["state"], str) and check["state"] in _STATES)
+
+
+def valid_verified_draft(check):
+    if not isinstance(check, dict):
+        return False
+    summary = {key: value for key, value in check.items() if key != "counters"}
+    return (valid_draft_check_summary(summary) and summary["state"] == "passed"
+            and ("counters" not in check or valid_verifier_counters(check["counters"])))
+
+
+def format_verified_draft(check):
+    lines = [f"Verified draft · {check['check']} · passed · {check['draft_commit'][:12]}"]
+    if counters := check.get("counters"):
+        lines.append(" · ".join(f"{value:,} {name.replace('_', ' ')}" for name, value in sorted(counters.items())))
+    return "\n".join(lines)
 
 
 def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=False):
@@ -64,6 +86,10 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
                         or not {"state", "exit_code"} <= diagnostics.keys()
                         or diagnostics["state"] != state
                         or (diagnostics["exit_code"] is not None and type(diagnostics["exit_code"]) is not int)
+                        or ("counters" in diagnostics and not valid_verifier_counters(diagnostics["counters"]))
+                        or ("report_error" in diagnostics and (
+                            diagnostics["report_error"] not in ("missing", "invalid") or "counters" in diagnostics
+                        ))
                         or any(not isinstance(diagnostics[name], str) or len(diagnostics[name].encode()) > 2048
                                for name in _STREAMS if name in diagnostics)
                         or any(diagnostics[f"{name}_truncated"] is not True or name not in diagnostics
@@ -217,30 +243,47 @@ def read_failed_draft_in(db, workspace, seal, source, *, publisher=None):
     return evidence
 
 
+def passing_draft_in(db, receipt, member, origin, source):
+    """Return evidence only if the admitted writer's latest check passed."""
+    row = db.execute("""
+        SELECT admitted.kind, admitted.body, admitted.digest, json_extract(settled.body,'$.state') AS state
+        FROM streams turn JOIN events opening ON opening.stream=turn.id AND opening.seq=1
+        JOIN streams run ON run.parent=turn.id AND run.workspace=turn.workspace AND run.category=?
+        JOIN events admitted ON admitted.stream=run.id AND admitted.seq=1 AND admitted.kind='draft_check.admitted'
+        LEFT JOIN events settled ON settled.stream=run.id AND settled.seq=2 AND settled.kind='draft_check.settled'
+        WHERE turn.workspace=? AND turn.parent=? AND turn.category='swarm-turn'
+          AND json_extract(opening.body,'$.worker.batch')=?
+          AND json_extract(opening.body,'$.worker.member')=?
+          AND json_extract(opening.body,'$.worker.origin')=?
+        ORDER BY json_extract(opening.body,'$.worker.iteration') DESC,
+                 json_extract(admitted.body,'$.step') DESC LIMIT 1
+        """, (_CATEGORY, receipt.workspace, receipt.parent, receipt.id, member, origin)).fetchone()
+    if row and row["state"] == "passed":
+        admitted = _event_body(row, label="draft check admission")
+        calls = admitted["calls"]
+        check = draft_check_at(db, receipt.workspace, admitted["turn"], admitted["step"],
+                               calls[-1] if calls else None, source, output=True)
+        if check and check["diagnostics"]["exit_code"] == 0:
+            diagnostics = check.pop("diagnostics")
+            if "counters" in diagnostics:
+                check["counters"] = diagnostics["counters"]
+            return admitted["checkpoint"], check
+    return None
+
+
 def verified_checkpoint(checkout, receipt, member, origin, source):
     """Seal a successful writer only if its latest draft check covers these files."""
     manager = checkout.worktrees
     with manager.coordinator.claim(wait_seconds=10):
         checkpoint = manager.worker_checkpoint(checkout.binding)
         with manager.journal.transaction() as db:
-            row = db.execute("""SELECT admitted.body, json_extract(settled.body,'$.state') AS state
-                FROM streams turn JOIN events opening ON opening.stream=turn.id AND opening.seq=1
-                JOIN streams run ON run.parent=turn.id AND run.workspace=turn.workspace AND run.category=?
-                JOIN events admitted ON admitted.stream=run.id AND admitted.seq=1 AND admitted.kind='draft_check.admitted'
-                LEFT JOIN events settled ON settled.stream=run.id AND settled.seq=2 AND settled.kind='draft_check.settled'
-                WHERE turn.workspace=? AND turn.parent=? AND turn.category='swarm-turn'
-                  AND json_extract(opening.body,'$.worker.batch')=?
-                  AND json_extract(opening.body,'$.worker.member')=?
-                  AND json_extract(opening.body,'$.worker.origin')=?
-                ORDER BY json_extract(opening.body,'$.worker.iteration') DESC,
-                         json_extract(admitted.body,'$.step') DESC LIMIT 1""",
-                (_CATEGORY, receipt.workspace, receipt.parent, receipt.id, member, origin)).fetchone()
-        if row and row["state"] == "passed":
-            admitted = json.loads(row["body"])
-            run_id = _run_id(admitted["turn"], admitted["step"])
-            ref = f"refs/wairu/worktrees/{source['assignment']}/draft-checks/{run_id}"
-            if admitted["source"] == source and admitted["checkpoint"] == checkpoint and manager._ref(ref) == admitted["head"]:
-                return checkpoint
+            db.execute("BEGIN")
+            passing = passing_draft_in(db, receipt, member, origin, source)
+        if passing:
+            checked, verification = passing
+            ref = f"refs/wairu/worktrees/{source['assignment']}/draft-checks/{verification['run']}"
+            if checked == checkpoint and manager._ref(ref) == verification["draft_commit"]:
+                return checkpoint, verification
     raise ValueError("The current draft has no passing result for the selected check")
 
 
@@ -322,7 +365,8 @@ def _check_round(turn, step, calls):
                 expected_tail=0, command="admit", kind="draft_check.admitted",
                 body={**request, "checkpoint": checkpoint, "head": head}, before_insert=authorize,
             )
-        result = manager._execute_verifier(head, run["argv"], run["timeout_seconds"])
+        report = {"report": run["report"]} if "report" in run else {}
+        result = manager._execute_verifier(head, run["argv"], run["timeout_seconds"], **report)
         output = verifier_output(result)
         worker.journal.append(
             stream=run_id, workspace=worker.workspace, parent=turn.id, category=_CATEGORY,
