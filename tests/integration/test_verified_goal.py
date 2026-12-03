@@ -344,13 +344,22 @@ async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waiv
 @pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
 @pytest.mark.parametrize("candidate", [None, "diagnostics"], indirect=True, ids=["status", "diagnostics"])
 async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair, fresh):
-    workspace, connect, model, transport, _, _ = plan_host
+    workspace, connect, model, transport, command, env = plan_host
     cli, assignment, checkout, _, _ = candidate
     session, goal = await _track_goal(plan_host, assignment)
     budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
     sent = []
     discarded = "Earlier worker transcript marker."
     deliver_diagnostics = assignment["verification_profile"]["checks"][1].get("goal_feedback") == "diagnostics"
+    capture_workers = fresh and repair and deliver_diagnostics
+    trace_dir = workspace.parent / "acp-traces"
+    if capture_workers:
+        trace_dir.mkdir(mode=0o700)
+
+        def connect(client):
+            return acp.spawn_agent_process(client, *command, "acp", "--trace-dir", str(trace_dir),
+                                           "--trace-workers", "--trace-http", cwd=workspace, env=env,
+                                           use_unstable_protocol=True)
 
     def answer(body):
         messages = body["messages"]
@@ -416,6 +425,12 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         assert settled[1]["worker"] != settled[0]["worker"] and settled[1]["source"] is None
         assert settled[1]["handoff"] == {"source_id": f"{settled[0]['batch']}/1", "generation": settled[0]["generation"]}
         assert first["content_sha256"] in sent[-1]
+    if capture_workers:
+        for row in settled:
+            timeline = await asyncio.to_thread(cli, "swarm", "timeline", row["batch"])
+            [capture] = timeline["captures"]
+            assert capture["worker"]["batch"] == row["batch"]
+            assert timeline["parent"]["candidate_verification"]["id"] == row["verification"]["id"]
     assert first["state"] == "failed" and first["checks"][1]["state"] == "failed"
     if deliver_diagnostics:
         assert first["checks"][1]["counters"] == {"tests_passed": 0}
@@ -720,12 +735,29 @@ app()
     pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
     round_ = pending["execution"]["round"]
     assert round_["state"] == "pending" and round_["ordinal"] == 2
-    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
+    trace_dir = workspace.parent / "resumed-traces"
+    invalid = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session,
+                                     "--trace-http-bodies", "5", code=2)
+    assert "with --trace-dir" in invalid and not later_inputs
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session,
+                                    "--trace-dir", trace_dir, "--trace-http-bodies", "5")
     assert result["outcome"] == "ready_for_review"
     latest = later_inputs[0]
     assert latest == "Task: " + json.loads(saved.read_text()).replace("{{item}}", assignment["assignment"])
     assert "Expected value 2, authorization: Bearer [REDACTED]" in latest
     assert (checkout / "answer.py").read_text() == "value = 2\n"
+    [capture] = trace_dir.glob("*.jsonl")
+    assert capture.stat().st_mode & 0o777 == 0o600
+    request_path = workspace.parent / "retained-request.json"
+    body = await asyncio.to_thread(cli, "trace", "body", capture, "1", "1", "--direction", "request", "--output", request_path)
+    assert body["state"] == "complete"
+    request = json.loads(request_path.read_text())
+    assert latest in [row["content"] for row in request["messages"] if row["role"] == "user"]
+    assert b"sk-test-fixture" not in request_path.read_bytes() and b"sk-test-fixture" not in capture.read_bytes()
+    timeline = await asyncio.to_thread(cli, "swarm", "timeline", round_["batch"])
+    assert timeline["captures"][0]["worker"]["batch"] == round_["batch"]
+    verification = result["goal"]["execution"]["round"]["verification"]
+    assert timeline["parent"]["candidate_verification"]["id"] == verification["id"]
 
 
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):
@@ -828,8 +860,11 @@ async def test_avui_goal_controls_remain_available_during_a_foreground_round(pla
     model.answer = answer
 
     def terminal_goal():
+        trace_dir = workspace.parent / "avui-traces"
+        trace_dir.mkdir(mode=0o700)
         with Peer([*command, "run", "--engine", "lite", "--record-turns", "--session", session,
-                   "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL],
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL,
+                   "--trace-dir", str(trace_dir), "--trace-workers"],
                   {**env, "TERM": "xterm-256color"}, workspace, 25, workspace.parent / "goal-driver.log") as terminal:
             terminal.terminal(b"Enter sends")
             route = f"deepseek:{transport.MODEL}?effort=high"
@@ -851,6 +886,8 @@ async def test_avui_goal_controls_remain_available_during_a_foreground_round(pla
     await asyncio.to_thread(terminal_goal)
     paused = await asyncio.to_thread(_goal_snapshot, plan_host, session)
     assert paused["state"] == "paused" and paused["execution"]["round"]["state"] == "settled"
+    timeline = await asyncio.to_thread(cli, "swarm", "timeline", paused["execution"]["round"]["batch"])
+    assert len(timeline["captures"]) == 1
     assert len(rounds) == 1
     async with connect(EditorClient(workspace)) as (connection, _):
         await _initialize(connection)

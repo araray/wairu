@@ -66,7 +66,8 @@ async def _while_busy(journal, workspace, session, at, local_idle, submission=No
         await asyncio.sleep(0.20)
 
 
-async def _runtime(client, journal, workspace, session, assignment, route, budget, config, *, worktree_catalog_digest=None):
+async def _runtime(client, journal, workspace, session, assignment, route, budget, config, *,
+                   worktree_catalog_digest=None, worker_capture=None):
     instance, model, _ = split_worker_route(route)
     section = config.get("wairu", {})
     settings = workspace_plugin_config(section.get("plugins")).get("files", {})
@@ -85,7 +86,8 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
                                 coding_loop=True, tool_allow=allowed, continuation_instruction="")
     worker.set_llmcore(client)
     worker.configure_parent(dispatcher=dispatcher, provider=instance, model=model)
-    swarm = LocalSwarm(dispatcher, worker, journal=journal, worktree_catalog_digest=worktree_catalog_digest)
+    swarm = LocalSwarm(dispatcher, worker, journal=journal, worktree_catalog_digest=worktree_catalog_digest,
+                       worker_capture=worker_capture)
     swarm.set_enabled(True, budget_id=budget, routes=[route], guarded_streams=True, worktree_grants=[assignment])
     ledger = BudgetLedger(journal, workspace)
     output_limit = (await asyncio.to_thread(ledger.status, budget))["output_token_limit"]
@@ -132,7 +134,7 @@ async def _drive_round(swarm, journal, workspace, session, goal, arguments):
 
 async def run_verified_goal(client_factory, journal, workspace, session, at, *, limit, route, budget, config,
                             local_idle=None, verify_rounds=False, fresh_rounds=False, deadline_seconds=None,
-                            submission=None):
+                            submission=None, worker_capture=None):
     """Run an explicit operator invocation under the per-session goal coordinator lease."""
     if submission is not None and (submission.at != at or submission.options != {
         "limit": limit, "route": route, "budget": budget, "verify_rounds": verify_rounds,
@@ -168,7 +170,7 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
             catalog = (goal.get("execution") or {}).get("authority", {}).get("catalog_sha256")
             swarm, authority = await _runtime(
                 client, journal, workspace, session, goal["assignment"], route, budget, config,
-                worktree_catalog_digest=catalog,
+                worktree_catalog_digest=catalog, worker_capture=worker_capture,
             )
             arguments = None
             while True:

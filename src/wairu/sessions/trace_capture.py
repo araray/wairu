@@ -109,6 +109,18 @@ class WorkerCapture:
         )
 
 
+def operator_worker_capture(directory, http_bodies=None):
+    """Open the private directory selected for a headless worker capture."""
+    if directory is None:
+        if http_bodies is not None:
+            raise ValueError("Use --trace-http-bodies with --trace-dir.")
+        return None
+    from wairu.sessions.tool_artifacts import _private_directory
+
+    _private_directory(directory, create=True)
+    return WorkerCapture(directory.absolute(), context=True, http=True, http_bodies=http_bodies)
+
+
 @dataclass(frozen=True)
 class CouncilCapture:
     directory: Path

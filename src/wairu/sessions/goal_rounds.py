@@ -340,6 +340,31 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
     return expected
 
 
+def goal_round_verification_in(db, receipt, effect):
+    """Project verification from the exact settled ordinal in the parent goal."""
+    from wairu.sessions.tool_inventory_receipts import _event_body
+
+    workspace, session = receipt.workspace, receipt.parent
+    row = db.execute("""
+        SELECT events.seq, events.kind, events.digest, events.body FROM events JOIN streams ON streams.id=events.stream
+        WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=?
+          AND events.seq>? AND events.kind='goal.round.settled' AND json_extract(events.body,'$.id')=?
+          AND json_extract(events.body,'$.execution.round.at')=?
+          AND json_extract(events.body,'$.execution.round.batch')=?
+        ORDER BY events.seq LIMIT 1
+        """, (_stream(workspace, session), workspace, session, _CATEGORY,
+              effect["at"], effect["goal"], effect["at"], receipt.id)).fetchone()
+    if row is not None:
+        settled = _event_body(row, label="goal round settlement")["execution"]["round"]
+        if settled["ordinal"] != effect["ordinal"]:
+            raise ValueError("The goal verification differs from the recorded worker round")
+        if verification := settled.get("verification"):
+            fields = ("id", "base", "head", "content_sha256", "state", "checks")
+            return {**{key: verification[key] for key in fields},
+                    "generation": settled["generation"], "sequence": row["seq"]}
+    return None
+
+
 def settle_round(journal, workspace, session, effect, sealed, at, verification=None):
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)

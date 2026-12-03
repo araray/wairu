@@ -1427,6 +1427,12 @@ def goal(
     verify_rounds: bool = typer.Option(False, "--verify-rounds", help="Run the enrolled verifier against each settled candidate."),
     fresh_rounds: bool = typer.Option(False, "--fresh-rounds", help="Start each verified round with a fresh worker."),
     deadline_seconds: Optional[int] = typer.Option(None, "--deadline-seconds", help="Total wall-clock limit for fresh rounds."),
+    worker_trace_dir: Path | None = typer.Option(
+        None, "--trace-dir", file_okay=False, help="Record goal worker context and HTTP metadata in a private directory.",
+    ),
+    worker_trace_bodies: int | None = typer.Option(
+        None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES", help="Retain private goal worker HTTP bodies.",
+    ),
 ) -> None:
     """
     Manage goals.
@@ -1442,7 +1448,7 @@ def goal(
     goal checks VERIFICATION CHECK --session SESSION to read one local check receipt.
     Use goal run AT --session SESSION --rounds N --route INSTANCE:MODEL --budget BUDGET
     for bounded work on an accepted plan. Reopen an interrupted run with the current
-    revision and session alone.
+    revision and session. Capture options can be set for each invocation.
 
     [bold]Examples:[/bold]
         wairu goal list
@@ -1462,10 +1468,13 @@ def goal(
         if not session or not goal_text or operands:
             raise typer.BadParameter("Use goal run AT --session SESSION")
         goal_run_command(ctx.obj or {}, default_journal(), session, goal_text, rounds, route, budget, verify_rounds,
-                         fresh_rounds=fresh_rounds, deadline_seconds=deadline_seconds)
+                         fresh_rounds=fresh_rounds, deadline_seconds=deadline_seconds,
+                         trace_dir=worker_trace_dir, trace_http_bodies=worker_trace_bodies)
         return
     if verify_rounds or fresh_rounds or any(value is not None for value in (rounds, route, budget, deadline_seconds)):
         raise typer.BadParameter("Round, route, budget and deadline options apply to goal run")
+    if worker_trace_dir is not None or worker_trace_bodies is not None:
+        raise typer.BadParameter("Goal capture options apply to goal run")
     if action == "checks":
         from wairu.sessions.goal_candidate_checks import read_candidate_check
 

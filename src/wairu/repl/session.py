@@ -1371,7 +1371,7 @@ class REPLSession:
         if self._goal_driver is None:
             self._goal_driver = ForegroundGoalDriver(
                 default_journal(), str(Path.cwd().resolve()), self.session_id, self.config_path,
-                local_idle=self._goal_idle, notify=self._goal_notice,
+                local_idle=self._goal_idle, notify=self._goal_notice, worker_capture=self._worker_trace_capture(),
             )
         return self._goal_driver
 
@@ -3082,23 +3082,25 @@ class REPLSession:
 
             from wairu.sessions.journal import default_journal
 
-            from wairu.sessions.trace_capture import WorkerCapture
-
-            worker_capture = None
-            if self._trace_workers and self._trace_dir is not None:
-                worker_capture = WorkerCapture(
-                    self._trace_dir, context=self._trace_context, http=self._trace_http, notice=self._notice_trace,
-                    http_bodies=self._trace_worker_http_bodies,
-                )
             self._swarm = LocalSwarm(
                 self._tool_dispatcher, plugin, journal=default_journal(),
                 runtime=self._require_grimoire_runtime(),
-                worker_capture=worker_capture,
+                worker_capture=self._worker_trace_capture(),
                 worker_compaction_config=self._wairu_config_section("swarm_compaction"),
             )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:
             logger.debug(f"Subagents plugin wiring skipped: {e}")
+
+    def _worker_trace_capture(self):
+        if not self._trace_workers or self._trace_dir is None:
+            return None
+        from wairu.sessions.trace_capture import WorkerCapture
+
+        return WorkerCapture(
+            self._trace_dir, context=self._trace_context, http=self._trace_http, notice=self._notice_trace,
+            http_bodies=self._trace_worker_http_bodies,
+        )
 
     def _on_child_activity(
         self, child_index: int, tool_name: str, arguments: dict, status: str

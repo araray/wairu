@@ -130,6 +130,7 @@ async def _coordinate_operator(
     from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.credentials import CredentialError, launch_key_destination
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.trace_capture import operator_worker_capture
 
     options = ctx.obj or {}
     require_operator_profile(options.get("config_path"))
@@ -158,15 +159,7 @@ async def _coordinate_operator(
 
         if (provider is None or any(pool_grant(grant) or split_worker_route(grant)[0] != provider for grant in grants)):
             raise ValueError("--key-from-dotenv requires every selected worker to use the same direct provider instance.")
-    worker_capture = None
-    if trace_http_bodies is not None and trace_dir is None:
-        raise ValueError("Use --trace-http-bodies with --trace-dir.")
-    if trace_dir is not None:
-        from wairu.sessions.tool_artifacts import _private_directory
-        from wairu.sessions.trace_capture import WorkerCapture
-
-        _private_directory(trace_dir, create=True)
-        worker_capture = WorkerCapture(trace_dir, context=True, http=True, http_bodies=trace_http_bodies)
+    worker_capture = operator_worker_capture(trace_dir, trace_http_bodies)
     try:
         client = await _create_llmcore(
             options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire,

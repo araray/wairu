@@ -626,12 +626,14 @@ def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):
     parent = None
     if effect := manifest.get("parent_effect"):
         if "goal" in effect:
-            from wairu.sessions.goal_rounds import require_goal_effect
+            from wairu.sessions.goal_rounds import goal_round_verification_in, require_goal_effect
 
             round_ = require_goal_effect(db, receipt, effect, opened=manifest)
             parent = {"kind": "goal", "id": effect["goal"], "round": effect["ordinal"], "start_sequence": effect["at"]}
             if baseline := round_.get("baseline"):
                 parent["baseline"] = {key: baseline[key] for key in ("id", "head", "state", "checks")}
+            if verification := goal_round_verification_in(db, receipt, effect):
+                parent["candidate_verification"] = verification
         elif "workflow" in effect:
             parent = workflow_parent_start(db, receipt, effect, manifest)
         elif "root_batch" in effect:
@@ -726,6 +728,17 @@ def format_swarm_batch_entry(entry, parent):
             value = entry[field].replace("_", " ") if field == "outcome" else entry[field]
             title += f" · {label}{value}"
     lines = [title]
+    if entry["kind"] == "batch.closed" and parent and (verification := parent.get("candidate_verification")):
+        if verification["generation"] == entry["generation"]:
+            from wairu.sessions.worktree_verifiers import format_verifier_counters
+
+            lines.append(f"  Goal candidate checks · {verification['state']} · goal journal #{verification['sequence']}")
+            lines.append(f"  Verification {verification['id']} · head {verification['head']}")
+            lines.append(f"  Checked content SHA-256 · {verification['content_sha256']}")
+            for check in verification["checks"]:
+                counters = check.get("counters")
+                counts = f" · {format_verifier_counters(counters)}" if counters else ""
+                lines.append(f"    {check['name']} · {check['state']}{counts}")
     if "roster_size" in entry:
         lines.append(f"  Roster · {entry['roster_size']} members")
         if parent and parent["kind"] == "coding":

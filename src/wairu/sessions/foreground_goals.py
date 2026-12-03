@@ -50,13 +50,14 @@ def format_goal_driver(view):
 
 
 class ForegroundGoalDriver:
-    def __init__(self, journal, workspace, session, config_path, *, local_idle, notify=None):
+    def __init__(self, journal, workspace, session, config_path, *, local_idle, notify=None, worker_capture=None):
         self.journal = journal
         self.workspace = workspace
         self.session = session
         self.config_path = config_path
         self.local_idle = local_idle
         self.notify = notify
+        self.worker_capture = worker_capture
         self.task = None
         self.closed = False
         self.view = {"state": "idle"}
@@ -98,7 +99,7 @@ class ForegroundGoalDriver:
             config = await asyncio.to_thread(_load_toml_config, self.config_path)
             result = await run_verified_goal(
                 partial(goal_model_client, self.config_path), self.journal, self.workspace, self.session, at,
-                config=config, local_idle=self.local_idle, submission=submission, **request,
+                config=config, local_idle=self.local_idle, submission=submission, worker_capture=self.worker_capture, **request,
             )
             settled = result["goal"]
             self.view = {**self.view, "state": result["outcome"],

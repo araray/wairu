@@ -599,6 +599,27 @@ verification with the same check reporting settings as `--verify-rounds`.
 As with other verified goals, commit and verify a passing
 candidate to complete the goal. [Fresh rounds contract](docs/FRESH_GOAL_ROUNDS.md)
 
+##### Trace verified goal workers
+
+Add `--trace-dir DIR` to `goal run` to capture context and HTTP metadata
+for each worker. Add `--trace-http-bodies MINUTES` to retain supported
+request and response bodies for 1 to 1,440 minutes. You can select capture
+settings again when resuming a goal with its recorded revision. In AVUI and
+ACP, `/goal run` honors the launcher's `--trace-dir` and `--trace-workers`
+options, including `--trace-worker-http-bodies`.
+
+```sh
+wairu goal run "$at" --session "$session" --trace-dir "$trace_dir" --trace-http-bodies 30
+wairu swarm timeline "$batch" --tree
+wairu trace wire-size "$capture" 1.1 --tree
+```
+
+The first command resumes an enrolled goal. Use `goal history` to find its
+round and batch. The swarm timeline finds the worker capture automatically
+and shows the goal's baseline and candidate check receipts when available.
+The capture's existing `trace` commands open the supporting model and tool
+evidence.
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the

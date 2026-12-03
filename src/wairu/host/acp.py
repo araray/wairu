@@ -1114,6 +1114,8 @@ class WairuAcp:
 
     def _goal_driver(self, session_id):
         if session_id not in self.goal_drivers:
+            from wairu.sessions.trace_capture import WorkerCapture
+
             async def notify(view):
                 if self.goal_notices and not self.closing:
                     status = {key: value for key, value in view.items() if key != "reason"}
@@ -1123,10 +1125,16 @@ class WairuAcp:
                         field_meta={"wairu.dev/goalDriver": status},
                     ))
 
+            capture = None
+            options = self.trace_options
+            http_bodies = options.get("trace_worker_http_bodies")
+            if options.get("trace_dir") and (options.get("trace_workers") or http_bodies is not None):
+                capture = WorkerCapture(options["trace_dir"], context=options.get("trace_context", False),
+                                        http=options.get("trace_http", False), http_bodies=http_bodies)
             self.goal_drivers[session_id] = ForegroundGoalDriver(
                 self.journal, self.workspace, session_id, self.config,
                 local_idle=lambda: not self.closing and session_id in self.sessions and session_id not in self.active,
-                notify=notify,
+                notify=notify, worker_capture=capture,
             )
         return self.goal_drivers[session_id]
 
