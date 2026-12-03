@@ -148,8 +148,9 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
+    CAPTURED_TEST_COUNTS_POLICY,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
-    FOREGROUND_OUTPUT_ARTIFACT_POLICY,
+    FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
@@ -2240,7 +2241,7 @@ class CodingReceipts(JournalWriter):
                 if "output_artifacts" in result:
                     from wairu.sessions.foreground_jobs import valid_foreground_outputs
 
-                    if (self.opened.get("host_tool_validation") != FOREGROUND_OUTPUT_ARTIFACT_POLICY
+                    if (self.opened.get("host_tool_validation") not in FOREGROUND_OUTPUT_ARTIFACT_POLICIES
                             or status not in {"exited", "cancelled", "failed", "timed_out"}
                             or not valid_foreground_outputs(foreground_job, result["output_artifacts"])):
                         raise ValueError("Recorded foreground artifacts differ from their job binding")
@@ -2304,6 +2305,19 @@ class CodingReceipts(JournalWriter):
                 "shell_completion" not in body or foreground_job or not valid_resource_usage(body["resource_usage"])
             ):
                 raise ValueError("Invalid recorded shell resource usage")
+            if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)
+                    and "captured_test_counts" in payload):
+                from wairu.sessions.test_output import valid_captured_test_counts
+
+                if (
+                    self.opened.get("host_tool_validation") != CAPTURED_TEST_COUNTS_POLICY
+                    or key in self.results or body.get("executed") is not True or body.get("pending") is not None
+                    or result.get("tool_name") != "run_command" or result.get("success") is not True
+                    or ("shell_completion" not in body and (not foreground_job or payload.get("status") != "exited"))
+                    or payload.get("timed_out") is not False
+                    or not valid_captured_test_counts(payload["captured_test_counts"])
+                ):
+                    raise ValueError("Captured test counts lack a settled native shell result")
             if "local_shell_workspace" in body and (
                 body["local_shell_workspace"] != self.workspace or "shell_completion" not in body
                 or self.stream_category != "coding" or not saved_commands_enabled(self.coding_rolling_policy)

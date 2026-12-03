@@ -6,10 +6,12 @@ import shlex
 from posixpath import basename
 
 from wairu.sessions.local_process import valid_output_tail_lines
-from wairu.sessions.pytest_output import observed_pytest_output, pytest_output_rows
+from wairu.sessions.pytest_output import PYTEST_SUMMARY_OUTCOMES, pytest_output_rows, pytest_summary_counts
 from wairu.sessions.tool_outcomes import shell_exit_details
 
 _TAIL_CHARS = 64 * 1024
+TEST_TAIL_BYTES = 32 * 1024
+CAPTURED_TEST_COUNTS = "captured_test_counts"
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _CTEST_TOTAL = re.compile(
     r"(?m)^(?P<percent>[0-9]{1,3})% tests passed, (?P<failed>[0-9]{1,7}) tests failed out of (?P<total>[0-9]{1,7})\n"
@@ -23,6 +25,7 @@ _NODE_TOTAL = re.compile(
     r"# todo (?P<todo>[0-9]{1,7})\n# duration_ms [0-9]+(?:\.[0-9]+)?\Z"
 )
 RUNNER_LABELS = {"pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP"}
+_AGGREGATE_OUTCOMES = ("total", "passed", "failed", "cancelled", "skipped", "todo")
 _TAIL_PIPE = re.compile(r"(.+?)(?: +2>&1)? *\| *tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))? *\Z")
 _SHELL_EXPANSION = re.compile(r"[\x00-\x1f\x7f$`;&|<>(){}*?\[\]~#\\]")
 _PYTHON = re.compile(r"python(?:3(?:\.[0-9]+)?)?\Z")
@@ -55,24 +58,98 @@ def node_tap_summary_counts(tail: str) -> dict[str, int]:
     return counts
 
 
-def observed_test_output(tool: str, execution: dict) -> dict:
-    report = observed_pytest_output(tool, execution)
-    if not (shell := shell_exit_details(tool, execution)) or shell["timed_out"]:
-        return report
+def test_tail_text(data: bytes | bytearray, offset: int) -> str:
+    # A retained suffix may start inside a line, including inside a number.
+    if offset:
+        data = data.partition(b"\n")[2]
+    return data.decode("utf-8", errors="replace")
+
+
+class CapturedTestTails:
+    """Bounded in-memory suffixes of the two native shell pipes."""
+
+    def __init__(self) -> None:
+        self._tails = {1: bytearray(), 2: bytearray()}
+        self._observed = {1: 0, 2: 0}
+
+    def append(self, fd: int, data: bytes) -> None:
+        tail = self._tails[fd]
+        tail.extend(data[-TEST_TAIL_BYTES:])
+        del tail[:-TEST_TAIL_BYTES]
+        self._observed[fd] += len(data)
+
+    def text(self) -> dict[str, str]:
+        return {
+            name: test_tail_text(self._tails[fd], self._observed[fd] - len(self._tails[fd]))
+            for fd, name in ((1, "stdout"), (2, "stderr"))
+        }
+
+
+def _summary_counts(payload: dict) -> dict:
     tails = {
         stream: _ANSI.sub("", text[-_TAIL_CHARS:]).replace("\r\n", "\n").rstrip()
-        for stream in ("stdout", "stderr") if isinstance(text := execution["result"].get(stream), str)
+        for stream in ("stdout", "stderr") if isinstance(text := payload.get(stream), str)
     }
-    runners = {}
-    for runner, summarize in (("ctest", ctest_summary_counts), ("node_tap", node_tap_summary_counts)):
-        streams = {stream: counts for stream, tail in tails.items() if (counts := summarize(tail))}
-        if streams:
-            conflict = shell["exit_code"] == 0 and any(
-                counts.get("failed") or counts.get("cancelled") for counts in streams.values()
-            )
-            runners[runner] = {"streams": streams, "shell_exit_conflict": conflict}
-    if runners:
-        report["test_output"] = runners
+    summaries = {}
+    for runner, summarize in (
+        ("pytest", pytest_summary_counts), ("ctest", ctest_summary_counts), ("node_tap", node_tap_summary_counts),
+    ):
+        if streams := {stream: counts for stream, tail in tails.items() if (counts := summarize(tail))}:
+            summaries[runner] = streams
+    return summaries
+
+
+def retain_test_counts(payload: dict, captured: dict) -> dict:
+    """Save terminal counts only when they change the preview's interpretation."""
+    if payload.get("timed_out") or not captured:
+        return payload
+    counts = _summary_counts({**payload, **captured})
+    if counts != _summary_counts(payload):
+        return {**payload, CAPTURED_TEST_COUNTS: counts}
+    return payload
+
+
+def valid_captured_test_counts(summaries) -> bool:
+    outcomes = {
+        "pytest": PYTEST_SUMMARY_OUTCOMES,
+        "ctest": {"total", "passed", "failed"},
+        "node_tap": {"total", "passed", "failed", "cancelled", "skipped", "todo"},
+    }
+    if not isinstance(summaries, dict) or not summaries.keys() <= outcomes.keys():
+        return False
+    for runner, streams in summaries.items():
+        if not isinstance(streams, dict) or not streams or not streams.keys() <= {"stdout", "stderr"}:
+            return False
+        for counts in streams.values():
+            if not isinstance(counts, dict) or not counts or not counts.keys() <= outcomes[runner]:
+                return False
+            if any(type(count) is not int or not 0 <= count <= 9_999_999 for count in counts.values()):
+                return False
+            if runner != "pytest" and (
+                counts.keys() != outcomes[runner]
+                or counts["total"] != sum(count for name, count in counts.items() if name != "total")
+            ):
+                return False
+    return True
+
+
+def observed_test_output(tool: str, execution: dict) -> dict:
+    if not (shell := shell_exit_details(tool, execution)) or shell["timed_out"]:
+        return {}
+    payload = execution["result"]
+    summaries = payload.get(CAPTURED_TEST_COUNTS)
+    if summaries is None or not valid_captured_test_counts(summaries):
+        summaries = _summary_counts(payload)
+    report = {}
+    for runner, streams in summaries.items():
+        conflict = shell["exit_code"] == 0 and any(
+            counts.get("failed") or counts.get("error") or counts.get("cancelled") for counts in streams.values()
+        )
+        evidence = {"streams": streams, "shell_exit_conflict": conflict}
+        if runner == "pytest":
+            report["pytest_output"] = evidence
+        else:
+            report.setdefault("test_output", {})[runner] = evidence
     return report
 
 
@@ -152,13 +229,17 @@ def shell_test_result_hint(payload: dict) -> str | None:
     return None
 
 
-def format_test_output_rows(report: dict) -> list[str]:
-    lines = pytest_output_rows(report["pytest_output"]) if "pytest_output" in report else []
-    for runner, evidence in report.get("test_output", {}).items():
+def format_test_output_rows(report: dict, *, include_conflicts: bool = True) -> list[str]:
+    pytest_counts = report.get("pytest_output")
+    lines = pytest_output_rows(pytest_counts, include_conflict=include_conflicts) if pytest_counts else []
+    for runner, evidence in sorted(report.get("test_output", {}).items()):
         label = RUNNER_LABELS[runner]
-        for stream, counts in evidence["streams"].items():
-            fields = [f"{count:,} {outcome}" for outcome, count in counts.items() if count or outcome in {"total", "passed"}]
+        for stream, counts in sorted(evidence["streams"].items()):
+            fields = [
+                f"{counts[outcome]:,} {outcome}" for outcome in _AGGREGATE_OUTCOMES
+                if outcome in counts and (counts[outcome] or outcome in {"total", "passed"})
+            ]
             lines.append(f"{label} summary in {stream} · " + " · ".join(fields))
-        if evidence["shell_exit_conflict"]:
+        if include_conflicts and evidence["shell_exit_conflict"]:
             lines.append(f"{label} reported unsuccessful tests with shell exit 0.")
     return lines

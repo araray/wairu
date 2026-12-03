@@ -204,11 +204,12 @@ from wairu.sessions.tool_artifacts import (
     read_artifact,
 )
 from wairu.sessions.tool_outcomes import (
+    CAPTURED_TEST_COUNTS_POLICY,
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
     FLAT_TOOL_REPAIR_POLICIES,
-    FOREGROUND_OUTPUT_ARTIFACT_POLICY,
+    FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     NAMED_EDIT_FIELDS_POLICIES,
@@ -1843,6 +1844,11 @@ def _format_result_value(tool_name: str, result: Any) -> str:
 
                 if hint := shell_test_result_hint(result):
                     lines.append(hint)
+            if tool_name == "run_command" and "captured_test_counts" in result:
+                from wairu.sessions.test_output import format_test_output_rows, observed_test_output
+
+                evidence = observed_test_output(tool_name, {"success": True, "result": result})
+                lines.extend(format_test_output_rows(evidence, include_conflicts=False))
             if tool_name == "run_command" and result.get("error_code") == WORKSPACE_PATH_PREFIX:
                 hints, guidance = result.get("workspace_path_hints"), result.get("path_guidance")
                 if isinstance(hints, list) and hints and isinstance(guidance, str):
@@ -7022,15 +7028,17 @@ class ToolDispatcher:
         if not recover and not shell.managed_foreground:
             return None
         jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
+        policy = receipts.opened.get("host_tool_validation")
         capture = (
             partial(capture_foreground_output, receipts)
-            if receipts.opened.get("host_tool_validation") == FOREGROUND_OUTPUT_ARTIFACT_POLICY else None
+            if policy in FOREGROUND_OUTPUT_ARTIFACT_POLICIES else None
         )
         return ForegroundCommand(
             jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output,
             detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(), pipefail=shell.pipefail,
             tail_lines=tail_lines, capture_output=capture,
             spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
+            capture_test_counts=policy == CAPTURED_TEST_COUNTS_POLICY,
         )
 
     @staticmethod
@@ -7086,6 +7094,7 @@ class ToolDispatcher:
             shell_resource_usage,
         )
         from wairu.sessions.shell_recovery import local_shell_proof
+        from wairu.sessions.test_output import CapturedTestTails, retain_test_counts
 
         if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
@@ -7093,6 +7102,12 @@ class ToolDispatcher:
         saw_exit = False
         preview = None
         resource_usage = None
+
+        def observe_output(fd, data):
+            if preview is not None:
+                preview.append(fd, data)
+            if captured is not None:
+                captured.append(fd, data)
 
         def observe_usage(usage):
             nonlocal resource_usage
@@ -7103,6 +7118,8 @@ class ToolDispatcher:
             saw_exit = True
             if preview is not None:
                 preview.finish(resource_usage)
+            if captured is not None:
+                payload = retain_test_counts(payload, captured.text())
             payload = self._settled_shell_feedback(
                 receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,
             )
@@ -7122,6 +7139,9 @@ class ToolDispatcher:
             and receipts.approvals.get(key, {}).get("approved") is True
         )
         workspace_matches = eligible and str(Path.cwd().resolve()) == receipts.workspace
+        captured = CapturedTestTails() if eligible and (
+            receipts.opened.get("host_tool_validation") == CAPTURED_TEST_COUNTS_POLICY
+        ) else None
         cwd = None
         if (workspace_matches and saved_commands_enabled(receipts.coding_rolling_policy)
                 and (proof := receipts.effects.get(key, {}).get("proof"))
@@ -7132,8 +7152,8 @@ class ToolDispatcher:
         async with ShellOutputSpill(receipts.output_directory, minimum=minimum, quota=quota).open() as spill:
             if eligible and self.start_shell_output is not None and (sequence := receipts.effect_sequences.get(key)):
                 preview = self.start_shell_output(receipts, step, sequence, call_id)
-                if preview is not None:
-                    spill.observe = preview.append
+            if preview is not None or captured is not None:
+                spill.observe = observe_output
             token = shell_output_sink.set(spill)
             cwd_token = shell_execution_cwd.set(cwd)
             exit_token = shell_exit_receipt.set(record_exit if eligible else None)

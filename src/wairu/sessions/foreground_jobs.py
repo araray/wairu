@@ -44,7 +44,7 @@ def valid_foreground_outputs(job_id, records):
 
 class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
-                 capture_output=None, spill_minimum=None):
+                 capture_output=None, spill_minimum=None, capture_test_counts=False):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -53,6 +53,7 @@ class ForegroundCommand:
         self.tail_lines = tail_lines
         self.capture_output = capture_output
         self.spill_minimum = spill_minimum
+        self.capture_test_counts = capture_test_counts
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
@@ -115,20 +116,36 @@ class ForegroundCommand:
 
     def _terminal_result(self, state):
         status = state["state"]
-        outputs, retain = {}, []
+        outputs, retain, clipped_streams = {}, [], []
         for stream in ("stdout", "stderr"):
             total = state[f"{stream}_bytes"]
             outputs[stream], clipped = self._tail(stream, total)
+            if clipped:
+                clipped_streams.append(stream)
             if clipped or self.spill_minimum is not None and total >= self.spill_minimum:
                 retain.append(stream)
         if status != "exited" and state["detail"]:
             outputs["stderr"] = "\n".join(filter(None, (outputs["stderr"], state["detail"])))
         artifacts = self.capture_output(self.jobs, self.job_id, state, retain) if self.capture_output and retain else {}
-        return {
+        result = {
             "status": status, "job_id": self.job_id, **outputs, "timed_out": status == "timed_out",
             "returncode": state["returncode"] if status == "exited" else -1,
             **({"output_artifacts": artifacts} if artifacts else {}),
         }
+        if self.capture_test_counts and status == "exited" and clipped_streams:
+            from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_counts, test_tail_text
+
+            tails = {}
+            for stream in clipped_streams:
+                total = state[f"{stream}_bytes"]
+                try:
+                    page, data = self.jobs.read(self.job_id, stream, max(0, total - TEST_TAIL_BYTES), TEST_TAIL_BYTES)
+                except (OSError, ValueError, sqlite3.Error):
+                    continue
+                if page["next_offset"] == total and len(data) == total - page["offset"]:
+                    tails[stream] = test_tail_text(data, page["offset"])
+            result = retain_test_counts(result, tails)
+        return result
 
     def _tail(self, stream, total):
         if not total:

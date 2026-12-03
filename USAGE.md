@@ -4284,6 +4284,12 @@ An exit of 0 with failed or errored tests is flagged in the text and in
 `pytest_output.shell_exit_conflict` in the JSON. Use the receipt's
 `--output` option to inspect the saved output.
 
+New recorded Lite turns also recognize CTest and Node TAP summaries in
+the final 32 KiB of each native shell pipe. A short `output_tail_lines`
+preview can omit the summary while Wairu keeps its counts and flags an
+exit of 0 with failed tests. The original verification verdict survives
+a restart or removal of the output artifact.
+
 To see provider preparation and HTTP activity beside those receipts, attach
 the trace from the original run. Use `--recorded-captures` to follow private
 captures saved by the turn, including captures that a resumed interactive or

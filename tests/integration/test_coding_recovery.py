@@ -271,6 +271,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     legacy_checkpoint = (workspace / "legacy-checkpoint").exists()
     finish = workspace / "finish-after-check"
     finish_case = finish.read_text() if finish.exists() else ""
+    clipped_test = finish_case.endswith("-clipped")
+    finish_case = finish_case.removesuffix("-clipped")
     reminder = workspace / "check-reminder"
     reminder_case = reminder.read_text() if reminder.exists() else None
     terminal_check = workspace / "check-after-rejection"
@@ -1215,6 +1217,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         args["command"] += " --wrong"
                     elif reminder_case == "wrong-tail":
                         args["output_tail_lines"] = 2
+                if clipped_test:
+                    args["output_tail_lines"] = 1
                 if search_version == "context":
                     name, args = "grep", {"pattern": "ContextMarker", "path": "context.py", "before": 1, "after": 1,
                                           "max_results": 1}
@@ -1260,7 +1264,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if expired_shell_grant:
                     assert "[approval_expired]" in last.content and "file checked" not in last.content
                     return {"message": {"role": "assistant", "content": "Remembered approval changed before execution."}}
-                assert "file checked" in last.content
+                assert ("file checked" in last.content) is not clipped_test
                 if preview_fixture:
                     assert "chars omitted" in last.content and "earlier verification output" not in last.content
                 if crash == "provider-verifier":
@@ -1287,7 +1291,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 }
                 if finish_case in conflicts:
                     literal, runner = conflicts[finish_case]
-                    assert tools and literal in last.content
+                    assert tools and (literal in last.content) is not clipped_test
+                    if clipped_test:
+                        assert f"The retained {runner} output reports unsuccessful tests." in last.content
+                        assert f"{runner} summary in stdout · 1 total · 0 passed · 1 failed" in last.content
                     assert f"{runner} reported failures with shell exit 0" in context[-1].content
                     return {"message": {"role": "assistant", "content": "The required check remains incomplete."}}
                 if finish_case:
@@ -3383,8 +3390,11 @@ def test_ordinary_shell_test_feedback_survives_resume(workspace, case):
     assert (workspace / "checks").read_text().splitlines() == ["file checked"] * (1 if case == "legacy" else 2)
 
 
-@pytest.mark.parametrize("runner", ["ctest", "node_tap", "legacy-ctest"])
-def test_required_check_keeps_native_test_failures_after_process_loss(workspace, runner):
+@pytest.mark.parametrize(("runner", "preview"), [
+    ("ctest", "full"), ("node_tap", "full"), ("legacy-ctest", "full"),
+    ("ctest", "direct"), ("ctest", "supervised"), ("node_tap", "supervised"),
+])
+def test_required_check_keeps_native_test_failures_after_process_loss(workspace, runner, preview):
     from benchmarks.chess_observations import report_trial
     from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
 
@@ -3412,17 +3422,32 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
     with (workspace / "verify.py").open("a") as script:
         script.write(f"import subprocess, sys\nsys.stdout.flush()\nassert subprocess.run({argv!r}).returncode == {failing_exit}\n")
     with (workspace / "fixture.toml").open("a") as profile:
+        if preview == "supervised":
+            profile.write("managed_foreground=true\n")
         profile.write("\n[wairu.protocol]\nfinish_after_check = true\n")
-    (workspace / "finish-after-check").write_text("legacy-conflict" if legacy else f"{runner}-inconsistent")
+    clipped = preview != "full"
+    finish = "legacy-conflict" if legacy else f"{runner}-inconsistent"
+    (workspace / "finish-after-check").write_text(finish + ("-clipped" if clipped else ""))
     if legacy:
         (workspace / "legacy-test-summaries").touch()
     command = f"{shlex.quote(sys.executable)} verify.py"
     flags = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8"]
+    if clipped:
+        flags.extend(["--check-tail-lines", "1"])
     turn = interrupted(workspace, "check-result", launch_options=flags)
     check = turn.status()["required_check"]
     assert check["exit_code"] == 0
     assert check["status"] == ("passed" if legacy else "inconsistent")
     assert check.get("test_summary_conflicts") == (None if legacy else [runner])
+    if clipped:
+        assert check["output_tail_lines"] == 1
+        saved = next(row["result"] for row in turn.results.values() if row["result"]["tool_name"] == "run_command")
+        payload = saved["result"]
+        assert ("job_id" in payload) == (preview == "supervised")
+        assert payload["captured_test_counts"][runner]["stdout"]["failed"] == 1
+        assert not any(text in payload["stdout"] for text in ("tests failed out of", "# fail "))
+        for record in saved["output_artifacts"].values():
+            (turn.output_directory / f"{record['artifact_id']}.bin").unlink()
     (workspace / "legacy-test-summaries").unlink(missing_ok=True)
 
     resume = ["--resume-turn", turn.id]
