@@ -6384,8 +6384,11 @@ conversation in the same terminal. Wairu checks that the conversation can
 reload before saving. When changing an address that uses an environment key,
 choose the new destination's key source with `--key-env VARIABLE`,
 `--prompt-key` for hidden key entry, or `--no-key`. Use `/reload` between turns
-to apply edits saved without `--apply`. `/status providers INSTANCE` lists
-gateway fields that differ from the loaded client.
+to apply edits saved without `--apply`. The provider picker marks pending
+changes, and `/status` and `/status providers INSTANCE` list affected
+settings for the loaded gateway. New selections of that gateway wait for
+the reload. Use `/provider check --profile` to test the saved configuration
+explicitly.
 A saved key belongs to its original destination.
 
 To remove a gateway created by `/provider add`, switch away from it if it is

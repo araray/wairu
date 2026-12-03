@@ -287,6 +287,15 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if getattr(session, "needs_model_selection", False) is True:
         issue = _text(getattr(session, "startup_route_notice", None))
         rows.append(("Model availability", issue or "Choose a model with /model or check key sources with /auth."))
+    if client is not None and not pool and (instance := _text(info.get("provider"))):
+        from wairu.credentials import CredentialError, pending_gateway_changes
+
+        try:
+            pending = await asyncio.to_thread(pending_gateway_changes, session, client=client, instance=instance)
+        except CredentialError:
+            pending = {}
+        if changes := pending.get(instance):
+            rows.append(("Model profile", ", ".join(changes) + " pending · Use /reload"))
     if recorded and callable(trace_status := getattr(session, "trace_capture_status", None)):
         rows.append(("Trace capture", trace_status()))
     if activity:

@@ -47,6 +47,7 @@ class RouteChoice:
 class ProviderChoice:
     name: str
     credential: str
+    profile_pending: bool = False
 
     @property
     def needs_key(self) -> bool:
@@ -57,7 +58,13 @@ class ProviderChoice:
         return self.credential + (" · add key" if self.needs_key else "")
 
     def __str__(self) -> str:
+        if self.profile_pending:
+            return f"{self.name} · profile changes pending /reload"
         return f"{self.name} · {self.credential_label}"
+
+    @property
+    def subdued(self) -> bool:
+        return self.profile_pending or self.needs_key or self.credential == "external setup"
 
 
 @dataclass(frozen=True)
@@ -308,17 +315,33 @@ def model_picker_options(
 
 
 async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
-    from wairu.credentials import configured_providers, credential_states
+    from wairu.credentials import CredentialError, configured_providers, credential_states, pending_gateway_changes
 
     active = getattr(getattr(session, "_llmcore", None), "config", None)
     if configured is None:
         configured = await asyncio.to_thread(configured_providers, session, config=active)
     states = await asyncio.to_thread(credential_states, session, config=active)
+    pending = {}
+    with suppress(CredentialError):
+        pending = await asyncio.to_thread(pending_gateway_changes, session)
+    candidates = route_candidates(session, configured=configured)
     choices = [
-        ProviderChoice(name, states.get(name, "configured"))
-        for name in route_candidates(session, configured=configured)
+        ProviderChoice(name, states.get(name, "configured"), profile_pending=name in pending)
+        for name in (*candidates, *sorted(pending.keys() - set(candidates)))
     ]
-    return sorted(choices, key=lambda row: row.needs_key or row.credential == "external setup")
+    return sorted(choices, key=lambda row: row.subdued)
+
+
+async def _check_gateway_profile(session, provider, *, client=None) -> None:
+    from wairu.credentials import CredentialError, pending_gateway_changes
+
+    try:
+        changes = await asyncio.to_thread(pending_gateway_changes, session, client=client, instance=provider)
+    except CredentialError:
+        return  # Preserve access to live routes if the profile is temporarily unreadable.
+    if provider in changes:
+        fields = ", ".join(changes[provider])
+        raise ValueError(f"Provider {provider} has profile changes pending reload ({fields}). Use /reload, then select it.")
 
 
 async def local_model_routes(session, *, card_only=False) -> dict[str, LocalModelRoute]:
@@ -332,6 +355,8 @@ async def local_model_routes(session, *, card_only=False) -> dict[str, LocalMode
     def collect():
         rows = {}
         for provider in providers:
+            if provider.profile_pending:
+                continue
             models = model_capability_inventory(session, provider.name, configured=configured, card_only=card_only)
             rows.update({
                 f"{provider.name}:{model}": LocalModelRoute(provider, capabilities)
@@ -385,6 +410,7 @@ async def prepare_provider_selection(session, provider: str, *, detached=False):
     """Load a catalog for a selected provider while the current route stays active."""
     from wairu.credentials import compatible_provider_needs_key, require_compatible_provider_key
 
+    await _check_gateway_profile(session, provider)
     if provider not in route_candidates(session):
         raise ValueError("Unknown provider instance. Check /provider list.")
     await ensure_provider_credential(session, provider, detached=detached)
@@ -641,6 +667,7 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     remember = getattr(type(session), "remember_route", None)
     previous_selection = None
     try:
+        await _check_gateway_profile(session, provider, client=llm)
         if saved_scope is None:
             if default_model and model is None:
                 from wairu.repl.startup_route import preferred_provider_model

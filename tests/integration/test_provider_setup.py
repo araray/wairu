@@ -341,8 +341,28 @@ async def test_provider_check_can_probe_an_edited_gateway_before_reloading(tmp_p
             await session.process_input(f"/provider edit lab --url {base}/new/v1 --key-env NEW_GATEWAY_KEY --model {new_model}")
             capsys.readouterr()
             monkeypatch.delenv("NEW_GATEWAY_KEY", raising=False)
+            _write_provider(profile, parse_provider_setup([
+                "new-gateway", f"{base}/added/v1", new_model, "--no-key",
+            ]), [])
             await session.process_input("/provider list")
-            assert "lab · environment" in capsys.readouterr().out
+            listed = capsys.readouterr().out
+            assert "lab · profile changes pending /reload" in listed
+            assert "new-gateway · profile changes pending /reload" in listed
+            await session.process_input("/status")
+            status = capsys.readouterr().out
+            assert "Model profile" in status and "gateway address" in status and "/reload" in status
+            for command, change in (
+                ("/provider lab", "gateway address"),
+                (f"/model lab:{new_model}", "credential source"),
+                ("/provider new-gateway", "added to profile"),
+            ):
+                await session.process_input(command)
+                refusal = capsys.readouterr().out
+                assert "profile changes pending reload" in refusal and change in refusal
+                assert "Use /reload" in " ".join(refusal.split())
+                assert all(value not in refusal for value in (old_key, new_key, "/old/v1", "/new/v1"))
+            assert session.get_session_info()["model"] == old_model
+            assert not received and not listings
             await session.process_input("/provider refresh lab")
             assert "1 listed by provider" in capsys.readouterr().out
             assert listings == [("/old/v1/models", f"Bearer {old_key}")]
@@ -419,6 +439,9 @@ def test_installed_provider_changes_apply_and_keep_the_conversation(tmp_path, mo
             peer.send(b"/status providers lab\r")
             peer.terminal(b"Pending reload")
             peer.terminal(b"context window")
+            peer.send(f"/model lab:{route}\r".encode())
+            peer.terminal(b"profile changes pending reload")
+            assert len(received) == 1
             edit = f"/provider edit lab --url {base}/second/v1 --key-env SECOND_GATEWAY_KEY --apply\r"
             original = profile.read_text()
             different_store = original.replace('type="json"', 'type="sqlite"')

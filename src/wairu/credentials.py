@@ -479,17 +479,38 @@ def _provider_settings(session: Any, *, config=None, load_dotenv_file=True) -> d
             if settings["type"] in PROVIDER_MAP}
 
 
+def _managed_gateway(settings):
+    return bool(settings and settings.get("type") == "vllm" and settings.get("wairu_auth") in {"key", "none"})
+
+
 def _pending_gateway_settings(current, saved):
-    if not current or saved.get("wairu_auth") not in {"key", "none"} or saved.get("type") != "vllm":
+    if not (_managed_gateway(current) or _managed_gateway(saved)):
         return []
+    if current is None:
+        return ["added to profile"]
+    if saved is None:
+        return ["removed from profile"]
     fields = {
+        "adapter": ("type",),
         "gateway address": ("base_url",),
-        "API protocol": ("responses_api",),
+        "API protocol": ("responses_api", "transport"),
         "default model": ("default_model",),
         "context window": ("fallback_context_length",),
         "credential source": ("api_key_env_var", "wairu_auth", "api_key"),
     }
     return [label for label, keys in fields.items() if any(current.get(key) != saved.get(key) for key in keys)]
+
+
+def pending_gateway_changes(session, *, client=None, instance=None) -> dict[str, list[str]]:
+    """Compare the loaded and saved gateway definitions without inspecting the vault."""
+    client = client if client is not None else getattr(session, "_llmcore", None)
+    active = getattr(client, "config", None)
+    if active is None:
+        return {}
+    current = _provider_entries(active)
+    saved = _provider_entries(_load_provider_config(session))
+    names = current.keys() | saved.keys() if instance is None else (instance,)
+    return {name: changes for name in names if (changes := _pending_gateway_settings(current.get(name), saved.get(name)))}
 
 
 def provider_inventory(session: Any, *, instance: str | None = None, config=None) -> dict[str, dict[str, Any]]:
@@ -509,7 +530,7 @@ def provider_inventory(session: Any, *, instance: str | None = None, config=None
             "credential": sources[name][0] if name in sources else None,
             "responses_api": policy if (policy := settings.get("responses_api")) in ("never", "auto", "always") else None,
             **({"pending_gateway_settings": changes}
-               if (changes := _pending_gateway_settings(active.get(name), settings)) else {}),
+               if live is not None and (changes := _pending_gateway_settings(active.get(name), settings)) else {}),
         }
         for name, settings in entries.items()
     }

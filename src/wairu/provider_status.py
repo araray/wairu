@@ -155,7 +155,7 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
             "model_card": _model_card(name, adapter, model, adapter_class),
             "catalog": catalog_status(session, name) if session is not None else None,
             **({"pending_gateway_settings": settings["pending_gateway_settings"]}
-               if loaded is not None and name in loaded and settings.get("pending_gateway_settings") else {}),
+               if loaded is not None and settings.get("pending_gateway_settings") else {}),
         })
     return {
         "configured_default": configured_default,

@@ -234,7 +234,7 @@ class RoutePicker:
     def _render_provider_matches(self, query):
         title, rows = self.provider_page
         terms = query.casefold().split()
-        visible = [row for row in rows if all(term in f"{row.name} {row.credential}".casefold() for term in terms)]
+        visible = [row for row in rows if all(term in f"{row} {row.credential}".casefold() for term in terms)]
         if self.key_menu:
             self.matches = len(visible)
             self.title.set_text("Manage provider keys")
@@ -255,7 +255,7 @@ class RoutePicker:
         self.matches = len(visible) + len(pools) + (len(routes) + show_setup + show_keys if terms else 0)
         choices = [(str(row), partial(self.select_provider, row.name)) for row in visible]
         choices.extend((f"pool:{name} · guarded provider pool", partial(self._select_pool, name)) for name in pools)
-        subdued = {i for i, row in enumerate(visible) if row.needs_key or row.credential == "external setup"
+        subdued = {i for i, row in enumerate(visible) if row.subdued
                    or (self.assignment and row.credential == "session key")}
         if show_setup:
             choices.append((setup_label, self.add_endpoint))

@@ -1403,7 +1403,7 @@ class REPLCommandHandler:
                 providers = await provider_choices(self.session)
                 if providers:
                     for provider in providers:
-                        console.print(Text(str(provider), style="dim" if provider.needs_key else None))
+                        console.print(Text(str(provider), style="dim" if provider.subdued else None))
                 else:
                     console.print("No configured providers.")
                 console.print("Use /model to choose a route or /auth to inspect key sources.")
