@@ -4861,6 +4861,7 @@ class ToolDispatcher:
                 if deferred:
                     return await recover_with_accounting_wait(
                         lookup, after_dispatch=after_dispatch, on_wait=self._on_provider_wait,
+                        wait_seconds=guard.accounting_wait_seconds,
                     )
                 return await lookup()
         except SessionInputChanged as exc:

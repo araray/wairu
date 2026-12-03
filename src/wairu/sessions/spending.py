@@ -14,6 +14,11 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Callable
 
 from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest
+from wairu.sessions.managed_accounting import (
+    DEFAULT_ACCOUNTING_WAIT_SECONDS,
+    LEGACY_ACCOUNTING_WAIT_SECONDS,
+    MAX_ACCOUNTING_WAIT_SECONDS,
+)
 
 if TYPE_CHECKING:
     from wairu.sessions.coding_pool import CodingPool
@@ -309,7 +314,7 @@ class BudgetLedger:
         self.workspace = workspace
         self.owner_limit = owner_limit
 
-    def create(self, cap: int, output_limit: int) -> str:
+    def create(self, cap: int, output_limit: int, *, accounting_wait_seconds: int = DEFAULT_ACCOUNTING_WAIT_SECONDS) -> str:
         if (
             type(cap) is not int
             or not 0 < cap <= _MAX
@@ -317,6 +322,8 @@ class BudgetLedger:
             or not 0 < output_limit <= _MAX
         ):
             raise ValueError("Invalid spending or output limit")
+        if type(accounting_wait_seconds) is not int or not 0 <= accounting_wait_seconds <= MAX_ACCOUNTING_WAIT_SECONDS:
+            raise ValueError(f"Accounting wait must be an integer from 0 to {MAX_ACCOUNTING_WAIT_SECONDS} seconds")
         budget = uuid.uuid4().hex
         with self.journal.transaction(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS budgets (
@@ -325,10 +332,13 @@ class BudgetLedger:
                 budget TEXT NOT NULL REFERENCES budgets(id), attempt TEXT NOT NULL, owner TEXT NOT NULL,
                 quote TEXT NOT NULL, ceiling INTEGER NOT NULL, state TEXT NOT NULL, receipt TEXT, amount TEXT,
                 PRIMARY KEY(budget, attempt))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS budget_native_accounting (
+                budget TEXT PRIMARY KEY REFERENCES budgets(id), wait_seconds INTEGER NOT NULL)""")
             db.execute(
                 "INSERT INTO budgets VALUES (?, ?, ?, ?)",
                 (budget, self.workspace, cap, output_limit),
             )
+            db.execute("INSERT INTO budget_native_accounting VALUES (?, ?)", (budget, accounting_wait_seconds))
         return budget
 
     def _budget(self, db, budget):
@@ -341,6 +351,14 @@ class BudgetLedger:
             if row:
                 return row
         raise ValueError("Unknown budget in this workspace")
+
+    @staticmethod
+    def _accounting_wait(db, budget):
+        if _has_table(db, "budget_native_accounting"):
+            row = db.execute("SELECT wait_seconds FROM budget_native_accounting WHERE budget=?", (budget,)).fetchone()
+            if row is not None:
+                return row["wait_seconds"]
+        return LEGACY_ACCOUNTING_WAIT_SECONDS
 
     @staticmethod
     def _totals(db, budget, owner_prefix=None, *, owner=None):
@@ -471,6 +489,7 @@ class BudgetLedger:
             **totals.report(),
             "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
             "output_token_limit": row["output_limit"],
+            "accounting_wait_seconds": self._accounting_wait(db, row["id"]),
             **breakdown,
         }
 
@@ -519,7 +538,9 @@ class BudgetLedger:
     ) -> BudgetGuard:
         with self.journal.transaction() as db:
             output = self._budget(db, budget)["output_limit"]
-        return BudgetGuard(self, budget, owner, output, attempt_limit=attempt_limit, check_admission=check_admission)
+            wait = self._accounting_wait(db, budget)
+        return BudgetGuard(self, budget, owner, output, attempt_limit=attempt_limit, check_admission=check_admission,
+                           accounting_wait_seconds=wait)
 
     def attempt_state(self, budget: str, owner: str, attempt: str) -> str | None:
         """Read one admission from a consistent workspace budget snapshot."""
@@ -925,11 +946,13 @@ class BudgetLedger:
 
 
 class BudgetGuard:
-    def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None, check_admission=None):
+    def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None, check_admission=None,
+                 accounting_wait_seconds=LEGACY_ACCOUNTING_WAIT_SECONDS):
         self.ledger = ledger
         self.budget = budget
         self.owner = owner
         self.output_limit = output_limit
+        self.accounting_wait_seconds = accounting_wait_seconds
         self.admissions = 0
         self.openrouter_completion_staged = False
         self.attempt_limit = attempt_limit

@@ -11,6 +11,7 @@ import typer
 
 from wairu.credentials import CredentialError, _load_provider_config, _provider_entries, provider_instance_name
 from wairu.sessions.journal import default_journal
+from wairu.sessions.managed_accounting import DEFAULT_ACCOUNTING_WAIT_SECONDS, MAX_ACCOUNTING_WAIT_SECONDS
 from wairu.sessions.spending import BudgetLedger, usd_limit
 from wairu.sessions.swarm_routes import canonical_worker_route, split_route
 
@@ -19,12 +20,17 @@ app = typer.Typer(help="Manage shared USD budgets in this workspace.")
 
 @app.command("create")
 def create(
-    usd: str = typer.Option(..., "--usd"), max_output_tokens: int = typer.Option(1200, min=1)
+    usd: str = typer.Option(..., "--usd"),
+    max_output_tokens: int = typer.Option(1200, min=1),
+    accounting_wait_seconds: int = typer.Option(
+        DEFAULT_ACCOUNTING_WAIT_SECONDS, "--accounting-wait-seconds", min=0, max=MAX_ACCOUNTING_WAIT_SECONDS,
+        help="Wait for the charge on a saved OpenRouter coding or swarm reply. Use 0 to skip polling.",
+    ),
 ) -> None:
     """Create a durable budget that can be reused across swarms and councils."""
     ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
     try:
-        budget = ledger.create(usd_limit(usd), max_output_tokens)
+        budget = ledger.create(usd_limit(usd), max_output_tokens, accounting_wait_seconds=accounting_wait_seconds)
         typer.echo(json.dumps(ledger.status(budget)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc

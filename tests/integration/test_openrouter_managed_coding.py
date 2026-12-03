@@ -127,7 +127,8 @@ def coding(tmp_path, monkeypatch, router_script):
     def invoke(*args):
         return runner.invoke(app, ["--config", str(config), *args])
 
-    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "64")
+    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "64",
+                     "--accounting-wait-seconds", "95")
     assert created.exit_code == 0, created.output
     budget = json.loads(created.output)["budget_id"]
     start = ("--engine", "lite", "--record-turn", "--budget", budget, "--model", f"router-fixture:{MODEL}",
@@ -389,6 +390,58 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     assert sum(row["kind"] == "effect.started" for row in events) == 1
 
 
+def test_extended_budget_wait_recovers_original_reply_past_the_first_poll_sequence(coding, router_script, monkeypatch):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_deferred_openrouter_accounting", False):
+        pytest.skip("Requires host-paced native OpenRouter recovery")
+    monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0.001, 0.002))
+    invoke, start, original_budget, source, wire, accounting, _ = coding
+    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "64",
+                     "--accounting-wait-seconds", "240")
+    assert created.exit_code == 0, created.output
+    budget = json.loads(created.output)["budget_id"]
+    start = tuple(budget if arg == original_budget else arg for arg in start)
+    target = router_script["unavailable_accounting"] = "gen-tool-fixture-1"
+
+    def publish_charge(generation):
+        if generation == target:
+            assert source.read_text() == "answer = 0\n"
+            if accounting.count(target) == 6:
+                del router_script["unavailable_accounting"]
+
+    router_script["on_accounting"] = publish_charge
+    result = invoke(*start)
+    assert result.exit_code == 0, result.output
+    assert accounting == [target] * 6 + ["gen-tool-fixture-2"]
+    assert len(wire) == 2 and source.read_text() == "answer = 1\n"
+    report = json.loads(invoke("budget", "show", budget, "--attempts").output)
+    assert report["held"] == 0 and report["accounting_wait_seconds"] == 240
+    assert [row["state"] for row in report["attempts"]] == ["settled", "settled"]
+
+
+def test_budget_accounting_wait_defaults_and_reads_original_rows(coding):
+    from wairu.sessions.spending import BudgetLedger
+
+    invoke, _, original_budget, *_ = coding
+    created = invoke("budget", "create", "--usd", "0.01")
+    assert created.exit_code == 0, created.output
+    assert json.loads(created.output)["accounting_wait_seconds"] == 180
+    rejected = invoke("budget", "create", "--usd", "0.01", "--accounting-wait-seconds", "901")
+    assert rejected.exit_code != 0
+
+    journal = default_journal()
+    with journal.transaction(write=True) as db:
+        # A budget made before recovery policies had a budgets row only.
+        db.execute("DELETE FROM budget_native_accounting WHERE budget=?", (original_budget,))
+    ledger = BudgetLedger(journal, str(Path.cwd()))
+    assert ledger.status(original_budget)["accounting_wait_seconds"] == 95
+    assert ledger.bind(original_budget, "test").accounting_wait_seconds == 95
+    outside = BudgetLedger(journal, str(Path.cwd() / "other"))
+    with pytest.raises(ValueError, match="Unknown budget in this workspace"):
+        outside.bind(original_budget, "test")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "operator-stop"])
 async def test_accounting_wait_stops_without_a_later_lookup(monkeypatch, cancel):
@@ -412,9 +465,45 @@ async def test_accounting_wait_stops_without_a_later_lookup(monkeypatch, cancel)
         with pytest.raises(asyncio.CancelledError):
             await recovery
     else:
-        monkeypatch.setattr(managed_accounting, "_RECOVERY_WINDOW", 5)
+        monkeypatch.setattr(managed_accounting, "LEGACY_ACCOUNTING_WAIT_SECONDS", 5)
         with pytest.raises(OpenRouterAccountingPending, match="Record unavailable"):
             await managed_accounting.recover_with_accounting_wait(missing)
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_accounting_deadline_cancels_a_lookup_in_progress():
+    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+    from wairu.sessions.managed_accounting import recover_with_accounting_wait
+
+    cancelled = asyncio.Event()
+
+    async def stalled_lookup():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    with pytest.raises(OpenRouterAccountingPending):
+        await asyncio.wait_for(recover_with_accounting_wait(stalled_lookup, wait_seconds=0.05), timeout=2)
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_accounting_wait_zero_leaves_only_the_immediate_resume_lookup():
+    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+    from wairu.sessions.managed_accounting import recover_with_accounting_wait
+
+    calls = []
+
+    async def lookup():
+        calls.append(1)
+        return "saved"
+
+    with pytest.raises(OpenRouterAccountingPending):
+        await recover_with_accounting_wait(lookup, after_dispatch=True, wait_seconds=0)
+    assert not calls
+    assert await recover_with_accounting_wait(lookup, wait_seconds=0) == "saved"
     assert calls == [1]
 
 
