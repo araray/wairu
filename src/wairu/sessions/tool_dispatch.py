@@ -101,7 +101,9 @@ from wairu.sessions.deferred_tools import EAGER_CODING_TOOLS, FIND_TOOLS, Deferr
 from wairu.sessions.saved_commands import (
     SAVED_COMMAND_TOOL, SavedCommandReader, saved_commands_enabled, shell_evidence_allowed, shell_receipt_allowed,
 )
-from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, SavedTextReader, saved_text_reads_enabled
+from wairu.sessions.saved_text_reads import (
+    SAVED_TEXT_READ_TOOL, SavedTextReader, saved_numbered_reads_enabled, saved_text_reads_enabled,
+)
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
 from wairu.sessions.editor_line_reader import (
     EDITOR_READER_VERSION,
@@ -2457,23 +2459,31 @@ class ToolDispatcher:
         return RecordedOutputReader(receipts, allowed) if allowed else None
 
     def _saved_text_reader(self, receipts, entries):
-        if not receipts or not saved_text_reads_enabled(receipts.coding_rolling_policy):
+        policy = receipts.coding_rolling_policy if receipts else None
+        if not saved_text_reads_enabled(policy):
             return None
         from wairu.plugins.workspace import resolve_workspace_path
 
-        reader, source = self._resolve_tool("read_file", entries)
-        if (source is not None or reader is None or not _is_builtin_whole_file_reader(reader)
-                or not self._retains_tool_requests() or not self._supports_required_feedback()
+        if (not self._retains_tool_requests() or not self._supports_required_feedback()
                 or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
                 or any(tool.name == SAVED_TEXT_READ_TOOL for tool, _ in entries)):
             raise UnsettledTurn("saved_text_reader_unavailable", "Saved text requires the direct native file reader without hooks")
+        reader_types = {"read_file": _is_builtin_whole_file_reader}
+        if saved_numbered_reads_enabled(policy):
+            reader_types["read_file_lines"] = _is_builtin_file_reader
+        readers = {}
+        for name, is_direct in reader_types.items():
+            reader, source = self._resolve_tool(name, entries)
+            if source is None and reader is not None and is_direct(reader) and reader.execution_target != "remote":
+                readers[name] = reader
         session, workspace = self._session_id, Path(receipts.workspace)
 
-        def allowed(path):
-            if (self._session_id != session or not self._is_tool_allowed("read_file")
-                    or not self._is_tool_allowed(SAVED_TEXT_READ_TOOL)
-                    or next((tool for tool in self._tools if tool.name == "read_file"), None) is not reader
-                    or not _is_builtin_whole_file_reader(reader)
+        def allowed(name, path):
+            reader = readers.get(name)
+            if (reader is None or self._session_id != session or not self._is_tool_allowed(name)
+                    or not self._is_tool_allowed(SAVED_TEXT_READ_TOOL) or reader.execution_target == "remote"
+                    or next((tool for tool in self._tools if tool.name == name), None) is not reader
+                    or not reader_types[name](reader)
                     or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
                 return False
             if path is None:
@@ -2485,7 +2495,7 @@ class ToolDispatcher:
             except (OSError, RuntimeError, ValueError):
                 return False
 
-        if not allowed(None):
+        if not any(allowed(name, None) for name in readers):
             raise UnsettledTurn("saved_text_reader_unavailable", "The saved and live file readers require the active persona grant")
         return SavedTextReader(receipts, allowed)
 
@@ -6673,6 +6683,14 @@ class ToolDispatcher:
                 and exec_result["success"] and exec_result["result"].get("revision")
             ):
                 exec_result["file_page"] = True
+                source_path = exec_result["result"].get("path")
+                if (call["name"] == "read_file_lines" and not (has_tool_hooks or planning_read)
+                        and receipts.stream_category == "coding" and receipts.step_scoped
+                        and tool_def.execution_target != "remote" and isinstance(source_path, str)
+                        and saved_numbered_reads_enabled(receipts.coding_rolling_policy)):
+                    workspace, path = Path(receipts.workspace), Path(source_path)
+                    if path != workspace and path.is_relative_to(workspace):
+                        exec_result["local_text_source"] = path.relative_to(workspace).as_posix()
             if (
                 receipts and tool_source is None and call["name"] == "search_code"
                 and _is_builtin_code_tool(tool_def, "search_code") and exec_result["success"]

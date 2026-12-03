@@ -1,4 +1,4 @@
-"""Reopen text already sent from a trusted reader in the current headless turn."""
+"""Reopen text already sent from a trusted reader in the current recorded turn."""
 
 import asyncio
 import json
@@ -8,17 +8,22 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 
 from wairu.plugins.base import ToolDefinition
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 
 SAVED_TEXT_READ_TOOL = "read_saved_text"
 SAVED_TEXT_READ_POLICY = 3
+SAVED_NUMBERED_READ_POLICY = 4
 MAX_SAVED_TEXT_READS = 32
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
 def saved_text_reads_enabled(policy):
-    return (policy or {}).get("rolling_read_evidence") == SAVED_TEXT_READ_POLICY
+    return (policy or {}).get("rolling_read_evidence") in (SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY)
+
+
+def saved_numbered_reads_enabled(policy):
+    return (policy or {}).get("rolling_read_evidence") == SAVED_NUMBERED_READ_POLICY
 
 
 def valid_saved_text_source(source):
@@ -36,13 +41,17 @@ def _verified_result(turn, step, call_id):
     key = turn.call_key(step, call_id)
     saved = turn.results.get(key, {})
     execution = saved.get("result", {})
-    if (saved.get("executed") is True and execution.get("tool_name") == "read_file"
-            and execution.get("local_text_read") is True and valid_saved_text_source(execution.get("local_text_source"))):
+    name = execution.get("tool_name")
+    whole = name == "read_file" and execution.get("local_text_read") is True
+    numbered = (name == "read_file_lines" and execution.get("file_page") is True
+                and saved_numbered_reads_enabled(turn.coding_rolling_policy))
+    if (saved.get("executed") is True and (whole or numbered)
+            and valid_saved_text_source(execution.get("local_text_source"))):
         return execution
     return None
 
 
-def covered_tool_results(turn, covered, tool_name):
+def covered_tool_results(turn, covered, *tool_names):
     """Link native feedback to the exact assistant occurrence and call arguments."""
     from llmcore.context.tool_feedback import response_tool_calls
 
@@ -61,7 +70,8 @@ def covered_tool_results(turn, covered, tool_name):
             for call in proposal["calls"]:
                 call_id = call["id"]
                 function = calls.get(call_id, {}).get("function", {})
-                if call["name"] == function.get("name") == tool_name and json.loads(function["arguments"]) == call["arguments"]:
+                name = call["name"]
+                if name in tool_names and function.get("name") == name and json.loads(function["arguments"]) == call["arguments"]:
                     active[call_id] = (message.id, step, call)
         elif message.role == "tool":
             call_id = message.tool_call_id or message.metadata.get("tool_call_id")
@@ -71,15 +81,20 @@ def covered_tool_results(turn, covered, tool_name):
             active = {}
 
 
-def match_saved_text_reads(turn, covered):
-    """Bind covered native result messages to the original assistant and host receipt."""
+def _saved_feedback(execution):
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
+    # Recorded native feedback uses journal key order, even in the live worker.
+    return format_tool_result_content(json.loads(contract_bytes(execution)))
+
+
+def match_saved_text_reads(turn, covered):
+    """Bind covered native result messages to the original assistant and host receipt."""
     matched = {}
-    for message, assistant, step, call in covered_tool_results(turn, covered, "read_file"):
+    for message, assistant, step, call in covered_tool_results(turn, covered, "read_file", "read_file_lines"):
         call_id = call["id"]
         execution = _verified_result(turn, step, call_id)
-        if execution and message.content == format_tool_result_content(execution):
+        if execution and message.content == _saved_feedback(execution):
             sequence = turn.result_sequences[turn.call_key(step, call_id)]
             matched[message.id] = {
                 "ref": _selector(turn, message.id, sequence), "source": message.id,
@@ -139,12 +154,11 @@ def saved_text_page(text, offset, limit):
 
 
 def _text_page(execution, entry, offset, limit):
-    from wairu.sessions.tool_dispatch import format_tool_result_content
-
-    text = format_tool_result_content(execution).encode()
+    text = _saved_feedback(execution).encode()
     if sha256(text).hexdigest() != entry["sha256"]:
         raise ValueError("Saved text differs from its recorded feedback")
-    return {"ref": entry["ref"], "scope": "historical read_file feedback", **saved_text_page(text, offset, limit)}
+    return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback",
+            **saved_text_page(text, offset, limit)}
 
 
 def observe_saved_text_page(turn, body, sequence):
@@ -185,9 +199,10 @@ class SavedTextReader:
         self.allowed = allowed
 
     def definition(self):
+        source = "read_file or read_file_lines" if saved_numbered_reads_enabled(self.turn.coding_rolling_policy) else "read_file"
         return ToolDefinition(
             name=SAVED_TEXT_READ_TOOL,
-            description="Reopen bytes of historical read_file feedback using a saved_text selector from this turn's handoff.",
+            description=f"Reopen bytes of historical {source} feedback using a saved_text selector from this turn's handoff.",
             parameters={"type": "object", "properties": {
                 "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -200,15 +215,15 @@ class SavedTextReader:
         cut = self.turn.rolling_cut or {}
         entry = next((item for item in cut.get("saved_text_reads", ()) if item["ref"] == ref), None)
         execution = _verified_result(self.turn, entry["step"], entry["call_id"]) if entry else None
-        if execution is None or not self.allowed(None):
+        if execution is None or not self.allowed(execution["tool_name"], None):
             raise ValueError("Saved text selector is unavailable")
         # The cut is projected on the wire only after the next request starts.
         if _projected_cut(self.turn.provider_attempt or {}) != cut["sequence"]:
             raise ValueError("Saved text selector is unavailable")
-        source = execution["local_text_source"]
-        if not await asyncio.to_thread(self.allowed, source):
+        name, source = execution["tool_name"], execution["local_text_source"]
+        if not await asyncio.to_thread(self.allowed, name, source):
             raise ValueError("Saved text access was withdrawn")
         page = _text_page(execution, entry, offset, limit)
-        if self.turn.rolling_cut is not cut or not await asyncio.to_thread(self.allowed, source):
+        if not await asyncio.to_thread(self.allowed, name, source) or self.turn.rolling_cut is not cut:
             raise ValueError("Saved text access was withdrawn")
         return page

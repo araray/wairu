@@ -158,7 +158,8 @@ next_main()
         assert counter.read_text() == "verified\n" and turn.closed["required_check"]["status"] == "passed"
 
 
-def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reader", ["read_file", "read_file_lines"], ids=["whole-file", "numbered-page"])
+def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch, reader):
     from benchmarks.chess_observations import report_trial
 
     from llmcore.api import LLMCore
@@ -227,7 +228,7 @@ next_main()
             if step == 0:
                 self.admitted.set()
                 assert self.release.wait(15)
-                return "old-read", "read_file", {"path": "history.txt"}
+                return "old-read", reader, {"path": "history.txt"}
             assert correction in messages[-1]["content"]
             if step == 1:
                 self.archived = fixture.native_feedback(messages, "old-read")[-1][1]
@@ -245,6 +246,7 @@ next_main()
             if step == 3:
                 result = json.loads(fixture.native_feedback(messages, "saved-history")[-1][1])
                 assert result["data"].startswith(secret_middle)
+                assert result["scope"] == f"historical {reader} feedback"
                 assert (workspace / "history.txt").read_text() == "Current working copy.\n"
                 [tool] = body["tools"]
                 assert tool["function"]["name"] == "run_command"

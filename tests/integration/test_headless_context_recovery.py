@@ -415,27 +415,36 @@ main()
         assert script.handoff not in trace.read_text()
 
 
-def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids():
+@pytest.mark.parametrize("reader", ["read_file", "read_file_lines"])
+def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(reader):
     from types import SimpleNamespace
 
     from llmcore.models import Message
 
-    from wairu.sessions.saved_text_reads import match_saved_text_reads
+    from wairu.sessions.journal import contract_bytes
+    from wairu.sessions.saved_text_reads import SAVED_NUMBERED_READ_POLICY, SAVED_TEXT_READ_POLICY, match_saved_text_reads
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
-    turn = SimpleNamespace(id="f" * 32, steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call))
+    turn = SimpleNamespace(
+        id="f" * 32, steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call),
+        coding_rolling_policy={"rolling_read_evidence": SAVED_NUMBERED_READ_POLICY},
+    )
     covered = []
     for step, content in enumerate(("old evidence", "new evidence")):
         declaration = {"id": "read-again", "type": "function", "function": {
-            "name": "read_file", "arguments": '{"path":"evidence.txt"}',
+            "name": reader, "arguments": '{"path":"evidence.txt"}',
         }}
-        execution = {"tool_name": "read_file", "local_text_read": True, "local_text_source": "evidence.txt", "success": True,
-                     "result": {"content": content, "size": len(content)}}
+        execution = {"tool_name": reader, "local_text_source": "evidence.txt", "success": True}
+        if reader == "read_file":
+            execution.update(local_text_read=True, result={"content": content, "size": len(content)})
+        else:
+            execution.update(file_page=True, result={"path": "/work/evidence.txt", "lines": [f"1|{content}"]})
         assistant = Message(role="assistant", content="", tool_calls=[declaration])
-        result = Message(role="tool", tool_call_id="read-again", content=format_tool_result_content(execution))
+        feedback = format_tool_result_content(json.loads(contract_bytes(execution)))
+        result = Message(role="tool", tool_call_id="read-again", content=feedback)
         covered.extend((assistant, result))
         turn.steps[step] = {"request_id": assistant.id, "calls": [
-            {"id": "read-again", "name": "read_file", "arguments": {"path": "evidence.txt"}},
+            {"id": "read-again", "name": reader, "arguments": {"path": "evidence.txt"}},
         ]}
         turn.results[step, "read-again"] = {"executed": True, "result": execution}
         turn.result_sequences[step, "read-again"] = step + 10
@@ -445,10 +454,14 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids()
     assert {entry["assistant"] for entry in matched.values()} == {covered[0].id, covered[2].id}
     assert len({entry["ref"] for entry in matched.values()}) == 2
     assert match_saved_text_reads(turn, [covered[0], covered[3], covered[2], covered[1]]) == {}
+    turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_TEXT_READ_POLICY
+    assert match_saved_text_reads(turn, covered) == (matched if reader == "read_file" else {})
 
 
-@pytest.mark.parametrize("reopen", [False, True])
-def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen):
+@pytest.mark.parametrize(("reopen", "reader"), [
+    (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
+], ids=["live-only", "whole-file", "numbered-page"])
+def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -462,8 +475,8 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
         pytest.skip("Requires the installed Wairu NEXT entry point")
     workspace = tmp_path / "checkout"
     workspace.mkdir()
-    middle = "ORIGINAL-MIDDLE-κ"
-    original = "archived page " * 340 + middle + " archived page" * 330
+    middle = "ORIGINAL-MIDDLE"
+    original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
     (workspace / "evidence.txt").write_text(original)
     (workspace / "task-state.txt").write_text("The historical field is in the middle.\n")
     task = "Read the evidence and locate the recorded middle field. Check whether the working copy changed."
@@ -502,6 +515,7 @@ main()
                 page = json.loads(historic[-1][1])
                 expected = self.archived.encode()[self.offset:self.offset + 160]
                 assert page["data"].encode() == expected and middle in page["data"]
+                assert page["scope"] == f"historical {reader} feedback"
                 assert page["ref"] == self.selector and page["next_offset"] == self.offset + 160
                 return "current-lines", "read_file_lines", {"path": "evidence.txt", "limit": 1}
             if current := fixture.native_feedback(messages, "fresh-read"):
@@ -521,6 +535,11 @@ main()
                     self.selector = quote["saved_text"]
                     names = {tool["function"]["name"] for tool in body["tools"]}
                     assert "read_saved_text" in names
+                    if reader == "read_file_lines":
+                        original_page = json.loads(self.archived)
+                        assert original_page["lines"] == [f"1|{original}"]
+                        if live_read := quote.get("read_again"):
+                            assert live_read["expected_revision"] == original_page["revision"]
                     return "foreign-ref", "read_saved_text", {"ref": "0" * 32, "limit": 160}
                 assert "saved_text" not in quote
                 return "fresh-read", "read_file", {"path": "evidence.txt"}
@@ -528,7 +547,7 @@ main()
                 self.archived = old[-1][1]
                 self.offset = self.archived.encode().index(middle.encode()) - 15
                 return "latest-read", "read_file_lines", {"path": "task-state.txt", "limit": 1}
-            return "original-read", "read_file", {"path": "evidence.txt"}
+            return "original-read", reader, {"path": "evidence.txt"}
 
     script = Script()
     with fixture.serve(script) as endpoint:
@@ -566,7 +585,7 @@ main()
     turn = CodingReceipts(journal, str(workspace), turn_id)
     turn.load()
     summaries = report_trial(tmp_path, workspace, summary=True)
-    assert summaries["tools"]["read_file"] == {"succeeded": 1 if reopen else 2}
+    assert summaries["tools"][reader] == {"succeeded": 3 if reader == "read_file_lines" else 1 if reopen else 2}
     assert ("saved_text_recovery" in summaries) is reopen
     if reopen:
         assert summaries["tools"]["read_saved_text"] == {"failed": 1, "succeeded": 1}
@@ -597,17 +616,18 @@ main()
         assert middle.encode() not in stdout and script.selector.encode() not in stdout
         calls = []
 
-        def revoke_before_delivery(source):
-            calls.append(source)
+        def revoke_before_delivery(name, source):
+            calls.append((name, source))
             return len(calls) < 3
 
         with pytest.raises(ValueError, match="access was withdrawn"):
             asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, script.offset, 160))
-        assert calls == [None, "evidence.txt", "evidence.txt"]
-        unicode_tail = script.archived.encode().index("κ".encode()) + 1
-        byte_page = asyncio.run(SavedTextReader(turn, lambda _: True).read(script.selector, unicode_tail, 1))
-        assert byte_page["encoding"] == "base64" and byte_page["next_offset"] == unicode_tail + 1
-        assert b64decode(byte_page["data"]) == script.archived.encode()[unicode_tail:unicode_tail + 1]
+        assert calls == [(reader, None), (reader, "evidence.txt"), (reader, "evidence.txt")]
+        if reader == "read_file":
+            unicode_tail = script.archived.encode().index("κ".encode()) + 1
+            byte_page = asyncio.run(SavedTextReader(turn, lambda *_: True).read(script.selector, unicode_tail, 1))
+            assert byte_page["encoding"] == "base64" and byte_page["next_offset"] == unicode_tail + 1
+            assert b64decode(byte_page["data"]) == script.archived.encode()[unicode_tail:unicode_tail + 1]
 
 
 @pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])
