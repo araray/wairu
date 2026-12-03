@@ -265,6 +265,24 @@ class WorkerCheckout:
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
 
+    def require_tool_scope(self, catalog, ordinal: int) -> None:
+        """Reject a checkout whose owned paths are unreachable under the pinned tools."""
+        owned_paths = [self.root / path for path in self.owned]
+        usable = set()
+        for tool in catalog:
+            roots = [Path(root) for root in tool["roots"]]
+            if not roots or any(
+                path.is_relative_to(root) or root.is_relative_to(path)
+                for path in owned_paths
+                for root in roots
+            ):
+                usable.add(tool["schema"]["name"])
+        if not (usable & WORKTREE_READS and usable & WORKTREE_EDITS):
+            raise ValueError(
+                f"Worker {ordinal}'s managed worktree is outside the file tools' allowed directories. "
+                "Include its owned paths in [wairu.plugins.files] allowed_dirs."
+            )
+
     def check_before_dispatch(self, workspace, parent, batch, member, origin):
         self.worktrees.check_worker_checkout(self.binding)
         checkpoint = self.binding.get("checkpoint")

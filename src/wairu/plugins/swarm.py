@@ -1156,6 +1156,8 @@ class LocalSwarm:
             elif assignment is not None:
                 bindings[ordinal - 1] = await asyncio.to_thread(manager.bind_worker, assignment, target=target)
         checkouts = {ordinal: WorkerCheckout(manager, binding) for ordinal, binding in enumerate(bindings, 1) if binding}
+        for ordinal, checkout in checkouts.items():
+            checkout.require_tool_scope(catalog, ordinal)
         system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
         return checkouts, worktree_scope, {
             "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,

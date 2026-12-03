@@ -159,6 +159,18 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
                  "typed": ["--task", "Review the origin", "--task", "Edit your assigned source",
                            "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"2={assignment}",
                            "--member-role", f"2={coder}"]}
+        settings = config.read_text()
+        config.write_text(settings.replace(
+            f'allowed_dirs=[{json.dumps(str(tmp_path))}]', f'allowed_dirs=[{json.dumps(str(origin))}]',
+        ))
+        code, expired, _, stderr = fixture.invoke(
+            host, ["--config", str(config), *run, *forms[launch_form]], env, origin, 45,
+        )
+        assert not expired and code == 2
+        assert "Worker 2's managed worktree is outside" in stderr.decode().replace("│", "")
+        assert not script.requests
+        assert command(["swarm", "list"]) == []
+        config.write_text(settings)
         command([*run, *forms[launch_form]], cut=True)
         assert (checkout / "source.txt").read_text() == "writer output\n"
         assert (origin / "source.txt").read_text() == "original\n"
