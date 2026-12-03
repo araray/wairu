@@ -354,7 +354,8 @@ def _verification_steps(marks, requests, tool_calls):
         if turn is not None:
             row["turn_id"] = turn
         if mark["type"] == "check.finish":
-            row["result_sequence"] = mark["result_sequence"]
+            if "result_sequence" in mark:
+                row["result_sequence"] = mark["result_sequence"]
         elif mark.get("tool_stall_at") is not None:
             row["tool_stall_at"] = mark["tool_stall_at"]
         elif mark["type"] == "check.checkpoint":

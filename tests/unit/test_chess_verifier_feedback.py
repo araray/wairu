@@ -96,3 +96,15 @@ def test_chess_observer_retains_readiness_cursor_and_checkpoint_deadline():
         "kind": "check.checkpoint", "step": 3, "after_rounds": 5, "ready_result_sequence": 18,
         "sequence": 19, "request_sequences": [], "calls": [], "independent": True,
     }]
+
+
+def test_chess_observer_supports_older_timelines_without_the_finish_result_link():
+    frames = []
+    projector = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
+    projector.receipt("check.finish", {"step": 4, "result_sequence": 20}, 21, replayed=True)
+    [verification] = report_activity(frames)["verification_steps"]
+    assert verification["result_sequence"] == 20
+
+    del frames[0]["result_sequence"]
+    [historic] = report_activity(frames)["verification_steps"]
+    assert historic == {key: value for key, value in verification.items() if key != "result_sequence"}
