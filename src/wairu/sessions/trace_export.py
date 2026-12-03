@@ -216,7 +216,7 @@ def _validate_payload(payload, *, accounting=None):
     _valid(_number(capture["missing_file_events"]))
     _valid(isinstance(attempts, list) and isinstance(events, list) and 0 < len(events) <= _MAX_EVENTS)
     observed_provider = source in _ATTEMPT_SCHEMAS
-    allowed = (_COUNCIL_KINDS | {"run.started", "run.closed"}) if kind == "council" else _KINDS
+    allowed = (_COUNCIL_KINDS | {"run.started", "run.closed", ACCOUNTING_LOOKUP}) if kind == "council" else _KINDS
     if source == _TURN_SCHEMA or (observed_provider and kind == "lite"):
         allowed |= _RECEIPT_KINDS | {ACCOUNTING_LOOKUP}
     if observed_provider:

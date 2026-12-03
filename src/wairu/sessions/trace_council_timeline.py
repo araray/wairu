@@ -51,6 +51,8 @@ class CouncilTimeline:
         self.entries = {}
         self.roster = {}
         self.starts = {}
+        self.managed_seats = set()
+        self.managed_facilitator = False
         self.results = {}
         self.owner_boundaries = {}
         self.retries = {}
@@ -63,6 +65,12 @@ class CouncilTimeline:
                 if isinstance(member, dict) and isinstance(member.get("seat"), str)
             }
             entry["seats"] = len(self.roster)
+            self.managed_seats = {
+                seat["name"] for seat in body.get("pinned_seats", ())
+                if isinstance(seat, dict) and isinstance(seat.get("name"), str) and seat.get("openrouter_quote")
+            }
+            facilitator = body.get("pinned_facilitator")
+            self.managed_facilitator = isinstance(facilitator, dict) and bool(facilitator.get("openrouter_quote"))
             if body.get("order") in ("fixed", "facilitator"):
                 entry["order"] = body["order"]
             if body.get("knowledge") == "latest":
@@ -97,6 +105,8 @@ class CouncilTimeline:
                 entry["attempt"] = attempt
         scope = _scope(entry)
         if phase == "started":
+            if body.get("budget_owner") and (name in self.managed_seats if role == "seat" else self.managed_facilitator):
+                entry["managed_accounting"] = True
             if role == "facilitator" and "round" in entry:
                 source_round = body.get("source_round")
                 seal = self._prior(body.get("source_seal_sequence"), "round.sealed")

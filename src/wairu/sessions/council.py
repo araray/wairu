@@ -74,7 +74,7 @@ from wairu.sessions.council_usage import CouncilUsageObservation, council_budget
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.provider_failure import provider_failure_metadata
 from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
-from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
+from wairu.sessions.spending import BudgetGuard, BudgetLedger, openrouter_accounting_scope, require_guarded_chat
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
@@ -543,6 +543,34 @@ def _record_provider_failure(record, error, *, observed_failure):
         record["provider_diagnostics"] = {**summary, "failure": failure}
 
 
+async def _ask_managed_council_request(llm, seat, guard, started_at, request, observe):
+    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+
+    from wairu.sessions.openrouter_recovery import read_council_reply
+
+    with openrouter_accounting_scope(guard, partial(observe, source="dispatch") if observe else None, defer=True):
+        try:
+            return await request()
+        except OpenRouterAccountingPending as exc:
+            if not guard.openrouter_completion_staged:
+                raise
+            if exc.provider_error is not None and exc.provider_error.status_code != 404:
+                return {"status": "accounting_pending"}
+
+    try:
+        provider = llm.get_provider(seat.instance)
+        if provider.chat_destination_revision() != seat.destination_revision:
+            raise ValueError("The admitted OpenRouter destination changed during accounting")
+        reply = await read_council_reply(
+            guard.ledger, guard.budget, guard.owner, started_at, seat.target, seat.record(),
+            provider=provider, wait_seconds=guard.accounting_wait_seconds, after_dispatch=True,
+            lookup_observer=partial(observe, source="recovery") if observe else None,
+        )
+    except (ValueError, OSError, sqlite3.Error):
+        return {"status": "accounting_pending"}
+    return reply or {"status": "accounting_pending"}
+
+
 async def _ask(
     llm: Any,
     seat: Seat,
@@ -557,6 +585,7 @@ async def _ask(
     guarded_stream: bool = False,
     schedule: MemberSchedule | None = None,
     provider_capture=None,
+    started_at: int | None = None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     if guarded_stream or seat.openrouter_quote:
@@ -588,7 +617,8 @@ async def _ask(
                 output_options = {"openrouter_quote": OpenRouterTextQuote.from_record(seat.openrouter_quote)}
             else:
                 output_options = {_output_cap_parameter(llm, seat): 1200}
-            request = chat(
+            request = partial(
+                chat,
                 brief,
                 system_message=system,
                 **seat.request_options(),
@@ -602,8 +632,13 @@ async def _ask(
                 **({"expected_destinations": destinations} if destinations and guard is not None else {}),
                 **observation,
             )
+            if (seat.openrouter_quote and type(started_at) is int
+                    and getattr(llm, "supports_deferred_openrouter_text_accounting", False) is True):
+                observe = (partial(trace.accounting_lookup, step=trace_scope["round"] - 1, journal_seq=started_at)
+                           if trace and trace_scope else None)
+                request = partial(_ask_managed_council_request, llm, seat, guard, started_at, request, observe)
             try:
-                text, usage = await asyncio.wait_for(request, timeout=seat_seconds)
+                answer = await asyncio.wait_for(request(), timeout=seat_seconds)
             finally:
                 if diagnostics is not None and (summary := diagnostics.summary()):
                     record["provider_diagnostics"] = summary
@@ -637,6 +672,9 @@ async def _ask(
         _record_provider_failure(record, exc, observed_failure=True)
         return {**record, "status": "failed", "error_type": type(exc).__name__}
 
+    if isinstance(answer, dict):
+        return {**record, **answer}
+    text, usage = answer
     provider = getattr(usage, "adapter_provider", None) or usage.provider
     model = usage.model
     record["resolved"] = f"{provider}:{model}" if provider and model else None
@@ -849,6 +887,7 @@ async def _facilitate(
             guarded_stream=guarded_stream, schedule=schedule, trace_inputs=trace_inputs,
             provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="facilitator.started")
                               if writer else None),
+            started_at=started if writer else None,
             trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
         )
     if reply["status"] == "accounting_pending":
@@ -1586,6 +1625,7 @@ async def deliberate(
                     schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
                     provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
                                       if writer else None),
+                    started_at=started if writer else None,
                     trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                                  "attempt": attempt, "seat": ordinals[seat.name]},
                 )

@@ -956,6 +956,7 @@ class BudgetGuard:
         self.accounting_wait_seconds = accounting_wait_seconds
         self.admissions = 0
         self.openrouter_completion_staged = False
+        self._staged_council_attempt = None
         self.attempt_limit = attempt_limit
         self._check_admission = check_admission
         self._slots_taken = 0
@@ -985,11 +986,14 @@ class BudgetGuard:
 
     def openrouter_lookup_observer(self, attempt):
         active = _OPENROUTER_ACCOUNTING.get()
-        return active[1] if active and active[0] == attempt else None
+        return active[1] if active and self._matches_accounting_scope(active[0], attempt) else None
 
     def defer_openrouter_accounting(self, attempt):
         active = _OPENROUTER_ACCOUNTING.get()
-        return bool(active and active[0] == attempt and active[2])
+        return bool(active and active[2] and self._matches_accounting_scope(active[0], attempt))
+
+    def _matches_accounting_scope(self, scope, attempt):
+        return scope == attempt or (scope is self and self._staged_council_attempt == attempt)
 
     async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision,
                                           *, finish_reason=None):
@@ -998,6 +1002,7 @@ class BudgetGuard:
             attempt, generation_id, response, reported_model, destination_revision, finish_reason=finish_reason,
         ))
         self.openrouter_completion_staged = result[1]
+        self._staged_council_attempt = attempt if result[1] else None
         if cancelled:
             raise asyncio.CancelledError
         return result

@@ -30,6 +30,7 @@ def managed_council(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("WAIRU_FIXTURE_MANAGED_KEY", "fixture-council-key")
+    monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0, 0, 0))
     profile = tmp_path / "council.toml"
     profile.write_text(
         '[llmcore]\ndefault_provider="router-fixture"\n'
@@ -172,7 +173,8 @@ def managed_council(tmp_path, monkeypatch):
     def invoke(*command):
         return runner.invoke(app, ["--config", str(profile), *command])
 
-    created = invoke("budget", "create", "--usd", "0.001", "--max-output-tokens", "64")
+    created = invoke("budget", "create", "--usd", "0.001", "--max-output-tokens", "64",
+                     "--accounting-wait-seconds", "95")
     assert created.exit_code == 0, created.output
     budget = json.loads(created.output)["budget_id"]
     command = ("council", "run", "--method", "single", "--budget", budget, "--seat", f"voter=router-fixture:{MODEL}",
@@ -428,17 +430,85 @@ def test_paired_workflow_refuses_two_aliases_of_the_same_model(managed_council):
     assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
 
 
-def test_council_waits_for_late_accounting_without_repeating_inference(managed_council, monkeypatch):
-    invoke, command, budget, calls, _, _, completion = managed_council
-    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
-    completion["account_statuses"] = [404, 404, 200]
-    result = invoke(*command)
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_council_waits_for_late_accounting_without_repeating_inference(managed_council, monkeypatch, stream):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.journal import default_journal
+
+    if not getattr(LLMCore, "supports_deferred_openrouter_text_accounting", False):
+        pytest.skip("Requires host-paced OpenRouter text accounting")
+    invoke, command, original_budget, calls, _, _, completion = managed_council
+    created = invoke("budget", "create", "--usd", "0.001", "--max-output-tokens", "64",
+                     "--accounting-wait-seconds", "240")
+    assert created.exit_code == 0, created.output
+    budget = json.loads(created.stdout)["budget_id"]
+    command = tuple(budget if arg == original_budget else arg for arg in command)
+    if stream:
+        command = (*command, "--guarded-stream")
+        completion["stream"] = True
+
+        def check_slot():
+            initial = calls.count(("GET", "/api/v1/generation")) == 1
+            with default_journal().transaction() as db:
+                assert db.execute("SELECT count(*) FROM swarm_slots WHERE state='active'").fetchone()[0] == int(initial)
+
+        completion["on_account"] = check_slot
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
+    monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0.001, 0.002))
+    completion["account_statuses"] = [404] * 8 + [200]
+    trace = Path("late-accounting.jsonl")
+    result = invoke(*command, "--trace-file", str(trace), "--trace-http")
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["recommendation"] == "A"
+    memo = json.loads(result.output)
+    assert memo["recommendation"] == "A" and memo["seats"][0]["completion_recovered"]
     [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
     assert attempt["state"] == "settled" and attempt["settled"] == 357
     assert calls.count(("POST", "/api/v1/chat/completions")) == 1
-    assert calls.count(("GET", "/api/v1/generation")) == 3
+    assert calls.count(("GET", "/api/v1/generation")) == 9
+    [lookups] = json.loads(invoke("trace", "show", str(trace)).stdout)["accounting"]
+    assert lookups["sources"] == {"dispatch": 1, "recovery": 8}
+    assert lookups["http_status"] == {"404": 8, "200": 1}
+    timeline = json.loads(invoke("trace", "timeline", str(trace)).stdout)
+    start = next(row for row in timeline["events"] if row["kind"] == "seat.started")
+    assert start["sequence"] == lookups["journal_seq"]
+    assert len([row for row in start["observed_in"] if row.get("accounting")]) == 9
+    exported = Path("late-accounting-shared.jsonl")
+    assert invoke("trace", "export", str(trace), "--output", str(exported)).exit_code == 0
+    [public] = json.loads(invoke("trace", "show", str(exported)).stdout)["accounting"]
+    assert public["http_status"] == lookups["http_status"] and "journal_seq" not in public
+
+
+@pytest.mark.parametrize("boundary", ["zero-wait", "seat-deadline", "credential-refused"])
+def test_council_leaves_the_staged_vote_pending_at_the_accounting_boundary(managed_council, monkeypatch, boundary):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_deferred_openrouter_text_accounting", False):
+        pytest.skip("Requires host-paced OpenRouter text accounting")
+    invoke, command, original_budget, calls, _, _, completion = managed_council
+    budget = original_budget
+    if boundary == "zero-wait":
+        result = invoke("budget", "create", "--usd", "0.001", "--max-output-tokens", "64",
+                        "--accounting-wait-seconds", "0")
+        assert result.exit_code == 0, result.output
+        budget = json.loads(result.output)["budget_id"]
+        command = tuple(budget if arg == original_budget else arg for arg in command)
+    if boundary == "seat-deadline":
+        command = (*command, "--seat-timeout", "1")
+        monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (2.0,))
+    completion["account_statuses"] = [401 if boundary == "credential-refused" else 404, 200]
+    result = invoke(*command)
+    assert result.exit_code == 1, result.output
+    memo = json.loads(result.output)
+    assert memo["status"] == "incomplete" and memo["unconfirmed"][0]["completion_saved"]
+    assert calls.count(("GET", "/api/v1/generation")) == 1
+    assert json.loads(invoke("budget", "show", budget).output)["held"] > 0
+    resumed = invoke("council", "resume", memo["council_id"])
+    assert resumed.exit_code == 0, resumed.output
+    assert json.loads(resumed.output)["recommendation"] == "A"
+    assert calls.count(("GET", "/api/v1/generation")) == 2
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert json.loads(invoke("budget", "show", budget).output)["held"] == 0
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
@@ -577,7 +647,8 @@ def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed
     pytest.importorskip("semantiscan.indexing.passages")
     invoke, _, _, calls, _, _, completion = managed_council
     completion.update(output_capacity=3072, output_limit=2048, source_ballots=True)
-    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "2048")
+    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "2048",
+                     "--accounting-wait-seconds", "95")
     assert created.exit_code == 0, created.output
     budget = json.loads(created.stdout)["budget_id"]
     monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))

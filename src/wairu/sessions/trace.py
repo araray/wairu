@@ -778,7 +778,7 @@ class TraceRecorder:
             self._event(kind, journal_seq=journal_seq)
 
     def accounting_lookup(self, observation, *, step: int, journal_seq: int, source: str) -> None:
-        if self._turn:
+        if self._turn or self.council_id:
             self._event(ACCOUNTING_LOOKUP, step=step, journal_seq=journal_seq, **lookup_fields({
                 "source": source, "outcome": observation.outcome, "lookup_ns": observation.elapsed_ns,
                 "status_code": observation.status_code,
@@ -947,7 +947,7 @@ class TraceProjection:
             raise ValueError("invalid trace schema")
         kind, number = row.get("kind"), row.get("seq")
         if self.council_id:
-            allowed_kinds = _COUNCIL_KINDS | {"run.started", "run.closed"}
+            allowed_kinds = _COUNCIL_KINDS | {"run.started", "run.closed", ACCOUNTING_LOOKUP}
             for field in ("brief_revision", "attempt"):
                 if field in row and (type(row[field]) is not int or row[field] < 1):
                     raise ValueError("Invalid council revision or attempt")

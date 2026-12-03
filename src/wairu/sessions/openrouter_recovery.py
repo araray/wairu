@@ -4,14 +4,16 @@ import asyncio
 from dataclasses import dataclass
 
 from wairu.credentials import CredentialError, open_provider_instance, openrouter_account_settings
+from wairu.sessions.managed_accounting import recover_with_accounting_wait
 from wairu.sessions.spending import BudgetLedger
 
 
 async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=None, capture=None, exchange=None,
-                                      session_keys=None):
+                                      session_keys=None, provider=None, wait_seconds=None, after_dispatch=False,
+                                      lookup_observer=None):
     from llmcore.exceptions import LLMCoreError
     from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL, OpenRouterProvider
-    from llmcore.providers.openrouter_spending import generation_fingerprint
+    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending, generation_fingerprint
 
     report, identifier = await asyncio.to_thread(ledger.openrouter_attempt, budget, attempt)
     if report["state"] in {"settled", "overrun"}:
@@ -28,12 +30,32 @@ async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=No
     if generation_fingerprint(identifier) != report["receipt"]["openrouter_generation_sha256"]:
         raise ValueError("The lookup ID differs from the generation bound to this attempt.")
 
-    settings = await openrouter_account_settings(instance, config_path)
+    async def read_charge(active_provider):
+        if not isinstance(active_provider, OpenRouterProvider) or active_provider._direct_base_url() != OPENROUTER_BASE_URL:
+            raise ValueError("The resolved origin differs from OpenRouter.")
+        options = {"lookup_observer": lookup_observer} if lookup_observer is not None else {}
+        if wait_seconds is None:
+            return await active_provider.get_generation_usage(identifier, wait_for_record=True, **options)
+
+        async def lookup():
+            try:
+                return await active_provider.get_generation_usage(identifier, wait_for_record=False, **options)
+            except (LLMCoreError, TimeoutError) as exc:
+                if isinstance(exc, TimeoutError) or getattr(exc, "status_code", None) == 404:
+                    raise OpenRouterAccountingPending("OpenRouter has no accounting record yet") from None
+                raise
+
+        return await recover_with_accounting_wait(lookup, after_dispatch=after_dispatch, wait_seconds=wait_seconds)
+
     try:
-        async with open_provider_instance(instance, settings, session_keys=session_keys) as provider:
-            if not isinstance(provider, OpenRouterProvider) or provider._direct_base_url() != OPENROUTER_BASE_URL:
-                raise ValueError("The resolved origin differs from OpenRouter.")
-            evidence = await provider.get_generation_usage(identifier, wait_for_record=True)
+        if provider is not None:
+            evidence = await read_charge(provider)
+        else:
+            settings = await openrouter_account_settings(instance, config_path)
+            async with open_provider_instance(instance, settings, session_keys=session_keys) as active_provider:
+                evidence = await read_charge(active_provider)
+    except OpenRouterAccountingPending:
+        raise ValueError("OpenRouter has no accounting record yet. The reservation remains held.") from None
     except TimeoutError:
         raise ValueError("OpenRouter accounting timed out. The reservation remains held.") from None
     except (CredentialError, LLMCoreError) as exc:
@@ -59,6 +81,35 @@ class RecoveredCouncilReply:
         return self.reply
 
 
+async def read_council_reply(ledger, budget, owner, started, requested, seat, *, read_accounting=True, **lookup):
+    saved = await asyncio.to_thread(ledger.council_completion, budget, owner, started)
+    if saved is None:
+        return None
+    charge, completion = saved
+    quote = seat["openrouter_quote"]
+    if charge["quote"] != quote or completion["destination_revision"] != seat["destination_revision"]:
+        raise ValueError("The saved OpenRouter completion differs from its admitted destination or quote")
+    if charge["state"] == "unknown" and read_accounting:
+        charge = await reconcile_openrouter_charge(ledger, budget, charge["id"], **lookup)
+    if charge["state"] != "settled":
+        return None
+    receipt = charge["receipt"]
+    model = seat["model"]
+    if (receipt.get("model") != model or receipt.get("billed_model") != quote.get("canonical_model")
+            or completion["reported_model"] not in (model, quote.get("canonical_model") or model)):
+        raise ValueError("The saved response and settled charge have different model identities")
+    counts = receipt["usage"]
+    proof = {key: receipt[key] for key in ("charge_basis", "openrouter_generation_sha256", "reported_fee_usd", "billed_model")
+             if key in receipt}
+    return {
+        **completion, "requested": requested, "resolved": f"{seat['adapter']}:{model}",
+        "configured_instance": seat["instance"], "budget_owner": owner,
+        "usage": {**counts, "total_tokens": sum(counts.values()), "token_source": "provider"},
+        "openrouter_spend": {**proof, "attempt": charge["id"]}, "status": "returned",
+        "completion_recovered": True,
+    }
+
+
 async def recover_openrouter_council(review, *, config_path=None, session_keys=None, read_accounting=True):
     """Recover only the unfinished requests in the admitted revision and round."""
     writer = review.writer
@@ -81,33 +132,17 @@ async def recover_openrouter_council(review, *, config_path=None, session_keys=N
                 or body.get("round", body.get("for_round")) != boundary["round"]
                 or body.get("brief_revision") != boundary["brief_revision"]):
             return
-        saved = await asyncio.to_thread(ledger.council_completion, budget, body["budget_owner"], start["seq"])
-        if saved is None:
-            return
-        charge, completion = saved
-        quote = seat["openrouter_quote"]
-        if charge["quote"] != quote or completion["destination_revision"] != seat["destination_revision"]:
-            raise ValueError("The saved OpenRouter completion differs from its admitted destination or quote")
-        if charge["state"] == "unknown" and read_accounting:
-            charge = await reconcile_openrouter_charge(
-                ledger, budget, charge["id"], config_path=config_path, session_keys=session_keys,
-            )
-        if charge["state"] != "settled":
-            return
-        receipt = charge["receipt"]
-        model = seat["model"]
-        if (receipt.get("model") != model or receipt.get("billed_model") != quote.get("canonical_model")
-                or completion["reported_model"] not in (model, quote.get("canonical_model") or model)):
-            raise ValueError("The saved response and settled charge have different model identities")
-        counts = receipt["usage"]
-        proof = {key: receipt[key] for key in ("charge_basis", "openrouter_generation_sha256", "reported_fee_usd", "billed_model")
-                 if key in receipt}
-        review.recovered[(role, name)] = RecoveredCouncilReply(start, {
-            **completion, "requested": body["requested"], "resolved": f"{seat['adapter']}:{model}",
-            "configured_instance": seat["instance"], "budget_owner": body["budget_owner"],
-            "usage": {**counts, "total_tokens": sum(counts.values()), "token_source": "provider"},
-            "openrouter_spend": {**proof, "attempt": charge["id"]}, "status": "returned",
-            "completion_recovered": True,
-        })
+        owner = body["budget_owner"]
+        guard = await asyncio.to_thread(ledger.bind, budget, owner)
+        reply = await read_council_reply(
+            ledger, budget, owner, start["seq"], body["requested"], seat, read_accounting=read_accounting,
+            config_path=config_path, session_keys=session_keys,
+            wait_seconds=min(review.opened["seat_seconds"], guard.accounting_wait_seconds),
+        )
+        if reply is not None:
+            review.recovered[(role, name)] = RecoveredCouncilReply(start, reply)
 
-    await asyncio.gather(*(recover(item) for item in review.unconfirmed()))
+    results = await asyncio.gather(*(recover(item) for item in review.unconfirmed()), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result

@@ -24,7 +24,7 @@ def create(
     max_output_tokens: int = typer.Option(1200, min=1),
     accounting_wait_seconds: int = typer.Option(
         DEFAULT_ACCOUNTING_WAIT_SECONDS, "--accounting-wait-seconds", min=0, max=MAX_ACCOUNTING_WAIT_SECONDS,
-        help="Wait for the charge on a saved OpenRouter coding or swarm reply. Use 0 to skip polling.",
+        help="Wait for the charge on a saved OpenRouter coding, swarm, or council reply. Use 0 to skip polling.",
     ),
 ) -> None:
     """Create a durable budget that can be reused across swarms and councils."""

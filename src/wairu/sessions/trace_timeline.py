@@ -502,7 +502,13 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                 entry = entries.get(sequence)
                 if entry is None:
                     raise ValueError("Council receipt outside the captured journal snapshot")
-                scope = verify_council_mark(entry, mark)
+                if kind == ACCOUNTING_LOOKUP:
+                    if not entry.get("managed_accounting") or entry.get("round") != mark["step"] + 1:
+                        raise ValueError("Accounting lookup link differs from the admitted council request")
+                    observation["accounting"] = lookup_fields(mark)
+                    scope = None
+                else:
+                    scope = verify_council_mark(entry, mark)
                 if scope is not None:
                     if scope in model_attempts:
                         raise ValueError("Duplicate council participant start in this capture")

@@ -1228,13 +1228,14 @@ OpenRouter requests billed through bring-your-own-key are ineligible for this
 budget mode.
 
 New budgets allow up to 180 seconds of saved-reply accounting recovery in
-recorded coding turns and managed swarm workers. Set a different limit with
-`wairu budget create --usd 0.25 --accounting-wait-seconds 240`. Budget output
-reports the effective value in `accounting_wait_seconds`. Existing budgets
+recorded coding turns, managed swarm workers and recorded OpenRouter councils.
+Set a different limit with `wairu budget create --usd 0.25 --accounting-wait-seconds 240`.
+Budget output reports the effective value in `accounting_wait_seconds`. Existing budgets
 without a stored value use the original 95-second policy. A value of 0 skips
 polling after the first lookup. Resuming explicitly still checks once. If the
 window ends before verification, Wairu keeps the hold and the saved reply for
-the next resume. Ctrl+C or a swarm member deadline can end the wait earlier.
+the next resume. Ctrl+C, a swarm member deadline or a council seat timeout
+can end the wait earlier.
 
 Enable `[wairu.compaction] reactive = true` to recover once from a typed
 OpenRouter context rejection before streaming starts. Wairu keeps the same
