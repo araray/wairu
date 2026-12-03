@@ -422,6 +422,7 @@ def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_pat
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        env["XDG_DATA_HOME"] = str(tmp_path / "xdg-data")
         config = ["--config", str(tmp_path / "wairu.toml")]
         ready = tmp_path / "turn-ready"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")

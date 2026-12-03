@@ -3074,7 +3074,7 @@ class REPLSession:
             )
             from wairu.plugins.swarm import LocalSwarm
 
-            from wairu.sessions.journal import SessionJournal
+            from wairu.sessions.journal import default_journal
 
             from wairu.sessions.trace_capture import WorkerCapture
 
@@ -3085,7 +3085,7 @@ class REPLSession:
                     http_bodies=self._trace_worker_http_bodies,
                 )
             self._swarm = LocalSwarm(
-                self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal"),
+                self._tool_dispatcher, plugin, journal=default_journal(),
                 runtime=self._require_grimoire_runtime(),
                 worker_capture=worker_capture,
                 worker_compaction_config=self._wairu_config_section("swarm_compaction"),
