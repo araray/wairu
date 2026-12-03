@@ -82,6 +82,51 @@ def test_openrouter_swarm_rejects_an_endpoint_without_native_tools(coding, route
     assert not report["attempts"]
 
 
+def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_script, monkeypatch):
+    from llmcore.api import LLMCore
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    if not getattr(LLMCore, "supports_deferred_openrouter_accounting", False):
+        pytest.skip("Requires host-paced native OpenRouter recovery")
+    monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0.1, 0.2, 0.4, 0.8, 1, 1, 1))
+    invoke, _, budget, source, wire, accounting, _ = coding
+    journal, workspace = default_journal(), str(Path.cwd())
+    RouteScheduler(journal, workspace).set_capacity("router-shared", 1, ["router-fixture"], account=True)
+    target = "gen-tool-fixture-1"
+    trace_dir = source.with_name("accounting-route-traces")
+    sibling_entered = False
+
+    def respond(body):
+        nonlocal sibling_entered
+        if len(wire) == 1:
+            router_script["unavailable_accounting"] = target
+        elif len(wire) == 2:
+            assert accounting and set(accounting) == {target}
+            assert router_script.pop("unavailable_accounting") == target
+            sibling_entered = True
+        else:
+            pytest.fail("Recovery sent another inference request")
+        return 200, [({"content": "Review complete. GOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+                    "--trace-dir", str(trace_dir), "--task", "Review fixture.py first.",
+                    "--task", "Review fixture.py independently.")
+    assert result.exit_code == 0, result.output
+    assert sibling_entered and len(wire) == 2
+    roster = read_swarm(journal, workspace, json.loads(result.stdout)["batch_id"])
+    assert [m["state"] for m in roster["members"]] == ["completed", "completed"]
+    assert roster["generation"] == 1
+    captured = [row for path in trace_dir.glob("*.jsonl")
+                for row in json.loads(invoke("trace", "show", str(path)).stdout).get("accounting", ())]
+    [waited] = [row for row in captured if "recovery" in row["sources"]]
+    assert waited["sources"]["dispatch"] == 1 and waited["http_status"]["200"] == 1
+    assert waited["http_status"]["404"] >= 1
+    charges = json.loads(invoke("budget", "show", budget).stdout)
+    assert charges["settled"] == 714 and charges["held"] == 0
+
+
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires a forked worker interruption")
 def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_loss(coding, router_script):
     from llmcore.api import LLMCore
@@ -198,6 +243,7 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
     invoke, start, budget, _, wire, accounting, _ = coding
     if hold_worker_reply:
         monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
+        monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0,))
     delayed = None
 
     def tool(name, call_id, arguments):

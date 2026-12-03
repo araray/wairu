@@ -169,7 +169,7 @@ from wairu.sessions.process_jobs import (
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.spending import (
-    BudgetGuard, check_coding_throttle_hold, coding_charge_options, observe_openrouter_accounting, require_guarded_chat,
+    BudgetGuard, check_coding_throttle_hold, coding_charge_options, openrouter_accounting_scope, require_guarded_chat,
 )
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn, SteeringError, WorkerInbox
@@ -3661,7 +3661,7 @@ class ToolDispatcher:
 
                     if not isinstance(exc.__cause__, OpenRouterAccountingPending):
                         raise
-                    recovered = await self._lookup_saved_completion(receipts)
+                    recovered = await self._lookup_saved_completion(receipts, after_dispatch=True)
                     if recovered is None:
                         raise
                     saved = recovered[1]
@@ -4605,7 +4605,10 @@ class ToolDispatcher:
                         self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
                         if capacity is not None else nullcontext()
                     )
-                    accounting = self._accounting_trace(completion, step, receipts.tail, source="dispatch")
+                    accounting = self._accounting_scope(
+                        completion, step, receipts.tail, source="dispatch",
+                        defer=self._supports_deferred_accounting() and receipts.managed_budget_route is not None,
+                    )
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext(), accounting:
                         async with live, record_provider_outcomes(receipts, step, receipts.tail):
                             answer = await self._chat(
@@ -4793,7 +4796,7 @@ class ToolDispatcher:
             ), sample=saved.get("model_usage"), trace_usage=False, source="ledger",
                 estimated_cost=saved.get("worker_estimated_cost_usd", "current-card"))
 
-    async def _lookup_saved_completion(self, receipts):
+    async def _lookup_saved_completion(self, receipts, *, after_dispatch=False):
         from wairu.sessions.coding_archive import read_bound_saved_completion
 
         attempt = receipts.recoverable_provider_attempt
@@ -4803,7 +4806,7 @@ class ToolDispatcher:
         binding = attempt["completion"]
         saved = await read_bound_saved_completion(self._llmcore, binding, self._session_id)
         if saved is None and binding.get("spend") and receipts.managed_budget_route is not None:
-            saved = await self._recover_openrouter_native_reply(receipts, attempt)
+            saved = await self._recover_openrouter_native_reply(receipts, attempt, after_dispatch=after_dispatch)
         if saved is not None:
             if binding.get("spend"):
                 self._recorded_spending(saved, binding["key"], receipts)
@@ -4820,18 +4823,22 @@ class ToolDispatcher:
         self._system_message_sent = True
         return saved.assistant.content
 
-    def _accounting_trace(self, binding, step, at, *, source):
-        if self._recorder is None or not binding or not binding.get("spend"):
-            return nullcontext()
-        return observe_openrouter_accounting(
-            binding["key"], partial(self._recorder.accounting_lookup, step=step, journal_seq=at, source=source),
-        )
+    def _supports_deferred_accounting(self):
+        return getattr(self._llmcore, "supports_deferred_openrouter_accounting", False) is True
 
-    async def _recover_openrouter_native_reply(self, receipts, attempt):
+    def _accounting_scope(self, binding, step, at, *, source, defer=False):
+        if not binding or not binding.get("spend") or (self._recorder is None and not defer):
+            return nullcontext()
+        observer = (partial(self._recorder.accounting_lookup, step=step, journal_seq=at, source=source)
+                    if self._recorder is not None else None)
+        return openrouter_accounting_scope(binding["key"], observer, defer=defer)
+
+    async def _recover_openrouter_native_reply(self, receipts, attempt, *, after_dispatch):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged
         from llmcore.providers.openrouter_spending import OpenRouterAccountingPending, OpenRouterTextQuote
         from llmcore.routing.reservations import SpendUnconfirmed
         from llmcore.sessions import SessionInputPin
+        from wairu.sessions.managed_accounting import recover_with_accounting_wait
         from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING
 
         recover = getattr(self._llmcore, "recover_openrouter_native_completion", None)
@@ -4844,12 +4851,18 @@ class ToolDispatcher:
             # Selective recovery keeps the original request's generation and charge.
             guard = guard.ledger.bind(guard.budget, receipts.spend_owner(binding["key"]))
         try:
-            with self._accounting_trace(binding, attempt["step"], attempt["sequence"], source="recovery"):
-                return await recover(
-                    SessionInputPin(**binding["session"]), binding["key"], spend_guard=guard,
-                    quote=OpenRouterTextQuote.from_record(route.openrouter_quote),
-                    destination_revision=route.destination_revision,
-                )
+            deferred = self._supports_deferred_accounting()
+            lookup = partial(
+                recover, SessionInputPin(**binding["session"]), binding["key"], spend_guard=guard,
+                quote=OpenRouterTextQuote.from_record(route.openrouter_quote), destination_revision=route.destination_revision,
+                **({"wait_for_accounting": False} if deferred else {}),
+            )
+            with self._accounting_scope(binding, attempt["step"], attempt["sequence"], source="recovery"):
+                if deferred:
+                    return await recover_with_accounting_wait(
+                        lookup, after_dispatch=after_dispatch, on_wait=self._on_provider_wait,
+                    )
+                return await lookup()
         except SessionInputChanged as exc:
             raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
         except OpenRouterAccountingPending as exc:

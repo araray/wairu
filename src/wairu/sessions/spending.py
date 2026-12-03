@@ -23,7 +23,9 @@ if TYPE_CHECKING:
 
 _MAX = 2**63 - 1
 _HOLD_STATES = ("reserved", "started", "unknown")
-_ACCOUNTING_OBSERVER: ContextVar[tuple[str, Callable] | None] = ContextVar("wairu_openrouter_accounting", default=None)
+_OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
+    "wairu_openrouter_accounting", default=None,
+)
 SPEND_WORKLOAD_LABELS = {
     "coding": "Coding turns",
     "swarm": "Swarm workers",
@@ -39,13 +41,13 @@ SPEND_WORKLOAD_LABELS = {
 
 
 @contextmanager
-def observe_openrouter_accounting(attempt, observer):
-    """Expose one trace sink to the SDK call owning this reservation."""
-    token = _ACCOUNTING_OBSERVER.set((attempt, observer))
+def openrouter_accounting_scope(attempt, observer, *, defer=False):
+    """Bind accounting options to one original reservation."""
+    token = _OPENROUTER_ACCOUNTING.set((attempt, observer, defer))
     try:
         yield
     finally:
-        _ACCOUNTING_OBSERVER.reset(token)
+        _OPENROUTER_ACCOUNTING.reset(token)
 
 
 @dataclass
@@ -940,8 +942,12 @@ class BudgetGuard:
         return await asyncio.to_thread(self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id)
 
     def openrouter_lookup_observer(self, attempt):
-        active = _ACCOUNTING_OBSERVER.get()
+        active = _OPENROUTER_ACCOUNTING.get()
         return active[1] if active and active[0] == attempt else None
+
+    def defer_openrouter_accounting(self, attempt):
+        active = _OPENROUTER_ACCOUNTING.get()
+        return bool(active and active[0] == attempt and active[2])
 
     async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision):
         result, cancelled = await _finish_spend_write(asyncio.to_thread(
