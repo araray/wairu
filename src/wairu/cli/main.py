@@ -1433,6 +1433,7 @@ def goal(
     worker_trace_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES", help="Retain private goal worker HTTP bodies.",
     ),
+    watch_json: bool = typer.Option(False, "--json", help="Emit goal watch snapshots as JSON lines."),
 ) -> None:
     """
     Manage goals.
@@ -1446,6 +1447,7 @@ def goal(
     Recorded session actions use --session SESSION with status, track, pause,
     resume, cancel, complete, waive, revoke-waiver or history. Use
     goal checks VERIFICATION CHECK --session SESSION to read one local check receipt.
+    Use goal watch --session SESSION to follow worker and check activity.
     Use goal run AT --session SESSION --rounds N --route INSTANCE:MODEL --budget BUDGET
     for bounded work on an accepted plan. Reopen an interrupted run with the current
     revision and session. Capture options can be set for each invocation.
@@ -1462,6 +1464,8 @@ def goal(
     from wairu.sessions.journal import default_journal
     from wairu.sessions.verified_goals import VERIFIED_GOAL_ACTIONS, verified_goal_command
 
+    if watch_json and action != "watch":
+        raise typer.BadParameter("--json applies to goal watch")
     if action == "run":
         from wairu.cli.commands.goal_run import goal_run_command
 
@@ -1475,6 +1479,24 @@ def goal(
         raise typer.BadParameter("Round, route, budget and deadline options apply to goal run")
     if worker_trace_dir is not None or worker_trace_bodies is not None:
         raise typer.BadParameter("Goal capture options apply to goal run")
+    if action == "watch":
+        from wairu.sessions.goal_live_activity import watch_goal
+        from wairu.sessions.verified_goals import format_verified_goal
+
+        if not session or goal_text or operands:
+            raise typer.BadParameter("Use goal watch --session SESSION [--json]")
+
+        def emit(goal):
+            typer.echo(json.dumps({"schema": "wairu.goal.watch.v1", "goal": goal}, ensure_ascii=False)
+                       if watch_json else format_verified_goal(goal))
+
+        try:
+            watch_goal(default_journal(), str(Path.cwd().resolve()), session, emit)
+        except KeyboardInterrupt:
+            raise typer.Exit(130) from None
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        return
     if action == "checks":
         from wairu.sessions.goal_candidate_checks import read_candidate_check
 

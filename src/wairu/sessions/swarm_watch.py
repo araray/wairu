@@ -14,6 +14,7 @@ from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
     format_prepared_change,
+    format_prepared_context,
     format_provider_phase,
     format_stream_activity,
     provider_activity_in,
@@ -78,7 +79,7 @@ def _previous_tool_group(db, turn_id, request_at, step):
             **{key: group[key] for key in ("calls", "settled", "saved_results")}}
 
 
-def _worker_activity(db, worker, check_source):
+def worker_activity_in(db, worker, check_source=None):
     turn = latest_worker_turn(db, worker)
     if turn is None and not (check_source or {}).get("check_base"):
         return None
@@ -151,7 +152,7 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
             if not historical and (member["state"] != "started" or _stopped(db, batch, ordinal, roster["generation"])):
                 continue
             worker = roster_worker(journal, workspace, roster, member)
-            if activity := _worker_activity(db, worker, member.get("draft_check")):
+            if activity := worker_activity_in(db, worker, member.get("draft_check")):
                 if historical:
                     activity["historical"] = True
                 result["workers"][ordinal] = activity
@@ -254,6 +255,8 @@ def format_worker_activity(row):
             details.append(f"route {outcome.replace('_', ' ')}")
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))
         details.extend(format_stream_activity(row.get("stream_activity")))
+        if context := row.get("prepared_context"):
+            details.extend(format_prepared_context(context))
         if change := format_prepared_change(row.get("context_change")):
             details.append(change)
         if exchange := row.get("exchange"):

@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from wairu.sessions.coding_receipts import pending_interactive_in
 from wairu.sessions.goal_check_receipts import goal_check_activity_in
 from wairu.sessions.goal_execution_activity import goal_execution_activity_in
+from wairu.sessions.goal_live_activity import format_goal_worker_activity, goal_worker_activity_in
 from wairu.sessions.goal_waiver_signatures import (
     portable_waiver,
     sign_waiver,
@@ -454,10 +455,14 @@ def verified_goal_command(journal, workspace, session, arguments):
                 db.execute("BEGIN")
                 goal = _goal_in(db, workspace, session)
                 activity = goal_check_activity_in(db, journal, workspace, session, goal)
+                try:
+                    worker = goal_worker_activity_in(db, journal, workspace, session, _stream(workspace, session), goal)
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    worker = {"state": "unavailable", "batch_id": goal["execution"]["round"]["batch"]}
         except (FileNotFoundError, UninitializedJournal):
             return {"at": 0, "state": "inactive"}
         view = goal_view(goal)
-        return {**view, "check_activity": activity} if activity else view
+        return {**view, **({"check_activity": activity} if activity else {}), **({"worker_activity": worker} if worker else {})}
     if action == "history":
         return _history(journal, workspace, session, _revision(arguments) if arguments else 0)
     at, fields = parse_verified_goal_change(action, arguments)
@@ -593,6 +598,8 @@ def format_verified_goal(goal):
             lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")
         if index := execution["authority"].get("code_index"):
             lines.append(f"Keyword index {index['collection']} · generation {index['generation']}")
+        if worker := goal.get("worker_activity"):
+            lines.extend(format_goal_worker_activity(worker))
         activity = goal.get("check_activity", {})
         lines.extend(_format_goal_checks("Baseline", execution.get("baseline"), activity.get("baseline", {})))
         lines.extend(_format_goal_checks("Candidate", round_.get("verification"), activity.get("candidate", {})))

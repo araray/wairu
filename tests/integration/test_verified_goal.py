@@ -616,7 +616,9 @@ app()
         assert syntax["name"] == "syntax" and syntax["state"] == "passed" and syntax["elapsed_us"] > 0
         assert behavior["name"] == "behavior" and behavior["state"] == "running"
         assert "finished_at" not in behavior and "elapsed_us" not in behavior
-        assert {key: value for key, value in observed.items() if key != "check_activity"} == current
+        assert observed["worker_activity"]["state"] == "sealed"
+        assert observed["worker_activity"]["goal_coordinator_active"] is True
+        assert {key: value for key, value in observed.items() if key not in {"check_activity", "worker_activity"}} == current
         async with connect(EditorClient(workspace)) as (connection, _):
             await _initialize(connection)
             await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
@@ -1148,6 +1150,10 @@ async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connect
         conversation = None
         try:
             assert await asyncio.to_thread(worker_started.wait, 15)
+            status = (await _prompt(owner, session, "/goal status")).field_meta["wairu.dev/goal"]
+            worker = status["worker_activity"]
+            assert worker["batch_id"] == status["execution"]["round"]["batch"]
+            assert worker["observation"] == "live" and worker["activity"]["phase"] == "model_request"
             conversation = asyncio.create_task(_prompt(other, session, prompt))
             assert await asyncio.to_thread(prompt_started.wait, 15)
             finish_worker.set()
@@ -1216,6 +1222,8 @@ async def test_avui_goal_controls_remain_available_during_a_foreground_round(pla
                 assert entered.wait(15)
                 pending = _goal_snapshot(plan_host, session)
                 assert pending["execution"]["round"]["state"] == "pending"
+                terminal.send(b"/goal status\r")
+                terminal.terminal(b"Provider request")
                 terminal.send(f"/goal pause {pending['at']}\r".encode())
                 terminal.terminal(b"Goal paused")
             finally:
@@ -1239,6 +1247,110 @@ async def test_avui_goal_controls_remain_available_during_a_foreground_round(pla
         assert view["wairu.dev/goal"]["state"] == "active"
         assert view["wairu.dev/goal"]["execution"]["round"]["ordinal"] == 1
     assert len(rounds) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="loses a real goal coordinator during a tool effect")
+async def test_goal_status_follows_the_provider_and_tool_until_coordinator_loss(plan_host, candidate):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    entered, release = Event(), Event()
+    marker = workspace.parent / "tool-admitted"
+    new_text = "value = 2  # private tool arguments"
+
+    def answer(body):
+        assert "Accepted plan:" in json.dumps(body["messages"])
+
+        def held_reply():
+            entered.set()
+            assert release.wait(30)
+            return "edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": new_text}
+
+        return held_reply
+
+    model.answer = answer
+    pause = """\
+import asyncio
+import sys
+from pathlib import Path
+from wairu.cli.main import app
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+marker = Path(sys.argv.pop(1))
+original = RecordedWorkerTurn.add
+
+async def hold(self, kind, *args, **kwargs):
+    result = await original(self, kind, *args, **kwargs)
+    if kind == 'effect.started':
+        marker.touch()
+        await asyncio.Event().wait()
+    return result
+
+RecordedWorkerTurn.add = hold
+app()
+"""
+    owner = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", pause, str(marker), *command[1:], "goal", "run", str(goal["at"]),
+        "--session", session, "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"],
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    watcher = await asyncio.create_subprocess_exec(
+        *command, "goal", "watch", "--session", session, "--json", cwd=workspace, env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def await_phase(phase, observation):
+        async with asyncio.timeout(15):
+            while line := await watcher.stdout.readline():
+                row = json.loads(line)
+                assert row["schema"] == "wairu.goal.watch.v1" and row["goal"]["id"] == goal["id"]
+                worker = row["goal"].get("worker_activity", {})
+                if worker.get("observation") == observation and worker.get("activity", {}).get("phase") == phase:
+                    return worker
+        pytest.fail((await watcher.communicate())[1].decode())
+
+    try:
+        assert await asyncio.to_thread(entered.wait, 20)
+        pending = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+        worker = pending["worker_activity"]
+        assert worker["state"] == "started" and worker["observation"] == "live"
+        assert worker["activity"]["phase"] == "model_request" and worker["activity"]["instance"] == "deepseek"
+        assert worker["activity"]["prepared_context"]["messages"] > 0
+        assert (await await_phase("model_request", "live"))["batch_id"] == worker["batch_id"]
+        release.set()
+        async with asyncio.timeout(15):
+            while not marker.exists():
+                if owner.returncode is not None:
+                    pytest.fail((await owner.communicate())[1].decode())
+                await asyncio.sleep(0.03)
+        current = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+        tool = current["worker_activity"]
+        assert current["at"] == pending["at"] and tool["batch_id"] == worker["batch_id"]
+        assert tool["state"] == "started" and tool["observation"] == "live"
+        assert tool["activity"]["phase"] == "tools"
+        [call] = tool["activity"]["pending"]
+        assert call["tool"] == "patch_file" and call["stage"] == "running"
+        assert new_text not in json.dumps(tool)
+        assert await await_phase("tools", "live") == tool
+        owner.kill()
+        await asyncio.wait_for(owner.communicate(), timeout=10)
+        lost = {**tool, "observation": "last_observed", "goal_coordinator_active": False}
+        assert await await_phase("tools", "last_observed") == lost
+        interrupted = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+        assert interrupted["worker_activity"] == lost and interrupted["at"] == current["at"]
+        assert (checkout / "answer.py").read_text() == "value = 1\n"
+        watcher.send_signal(signal.SIGINT)
+        await asyncio.wait_for(watcher.communicate(), timeout=10)
+        assert watcher.returncode == 130
+    finally:
+        release.set()
+        if owner.returncode is None:
+            owner.kill()
+            await asyncio.wait_for(owner.communicate(), timeout=10)
+        if watcher.returncode is None:
+            watcher.kill()
+            await asyncio.wait_for(watcher.communicate(), timeout=10)
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
@@ -1378,6 +1490,8 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                                                  "--base", base, "--head", head)
                 complete = await client.change_verified_goal(anchor, "complete", at=settled["at"], base=base, head=head)
                 assert complete["state"] == "completed" and complete["evidence"] == passed
+                finished = await asyncio.to_thread(cli, "goal", "watch", "--session", session, "--json")
+                assert finished["goal"] == await client.read_verified_goal(anchor)
                 history = await client.verified_goal_history(anchor)
                 assert history["events"][-1]["event"] == "goal.completed"
                 assert [item["round"]["ordinal"] for item in history["events"] if item["event"] == "goal.round.opened"] == [1]

@@ -576,6 +576,20 @@ no saved result or live lease shows `unconfirmed`. Finished checks show their
 recorded duration. The CLI JSON includes timestamps and durations in
 microseconds under `check_activity`, grouped by `baseline` and `candidate`.
 
+During the worker round, goal status shows its current provider request or
+pending tool group. Prepared input estimates and provider timing appear when
+the receipts contain them. A stopped coordinator leaves the worker's last
+observation available.
+
+```sh
+wairu goal watch --session "$session"
+wairu goal watch --session "$session" --json
+```
+
+The watcher prints changes for the selected goal. It follows an interrupted
+round across a coordinator restart and exits when the run reaches an outcome
+or the goal leaves its active state. Press Ctrl-C to close the watcher.
+
 ##### Check the original worktree before the first goal round
 
 Set `goal_baseline = true` on the checks in `checks.toml` that should run
