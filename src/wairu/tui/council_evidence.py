@@ -297,7 +297,7 @@ class CouncilEvidence:
                     details.append(f"Original index {index['id']} · {index['seal_scope']}")
                 if successor := self.snapshot.get("compared_index"):
                     details.append(f"Compared index {successor['id']} · {successor['seal_scope']}")
-            elif commit := self.snapshot.get("original_commit"):
+            elif commit := original.get("commit") or self.snapshot.get("original_commit"):
                 details.append(f"Original commit {commit}")
                 if successor := self.snapshot.get("compared_commit"):
                     details.append(f"Compared commit {successor}")

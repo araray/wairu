@@ -115,7 +115,7 @@ def prepare_poll(
     packet = None
     if new_evidence:
         packet = freeze_evidence(
-            cite, cite_read, cite_index, [seat.name for seat in seats], source_ref or "HEAD",
+            cite, cite_read, cite_index, [seat.name for seat in seats], source_ref,
             cite_search=cite_search, cite_json=cite_json, cite_receipt=cite_receipt, workspace=source_workspace,
             config_path=config_path, stop=stop,
         )

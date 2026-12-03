@@ -1959,8 +1959,10 @@ pages. In the AVUI roster, select the worker and press **l**. Open a
 confirmed page to see the exact numbered rows sent to the model together
 with the Git side, commit and blob. `wairu swarm read BATCH READ_ID --quote`
 includes those identifiers in a chat-ready quote. To cite the page in a
-council, pass `--cite-read SEAT=BATCH/READ_ID --source-ref COMMIT` with
-the commit printed on the receipt.
+council, pass `--cite-read SEAT=BATCH/READ_ID`. Wairu uses the commit
+printed on the receipt. Repeat the option to give a seat both the base
+and head pages. `--source-ref COMMIT` requires every Git grant to match
+that commit.
 
 Add `--verification ASSIGNMENT/RUN_ID` to either launch command to give
 reviewers a recorded worktree check for the exact commit pair. Use a
@@ -6167,6 +6169,12 @@ wairu council run --question "Which migration should we ship?" \
 ```
 
 Wairu checks the worker’s entire file revision against the selected Git blob and reconstructs precisely the displayed rows, including partial Unicode lines. A worker may have read an uncommitted file. Choose a commit containing those exact bytes to use that receipt. Each voter receives only its assigned passages. The saved memo links its delivery to the worker, generation and original read. A replacement selected in a later round has its own Git evidence. The worker’s original read remains inspectable on the earlier round. The read listing contains coordinates and digests. Worker-written summaries can contain source text. This path needs llmcore’s paired tool-result observations and Semantiscan’s source display windows.
+
+Committed swarm reads already identify their Git commits. Omit `--source-ref`
+and grant both receipts to compare the base and head in the same council.
+Each seat sees only the granted pages and their commits. `--preview-roster`
+lists the scoped commit for each page. `wairu council inspect ID --sealed-sources --json`
+reopens the original pages from the sealed round.
 
 After a crash, the AVUI read listing and council evidence view can show a saved reply confirmed in a later generation. The original read and request retain their generation. A confirmation recovered from the saved reply can grant the same source passage without executing the read again.
 

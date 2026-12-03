@@ -68,8 +68,9 @@ from wairu.sessions.council_roles import facilitator_system as render_facilitato
 from wairu.sessions.council_roles import voter_roles, voter_system
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
-    MIXED_SCHEMA, RATIONALE_CITATION_POLICY, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references,
-    mixed_sources, passage_type, rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
+    GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY, WORKSPACE_SCHEMA,
+    WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references, mixed_sources, passage_commits, passage_type,
+    rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
     source_origin, verify_rationale_citations,
 )
 from wairu.sessions.council_usage import CouncilUsageObservation, council_budget_snapshot, council_owner_prefix
@@ -1029,16 +1030,18 @@ async def deliberate(
         or review_between_rounds or intent or source_packet
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
+    git_revisions = bool(source_packet and source_packet["schema"] == GIT_REVISIONS_SCHEMA)
     owner_review = (
         evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
+        or (git_revisions and writer is not None)
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (
             previous.pooled or previous.managed_openrouter or previous.ordered
-            or evidence_requests or require_citations or blind_swarm is not None or quorum is not None
+            or evidence_requests or require_citations or blind_swarm is not None or quorum is not None or git_revisions
         )
         else review_between_rounds
     )
@@ -1475,6 +1478,8 @@ async def deliberate(
             review_version = 9
         if source_packet and source_packet["schema"] == WORKSPACE_SCHEMA:
             review_version = WORKSPACE_SOURCE_PROTOCOL
+        if git_revisions:
+            review_version = GIT_REVISIONS_PROTOCOL
         if managed:
             base_version = MANAGED_OPENROUTER_STREAM_VERSION if guarded_stream else MANAGED_OPENROUTER_VERSION
         elif workflow_owned:
@@ -1523,11 +1528,12 @@ async def deliberate(
                         "pinned_facilitator": facilitator.record() if facilitator else None,
                         **({"pause_between_rounds": pause_between_rounds}
                            if managed or pooled or ordered or evidence_requests or require_citations
-                           or blind_swarm is not None or quorum else {}),
+                           or blind_swarm is not None or quorum or git_revisions else {}),
                     }
                     if owner_review
                     else {}
                 ),
+                **({"source_protocol": review_version} if git_revisions and not owner_review else {}),
                 **({"preset": preset} if preset else {}),
                 **({"voter_roles": roles, "ballot_instructions": system,
                     "voter_roles_sha256": contract_digest(roles)} if roles else {}),
@@ -1914,6 +1920,8 @@ async def deliberate(
             ):
                 decision["source_index"] = index
             decision["source_commit"] = source_packet["commit"]
+            if source_packet["schema"] == GIT_REVISIONS_SCHEMA:
+                decision["source_commits"] = passage_commits(source_packet["entries"].values())
             if source_packet["schema"] == WORKSPACE_SCHEMA:
                 decision["source_workspace"] = True
             decision["source_packet_sha256"] = source_packet["sha256"]

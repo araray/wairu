@@ -771,7 +771,7 @@ class CouncilPicker:
                 choices.append(("More reads", partial(self.choose_reads, cursor, finding=finding)))
             if after:
                 choices.append(("First reads", partial(self.choose_reads, finding=finding)))
-            source = "current workspace" if self.source_workspace else self.source_ref or "Git HEAD"
+            source = "current workspace" if self.source_workspace else self.source_ref or "Recorded commit or Git HEAD"
             choices.append((f"Source · {source}", partial(self.toggle_source, after, finding=finding)))
             if finding is None:
                 choices.extend((("Change batch", partial(self.choose_swarm_batch, self.select_read_batch)),
@@ -1083,7 +1083,7 @@ class CouncilPicker:
             if self.cite or self.cite_reads:
                 packet = await scan_evidence_in_thread(
                     freeze_evidence, self.cite, self.cite_reads, None, [seat.name for seat in seats],
-                    self.source_ref or "HEAD", config_path=self.session.config_path, workspace=self.source_workspace,
+                    self.source_ref, config_path=self.session.config_path, workspace=self.source_workspace,
                 )
                 for grant in self.cite:
                     args.extend(("--cite", grant))
@@ -1257,14 +1257,17 @@ class CouncilPicker:
                 lines.extend(("", *worktree_council_summary(self.worktree_evidence), "",
                               _escape_terminal_controls(self.worktree_evidence["diff"])))
             if packet:
-                label = "workspace snapshot" if self.source_workspace else f"Git {packet['commit']}"
+                label = "workspace snapshot" if self.source_workspace else (
+                    f"Git {packet['commit']}" if packet["commit"] else "recorded Git revisions"
+                )
                 label_kind = "Source passages" if self.cite else "Worker evidence"
                 lines.extend(("", f"{label_kind} · {label}"))
                 for seat, entries in packet["seats"].items():
                     for entry_id in entries:
                         row = packet["entries"][entry_id]
                         path = json.dumps(row["source"], ensure_ascii=True)
-                        lines.append(f"{seat} · {path} · bytes [{row['start']}, {row['end']})")
+                        commit = f" · {row['commit']}" if "commit" in row else ""
+                        lines.append(f"{seat} · {path}{commit} · bytes [{row['start']}, {row['end']})")
             command = shlex.join(args)
             choices = [
                 ("Edit brief", self.brief),

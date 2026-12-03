@@ -433,7 +433,8 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
     return {**report, "local_sources": {
         "council_id": council, "start_sequence": sequence, "participant": name,
         "grants": [
-            {"ordinal": index, **{field: packet["entries"][key][field] for field in ("source", "revision")}}
+            {"ordinal": index, **{field: packet["entries"][key][field] for field in ("source", "revision", "commit")
+                                  if field in packet["entries"][key]}}
             for index, key in enumerate(grants[:MAX_PASSAGES], 1)
         ],
         **({"blind_findings": findings} if findings else {}),
@@ -495,6 +496,8 @@ def format_council_inputs(report: dict) -> str:
             lines.append(f"  {description} {ordinal} · {kind} · source bytes [{row['start']}, {row['end']})")
             if source := local_grants.get(ordinal):
                 lines.append(f"    {_plain_label(source['source'])} · revision {_plain_label(source['revision'])}")
+                if commit := source.get("commit"):
+                    lines.append(f"    Git commit {_plain_label(commit)}")
             if ranks:
                 omitted = row["rank_count"] - len(row["ranks"])
                 rest = f" · {omitted} more" if omitted else ""

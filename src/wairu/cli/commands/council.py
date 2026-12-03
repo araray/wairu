@@ -854,7 +854,7 @@ def poll(
     cite_index: list[str] = typer.Option([], "--cite-index", help="Grant SEAT=INDEX_ID/CHUNK_ID from a registered index."),
     cite_search: list[str] = typer.Option([], "--cite-search", help="Grant SEAT=SEARCH_ID/RANK from a ranked search."),
     cite_receipt: list[str] = typer.Option([], "--cite-receipt", help="Grant SEAT=PATH#RANK from a verified code search receipt."),
-    source_ref: str | None = typer.Option(None, "--source-ref", help="Git revision for fresh file passages. Defaults to HEAD."),
+    source_ref: str | None = typer.Option(None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."),
     source_workspace: bool = typer.Option(False, "--source-workspace", help="Cite exact bytes from the working copy."),
     budget: str | None = typer.Option(None, "--budget", help="Use this budget. Defaults to the parent's shared budget."),
     preview_only: bool = typer.Option(False, "--preview", help="Display the frozen plan without opening a poll."),
@@ -1179,7 +1179,7 @@ async def consult_options(
         raise ValueError("Council pools require --budget and --guarded-stream")
     source_packet = (
         await scan_evidence_in_thread(
-            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
+            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref,
             cite_search=cite_search,
             cite_json=cite_json,
             cite_receipt=cite_receipt,
@@ -1998,7 +1998,7 @@ def run(
     ),
     cite_receipt: list[str] = typer.Option([], "--cite-receipt", help="Send SEAT=PATH#RANK from a verified code search receipt."),
     source_ref: str | None = typer.Option(
-        None, "--source-ref", help="Git revision for all selected passages. Defaults to HEAD."
+        None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."
     ),
     source_workspace: bool = typer.Option(
         False, "--source-workspace", help="Cite exact bytes from the current workspace, including uncommitted files.",
@@ -2335,6 +2335,8 @@ def format_memo(report: dict) -> str:
             lines.append(f"  Source index · {index['id']} · {index['seal_scope']}")
         if result.get("source_commit"):
             lines.append(f"  Source commit · {result['source_commit']}")
+        for commit in result.get("source_commits", ()):
+            lines.append(f"  Source commit · {commit}")
         if result.get("source_workspace"):
             lines.append("  Sources · workspace snapshot")
         if "brief_revision" in result:

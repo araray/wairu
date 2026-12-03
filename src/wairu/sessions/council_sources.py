@@ -24,7 +24,9 @@ GIT_SCHEMA = "wairu.council.git-passages.v1"
 INDEX_SCHEMA = "wairu.council.index-passages.v1"
 MIXED_SCHEMA = "wairu.council.mixed-passages.v1"
 WORKSPACE_SCHEMA = "wairu.council.workspace-passages.v1"
+GIT_REVISIONS_SCHEMA = "wairu.council.git-revisions.v1"
 WORKSPACE_SOURCE_PROTOCOL = 10
+GIT_REVISIONS_PROTOCOL = 14
 RATIONALE_CITATION_POLICY = "rationale-source-v1"
 _MIB = 1024 * 1024
 _DEFAULT_GIT_SOURCE_MIB = 8
@@ -56,7 +58,9 @@ def source_origin(row: dict) -> str:
 
 
 def mixed_sources(packet: dict) -> bool:
-    return packet["schema"] == MIXED_SCHEMA or (packet["schema"] == WORKSPACE_SCHEMA and "index" in packet)
+    return packet["schema"] == MIXED_SCHEMA or (
+        "index" in packet and packet["schema"] in {WORKSPACE_SCHEMA, GIT_REVISIONS_SCHEMA}
+    )
 
 
 def passage_type():
@@ -383,24 +387,27 @@ def _receipt_key(selection):
     return selection.receipt if isinstance(selection, _ReadExcerpt) else selection if isinstance(selection, str) else None
 
 
-def _file_entry(span, pointer=None):
+def _file_entry(span, pointer=None, *, commit=None):
+    entry_id = span.entry_id if pointer is None else contract_digest({
+        "passage": span.entry_id, "json_pointer": pointer.text,
+    })
     return {
         **asdict(span),
-        "entry_id": span.entry_id if pointer is None else contract_digest({
-            "passage": span.entry_id, "json_pointer": pointer.text,
-        }),
+        "entry_id": contract_digest({"passage": entry_id, "commit": commit}) if commit else entry_id,
         "content_sha256": span.content_sha256,
         **({"json_pointer": pointer.text} if pointer is not None else {}),
+        **({"commit": commit} if commit else {}),
     }
 
 
 def freeze_sources(
-    specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None, *,
+    specs: list[str], seats: list[str], ref: str | None, reads: list[str] | None = None, *,
     config_path: Path | None = None, stop=None, workspace=False, json_specs=None, required_reads=(),
 ) -> dict:
     passage_type()
     max_mib = _source_max_mib(config_path, workspace=workspace)
-    commit = None if workspace else _commit(ref)
+    explicit_commit = _commit(ref) if ref is not None and not workspace else None
+    default_commit = explicit_commit
     by_source = {}
     grants = {seat: [] for seat in seats}
     selections = []
@@ -445,23 +452,38 @@ def freeze_sources(
         selected = (grant.seat, grant.source, selection)
         if selected not in selections:
             selections.append(selected)
+    resolved_selections = []
     for seat, source, selection in selections:
         if seat not in grants:
             raise ValueError(f"Unknown citation recipient {seat}")
         _relative_source(source)
-        by_source.setdefault(source, {})[selection] = None
+        saved = receipts.get(_receipt_key(selection), {}).get("committed_source")
+        if saved:
+            commit = saved["commit"]
+            if workspace:
+                raise ValueError(f"Omit --source-workspace to cite the committed worker read of {source}")
+            if explicit_commit is not None and commit != explicit_commit:
+                raise ValueError(f"Use --source-ref {commit} or omit --source-ref for the committed worker read of {source}")
+        elif workspace:
+            commit = None
+        else:
+            if default_commit is None:
+                default_commit = _commit("HEAD")
+            commit = default_commit
+        resolved_selections.append((seat, commit, source, selection))
+        by_source.setdefault((commit, source), {})[selection] = None
+
+    commits = {commit for _, commit, _, _ in resolved_selections}
+    multiple = len(commits) > 1
 
     entries = {}
     packet_bytes = 0
-    for source, ranges in by_source.items():
+    for (commit, source), ranges in by_source.items():
         expected = {receipts[key]["revision"] for selection in ranges if (key := _receipt_key(selection))}
         if len(expected) > 1:
             raise ValueError(f"Worker reads reference different file revisions: {source}")
         committed = [receipts[key]["committed_source"] for selection in ranges
                      if (key := _receipt_key(selection)) and "committed_source" in receipts[key]]
-        for origin in committed:
-            if commit != origin["commit"]:
-                raise ValueError(f"Use --source-ref {origin['commit']} for the committed worker read of {source}")
         windows = [_coordinates(selection, receipts) for selection in ranges]
         scan_options = {"stop": stop, "expected_revision": next(iter(expected), None)}
         if workspace:
@@ -480,7 +502,8 @@ def freeze_sources(
                 raise span
             if isinstance(selection, str):
                 _verify_read_passage(receipts[selection], span)
-            fields = _file_entry(span, selection if isinstance(selection, JsonPointer) else None)
+            fields = _file_entry(span, selection if isinstance(selection, JsonPointer) else None,
+                                 commit=commit if multiple else None)
             entry_id = fields["entry_id"]
             ranges[selection] = entry_id
             if entry_id in entries:
@@ -494,11 +517,11 @@ def freeze_sources(
     origins = {}
     order = []
     seen = set()
-    for seat, source, selection in selections:
-        entry_id = by_source[source][selection]
-        if (seat, source, selection) in seen:
+    for seat, commit, source, selection in resolved_selections:
+        entry_id = by_source[commit, source][selection]
+        if (seat, commit, source, selection) in seen:
             raise ValueError("Duplicate passage for the same seat")
-        seen.add((seat, source, selection))
+        seen.add((seat, commit, source, selection))
         if entry_id not in grants[seat]:
             grants[seat].append(entry_id)
         if entry_id not in order:
@@ -514,7 +537,10 @@ def freeze_sources(
             origins.setdefault(seat, {}).setdefault(entry_id, []).append(
                 {**origin, **({"revision": row["revision"]} if workspace else {"commit": commit})}
             )
-    return _packet(commit, order, entries, grants, origins, schema=WORKSPACE_SCHEMA if workspace else GIT_SCHEMA)
+    if multiple:
+        return _packet(None, order, entries, grants, origins, schema=GIT_REVISIONS_SCHEMA)
+    return _packet(next(iter(commits), default_commit), order, entries, grants, origins,
+                   schema=WORKSPACE_SCHEMA if workspace else GIT_SCHEMA)
 
 
 def _indexed_entry(span, key, selected):
@@ -605,8 +631,9 @@ def freeze_evidence(
     entries = {k: {**v, "origin": source_origin(v)}
                for packet in (files, indexed) for k, v in packet["entries"].items()}
     seat_entries = {seat: [*files["seats"][seat], *indexed["seats"][seat]] for seat in seats}
+    schema = MIXED_SCHEMA if files["schema"] == GIT_SCHEMA else files["schema"]
     return _packet(files["commit"], [*files["order"], *indexed["order"]], entries, seat_entries,
-                   files.get("worker_reads"), index=indexed["index"], schema=files["schema"] if files["commit"] is None else MIXED_SCHEMA,
+                   files.get("worker_reads"), index=indexed["index"], schema=schema,
                    search_hits=indexed.get("search_hits"), code_receipts=files.get("code_receipts"))
 
 
@@ -696,6 +723,20 @@ def packet_at(events, through):
             key: value for key, value in packet.items() if key != "sha256"
         }):
             raise ValueError("Recorded source packet differs from the admitted receipt")
+    if version == GIT_REVISIONS_PROTOCOL or (packet and packet.get("schema") == GIT_REVISIONS_SCHEMA):
+        if (version != GIT_REVISIONS_PROTOCOL or not isinstance(packet, dict)
+                or packet.get("schema") != GIT_REVISIONS_SCHEMA or packet.get("commit") is not None
+                or packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
+            raise ValueError("Recorded Git revisions differ from the admitted packet")
+        for row in packet["entries"].values():
+            if source_origin(row) == "index" and packet.get("index") and "commit" not in row:
+                continue
+            commit, revision = row.get("commit"), row.get("revision")
+            if (source_origin(row) != "git" or not isinstance(commit, str) or not isinstance(revision, str)
+                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
+                    or len(revision) != len(commit) or not re.fullmatch(r"[0-9a-f]+", revision)):
+                raise ValueError("Recorded passage has an invalid Git revision")
+        return packet
     expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA, WORKSPACE_SOURCE_PROTOCOL: WORKSPACE_SCHEMA}.get(version)
     schemas = {INDEX_SCHEMA, MIXED_SCHEMA, WORKSPACE_SCHEMA}
     if version == 9 or expected or (packet and packet.get("schema") in schemas):
@@ -734,12 +775,17 @@ def select_packet_voters(packet: dict, voters: list[str]) -> dict:
     )
 
 
+def passage_commits(passages):
+    return sorted({row["commit"] for row in passages if "commit" in row})
+
+
 def granted_references(packet, passages):
     """Expose each revision only to recipients with a grant from that origin."""
     origins = {source_origin(row) for row in passages}
     return {
         **({"index": packet["index"]} if "index" in origins else {}),
         **({"commit": packet["commit"]} if packet["schema"] == MIXED_SCHEMA and "git" in origins else {}),
+        **({"commits": commits} if (commits := passage_commits(passages)) else {}),
     }
 
 
@@ -1168,7 +1214,7 @@ def _comparison_index_id(packet, against, against_index):
             raise ValueError("Workspace evidence compares the current files. Use --against workspace or omit it.")
         if packet.get("index"):
             return against_index or packet["index"]["id"]
-    elif packet["schema"] == MIXED_SCHEMA:
+    elif mixed_sources(packet):
         if against.startswith("index:"):
             raise ValueError("Use --against for Git and --against-index INDEX_ID for mixed evidence")
         return against_index or packet["index"]["id"]
@@ -1212,6 +1258,7 @@ def prepare_comparison(
     replacements = _replacements(replace, packet, grants)
     mixed = mixed_sources(packet)
     workspace = packet["schema"] == WORKSPACE_SCHEMA
+    git_revisions = packet["schema"] == GIT_REVISIONS_SCHEMA
     index_id = _comparison_index_id(packet, against, against_index)
     current_index, indexed, selection_id = (None, {}, None)
     commit = None
@@ -1293,11 +1340,15 @@ def prepare_comparison(
             else:
                 comparisons[key] = observe(span)
             item = comparisons[key]
+            if git_revisions and item["status"] == "unchanged" and "commit" in row and row["commit"] != commit:
+                item["status"] = "reanchored"
             item["entry_id"] = key
             if mixed or workspace:
                 item["origin"] = origin
             if granted:
                 item["source"] = source
+                if "commit" in row:
+                    item["commit"] = row["commit"]
                 if key in pointers:
                     item["json_pointer"] = pointers[key].text
             successor = None
@@ -1322,7 +1373,7 @@ def prepare_comparison(
                 successor = span_type(source, revision, item["start"], item["end"], span.text)
             if successor:
                 entry = (_indexed_entry(successor, chunk, selection_id) if chunk is not None else
-                         _file_entry(successor, successor_pointer))
+                         _file_entry(successor, successor_pointer, commit=commit if git_revisions else None))
                 if mixed or workspace:
                     entry["origin"] = origin
                 next_id = entry["entry_id"]
@@ -1400,7 +1451,7 @@ def prepare_comparison(
         for seat, rows in packet.get("code_receipts", {}).items()
     }
     return report, {
-        "packet": _packet(commit, order, successor_entries, seat_entries, origins,
+        "packet": _packet(None if git_revisions else commit, order, successor_entries, seat_entries, origins,
                           index=current_index or packet.get("index"), schema=packet["schema"], search_hits=hits,
                           code_receipts={seat: rows for seat, rows in code.items() if rows}),
         "mapping": mapping,
