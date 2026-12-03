@@ -536,16 +536,28 @@ def provider_inventory(session: Any, *, instance: str | None = None, config=None
     }
 
 
+def configured_openrouter_endpoint(settings: Mapping[str, Any]) -> str | None:
+    endpoint, policy = settings.get("guarded_endpoint"), settings.get("provider_preferences")
+    if (settings.get("type") == "openrouter" and isinstance(endpoint, str)
+            and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,160}", endpoint)
+            and isinstance(policy, Mapping) and policy.get("only") == [endpoint] and policy.get("allow_fallbacks") is False):
+        return endpoint
+    return None
+
+
 def configured_providers(session: Any, *, config=None, load_dotenv_file: bool = True) -> dict[str, dict[str, str]]:
     """Names and default models from the effective config, even before a client starts."""
     try:
         providers = _provider_settings(session, config=config, load_dotenv_file=load_dotenv_file)
     except (CredentialError, ImportError):
         return {}
-    return {
-        name: {key: settings[key] for key in ("type", "default_model") if isinstance(settings.get(key), str)}
-        for name, settings in providers.items()
-    }
+    result = {}
+    for name, settings in providers.items():
+        row = {key: settings[key] for key in ("type", "default_model") if isinstance(settings.get(key), str)}
+        if endpoint := configured_openrouter_endpoint(settings):
+            row["upstream_endpoint"] = endpoint
+        result[name] = row
+    return result
 
 
 async def read_provider_secret(prompt: str) -> str | None:

@@ -20,6 +20,65 @@ FOLLOW_ID = "941eebe7-fd61-4e74-93b5-c05a7a1a0637"
 ROLE = "wairu/subagents/roles/regression"
 
 
+def test_openrouter_swarm_resume_and_follow_require_the_saved_upstream(tmp_path):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    selected = {"only": ["fixture/standard"], "allow_fallbacks": False, "require_parameters": True}
+    model = "vendor/model"
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["provider"] == selected
+            if len(self.requests) == 1:
+                return fixture.HttpFailure(401, {"message": "Synthetic rejected request"})
+            return "Reviewed. GOAL_COMPLETE"
+
+    script = Reviewer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + (
+            f'\n[providers.pinned]\ntype="openrouter"\napi_key="{fixture.KEY}"\nbase_url="{endpoint}/v1"\n'
+            f'default_model="{model}"\nresponses_api="never"\nguarded_endpoint="fixture/standard"\n'
+            '[providers.pinned.provider_preferences]\nonly=["fixture/standard"]\n'
+            'allow_fallbacks=false\nrequire_parameters=true\n'
+        ))
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args, status=0):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, workspace, 45)
+            assert code == status and not expired and not script.failures, (output.decode(), error.decode(), script.failures)
+            return json.loads(output) if output else error.decode()
+
+        batch = run("swarm", "run", "--task", "Review the fixture", "--model", f"pinned:{model}")
+        [member] = batch["members"]
+        assert member["state"] == "failed"
+        scope = member["requested_route"]["openrouter_policy_scope"]
+        original = profile.read_text()
+        alternate = original.replace('only=["fixture/standard"]', 'only=["fixture/turbo"]')
+        profile.write_text(alternate)
+        resume = ("swarm", "resume", batch["batch_id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        assert "admitted OpenRouter routing policy changed" in run(*resume, status=2)
+        assert len(script.requests) == 1
+        profile.write_text(original)
+        recovered = run(*resume)
+        assert recovered["members"][0]["state"] == "completed"
+        follow = ("swarm", "follow", member["agent_id"], "Confirm the review")
+        continued = run(*follow)
+        assert continued["members"][0]["requested_route"]["openrouter_policy_scope"] == scope
+        assert len(script.requests) == 3
+        profile.write_text(alternate)
+        rejection = run(*follow, status=2)
+        assert "admitted OpenRouter routing policy changed" in rejection
+        assert len(script.requests) == 3
+
+
 class DirectReviews:
     def __init__(self, named):
         self.named = named

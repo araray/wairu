@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 import sqlite3
 from functools import partial
 
@@ -19,6 +20,7 @@ from wairu.repl.model_catalog import (
     catalog_status,
     format_catalog_status,
     last_catalog_refresh,
+    native_openrouter_catalog_settings,
     refresh_catalogs,
 )
 from wairu.repl.route_picker import (
@@ -622,6 +624,13 @@ class RoutePicker:
             options.append(("Fetch provider efforts", partial(self.fetch_efforts, provider, model, back)))
         if self.draft and not worker and getattr(self.session, "_tool_dispatcher", None) is not None:
             options.append(("Preview draft context", partial(self.preview_context, provider, model)))
+        client = self.draft_client or getattr(self.session, "_llmcore", None)
+        if not worker and client is not None and provider in client.get_available_providers():
+            if settings := native_openrouter_catalog_settings(client.get_provider(provider)):
+                reopen = partial(self.select_model, provider, model, back=back)
+                key_env = settings.get("api_key_env_var") or "OPENROUTER_API_KEY"
+                options.append(("Create an OpenRouter endpoint profile",
+                                partial(self.pick_openrouter_endpoint, model, key_env, reopen)))
         if not worker and allows_metered_probe(self.session):
             for label, tools in (("Test chat · one provider request", False),
                                  ("Test native tools · up to two provider requests", True)):
@@ -639,6 +648,62 @@ class RoutePicker:
             self.hint.set_text(notice)
         elif choices == ("default",):
             self.hint.set_text("Enter selects provider default · Esc cancels")
+
+    def pick_openrouter_endpoint(self, model, key_env, back):
+        self._menu(f"Loading OpenRouter endpoints for {model}…", [], back=back)
+        self.pending = asyncio.create_task(self._show_openrouter_endpoints(model, key_env, back))
+
+    async def _show_openrouter_endpoints(self, model, key_env, back):
+        from decimal import Decimal
+
+        from wairu.repl.model_endpoints import openrouter_model_endpoints
+
+        try:
+            report = await openrouter_model_endpoints(model)
+            choices = []
+            for row in report["endpoints"]:
+                rates = row["pricing"]
+                price = f"${Decimal(rates['prompt']) * 1_000_000:g} in / ${Decimal(rates['completion']) * 1_000_000:g} out"
+                label = f"{row['tag']} · {row['provider_name']} · {price} per 1M"
+                choices.append((label, partial(self._name_openrouter_endpoint, model, row["tag"], key_env, back)))
+            self._menu(f"OpenRouter endpoints for {model}" if choices else "No endpoints listed", choices, back=back)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
+
+    def _name_openrouter_endpoint(self, model, endpoint, default_env, back):
+        def submit(text, done):
+            try:
+                fields = shlex.split(text)
+                if len(fields) not in (1, 2):
+                    raise ValueError("Enter a provider name and optionally a key variable name.")
+            except ValueError as exc:
+                done(False, str(exc))
+                return
+            name = fields[0].lower()
+            key_env = fields[1] if len(fields) == 2 else default_env
+            done(True, "")
+            self.hint.set_text("Saving the provider profile…")
+            self.pending = asyncio.create_task(self._save_openrouter_endpoint(name, model, endpoint, key_env, back))
+
+        previous = partial(self.pick_openrouter_endpoint, model, default_env, back)
+        self._menu(f"Create provider for {endpoint}", [], search=submit, back=previous)
+        self.hint.set_text(f"Enter NAME [KEY_ENV] · default {default_env}")
+        self._focus(self.search)
+
+    async def _save_openrouter_endpoint(self, name, model, endpoint, key_env, back):
+        from wairu.config.provider_setup import save_openrouter_endpoint
+
+        try:
+            await save_openrouter_endpoint(self.session.config_path, name, model, endpoint,
+                                           key_env=key_env, session=self.session)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        else:
+            await self._prepare_provider(name, model, back=back)
+        finally:
+            self.pending = None
 
     def choose_probe_effort(self, provider, model, back, *, tools):
         choices = effort_choices(self.session, provider, model, draft_client=self.draft_client)

@@ -83,6 +83,7 @@ class MemberRoute:
     destination_revision: str | None = None
     listed_effort: bool = False
     openrouter_quote: dict | None = None
+    openrouter_policy_scope: str | None = None
 
     def __post_init__(self):
         grant_instance, grant_model, effort = split_worker_route(self.grant)
@@ -98,6 +99,12 @@ class MemberRoute:
             raise ValueError("Invalid native swarm destination revision")
         if type(self.listed_effort) is not bool or (self.listed_effort and not (self.instance and effort)):
             raise ValueError("Listed worker effort requires a pinned instance and effort")
+        scope = self.openrouter_policy_scope
+        if scope is not None and (
+            self.provider != "openrouter" or not self.instance
+            or not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope)
+        ):
+            raise ValueError("Invalid pinned OpenRouter routing policy")
         if self.openrouter_quote is not None:
             from llmcore.providers.openrouter_spending import OpenRouterTextQuote
 
@@ -141,6 +148,7 @@ class MemberRoute:
             **({"destination_revision": self.destination_revision} if self.destination_revision else {}),
             **({"listed_effort": True} if self.listed_effort else {}),
             **({"openrouter_quote": self.openrouter_quote} if self.openrouter_quote is not None else {}),
+            **({"openrouter_policy_scope": self.openrouter_policy_scope} if self.openrouter_policy_scope else {}),
         }
 
     def destination_bindings(self) -> dict[str, str]:
@@ -155,7 +163,9 @@ WorkerRoute = MemberRoute | CodingPool
 def read_member_route(record: dict) -> WorkerRoute:
     if isinstance(record, dict):
         fields = set(record)
-        native = fields - {"listed_effort"}
+        if "openrouter_policy_scope" in fields and record["openrouter_policy_scope"] is None:
+            raise ValueError("Missing saved OpenRouter routing policy scope")
+        native = fields - {"listed_effort", "openrouter_policy_scope"}
         if native == {"grant", "provider", "instance", "destination_revision", "openrouter_quote"} and (
             record["openrouter_quote"] is not None and ("listed_effort" not in record or record["listed_effort"] is True)
         ):

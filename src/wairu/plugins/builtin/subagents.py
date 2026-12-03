@@ -363,6 +363,8 @@ class SubagentsPlugin(WairuPlugin):
     def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:
         from llmcore.exceptions import ConfigError
 
+        from wairu.repl.model_catalog import openrouter_policy_scope
+
         if name := pool_grant(grant):
             if not guarded_stream or output_limit is None or not self.supports_guarded_worker_pools():
                 raise ValueError("A swarm pool requires a budget and llmcore guarded pool streaming")
@@ -372,6 +374,7 @@ class SubagentsPlugin(WairuPlugin):
         if not callable(preview):
             raise ValueError("Model selection requires llmcore configured-target preview support")
         target_spec = f"{instance}:{model}#{instance}"
+        policy_scope = openrouter_policy_scope(self._llmcore, instance)
         try:
             get_provider = getattr(self._llmcore, "get_provider", None)
             if guarded_stream and callable(get_provider):
@@ -383,7 +386,8 @@ class SubagentsPlugin(WairuPlugin):
                     destination = self._llmcore.preview_chat_destination(target_spec)
                     if not destination.revision or (destination.instance, destination.model) != (instance, model):
                         raise ValueError("Managed OpenRouter workers require a pinned native destination")
-                    return MemberRoute(grant, destination.provider, instance, destination.revision)
+                    return MemberRoute(grant, destination.provider, instance, destination.revision,
+                                       openrouter_policy_scope=policy_scope)
             target = preview(
                 target_spec, guarded_output_tokens=output_limit,
                 **({"guarded_stream": True} if guarded_stream else {}),
@@ -407,7 +411,8 @@ class SubagentsPlugin(WairuPlugin):
                 if not listed_effort:
                     raise ValueError(f"Choose a worker effort supported by {instance}:{model} ({', '.join(choices)}).")
         instance = target.instance if hasattr(ChatUsage, "configured_instance") else None
-        return MemberRoute(grant, target.provider, instance, listed_effort=listed_effort)
+        return MemberRoute(grant, target.provider, instance, listed_effort=listed_effort,
+                           openrouter_policy_scope=policy_scope if instance else None)
 
     async def review_transcript(self, result: dict, *, output_pin=None) -> dict:
         from wairu.sessions.swarm_history import review_transcript

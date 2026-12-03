@@ -1022,6 +1022,8 @@ class LocalSwarm:
                 "The original configured route now resolves to a different provider or instance"
             )
         if isinstance(route, MemberRoute):
+            if route.openrouter_policy_scope is not None and route.openrouter_policy_scope != resolved.openrouter_policy_scope:
+                raise ValueError("The admitted OpenRouter routing policy changed")
             if resolved.listed_effort and not route.listed_effort:
                 raise ValueError("The admitted worker effort no longer has its original parameter contract")
             if route.destination_revision:

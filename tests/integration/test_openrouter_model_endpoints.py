@@ -1,6 +1,7 @@
 """Exercise the public OpenRouter endpoint reader through Wairu's command surfaces."""
 
 import json
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -80,3 +81,47 @@ async def test_model_endpoints_slash_command_keeps_the_current_route(catalog, ca
     assert "engine/fp4" not in output
     assert (session.provider, session.model, session._llmcore) == ("offline", "fixture", None)
     assert len(requests) == 1
+
+
+def test_endpoint_profile_saves_public_routing_settings_without_a_key(catalog, tmp_path):
+    rows, requests = catalog
+    profile = tmp_path / "wairu.toml"
+    profile.write_text('[wairu]\ndefault_provider = "other"\n')
+    runner = CliRunner()
+    args = ["--config", str(profile), "model", "endpoint-profile", "pinned", "vendor/model", "--key-env", "CUSTOM_KEY"]
+    missing = runner.invoke(app, [*args, "--endpoint", "engine"])
+    assert missing.exit_code == 2 and "one exact OpenRouter endpoint" in missing.output
+    assert "providers" not in tomllib.loads(profile.read_text())
+    result = runner.invoke(app, [*args, "--endpoint", "engine/fp4"])
+    assert result.exit_code == 0, result.output
+    config = tomllib.loads(profile.read_text())
+    assert config["wairu"]["default_provider"] == "other"
+    assert config["providers"]["pinned"] == {
+        "type": "openrouter", "base_url": "https://openrouter.ai/api/v1", "backend": "openai",
+        "responses_api": "never", "api_key_env_var": "CUSTOM_KEY", "default_model": "vendor/model",
+        "guarded_endpoint": "engine/fp4",
+        "provider_preferences": {"only": ["engine/fp4"], "allow_fallbacks": False, "require_parameters": True},
+    }
+    assert "fixture-key" not in profile.read_text()
+    collision = runner.invoke(app, [*args, "--endpoint", "vendor/flex"])
+    assert collision.exit_code == 2 and "already exists" in collision.output
+    assert tomllib.loads(profile.read_text()) == config
+    rows.append({**rows[0], "tag": "engine"})
+    assert runner.invoke(app, [*args, "--endpoint", "engine"]).exit_code == 2
+    assert len(requests) == 4
+
+
+async def test_endpoint_profile_can_be_added_and_removed_from_slash_commands(catalog, tmp_path, capsys):
+    from wairu.credentials import configured_providers
+
+    profile = tmp_path / "wairu.toml"
+    profile.write_text("[wairu]\n")
+    session = SimpleNamespace(provider="offline", model="fixture", _llmcore=None, config_path=profile)
+    handler = REPLCommandHandler(session)
+    assert await handler.handle("/model endpoint-profile pinned vendor/model --endpoint engine/fp4")
+    assert "Added pinned:vendor/model" in capsys.readouterr().out
+    assert configured_providers(session)["pinned"]["upstream_endpoint"] == "engine/fp4"
+    assert await handler.handle("/provider remove pinned")
+    assert "Removed provider pinned" in capsys.readouterr().out
+    assert "pinned" not in tomllib.loads(profile.read_text()).get("providers", {})
+    assert (session.provider, session.model) == ("offline", "fixture")

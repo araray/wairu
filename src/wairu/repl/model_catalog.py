@@ -33,6 +33,7 @@ _LIVE_ADAPTERS = frozenset({"openai", "openrouter", "deepseek", "kimi", "moonsho
                             "xai", "together", "groq", "mistral"})
 _SCOPE_FIELDS = ("base_url", "host", "backend", "transport", "responses_api", "api_key_env_var", "wairu_auth",
                  "organization", "project", "location", "region", "vertex_ai", "openrouter_backend")
+_OPENROUTER_POLICY = ("provider_preferences", "guarded_endpoint")
 _OPENAI_SCOPE_ENV = (("base_url", "OPENAI_BASE_URL"), ("organization", "OPENAI_ORG_ID"),
                      ("project", "OPENAI_PROJECT_ID"))
 _SCOPE_ENV = {
@@ -155,6 +156,10 @@ def _catalog_scope(name, settings):
     adapter = _adapter(name, settings)
     scope = [name, adapter, *(settings.get(key) for key in _SCOPE_FIELDS)]
     scope.extend(settings.get(field) or os.getenv(env) for field, env in _SCOPE_ENV.get(adapter, ()))
+    if adapter == "openrouter":
+        policy = {key: settings[key] for key in _OPENROUTER_POLICY if settings.get(key)}
+        if policy:
+            scope.append(json.dumps(policy, default=str, sort_keys=True))
     return hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()
 
 
@@ -162,6 +167,13 @@ def provider_config_scope(client, name) -> str | None:
     """Identify the configured adapter and destination without resolving credentials."""
     settings = _configured(getattr(client, "config", {})).get(name)
     return _catalog_scope(name, settings) if settings is not None else None
+
+
+def openrouter_policy_scope(client, name) -> str | None:
+    settings = _configured(getattr(client, "config", {})).get(name)
+    if settings and _adapter(name, settings) == "openrouter" and any(settings.get(key) for key in _OPENROUTER_POLICY):
+        return _catalog_scope(name, settings)
+    return None
 
 
 def session_provider_scope(session, name) -> str | None:

@@ -6679,6 +6679,27 @@ decimal string. `full_window_prompt_usd` is the listed context length
 multiplied by the input token rate. It measures only that prompt component.
 An exact tag filter requires one matching catalog row.
 
+Save an upstream as a named OpenRouter provider when you want to use it
+for a conversation or a swarm. Choose a tag from the model's endpoint
+listing. In AVUI, choose **Create an OpenRouter endpoint profile** from
+the model's effort menu to compare rates and give the profile a name.
+
+```sh
+wairu model endpoint-profile chess-pareto z-ai/glm-5.3-flash \
+  --endpoint pareto-inference/nvfp4
+wairu swarm run --task "Review the chess move tests." \
+  --model 'chess-pareto:z-ai/glm-5.3-flash?effort=low'
+```
+
+The profile command also works as `/model endpoint-profile`. Select the
+instance with `/provider chess-pareto` or
+`/model chess-pareto:z-ai/glm-5.3-flash --effort low`. The saved profile
+contains the name of the key variable. It defaults to
+`OPENROUTER_API_KEY`, and `--key-env VARIABLE` selects another.
+`/auth add chess-pareto` can store a key for the named instance.
+The upstream restriction travels with the requests. The saved swarm
+policy must still match when retrying or following up with a worker.
+
 For a loaded vLLM gateway, including one being selected in `/model`, refresh
 also gives llmcore the context window reported for each served model. Use
 `/context DRAFT` to see the window Wairu will use in its local preview. These

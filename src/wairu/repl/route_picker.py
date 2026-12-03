@@ -48,6 +48,7 @@ class ProviderChoice:
     name: str
     credential: str
     profile_pending: bool = False
+    upstream_endpoint: str | None = None
 
     @property
     def needs_key(self) -> bool:
@@ -60,7 +61,8 @@ class ProviderChoice:
     def __str__(self) -> str:
         if self.profile_pending:
             return f"{self.name} · profile changes pending /reload"
-        return f"{self.name} · {self.credential_label}"
+        endpoint = f" · OpenRouter {self.upstream_endpoint}" if self.upstream_endpoint else ""
+        return f"{self.name}{endpoint} · {self.credential_label}"
 
     @property
     def subdued(self) -> bool:
@@ -326,7 +328,8 @@ async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
         pending = await asyncio.to_thread(pending_gateway_changes, session)
     candidates = route_candidates(session, configured=configured)
     choices = [
-        ProviderChoice(name, states.get(name, "configured"), profile_pending=name in pending)
+        ProviderChoice(name, states.get(name, "configured"), profile_pending=name in pending,
+                       upstream_endpoint=configured.get(name, {}).get("upstream_endpoint"))
         for name in (*candidates, *sorted(pending.keys() - set(candidates)))
     ]
     return sorted(choices, key=lambda row: row.subdued)

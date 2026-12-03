@@ -1143,13 +1143,14 @@ class REPLCommandHandler:
     @command(
         "model",
         aliases=("models",),
-        options=("auto", "back", "default", "default show", "default save", "default clear", "endpoints", "find", "forget", "pick",
+        options=("auto", "back", "default", "default show", "default save", "default clear", "endpoint-profile", "endpoints", "find", "forget", "pick",
                  "recent", "reset-health", "save", "saved", "show", "use"),
         help=(
             "Choose a provider, model and reasoning effort\n"
             "/model [pick [INSTANCE [QUERY]]]             Open the picker, optionally with a filter\n"
             "/model INSTANCE:                            Browse that provider's models\n"
             "/model endpoints AUTHOR/MODEL [--endpoint TAG]  Read public OpenRouter rates and limits by endpoint\n"
+            "/model endpoint-profile NAME AUTHOR/MODEL --endpoint TAG [--key-env VARIABLE]  Save a named upstream route\n"
             "/model find [QUERY]                          Search local models across providers\n"
             "                                             Filters: has:tools, has:vision, has:schemas, has:reasoning\n"
             "/model recent                               Choose a previously selected route in this conversation\n"
@@ -1177,6 +1178,14 @@ class REPLCommandHandler:
 
         args = args.strip()
         words = args.lower().split()
+        if words[:1] == ["endpoint-profile"]:
+            from wairu.config.provider_setup import openrouter_endpoint_command
+
+            try:
+                console.print(Text(await openrouter_endpoint_command(self.session, shlex.split(args)[1:])))
+            except ValueError as exc:
+                console.print(Text(str(exc), style="yellow"))
+            return True
         if words[:1] == ["endpoints"]:
             from wairu.repl.model_endpoints import format_openrouter_model_endpoints, openrouter_model_endpoints
 
@@ -1337,7 +1346,7 @@ class REPLCommandHandler:
             "/provider edit NAME [--url BASE_URL] [--model MODEL] [--protocol openai-chat|openai-responses]\n"
             "    [--key-env VARIABLE | --prompt-key | --no-key] [--context TOKENS | --clear-context] [--apply]\n"
             "    Update a gateway created with /provider add. --apply reopens this conversation with the changes.\n"
-            "/provider remove NAME [--apply]    Remove a gateway created with /provider add.\n"
+            "/provider remove NAME [--apply]    Remove a gateway or OpenRouter endpoint profile.\n"
             "    To clear its session or keyring key, use /auth remove NAME first."
         ),
     )

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from wairu.config import get_user_config_path
 from wairu.config.profile_write import update_profile
-from wairu.credentials import CredentialError, _origin
+from wairu.credentials import CredentialError, _origin, configured_openrouter_endpoint
 from wairu.repl.model_catalog import MODEL_ID
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
@@ -285,18 +285,57 @@ def _write_profile(config_path, transform):
     )
 
 
-def _write_provider(config_path, setup, occupied):
+def _write_new_provider(config_path, name, settings, occupied):
     from llmcore.providers.manager import PROVIDER_MAP
-
-    settings = setup.settings()
 
     def add(logical, original):
         existing, effective = _provider_tables(logical, original)
-        if setup.name in {name.casefold() for name in (*occupied, *existing, *effective, *PROVIDER_MAP)}:
+        if name in {instance.casefold() for instance in (*occupied, *existing, *effective, *PROVIDER_MAP)}:
             raise ValueError("That provider name already exists. Choose a new name.")
-        return _update_table(original, setup.name, settings)
+        return _update_table(original, name, settings)
 
-    return _write_profile(config_path, add), settings
+    return _write_profile(config_path, add)
+
+
+def _write_provider(config_path, setup, occupied):
+    settings = setup.settings()
+    return _write_new_provider(config_path, setup.name, settings, occupied), settings
+
+
+async def save_openrouter_endpoint(config_path, name, model, endpoint, *, key_env="OPENROUTER_API_KEY", session=None):
+    """Create a named Chat Completions provider from an unambiguous public endpoint."""
+    from wairu.repl.model_endpoints import openrouter_model_endpoints
+
+    name = _new_provider_name(name)
+    key_env = _key_env(key_env)
+    if not key_env:
+        raise ValueError("Enter the name of the key environment variable.")
+    report = await openrouter_model_endpoints(model)
+    tag = endpoint.casefold()
+    matches = [row for row in report["endpoints"]
+               if row["tag"].casefold() == tag or row["tag"].casefold().startswith(tag + "/")]
+    if len(matches) != 1 or matches[0]["tag"] != endpoint:
+        raise ValueError("Choose a tag that selects one exact OpenRouter endpoint from the model catalog.")
+    settings = {
+        "type": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+        "backend": "openai", "responses_api": "never", "api_key_env_var": key_env,
+        "default_model": report["model"], "guarded_endpoint": endpoint,
+        "provider_preferences": {"only": [endpoint], "allow_fallbacks": False, "require_parameters": True},
+    }
+    profile = await _add_provider_settings(config_path, name, settings, session)
+    return f"Added {name}:{report['model']} · {matches[0]['provider_name']} · {endpoint} · {profile}"
+
+
+async def openrouter_endpoint_command(session, args):
+    parser = _SetupParser("Use /model endpoint-profile NAME AUTHOR/MODEL --endpoint TAG [--key-env VARIABLE].")
+    parser.add_argument("name")
+    parser.add_argument("model")
+    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--key-env", default="OPENROUTER_API_KEY")
+    options = parser.parse_args(args)
+    return await save_openrouter_endpoint(
+        session.config_path, options.name, options.model, options.endpoint, key_env=options.key_env, session=session,
+    )
 
 
 def _edit_provider(config_path, name, changes):
@@ -330,8 +369,10 @@ def _remove_provider(config_path, name):
     def remove(logical, original):
         existing, _ = _provider_tables(logical, original)
         if name in PROVIDER_MAP:
-            raise ValueError("Choose a gateway created with /provider add in this TOML profile.")
-        _managed_gateway(existing, name)
+            raise ValueError("Choose a gateway created with /provider add or a named OpenRouter endpoint profile.")
+        settings = existing.get(name)
+        if not isinstance(settings, Mapping) or not configured_openrouter_endpoint(settings):
+            _managed_gateway(existing, name)
         return _update_table(original, name, None)
 
     return _write_profile(config_path, remove)
@@ -382,6 +423,16 @@ async def _change_provider_profile(session, name, action, change, *args, apply):
 
 async def add_provider(session, source: ProviderSetup | Sequence[str]) -> str:
     setup = source if isinstance(source, ProviderSetup) else parse_provider_setup(source)
+    profile = await _add_provider_settings(session.config_path, setup.name, setup.settings(), session)
+    result = f"Added provider {setup.name} in {profile}."
+    if not setup.requires_key:
+        return result + f" Select it with /provider {setup.name}."
+    if setup.env:
+        return result + f" It accepts {setup.env} or a key saved with /auth add {setup.name}."
+    return result + f" Save its key with /auth add {setup.name}, or select it to open hidden key setup."
+
+
+async def _add_provider_settings(config_path, name, settings, session):
     client = getattr(session, "_llmcore", None)
     config = getattr(client, "config", None)
     providers = config.get("providers") if isinstance(config, MutableMapping) else None
@@ -390,25 +441,19 @@ async def add_provider(session, source: ProviderSetup | Sequence[str]) -> str:
         occupied.extend(client.get_available_providers())
 
     async def save():
-        saved, settings = await asyncio.to_thread(_write_provider, session.config_path, setup, occupied)
+        saved = await asyncio.to_thread(_write_new_provider, config_path, name, settings, occupied)
         if isinstance(providers, MutableMapping):
-            providers.setdefault(setup.name, settings)
+            providers.setdefault(name, settings)
         if (completion := getattr(session, "_completion_providers", None)) is not None:
-            completion[setup.name] = {key: settings[key] for key in ("type", "default_model")}
+            completion[name] = {key: settings[key] for key in ("type", "default_model")}
         return saved
 
     task = asyncio.create_task(save())
     try:
-        profile = await asyncio.shield(task)
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
         with suppress(OSError, ImportError, ValueError):
             await task
         raise
     except (OSError, ImportError):
         raise ValueError("Could not write the active TOML config profile.") from None
-    result = f"Added provider {setup.name} in {profile}."
-    if not setup.requires_key:
-        return result + f" Select it with /provider {setup.name}."
-    if setup.env:
-        return result + f" It accepts {setup.env} or a key saved with /auth add {setup.name}."
-    return result + f" Save its key with /auth add {setup.name}, or select it to open hidden key setup."
