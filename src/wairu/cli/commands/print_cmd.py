@@ -476,6 +476,9 @@ def print_command(
         plugin_config["jobs"]["_index_config_scope"] = "cli"
     if isinstance(memory_section, dict) and memory_section:
         plugin_config["memory"] = dict(memory_section)
+    subagents_section = wairu_config.get("subagents")
+    if isinstance(subagents_section, dict) and subagents_section:
+        plugin_config["subagents"] = dict(subagents_section)
     # F12: honor [wairu.plugins.media] (enabled + max_bytes); default enabled.
     plugins_cfg = wairu_config.get("plugins", {}) if isinstance(wairu_config, dict) else {}
     media_section = plugins_cfg.get("media", {}) if isinstance(plugins_cfg, dict) else {}

@@ -68,7 +68,9 @@ next_main()
 """
 
 
-@pytest.mark.parametrize("profile", ["buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied", "deadline"])
+@pytest.mark.parametrize("profile", [
+    "buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied", "deadline", "configured",
+])
 def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, profile):
     from tests.integration.test_recorded_swarm_parent import FAULT_HOST
     from wairu.sessions.spending import BudgetLedger
@@ -97,6 +99,8 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             return super().answer_parent(messages, advertised)
 
         def answer_worker(self, path, messages, advertised):
+            if profile == "configured" and set(advertised) != {"read_file_lines"}:
+                raise ValueError(f"The worker advertised readers outside its profile: {advertised}")
             if profile == "buffered" and path == next(iter(ITEMS)) and not self.workers[path]:
                 query, marker, envelope = messages[-1]["content"].partition("\n\nOperator instruction:\n")
                 if not marker or path not in query or json.loads(envelope)["text"] != instruction:
@@ -120,6 +124,12 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         script = HeadlessSwarm("wairu", 45, "fresh")
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if profile == "configured":
+            with Path(flags[1]).open("a") as config:
+                config.write(
+                    '\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n'
+                    'max_parallel=4\nmax_iterations_per_child=1\nmax_cost_per_child=0.004\n'
+                )
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         budget = None
         if profile in ("guarded", "pool"):
@@ -288,6 +298,11 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         roster = read_swarm(journal, str(workspace), batch)
         assert roster["generation"] == (2 if cut == "open" else 1)
         assert [row["state"] for row in roster["members"]] == ["completed"] * 3
+        if profile == "configured":
+            opened = next(journal.replay(str(workspace), "swarm", batch))
+            policy = opened["body"]["policy"]
+            assert set(policy["readers"]) == {"read_file_lines"}
+            assert (policy["parallel"], policy["iterations"], policy["cost_limit"]) == (4, 1, 0.004)
         if profile == "buffered":
             [delivery] = roster["members"][0]["messages"]
             assert delivery["message_id"] == "first-buffered-correction"
