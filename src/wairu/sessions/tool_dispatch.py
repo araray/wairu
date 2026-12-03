@@ -214,7 +214,7 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
-    SHELL_WORKSPACE_FEEDBACK_POLICY,
+    SHELL_WORKSPACE_FEEDBACK_POLICIES,
     SHELL_WORKSPACE_PATH_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
@@ -3382,6 +3382,7 @@ class ToolDispatcher:
                                 and not self.supports_native_tool_feedback())
         start = 0
         output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
+        report_output_limit = bool(receipts and receipts.reports_output_limit)
         if receipts:
             if receipts.compact_feedback and not self._supports_required_feedback():
                 raise UnsettledTurn("contract_changed", "Saved compact feedback requires a compatible llmcore")
@@ -3570,7 +3571,7 @@ class ToolDispatcher:
             if receipts and (redraft := receipts.final_redraft) and redraft[0] <= start:
                 redraft_step, redraft_instruction = redraft
         output_truncated = empty_synthesis = False
-        saw_output_limit = output_redraft and any(
+        saw_output_limit = report_output_limit and any(
             number < start and output_limited_answer(step) for number, step in receipts.steps.items()
         )
         check_tool = None
@@ -4071,7 +4072,7 @@ class ToolDispatcher:
                         continue
                     structured_output = response_schema.result(check, repair_step is not None)
                 else:
-                    saw_output_limit |= output_redraft and output_limited_answer(candidate)
+                    saw_output_limit |= report_output_limit and output_limited_answer(candidate)
                     if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
                         redraft_step, redraft_instruction = _round + 1, redraft
                         continue
@@ -7006,7 +7007,7 @@ class ToolDispatcher:
 
     @staticmethod
     def _shell_path_feedback(receipts, shell, command, payload):
-        if receipts.opened.get("host_tool_validation") == SHELL_WORKSPACE_FEEDBACK_POLICY:
+        if receipts.opened.get("host_tool_validation") in SHELL_WORKSPACE_FEEDBACK_POLICIES:
             return shell_workspace_feedback(command, payload, Path(receipts.workspace), shell.allowed_dirs)
         return payload
 

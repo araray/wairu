@@ -231,11 +231,9 @@ def describe_recovery_phase(snapshot):
     if snapshot.get("saved_reply"):
         return "Saved reply awaiting recovery"
     if accounting := snapshot.get("openrouter_native_reply"):
-        return {
-            "unknown": "Saved OpenRouter reply awaiting accounting",
-            "settled": "Saved OpenRouter reply ready to recover",
-            "overrun": "Saved OpenRouter reply exceeded its reservation",
-        }.get(accounting, "Saved OpenRouter reply awaiting charge verification")
+        from wairu.sessions.managed_accounting import format_openrouter_reply_state
+
+        return format_openrouter_reply_state(accounting)
     if snapshot.get("credential_rejected"):
         return "Provider rejected authentication (HTTP 401)"
     if phase == "provider" and snapshot.get("interactive") is False and (recovery := snapshot.get("recovery")):

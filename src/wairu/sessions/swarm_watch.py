@@ -9,6 +9,7 @@ from time import monotonic, sleep, time
 from wairu.host.job_access import plain_output
 from wairu.sessions.journal import JournalWriter, UninitializedJournal
 from wairu.sessions.live_response import LIVE_BOUNDARY
+from wairu.sessions.managed_accounting import format_openrouter_reply_state
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
@@ -21,6 +22,7 @@ from wairu.sessions.recorded_provider import (
 from wairu.sessions.swarm_inbox import _stopped
 from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, roster_worker
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running", "tool.result": "settled"}
@@ -92,9 +94,16 @@ def _worker_activity(db, worker):
         provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
         previous = _previous_tool_group(db, turn_id, sequence, step)
+        accounting = None
+        if worker.budget:
+            ledger = BudgetLedger(worker.journal, worker.workspace)
+            accounting = ledger.openrouter_native_request_state_in(
+                db, worker.budget, worker.owner(owner[0]), turn_id, sequence,
+            )
         return {**common, "phase": "model_request",
                 **({"streaming": boundary["streaming"] == 1} if boundary["streaming"] in (0, 1) else {}),
                 **provider,
+                **({"openrouter_native_reply": accounting} if accounting is not None else {}),
                 **({"previous_tool_group": previous} if previous is not None else {}),
                 **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
     if kind in ("attempt.settled", "attempt.reconciled") and "step" in common:
@@ -214,6 +223,8 @@ def format_worker_activity(row):
             details.append("streaming" if row["streaming"] else "buffered")
         if observed := row.get("provider_phase"):
             details.append(format_provider_phase(observed))
+        if accounting := row.get("openrouter_native_reply"):
+            details.append(format_openrouter_reply_state(accounting))
         if (outcome := row.get("provider_outcome")) and outcome != "unconfirmed":
             details.append(f"route {outcome.replace('_', ' ')}")
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))

@@ -15,6 +15,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.headless_compaction import ROLLING_COMPACTION_EVENTS, ROLLING_SKIP_EVENTS
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
 from wairu.sessions.live_process_usage import format_live_process_activity
+from wairu.sessions.managed_accounting import format_openrouter_reply_state
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
 from wairu.sessions.process_usage import format_resource_usage
 from wairu.sessions.test_output import format_test_output_rows
@@ -29,6 +30,7 @@ from wairu.sessions.recorded_provider import (
     provider_activity_in,
     read_first_stream_text_in,
 )
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.turn_cancellation import cancellation_receipt
 from wairu.sessions.turn_pausing import pause_receipt_in
 from wairu.sessions.turn_steering import steering_receipts
@@ -70,6 +72,8 @@ class _WatchFrames:
         self.requests = {}
         self.proposals = {}
         self.pending_request = None
+        self.budget_id = None
+        self.pending_charge = False
         self.terminal = None
         self.headless_steering = False
         self.headless_cancellation = False
@@ -148,6 +152,7 @@ class _WatchFrames:
         self.recorded_at = event["at"]
         kind, body = event["kind"], event["body"]
         if kind == "turn.opened":
+            self.budget_id = body.get("budget_id")
             self.headless_steering = body.get("headless_steering") is True
             self.headless_cancellation = body.get("headless_cancellation") is True
             self.headless_pause = body.get("headless_pause") is True
@@ -166,6 +171,8 @@ class _WatchFrames:
     def _track_request(self, kind, body, sequence):
         if kind == "attempt.started":
             self.pending_request = sequence, body["step"], self.recorded_at
+            completion = body.get("completion") or {}
+            self.pending_charge = completion.get("spend") is True
         elif self.pending_request is not None and kind in _REQUEST_BOUNDARIES:
             if kind == "context.retry.stopped" and not body.get("not_sent"):
                 return
@@ -173,6 +180,7 @@ class _WatchFrames:
             closed = body.get("attempt_sequence")
             if (closed == attempt if closed is not None else body.get("step") == step):
                 self.pending_request = None
+                self.pending_charge = False
 
 
 def _stream_in(db, turn):
@@ -190,16 +198,21 @@ def _stream(turn):
         return _stream_in(db, turn)
 
 
-def _model_checkpoint(turn, pending, cursor, *, active):
+def _model_checkpoint(turn, pending, cursor, *, active, budget_id=None):
     attempt, step, _ = pending
+    accounting = None
     with turn.journal.transaction() as db:
         db.execute("BEGIN")
         if _stream_in(db, turn)["tail"] != cursor:
             return None
         observed = provider_activity_in(db, turn.id, attempt_sequence=attempt, step=step)
         visible = read_first_stream_text_in(db, turn.id, [attempt]).get(attempt)
+        if budget_id:
+            ledger = BudgetLedger(turn.journal, turn.workspace)
+            accounting = ledger.openrouter_native_request_state_in(db, budget_id, turn.budget_owner, turn.id, attempt)
     return {"attempt_at": attempt, "step": step, "coordinator_active": active,
             **observed,
+            **({"openrouter_native_reply": accounting} if accounting is not None else {}),
             **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
 
 
@@ -262,8 +275,9 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
                 state = "stopping"
         observed = cursor, state
         if ((pending := projection.pending_request) is not None and state not in _TERMINALS.values()
-                and (active or observed != shown_state)):
-            checkpoint = _model_checkpoint(turn, pending, cursor, active=active)
+                and (active or observed != shown_state or projection.pending_charge)):
+            budget_id = projection.budget_id if projection.pending_charge else None
+            checkpoint = _model_checkpoint(turn, pending, cursor, active=active, budget_id=budget_id)
             now = time.monotonic()
             if checkpoint is not None and (checkpoint != previous_checkpoint or (active and now - last_sample >= 1)):
                 sampled_at = datetime.now(timezone.utc).isoformat()
@@ -326,6 +340,8 @@ def format_watch_record(record):
             parts.append(f"{record['instance']}:{record['model']}")
         if phase := record.get("provider_phase"):
             parts.append(f"last observed {format_provider_phase(phase)}")
+        if accounting := record.get("openrouter_native_reply"):
+            parts.append(format_openrouter_reply_state(accounting))
         parts.extend(format_dispatch_timing(record.get("dispatch_timing")))
         parts.extend(format_stream_activity(record.get("stream_activity")))
         if "status_code" in record:

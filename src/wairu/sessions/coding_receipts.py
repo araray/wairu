@@ -147,7 +147,7 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
-    HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
+    GUARDED_OUTPUT_LIMIT_POLICY, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
@@ -2374,7 +2374,7 @@ class CodingReceipts(JournalWriter):
                 post_rejection_check and last is None and not empty_tool_synthesis(final_step, self.empty_synthesis_limit)
             )
             truncated = truncated_tools or (
-                self.opened.get("output_limit_redraft") and report_output_limit and final != "stop"
+                self.reports_output_limit and report_output_limit and final != "stop"
                 and any(map(output_limited_answer, self.steps.values()))
             )
             if body.get("output_truncated") is not (True if truncated else None):
@@ -3205,6 +3205,13 @@ class CodingReceipts(JournalWriter):
     @property
     def truncated_tool_stream(self) -> bool:
         return any(step.get("truncated_tool_stream") is True for step in self.steps.values())
+
+    @property
+    def reports_output_limit(self) -> bool:
+        return self.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY or (
+            self.category == "coding" and self.budget_id is not None and self.response_schema is None
+            and self.opened.get("host_tool_validation") == GUARDED_OUTPUT_LIMIT_POLICY
+        )
 
     @property
     def final_redraft(self) -> tuple[int, str] | None:

@@ -81,7 +81,7 @@ def coding(tmp_path, monkeypatch, router_script):
         assert body["stream"] is True and body["max_tokens"] == 64
         assert body["provider"]["only"] == [ENDPOINT] and body["provider"]["allow_fallbacks"] is False
         assert body["plugins"] == body["transforms"] == []
-        assert all(tool["type"] == "function" for tool in body["tools"])
+        assert all(tool["type"] == "function" for tool in body.get("tools", []))
         wire.append(body)
         head = {"id": f"gen-tool-fixture-{len(wire)}", "model": MODEL, "provider": UPSTREAM,
                 "object": "chat.completion.chunk"}
@@ -441,6 +441,20 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     [pending_charge] = [attempt for attempt in held["attempts"] if attempt["id"] == key]
     assert pending_charge["state"] == "unknown" and pending_charge["completion_saved"] is True
     assert "draft" not in pending_charge and "generation_id" not in pending_charge
+
+    def watch_accounting(state):
+        watched = invoke("turn", "watch", turn["id"], "--once", "--json")
+        assert watched.exit_code == 0, watched.output
+        [checkpoint] = [row for row in map(json.loads, watched.stdout.splitlines()) if row["type"] == "watch.model"]
+        assert checkpoint["attempt_at"] == original_at and checkpoint["openrouter_native_reply"] == state
+        assert checkpoint["coordinator_active"] is False and checkpoint["step"] == missing - 1
+        assert all(secret not in json.dumps(checkpoint) for secret in (key, unavailable, "Updated the file."))
+
+    lookups_before_watch = len(accounting)
+    watch_accounting("unknown")
+    watch_text = invoke("turn", "watch", turn["id"], "--once")
+    assert "Saved OpenRouter reply awaiting accounting" in watch_text.stdout
+    assert len(accounting) == lookups_before_watch and len(wire) == missing
     recovery = invoke("turn", "recovery", turn["id"], "--json")
     assert recovery.exit_code == 0, recovery.output
     snapshot = json.loads(recovery.output)
@@ -485,6 +499,8 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
         text = invoke("turn", "recovery", turn["id"]).output
         assert "Saved OpenRouter reply ready to recover" in text
         lookups = len(accounting)
+        watch_accounting("settled")
+        assert len(accounting) == lookups
     recovered_trace = source.with_name("accounting-recovered.jsonl")
     resumed = invoke(*resume, "--trace-file", str(recovered_trace), "--trace-http")
     assert resumed.exit_code == 0, resumed.output
@@ -500,6 +516,8 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     ledger = json.loads(invoke("budget", "show", budget, "--attempts").output)
     assert ledger["settled"] == 714 and ledger["held"] == 0
     assert all("completion_saved" not in attempt for attempt in ledger["attempts"])
+    finished = invoke("turn", "watch", turn["id"], "--once", "--json")
+    assert finished.exit_code == 0 and "openrouter_native_reply" not in finished.stdout
     with journal.transaction() as db:
         assert db.execute("SELECT count(*) FROM openrouter_native_completions").fetchone()[0] == 0
     events = journal.events(workspace, "coding", turn["id"])
@@ -528,6 +546,42 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     assert replay.exit_code == 0 and len(wire) == 2
     replayed = json.loads(invoke("trace", "show", str(replay_trace)).stdout)
     assert "accounting" not in replayed and "earlier_reply_adoptions" not in replayed
+
+
+@pytest.mark.parametrize("delayed", [False, True], ids=["partial-answer", "recovered-empty-answer"])
+def test_guarded_native_output_cutoff_reports_an_incomplete_turn(coding, router_script, monkeypatch, delayed):
+    from wairu.sessions.tool_outcomes import EXIT_OUTPUT_TRUNCATED
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    answer = "" if delayed else "Partial answer."
+    router_script["respond"] = lambda _body: (200, [({"content": answer}, "length")])
+    start = tuple("jsonl" if arg == "json" else arg for arg in start[:-1])
+    if delayed:
+        monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", ())
+        router_script["unavailable_accounting"] = "gen-tool-fixture-1"
+    result = invoke("--max-tool-rounds", "0", *start, "Report the result.")
+    frames = [json.loads(line) for line in result.stdout.splitlines()]
+    turn_id = frames[-1]["turn_id"]
+    resume = ("--resume-turn", turn_id, "--model", f"router-fixture:{MODEL}", "--output-format", "jsonl",
+              "--allowed-tools", "edit_file")
+    if delayed:
+        assert result.exit_code == 1 and frames[-1]["state"] == "budget_unconfirmed"
+        del router_script["unavailable_accounting"]
+        result = invoke(*resume)
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        [settled] = [frame for frame in frames if frame["type"] == "model.settled"]
+        assert settled["recovered"] is True
+    assert result.exit_code == EXIT_OUTPUT_TRUNCATED and frames[-1]["status"] == "incomplete", result.output
+    assert frames[-1]["result"]["output_truncated"] is True
+    assert frames[-1]["result"]["response"] == answer and not frames[-1]["result"]["tool_calls"]
+    assert source.read_text() == "answer = 0\n" and len(wire) == 1 and not wire[0].get("tools")
+    assert len(accounting) == (2 if delayed else 1)
+    ledger = json.loads(invoke("budget", "show", budget).stdout)
+    assert ledger["held"] == 0 and ledger["settled"] == 357
+    replay = invoke(*resume)
+    assert replay.exit_code == EXIT_OUTPUT_TRUNCATED and len(wire) == 1
+    replay_result = json.loads(replay.stdout.splitlines()[-1])
+    assert replay_result["replayed"] is True and replay_result["result"] == frames[-1]["result"]
 
 
 def test_accounting_trace_exposes_authentication_refusal_without_retry(coding, router_script):

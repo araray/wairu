@@ -762,6 +762,15 @@ class BudgetLedger:
                 return row["state"]
         return None
 
+    def openrouter_native_request_state_in(self, db, budget, owner, turn, attempt_at):
+        """Locate the charge for an admitted native request without reading its reply."""
+        attempt = db.execute("""SELECT json_extract(body,'$.completion.key') AS completion_key
+            FROM events WHERE stream=? AND seq=? AND kind='attempt.started'
+            AND json_extract(body,'$.completion.spend')=1""", (turn, attempt_at)).fetchone()
+        if attempt is not None and isinstance(key := attempt["completion_key"], str):
+            return self.openrouter_native_completion_state_in(db, budget, owner, key)
+        return None
+
     def _stage_council_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
         parts = owner.split("/", 2)
         if (len(parts) != 3 or parts[0] != "council"

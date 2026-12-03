@@ -93,6 +93,7 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
     from llmcore.api import LLMCore
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_scheduling import RouteScheduler
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 
     if not getattr(LLMCore, "supports_deferred_openrouter_accounting", False):
         pytest.skip("Requires host-paced native OpenRouter recovery")
@@ -103,6 +104,7 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
     target = "gen-tool-fixture-1"
     trace_dir = source.with_name("accounting-route-traces")
     sibling_entered = False
+    observed = []
 
     def respond(body):
         nonlocal sibling_entered
@@ -116,12 +118,23 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
             pytest.fail("Recovery sent another inference request")
         return 200, [({"content": "Review complete. GOAL_COMPLETE"}, "stop")]
 
-    router_script["respond"] = respond
+    def watch_charge(generation):
+        if generation == target and not observed:
+            [batch] = journal.streams(workspace, "swarm")
+            observed.append(swarm_watch_snapshot(journal, workspace, batch["id"]))
+
+    router_script.update(respond=respond, on_accounting=watch_charge)
     result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
                     "--trace-dir", str(trace_dir), "--task", "Review fixture.py first.",
                     "--task", "Review fixture.py independently.")
     assert result.exit_code == 0, result.output
     assert sibling_entered and len(wire) == 2
+    [snapshot] = observed
+    [checkpoint] = [row["activity"] for row in snapshot["members"]
+                    if row.get("activity", {}).get("openrouter_native_reply") == "unknown"]
+    assert checkpoint["phase"] == "model_request" and checkpoint["step"] == 0
+    assert target not in json.dumps(snapshot) and snapshot["coordinator_active"] is True
+    assert "Saved OpenRouter reply awaiting accounting" in format_swarm_watch(snapshot)
     roster = read_swarm(journal, workspace, json.loads(result.stdout)["batch_id"])
     assert [m["state"] for m in roster["members"]] == ["completed", "completed"]
     assert roster["generation"] == 1
