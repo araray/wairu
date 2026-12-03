@@ -404,6 +404,71 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
     assert marker.read_text() == "once\n"
 
 
+def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_path, monkeypatch):
+    pytest.importorskip("openrouter")
+    from inspect import signature
+
+    from llmcore import LLMCore
+
+    if "accept_truncated_tool_stream" not in signature(LLMCore.chat).parameters:
+        pytest.skip("Requires llmcore native stream cutoff handling")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+
+    def completion(body, answer):
+        return stream_response(body, answer, fault=None, repeat_finish=True)
+
+    monkeypatch.setattr(replacement, "completion", completion)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    marker = workspace / "verifier-ran"
+    command = f"exec {shlex.quote(sys.executable)} -B -c " + shlex.quote(
+        "from pathlib import Path; Path('verifier-ran').open('a').write('once\\n'); "
+        "print('the verifier found a mismatch'); raise SystemExit(7)",
+    )
+
+    class Script:
+        lock = Lock()
+        requests = []
+        failures = []
+
+        def answer(self, body):
+            assert body["max_tokens"] == 8192
+            if len(self.requests) == 1:
+                return "inspect-quote", "read_file_lines", {"path": "quote.py"}
+            if len(self.requests) == 2:
+                [verifier] = body["tools"]
+                assert verifier["function"]["name"] == "run_command"
+                assert verifier["function"]["parameters"]["properties"]["command"]["enum"] == [command]
+                return "required-verifier", "run_command", {"command": command}
+            assert len(self.requests) == 3 and not body.get("tools")
+            feedback = replacement.native_feedback(body["messages"], "required-verifier")
+            assert "the verifier found a mismatch" in json.dumps(feedback)
+            return "The required check found a mismatch and exited with code 7."
+
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+        ))
+        result = subprocess.run([
+            str(entry), "--config", str(profile), "--model", f"openrouter:{MODEL}", "--engine", "lite",
+            "--allowed-tools", "run_command", "--max-tool-rounds", "2", "--output-format", "jsonl",
+            "--require-check", command, "--reserve-check-round", "--pin-task", "-p", "Inspect and verify the checkout.",
+        ], cwd=workspace, env=env, text=True, capture_output=True, timeout=35)
+        assert result.returncode == 9, (result.stderr, script.failures)
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        final = frames[-1]["result"]
+        assert final["response"] == "The required check found a mismatch and exited with code 7."
+        assert final["required_check"]["status"] == "failed" and final["required_check"]["exit_code"] == 7
+        assert not any(frame["type"] == "tool.proposed" and frame["step"] == 2 for frame in frames)
+    assert len(script.requests) == 3 and not script.failures
+    assert marker.read_text() == "once\n"
+
+
 def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openrouter")

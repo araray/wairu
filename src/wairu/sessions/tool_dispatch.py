@@ -4538,8 +4538,10 @@ class ToolDispatcher:
                             "text" if completion.get("stream") else "buffered"
                         )
                     streaming = transport in ("tools", "text")
+                    # Native tool transport also delivers feedback on tool-free requests.
                     if (
-                        transport == "tools" and receipts.opened.get("max_output_tokens")
+                        transport == "tools" and prepared_options.get("tools") and self._spend_guard is None
+                        and receipts.opened.get("max_output_tokens")
                         and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY
                         and _accepts_kwarg(self._llmcore.chat, "accept_truncated_tool_stream")
                     ):
