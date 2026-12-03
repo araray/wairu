@@ -9,9 +9,16 @@ from typing import Any
 
 BALLOT = "wairu.council.ballot.v1"
 BASE_SPELL = "wairu/council/independent_review"
+RATIONALE_CITATION_INSTRUCTIONS = (
+    'For a non-null choice, include a nonempty "citations" array with at least one rationale citation. '
+    'Use "field": "rationale", the granted passage\'s exact "entry_id", and "quote" with literal text '
+    'from that passage. Include its relative byte "offset" if the quote occurs more than once. '
+    "An abstention can omit the citation."
+)
 
 
-def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None) -> str:
+def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None,
+                 require_citations: bool = False) -> str:
     base = runtime.render_system(BASE_SPELL)
     if knowledge == "latest":
         base += "\n\n" + runtime.render_system("wairu/council/earlier_ballots")
@@ -19,6 +26,8 @@ def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, de
         base += "\n\n" + runtime.render_system("wairu/council/request_evidence")
     if decision_method:
         base += "\n\n" + runtime.render_system("wairu/council/decision_method")
+    if require_citations:
+        base += "\n\n" + RATIONALE_CITATION_INSTRUCTIONS
     return base
 
 

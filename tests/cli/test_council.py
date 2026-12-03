@@ -91,6 +91,49 @@ def test_blind_council_keeps_dissent_and_unknown_usage(tmp_path, monkeypatch):
     assert provider.closed
 
 
+def test_unbudgeted_required_citations_keep_the_reviewed_vote_quorum(tmp_path, monkeypatch):
+    from wairu.sessions.council_memo import read_council_memo
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    (tmp_path / "criterion.txt").write_text("Check the verifier before release.\n")
+
+    def response(brief, target):
+        route, _, instance = target.partition("#")
+        provider, _, model = route.partition(":")
+        ballot = {"choice": "A", "rationale": "Use the verifier.", "strongest_objection": "Cost",
+                  "verification": "Run the check."}
+        if model == "m1":
+            [source] = brief["source_passages"]
+            ballot["citations"] = [{
+                "field": "rationale", "entry_id": source["entry_id"], "quote": "Check the verifier before release.",
+            }]
+        return json.dumps(ballot), SimpleNamespace(
+            provider=provider, configured_instance=instance or None, model=model,
+            prompt_tokens=10, completion_tokens=15, total_tokens=25,
+        )
+
+    result, client = run_council(
+        tmp_path, monkeypatch, ["one=p/m1", "two=q/m2"],
+        {target: response for target in ("p:m1", "p:m1#p", "q:m2", "q:m2#q")},
+        "--require-citations", "--source-workspace", "--cite", "one=criterion.txt:1-1",
+        "--cite", "two=criterion.txt:1-1", "--min-votes", "2",
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    memo = json.loads(result.stdout)
+    assert memo["recommendation"] is None and memo["votes"] == {"A": 1, "B": 0}
+    assert memo["citation_policy"] == "rationale-source-v1"
+    assert memo["quorum"]["minimum_votes"] == 2
+    assert [seat["status"] for seat in memo["seats"]] == ["voted", "invalid_ballot"]
+    assert memo["seats"][1]["completion_issue"] == "citation_required"
+    replay = CliRunner().invoke(app, ["council", "show", memo["council_id"]])
+    assert replay.exit_code == 0 and json.loads(replay.stdout)["recommendation"] is None
+    exported = read_council_memo(default_journal(), str(tmp_path), memo["council_id"], shareable=True)
+    assert exported["citation_policy"] == memo["citation_policy"]
+    assert len(client.calls) == 2
+
+
 def test_first_round_ballot_ranking_reveals_authors_only_after_a_complete_submission(tmp_path, monkeypatch):
     from wairu.sessions.journal import default_journal
 

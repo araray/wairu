@@ -105,6 +105,11 @@ def managed_council(tmp_path, monkeypatch):
                     message["metadata"] = {"limit_source": source}
                 return completion["http_status"], {"error": message}, completion.get("headers")
             brief = json.loads(body["messages"][-1]["content"])
+            if completion.get("require_citation_instruction"):
+                assert any(
+                    message["role"] == "system" and "For a non-null choice, include a nonempty" in message["content"]
+                    for message in body["messages"]
+                )
             if model == FACILITATOR:
                 ballot = {"challenges": [{"source": "critic", "target": "voter", "field": "strongest_objection",
                                           "question": "Where is the rollback?"}]}
@@ -117,7 +122,8 @@ def managed_council(tmp_path, monkeypatch):
                     [passage] = brief["source_passages"]
                     quote = passage["text"].strip()
                     ballot.update(rationale=quote, citations=[{
-                        "field": "rationale", "entry_id": passage["entry_id"], "quote": quote,
+                        "field": completion.get("citation_field", "rationale"),
+                        "entry_id": passage["entry_id"], "quote": completion.get("citation_quote", quote),
                     }])
             output = json.dumps(ballot)
             if model == CRITIC and completion.get("source_ballots"):
@@ -511,6 +517,74 @@ def test_council_leaves_the_staged_vote_pending_at_the_accounting_boundary(manag
     assert json.loads(invoke("budget", "show", budget).output)["held"] == 0
 
 
+def test_required_sources_are_checked_before_dispatch_and_bound_to_the_roster(managed_council):
+    invoke, command, budget, calls, _, _, _ = managed_council
+    missing = invoke(*command, "--require-citations", "--preview-roster")
+    assert missing.exit_code == 2 and "Missing: voter" in missing.output and not calls
+
+    Path("criterion.txt").write_text("Run the migration check.\n")
+    scoped = (*command, "--source-workspace", "--cite", "voter=criterion.txt:1-1")
+    optional = json.loads(invoke(*scoped, "--preview-roster").stdout)["roster_preview"]
+    required = json.loads(invoke(*scoped, "--require-citations", "--preview-roster").stdout)["roster_preview"]
+    assert required["citation_policy"] == "rationale-source-v1"
+    assert "citation_policy" not in optional and required["sha256"] != optional["sha256"]
+    downgrade = invoke(*scoped, "--expect-roster", required["sha256"])
+    assert downgrade.exit_code == 2 and "citation policy" in " ".join(downgrade.output.replace("│", " ").split())
+    assert ("POST", "/api/v1/chat/completions") not in calls
+    assert json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"] == []
+
+
+@pytest.mark.parametrize("ballot", ["verified", "missing", "wrong-field", "fabricated", "abstain"])
+def test_council_counts_only_votes_with_required_verified_rationale(managed_council, ballot):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    Path("criterion.txt").write_text("Run the migration check.\n")
+    completion["require_citation_instruction"] = True
+    completion["source_ballots"] = ballot in {"verified", "wrong-field", "fabricated"}
+    if ballot == "wrong-field":
+        completion["citation_field"] = "strongest_objection"
+    if ballot == "fabricated":
+        completion["citation_quote"] = "A sentence absent from the passage"
+    if ballot == "abstain":
+        completion["output"] = json.dumps({"choice": None, "rationale": "Need more evidence",
+                                          "strongest_objection": "Uncertain", "verification": "Run checks"})
+    result = invoke(*command, "--source-workspace", "--cite", "voter=criterion.txt:1-1", "--require-citations")
+    assert result.exit_code == int(ballot not in {"verified", "abstain"}), result.output
+    memo = json.loads(result.stdout)
+    [record] = memo["seats"]
+    assert memo["citation_policy"] == "rationale-source-v1"
+    assert memo["recommendation"] == ("A" if ballot == "verified" else None)
+    if ballot == "verified":
+        assert record["status"] == "voted" and record["source_citations"][0]["field"] == "rationale"
+    elif ballot == "abstain":
+        assert record["status"] == "abstained" and record["source_citations"] == []
+    else:
+        assert record["status"] == "invalid_ballot"
+        if ballot != "fabricated":
+            assert record["completion_issue"] == "citation_required"
+    spent = json.loads(invoke("budget", "show", budget).stdout)
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert spent["settled"] == 357 and spent["held"] == 0
+
+
+def test_council_resume_cannot_count_a_saved_uncited_vote_under_required_policy(managed_council, monkeypatch):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    Path("criterion.txt").write_text("Run the migration check.\n")
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    completion["account_statuses"] = [404] * 4 + [200]
+    start = invoke(*command, "--source-workspace", "--cite", "voter=criterion.txt:1-1", "--require-citations")
+    assert start.exit_code == 1, start.output
+    paused = json.loads(start.stdout)
+    assert paused["unconfirmed"][0]["completion_saved"] and paused["citation_policy"] == "rationale-source-v1"
+    resumed = invoke("council", "resume", paused["council_id"])
+    assert resumed.exit_code == 1, resumed.output
+    memo = json.loads(resumed.stdout)
+    [record] = memo["seats"]
+    assert record["completion_recovered"] and record["completion_issue"] == "citation_required"
+    assert memo["recommendation"] is None and memo["citation_policy"] == paused["citation_policy"]
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
 def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monkeypatch, stream):
     from wairu.cli.commands.council import format_memo
@@ -643,7 +717,8 @@ def test_managed_effort_withdrawn_after_admission_cannot_spend(managed_council):
     assert json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"] == []
 
 
-def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed_council, monkeypatch):
+@pytest.mark.parametrize("require_citations", [False, True], ids=["optional-citations", "required-citations"])
+def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed_council, monkeypatch, require_citations):
     pytest.importorskip("semantiscan.indexing.passages")
     invoke, _, _, calls, _, _, completion = managed_council
     completion.update(output_capacity=3072, output_limit=2048, source_ballots=True)
@@ -661,6 +736,8 @@ def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed
         "--max-rounds", "2", "--review-between-rounds", "--source-workspace",
         "--cite", "voter=changed.txt:1-1", "--cite", "critic=stable.txt:1-1",
     )
+    if require_citations:
+        args = (*args, "--require-citations")
     preview = invoke(*args, "--preview-roster")
     assert preview.exit_code == 0, preview.output
     roster = json.loads(preview.stdout)["roster_preview"]
@@ -673,6 +750,18 @@ def test_resume_recovers_the_saved_vote_after_an_approved_source_refresh(managed
     assert all(row["status"] == "voted" and row["source_citations"] for row in first["seats"])
     council = first["council_id"]
     Path("changed.txt").write_text("Updated release criterion\n")
+    if require_citations:
+        reduced = ("--allow-source", "stable.txt")
+        omitted = json.loads(invoke("council", "sources", council, *reduced).stdout)
+        before = list(calls)
+        rejected = invoke(
+            "council", "review", council, "refresh", "--seal", str(omitted["seal_seq"]),
+            "--revision", str(omitted["brief_revision"]), "--comparison", omitted["comparison_sha256"], *reduced,
+        )
+        assert rejected.exit_code == 2 and "Missing: voter" in rejected.output
+        assert calls == before
+        reopened = json.loads(invoke("council", "show", council).stdout)
+        assert reopened["boundary"] == first["boundary"]
     allow = ("--allow-source", "changed.txt", "--allow-source", "stable.txt")
     comparison = json.loads(invoke("council", "sources", council, *allow).stdout)
     [changed] = [row["entry_id"] for row in comparison["entries"] if row["status"] == "changed"]

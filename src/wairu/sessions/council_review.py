@@ -17,7 +17,9 @@ from wairu.sessions.council_decision import (
     terminal_seal,
 )
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
-from wairu.sessions.council_sources import WORKSPACE_SOURCE_PROTOCOL, packet_at
+from wairu.sessions.council_sources import (
+    RATIONALE_CITATION_POLICY, WORKSPACE_SOURCE_PROTOCOL, packet_at, require_citation_sources, verify_rationale_citations,
+)
 from wairu.sessions.council_usage import council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
@@ -92,6 +94,7 @@ FINDING_POOL_COUNCIL_VERSION = 22
 QUORUM_COUNCIL_VERSION = 23
 MANAGED_OPENROUTER_VERSION = 24
 MANAGED_OPENROUTER_STREAM_VERSION = 25
+CITATION_COUNCIL_VERSION = 26
 MANAGED_OPENROUTER_STREAM_TRANSPORT = "guarded-managed-openrouter-stream-v1"
 _MANAGED_OPENROUTER_VERSIONS = {MANAGED_OPENROUTER_VERSION, MANAGED_OPENROUTER_STREAM_VERSION}
 _FINDING_VERSIONS = {FINDING_COUNCIL_VERSION, FINDING_POOL_COUNCIL_VERSION}
@@ -106,7 +109,7 @@ _STREAM_TRANSPORTS = {
     FINDING_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
     MANAGED_OPENROUTER_STREAM_VERSION: MANAGED_OPENROUTER_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, MANAGED_OPENROUTER_STREAM_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, CITATION_COUNCIL_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -173,7 +176,11 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
-        if self.opened["version"] == QUORUM_COUNCIL_VERSION:
+        if self.require_citations:
+            self._verify_citation_policy()
+        elif {"citation_policy", "citation_base_version"} & self.opened.keys():
+            raise ValueError("Recorded citation policy requires its council protocol")
+        if self.contract_version == QUORUM_COUNCIL_VERSION:
             opened = self.opened
             roster = opened.get("roster_preview") or {}
             quorum = opened.get("quorum")
@@ -377,10 +384,54 @@ class CouncilReview:
         return [e for e in self.events if e["kind"] == "round.sealed"]
 
     @property
+    def require_citations(self) -> bool:
+        return self.opened["version"] == CITATION_COUNCIL_VERSION
+
+    @property
+    def contract_version(self) -> int:
+        return self.opened["citation_base_version"] if self.require_citations else self.opened["version"]
+
+    def _verify_citation_policy(self):
+        from wairu.sessions.council_roles import RATIONALE_CITATION_INSTRUCTIONS
+
+        opened = self.opened
+        roster = opened.get("roster_preview") or {}
+        version = opened.get("citation_base_version")
+        if (
+            type(version) is not int or not LIVE_VERSION <= version < CITATION_COUNCIL_VERSION
+            or opened.get("citation_policy") != RATIONALE_CITATION_POLICY
+            or roster.get("citation_policy") != RATIONALE_CITATION_POLICY
+            or roster.get("sha256") != contract_digest({
+                key: value for key, value in roster.items() if key not in {"sha256", "ballot_instructions"}
+            })
+            or type(opened.get("pause_between_rounds")) is not bool
+            or not isinstance(opened.get("voter_system"), str)
+            or not opened["voter_system"].endswith(RATIONALE_CITATION_INSTRUCTIONS)
+        ):
+            raise ValueError("Recorded citation policy differs from the admitted council roster")
+        packet = packet_at(self.events, self.events[0]["seq"])
+        voters = [seat["name"] for seat in opened["pinned_seats"]]
+        require_citation_sources(packet, voters)
+        for event in self.events[1:]:
+            kind, body = event["kind"], event["body"]
+            if kind == "owner.decided" and "applied_sources" in body:
+                packet = packet_at(self.events, event["seq"])
+                require_citation_sources(packet, voters)
+            elif kind in ("seat.returned", "seat.carried") and body["record"]["status"] == "voted":
+                verify_rationale_citations(body["record"], packet)
+            elif kind == "round.sealed":
+                decision = body["decision"]
+                if decision.get("citation_policy") != RATIONALE_CITATION_POLICY:
+                    raise ValueError("Sealed council round differs from its admitted citation policy")
+                for record in decision["seats"]:
+                    if record["status"] == "voted":
+                        verify_rationale_citations(record, packet)
+
+    @property
     def voting_version(self) -> int:
-        if self.opened["version"] == QUORUM_COUNCIL_VERSION:
+        if self.contract_version == QUORUM_COUNCIL_VERSION:
             return self.opened["voting_version"]
-        return self.opened["version"]
+        return self.contract_version
 
     @property
     def ordered(self) -> bool:
@@ -429,7 +480,8 @@ class CouncilReview:
     @property
     def automatic(self) -> bool:
         return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
-            (self.pooled or self.managed_openrouter or self.ordered or "evidence_requests" in self.opened or "blind_swarm" in self.opened
+            (self.pooled or self.managed_openrouter or self.ordered or self.require_citations
+             or "evidence_requests" in self.opened or "blind_swarm" in self.opened
              or "quorum" in self.opened)
             and not self.opened["pause_between_rounds"]
         )
@@ -612,7 +664,7 @@ class CouncilReview:
         if "evidence_requests" in self.opened:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
-                    "workflow", "finding_review", "poll", "decision_method", "blind_swarm"):
+                    "workflow", "finding_review", "poll", "decision_method", "blind_swarm", "citation_policy"):
             if key in self.opened:
                 result[key] = self.opened[key]
         for key in ("budget", "spend"):
@@ -643,6 +695,7 @@ class CouncilReview:
             **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
             **({"decision_method": self.decision_method} if self.decision_method else {}),
             **({"quorum": self.opened["quorum"]} if "quorum" in self.opened else {}),
+            **({"citation_policy": self.opened["citation_policy"]} if self.require_citations else {}),
             "status": "paused" if pause else "incomplete",
             "through_seq": last["seq"],
             "owner_decision": next(

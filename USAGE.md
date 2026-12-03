@@ -6071,6 +6071,25 @@ revisions and preserves the typed grants. Withdraw a grant by omitting it
 from the next accepted comparison. Add `--recorded` and omit the revision
 options to inspect the sealed original after a store has retired.
 
+### Require verified rationale citations in a council
+
+`--require-citations` counts a vote only when its rationale includes a
+literal quote Wairu verifies against that voter's admitted source passage.
+Supply at least one passage for each voter. Use the same flag from
+`/council run` in the terminal.
+
+```sh
+wairu council run --method single --question 'Does the API create a game with HTTP 201?' \
+  --option 'HTTP 200' --option 'HTTP 201' --seat reviewer=PROVIDER/MODEL \
+  --source-workspace --cite reviewer=chess_web/api.py:55-55 --require-citations
+```
+
+The roster preview binds the requirement to the digest used by
+`--expect-roster`. The journal keeps that requirement through resume or
+source refresh. An abstention can omit citations. An uncited choice
+shows `citation_required` and contributes zero votes. Its verified
+provider charge remains in the budget.
+
 ### Review the votes affected by a changed source
 
 A native swarm worker can supply the exact file fragment behind a vote. From the swarm’s workspace, run `wairu council reads BATCH --member 1` to inspect the worker’s numbered reads. Each row gives the source path, file revision, first and last row, character columns and a receipt ID. A non-null `confirmation` identifies the assistant response and service whose prepared context contained the paired tool result. The list supports `--generation`, `--after` and `--limit`. In a lite or AVUI session, `/council reads BATCH` displays the same addresses.

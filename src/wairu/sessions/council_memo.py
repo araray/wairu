@@ -8,6 +8,7 @@ import re
 from uuid import UUID
 
 from wairu.sessions.council_decision import METHODS, quorum_explanation, sealed_quorum_evidence
+from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
 from wairu.sessions.spending import format_usd
@@ -24,6 +25,7 @@ _VOTE_TEXT = ("rationale", "strongest_objection", "verification")
 COMPLETION_ISSUES = {
     "output_limit": "Provider reported a token limit before returning a valid reply",
     "empty_response": "Provider returned no response text",
+    "citation_required": "Vote omitted a required verified rationale citation",
 }
 
 
@@ -362,6 +364,8 @@ def _project(memo, rounds, seals, *, shareable):
     }
     if memo.get("decision_method") in METHODS:
         report["method"] = memo["decision_method"]
+    if memo.get("citation_policy") == RATIONALE_CITATION_POLICY:
+        report["citation_policy"] = RATIONALE_CITATION_POLICY
     if interrupted := memo.get("interrupted_round"):
         number = interrupted.get("round")
         if type(number) is not int or number != len(rounds) + 1:
@@ -475,6 +479,8 @@ def format_council_memo(report: dict) -> str:
         lines.append(f"**Recommendation** {options[recommendation]}")
     if method := report.get("method"):
         lines.append(f"**Method** {method}")
+    if report.get("citation_policy") == RATIONALE_CITATION_POLICY:
+        lines.append("**Voting rule** Each counted vote has a verified rationale citation")
     if source := report.get("source"):
         lines.extend((f"**Council** `{source['id']}` · memo #{source['memo_seq']}",
                       "", "## Decision question", "", _md(report["question"])))

@@ -25,6 +25,7 @@ INDEX_SCHEMA = "wairu.council.index-passages.v1"
 MIXED_SCHEMA = "wairu.council.mixed-passages.v1"
 WORKSPACE_SCHEMA = "wairu.council.workspace-passages.v1"
 WORKSPACE_SOURCE_PROTOCOL = 10
+RATIONALE_CITATION_POLICY = "rationale-source-v1"
 _MIB = 1024 * 1024
 _DEFAULT_GIT_SOURCE_MIB = 8
 _MAX_GIT_SOURCE_MIB = 64
@@ -791,6 +792,38 @@ def bind_citations(items, entries):
             raise ValueError("Duplicate citation")
         validated.append(receipt)
     return validated
+
+
+def require_citation_sources(packet, voters):
+    packet = packet or {}
+    grants = packet.get("seats", {})
+    entries = packet.get("entries", {})
+    missing = [name for name in voters if not any(entries.get(key, {}).get("text") for key in grants.get(name, ()))]
+    if missing:
+        raise ValueError(
+            f"Required rationale citations need a source passage for each voting seat. Missing: {', '.join(missing)}."
+        )
+    if packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"}):
+        raise ValueError("The citation source packet differs from its admitted digest")
+
+
+def rationale_citations(citations):
+    return [item for item in citations if isinstance(item, dict) and item.get("field") == "rationale"]
+
+
+def verify_rationale_citations(record, packet):
+    """Check the retained quote range and digest against the current ballot's packet."""
+    claims = rationale_citations(record.get("source_citations") or ())
+    allowed = packet["seats"].get(record["seat"], ())
+    if not claims or any(claim.get("entry_id") not in allowed for claim in claims):
+        raise ValueError("A counted council vote has no rationale citation in its granted source packet")
+    try:
+        for claim in claims:
+            excerpt = _claim_excerpt(_restore(packet["entries"][claim["entry_id"]]), claim)
+            if (excerpt.start, excerpt.end) != (claim["start"], claim["end"]):
+                raise ValueError("A counted council vote has a citation range outside its granted source")
+    except (KeyError, TypeError) as exc:
+        raise ValueError("A counted council vote has an invalid rationale citation receipt") from exc
 
 
 def compare_sources(

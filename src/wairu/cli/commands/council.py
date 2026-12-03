@@ -921,7 +921,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
-    decision_method=None, quorum=None,
+    decision_method=None, quorum=None, require_citations=False,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -935,7 +935,8 @@ async def preview_roster(
         balance = await asyncio.to_thread(ledger.status, budget)
         available = balance["available"]
         seats, moderator, limit = await prepare_managed_council(llm, seats, moderator, balance["output_token_limit"])
-    base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method)
+    base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
+                         require_citations=require_citations)
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
     decision_prompts = None
@@ -945,7 +946,7 @@ async def preview_roster(
         llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
         bind_destinations=bind_destinations, order=order, knowledge=knowledge,
         evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
-        quorum=quorum, live_efforts=await council_effort_catalogs(llm, seats, moderator),
+        quorum=quorum, live_efforts=await council_effort_catalogs(llm, seats, moderator), require_citations=require_citations,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -1018,6 +1019,7 @@ async def consult_options(
     cite_receipt: list[str] | None = None,
     source_ref: str | None = None,
     source_workspace: bool = False,
+    require_citations: bool = False,
     preview_only: bool = False,
     expected_roster: str | None = None,
     expected_evidence: str | None = None,
@@ -1185,6 +1187,10 @@ async def consult_options(
             config_path=config if config is not None else getattr(session, "config_path", None),
         ) if cite or cite_read or required_reads or cite_index or cite_search or cite_json or cite_receipt else None
     )
+    if require_citations:
+        from wairu.sessions.council_sources import require_citation_sources
+
+        require_citation_sources(source_packet, (seat.name for seat in seats))
     if decision_method is not None:
         validate_method_inputs(decision_method, source_packet, seats, moderator)
     evidence_preview = (
@@ -1242,7 +1248,7 @@ async def consult_options(
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
                 bind_destinations=bind_destinations, order=order,
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
-                quorum=quorum,
+                quorum=quorum, require_citations=require_citations,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -1287,6 +1293,7 @@ async def consult_options(
         review_between_rounds=review_between_rounds, guarded_stream=guarded_stream,
         order=order, knowledge=knowledge, blind_swarm=anonymous_sources, quorum=quorum,
         evidence_requests=evidence_requests, decision_method=decision_method,
+        require_citations=require_citations,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
     )
     with writer.claim() if writer else nullcontext():
@@ -1995,6 +2002,9 @@ def run(
     source_workspace: bool = typer.Option(
         False, "--source-workspace", help="Cite exact bytes from the current workspace, including uncommitted files.",
     ),
+    require_citations: bool = typer.Option(
+        False, "--require-citations", help="Count a vote only when its rationale cites a verified source passage.",
+    ),
     trace_file: Path | None = typer.Option(
         None, "--trace-file", help="Write a new metadata-only council trace."
     ),
@@ -2186,6 +2196,8 @@ def format_memo(report: dict) -> str:
             heading.append(f"Evidence request · {answer['request']['id']} · {answer['request']['seat']}")
     if quorum := report.get("quorum"):
         heading.append(format_quorum(quorum))
+    if report.get("citation_policy") or (report.get("roster_preview") or {}).get("citation_policy"):
+        heading.append("Voting requires a verified rationale citation")
     if report["status"] in {"incomplete", "running", "paused"}:
         lines = [*heading, f"Council {report['council_id']} · {report['status']}"]
         if report.get("order") == "fixed":
@@ -2549,6 +2561,7 @@ async def council_command(
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
+            "Use --require-citations with a source passage for every voting seat. "
             "Use /council watch ID for a live activity snapshot. "
             "Use /council history [--workspace] to browse sealed decisions. "
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "

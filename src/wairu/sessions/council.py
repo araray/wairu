@@ -43,6 +43,7 @@ from wairu.sessions.council_decision import (
 )
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
+    CITATION_COUNCIL_VERSION,
     FACILITATOR_ORDER_VERSION,
     FINDING_COUNCIL_VERSION,
     FINDING_POOL_COUNCIL_VERSION,
@@ -67,8 +68,9 @@ from wairu.sessions.council_roles import facilitator_system as render_facilitato
 from wairu.sessions.council_roles import voter_roles, voter_system
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
-    MIXED_SCHEMA, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references,
-    mixed_sources, passage_type, scoped_ballots, scoped_material, source_origin,
+    MIXED_SCHEMA, RATIONALE_CITATION_POLICY, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references,
+    mixed_sources, passage_type, rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
+    source_origin, verify_rationale_citations,
 )
 from wairu.sessions.council_usage import CouncilUsageObservation, council_budget_snapshot, council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
@@ -342,6 +344,7 @@ def council_roster(
     guarded_stream: bool = False, bind_destinations: bool | None = False, order: str = "concurrent",
     knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
     decision_prompts_sha256: str | None = None, quorum: dict | None = None, live_efforts: dict | None = None,
+    require_citations: bool = False,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -414,6 +417,7 @@ def council_roster(
         **({"decision_method": decision_method, "decision_prompts_sha256": decision_prompts_sha256}
            if decision_method else {}),
         **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
+        **({"citation_policy": RATIONALE_CITATION_POLICY} if require_citations else {}),
         **({"order": order} if ordered else {}),
         **({"knowledge": knowledge} if latest else {}),
         **({"transport": transport} if guarded_stream else {}),
@@ -756,7 +760,8 @@ def _completion_issue(record):
     return {}
 
 
-def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False) -> dict:
+def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
+          require_citations=False) -> dict:
     if record["status"] != "returned":
         return record
     try:
@@ -771,6 +776,8 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
         )
     except (TypeError, ValueError, RecursionError):
         return {**record, "status": "invalid_ballot", **_completion_issue(record)}
+    if require_citations and ballot["choice"] is not None and not rationale_citations(citations or ()):
+        return {**record, "status": "invalid_ballot", "completion_issue": "citation_required"}
     return {
         **record,
         "status": "abstained" if ballot["choice"] is None else "voted",
@@ -940,12 +947,14 @@ async def deliberate(
     conversation_id: str | None = None,
     blind_swarm: dict | None = None,
     quorum: dict | None = None,
+    require_citations: bool = False,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
     poll = previous.opened.get("poll") if previous else poll
     if previous:
         quorum = previous.opened.get("quorum")
+        require_citations = previous.require_citations
     elif preset is not None:
         if quorum is not None and quorum != preset.get("quorum"):
             raise ValueError("The selected council preset supplies its quorum")
@@ -978,6 +987,10 @@ async def deliberate(
     evidence_requests = previous.opened.get("evidence_requests") == REQUEST_PROTOCOL if previous else evidence_requests
     if evidence_requests and writer is None:
         raise ValueError("Evidence requests require a recorded council")
+    if require_citations:
+        if writer is None:
+            raise ValueError("Required rationale citations need a recorded council")
+        require_citation_sources(source_packet, (seat.name for seat in seats))
     answer_request = poll.get("answer_request", {}).get("request") if poll else None
     order = previous.opened.get("order", "concurrent") if previous else order
     ordered = council_order(order, facilitator, rounds) != "concurrent"
@@ -1017,7 +1030,7 @@ async def deliberate(
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
     owner_review = (
-        evidence_requests or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
+        evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
     )
@@ -1025,7 +1038,7 @@ async def deliberate(
         False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (
             previous.pooled or previous.managed_openrouter or previous.ordered
-            or evidence_requests or blind_swarm is not None or quorum is not None
+            or evidence_requests or require_citations or blind_swarm is not None or quorum is not None
         )
         else review_between_rounds
     )
@@ -1039,7 +1052,8 @@ async def deliberate(
         facilitator_system = previous.opened.get("facilitator_system")
         roles = previous.opened.get("voter_roles", {})
     else:
-        system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method)
+        system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
+                              require_citations=require_citations)
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
@@ -1114,7 +1128,9 @@ async def deliberate(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
-        if expected_roster is not None or ((managed or guarded_stream or ordered or has_effort or quorum) and previous is None):
+        if expected_roster is not None or (
+            (managed or guarded_stream or ordered or has_effort or quorum or require_citations) and previous is None
+        ):
             try:
                 live_efforts = await council_effort_catalogs(llm, seats, facilitator)
                 binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
@@ -1126,7 +1142,7 @@ async def deliberate(
                     evidence_requests=evidence_requests, decision_method=decision_method,
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
                     bind_destinations=True if binding_required else (None if expected_roster else False),
-                    expected=expected_roster, live_efforts=live_efforts,
+                    expected=expected_roster, live_efforts=live_efforts, require_citations=require_citations,
                 )
             except ValueError as exc:
                 if expected_roster is not None:
@@ -1137,7 +1153,7 @@ async def deliberate(
             if expected_roster is not None and preview["sha256"] != expected_roster:
                 raise CouncilRosterChanged(
                     "Preview the roster again. A route, destination, role, price, transport or quorum changed, "
-                    "or the voting order or knowledge differs."
+                    "or the voting order or knowledge differs. Check the citation policy as well."
                 )
         elif preset or owner_review or roles or has_effort:
             live_efforts = await council_effort_catalogs(
@@ -1207,6 +1223,8 @@ async def deliberate(
                     ],
                     "source_basis": mapped_basis,
                 }
+                if require_citations and row["status"] == "voted":
+                    verify_rationale_citations(carried[row["seat"]], source_packet)
         else:
             previous_records = decision["seats"]
             material["previous_round"] = ballot_projection(previous_records)
@@ -1474,11 +1492,14 @@ async def deliberate(
             opening_version = FACILITATOR_ORDER_VERSION
         elif ordered and owner_review:
             opening_version = LATEST_KNOWLEDGE_VERSION if latest else ORDERED_VERSION
+        policy_version = QUORUM_COUNCIL_VERSION if quorum and owner_review else opening_version
         await publish(
             "open",
             "council.opened",
             {
-                "version": QUORUM_COUNCIL_VERSION if quorum and owner_review else opening_version,
+                "version": CITATION_COUNCIL_VERSION if require_citations else policy_version,
+                **({"citation_base_version": policy_version, "citation_policy": RATIONALE_CITATION_POLICY}
+                   if require_citations else {}),
                 **({"voting_version": opening_version, "quorum": quorum} if quorum and owner_review else {}),
                 **({"conversation_id": conversation_id} if conversation_id is not None else {}),
                 **({"poll": poll} if poll else {}),
@@ -1501,7 +1522,8 @@ async def deliberate(
                         "pinned_seats": [s.record() for s in seats],
                         "pinned_facilitator": facilitator.record() if facilitator else None,
                         **({"pause_between_rounds": pause_between_rounds}
-                           if managed or pooled or ordered or evidence_requests or blind_swarm is not None or quorum else {}),
+                           if managed or pooled or ordered or evidence_requests or require_citations
+                           or blind_swarm is not None or quorum else {}),
                     }
                     if owner_review
                     else {}
@@ -1637,6 +1659,7 @@ async def deliberate(
             record = {"seat": seat.name, **_vote(
                 reply, options, admitted, with_requests=evidence_requests,
                 can_assess=bool(answer_request and answer_request["seat"] == seat.name),
+                require_citations=require_citations,
             )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {
@@ -1894,6 +1917,8 @@ async def deliberate(
             if source_packet["schema"] == WORKSPACE_SCHEMA:
                 decision["source_workspace"] = True
             decision["source_packet_sha256"] = source_packet["sha256"]
+        if require_citations:
+            decision["citation_policy"] = RATIONALE_CITATION_POLICY
         if owner_review:
             decision["brief_revision"] = revision
             if intent:
