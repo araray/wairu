@@ -16,10 +16,13 @@ ARTIFACT_TOOL_FAILURE_POLICY = 2
 UNCHANGED_READ_TOOL_FAILURE_POLICY = 3
 ORDERED_READ_CYCLE_POLICY = 4
 ORDER_INDEPENDENT_READ_POLICY = 5
-REPEATED_TOOL_FAILURE_POLICY = 6
+MIXED_TOOL_FAILURE_POLICY = 6
+REPEATED_TOOL_FAILURE_POLICY = 7
+MIXED_TOOL_FAILURE_POLICIES = (MIXED_TOOL_FAILURE_POLICY, REPEATED_TOOL_FAILURE_POLICY)
+CONTEXTUAL_READ_CYCLE_POLICIES = (ORDER_INDEPENDENT_READ_POLICY, *MIXED_TOOL_FAILURE_POLICIES)
 REPEATED_TOOL_FAILURE_POLICIES = (
     LEGACY_REPEATED_TOOL_FAILURE_POLICY, ARTIFACT_TOOL_FAILURE_POLICY, UNCHANGED_READ_TOOL_FAILURE_POLICY,
-    ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY,
+    ORDERED_READ_CYCLE_POLICY, *CONTEXTUAL_READ_CYCLE_POLICIES,
 )
 HEADLESS_LOCAL_STALL_POLICY = 1
 FINAL_SHELL_OFFLOAD_POLICY = 2
@@ -95,9 +98,11 @@ EXIT_TOOL_REJECTED = 7
 EXIT_OUTPUT_TRUNCATED = 8
 TOOL_STALLED = "repeated_tool_failure"
 TOOL_MIXED_STALLED = "repeated_mixed_tool_round"
-FAILURE_STALL_REASONS = (TOOL_STALLED, TOOL_MIXED_STALLED)
+TOOL_FAILURE_CYCLE_STALLED = "repeated_failure_cycle"
+FAILURE_STALL_REASONS = (TOOL_STALLED, TOOL_MIXED_STALLED, TOOL_FAILURE_CYCLE_STALLED)
 TOOL_READ_STALLED = "repeated_unchanged_reads"
 TOOL_READ_CYCLE_STALLED = "repeated_read_cycle"
+TOOL_CYCLE_STALL_REASONS = (TOOL_READ_CYCLE_STALLED, TOOL_FAILURE_CYCLE_STALLED)
 TOOL_REJECTED = "invalid_tool_proposal"
 TOOL_SYNTHESIS_EMPTY = "empty_tool_synthesis"
 TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
@@ -112,11 +117,16 @@ TOOL_READ_STALL_SYNTHESIS = (
     "Answer from the saved results. Say what remains unfinished or unverified."
 )
 TOOL_READ_CYCLE_MESSAGE = "Tool loop stopped after repeating a cycle of unchanged local reads."
+TOOL_FAILURE_CYCLE_MESSAGE = "Tool loop stopped after a repeated cycle with no verified progress."
 TOOL_STALL_CONTINUATIONS = {
     TOOL_STALLED: TOOL_STALL_SYNTHESIS,
     TOOL_MIXED_STALLED: (
         "Two consecutive rounds returned the same failures and unchanged local reads. Tools are disabled. "
         "Answer from the saved evidence and explain what remains blocked."
+    ),
+    TOOL_FAILURE_CYCLE_STALLED: (
+        "The same sequence of tool rounds failed to make progress twice. Tools are disabled for this answer. "
+        "Explain the failed operations, any verified progress, and what would need to change before trying again."
     ),
     TOOL_READ_STALLED: TOOL_READ_STALL_SYNTHESIS,
     TOOL_READ_CYCLE_STALLED: (
@@ -250,6 +260,7 @@ def stalled_tool_response(reason: str, text: str) -> str:
     notice = {
         TOOL_READ_STALLED: TOOL_READ_STALL_MESSAGE,
         TOOL_READ_CYCLE_STALLED: TOOL_READ_CYCLE_MESSAGE,
+        TOOL_FAILURE_CYCLE_STALLED: TOOL_FAILURE_CYCLE_MESSAGE,
     }.get(reason)
     if notice is None:
         return TOOL_STALL_MESSAGE
@@ -491,6 +502,42 @@ def repeated_local_reads(step: int, rounds: list[str]) -> dict | None:
         if len(set(pattern)) > 1 and pattern == rounds[-2 * length:-length]:
             return {"step": step, "sha256": contract_digest({"read_cycle": pattern}),
                     "reason": TOOL_READ_CYCLE_STALLED, "cycle_length": length}
+    return None
+
+
+def cycle_round(calls, results, *, read, failure, mixed) -> tuple[str, str] | None:
+    """Keep only unchanged-read candidates and settled, comparable failures."""
+    if read:
+        return "read", read
+    if not (digest := failure or mixed):
+        return None
+    codes = []
+    for call, result in zip(calls, results, strict=True):
+        name, payload = call["name"], result.get("result")
+        if tool_effect_ok(name, result):
+            continue  # A comparable mixed round already verified its successful reads.
+        if result.get("error_code") == "outcome_unknown" or name in {"task", "agent_swarm", "batch_task"}:
+            return None
+        if isinstance(payload, dict) and (
+            payload.get("status") in ("unconfirmed", "cancelled", "pending")
+            or (name == "edit_file" and payload.get("applied"))
+            or (name == PATCH_FILES and (files := payload.get("files")) is not None and (
+                not isinstance(files, list) or any(not isinstance(row, dict) or row.get("state") != "before" for row in files)
+            ))
+        ):
+            return None
+        codes.append(tool_error_summary(result))
+    return "failure", contract_digest({"round": digest, "codes": codes})
+
+
+def repeated_failure_cycle(step: int, rounds: list[tuple[str, str]]) -> dict | None:
+    """Require two identical passes through distinct rounds, including a failure."""
+    for length in (2, 3):
+        pattern = rounds[-length:]
+        if (len(rounds) >= 2 * length and pattern == rounds[-2 * length:-length]
+                and len(set(pattern)) > 1 and any(kind == "failure" for kind, _ in pattern)):
+            return {"step": step, "sha256": contract_digest({"failure_cycle": pattern}),
+                    "reason": TOOL_FAILURE_CYCLE_STALLED, "cycle_length": length}
     return None
 
 

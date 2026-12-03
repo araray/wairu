@@ -10627,6 +10627,15 @@ evidence. A successful edit, a changed read, or new model input allows
 the loop to continue. The stop shows both the failed and successful
 result receipts in `trace loops` and `turn watch`.
 
+Wairu also stops when a two- or three-round sequence containing a failure
+repeats, such as a read that returns the same revision followed by a patch
+that fails on the same arguments. Comparable failures and unchanged local
+reads must repeat in the same round order. A new result or instruction breaks
+the comparison. The stop is `repeated_failure_cycle`, and its receipt identifies
+each round and result. A recorded text turn can close locally from the saved
+results. Read-only workers and turns configured for model synthesis can ask for a final
+explanation with the tool catalog disabled.
+
 Lite coding stops after three consecutive rounds of unchanged local reads,
 or after two passes through the same two- or three-round read sequence.
 It compares exact arguments and results, including available file revisions.

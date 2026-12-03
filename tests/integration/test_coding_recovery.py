@@ -306,6 +306,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         from wairu.sessions.tool_outcomes import UNCHANGED_READ_TOOL_FAILURE_POLICY
 
         print_cmd.REPEATED_TOOL_FAILURE_POLICY = UNCHANGED_READ_TOOL_FAILURE_POLICY
+    if repeat_case == "failure-cycle-legacy" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import MIXED_TOOL_FAILURE_POLICY
+
+        print_cmd.REPEATED_TOOL_FAILURE_POLICY = MIXED_TOOL_FAILURE_POLICY
     noisy = workspace / "repeat-shell-output"
     noisy_case = noisy.read_text() if noisy.exists() else None
     reject = workspace / "proposal-repair"
@@ -824,6 +829,29 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": key, "type": "function", "function": {"name": name, "arguments": args},
             } for key, name, args in calls]}}
+        if repeat_case and repeat_case.startswith("failure-cycle"):
+            changed = repeat_case == "failure-cycle-progress"
+            legacy = repeat_case == "failure-cycle-legacy"
+            length = 3 if repeat_case == "failure-cycle-three" else 2
+            step = len(feedback)
+            if step < length * 2 or (step == length * 2 and changed):
+                assert tools
+                action = step % length
+                path = "alternate.py" if action == 2 else "answer.py"
+                if changed and step == length:
+                    (workspace / "answer.py").write_text("value = 5\n")
+                if action == 1 or step == length * 2:
+                    name = "patch_file"
+                    arguments = {"path": path, "old_string": "value = 5\n" if step == length * 2 else "missing literal",
+                                 "new_string": "value = 2\n"}
+                else:
+                    name, arguments = "read_file_lines", {"path": path}
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": f"cycle-{step}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)},
+                }]}}
+            if not (changed or legacy):
+                assert not tools and "same sequence of tool rounds failed to make progress twice" in context[-1].content
+            return {"message": {"role": "assistant", "content": "Reviewed the cycle evidence."}}
         if repeat_case in {"mixed", "mixed-progress", "mixed-after-progress"}:
             progress = repeat_case == "mixed-progress"
             if repeat_case == "mixed-after-progress":
@@ -2261,6 +2289,66 @@ def test_repeated_failure_with_an_unchanged_read_closes_after_restart(workspace,
     replayed, replay, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert (replayed, replay) == (code, result)
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+
+
+@pytest.mark.parametrize(("case", "cut", "length"), [
+    ("failure-cycle", "before-mixed-stop", 2), ("failure-cycle-three", "tools.stalled", 3),
+])
+def test_alternating_read_and_failed_edit_stops_at_the_saved_cycle(workspace, monkeypatch, case, cut, length):
+    from io import StringIO
+
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.sessions.tool_outcomes import TOOL_FAILURE_CYCLE_STALLED, TOOL_FAILURE_CYCLE_MESSAGE
+    from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
+
+    (workspace / "repeat-failure").write_text(case)
+    (workspace / "alternate.py").write_text("details = 1\n")
+    turn = interrupted(workspace, cut, launch_options=["--max-tool-rounds", "8"])
+    evidence = turn.tool_stall_evidence(length * 2 - 1)
+    assert (evidence["reason"], evidence["cycle_length"]) == (TOOL_FAILURE_CYCLE_STALLED, length)
+    assert len(turn.results) == length * 2
+    assert (turn.tool_stall is not None) is (cut == "tools.stalled")
+    code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 6 and result["tool_stop"] == TOOL_FAILURE_CYCLE_STALLED, (result, error)
+    assert result["response"] == TOOL_FAILURE_CYCLE_MESSAGE
+    turn.load()
+    assert result["local_tool_stop_at"] == turn.tool_stall["sequence"]
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+
+    with monkeypatch.context() as local:
+        local.chdir(workspace)
+        local.setattr("wairu.sessions.trace_loops.default_journal", lambda: turn.journal)
+        report = inspect_trace_loops(turn_id=turn.id)
+    causal = [row["results"][0] for row in report["stop"]["rounds"]]
+    assert [row["at"] for row in causal] == sorted(turn.result_sequences.values())
+    assert [row["ok"] for row in causal] == ([True, False] + [True] * (length - 2)) * 2
+    assert f"repeated {length}-round cycle with failures" in format_trace_loops(report)
+    output = StringIO()
+    HeadlessJsonl(output).replay(turn)
+    [frame] = [row for line in output.getvalue().splitlines() if (row := json.loads(line))["type"] == "tools.stalled"]
+    assert frame["rounds"] == report["stop"]["rounds"] and frame["cycle_length"] == length
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (length * 2)
+
+
+@pytest.mark.parametrize(("case", "recorded", "reason", "requests"), [
+    ("failure-cycle", False, "repeated_failure_cycle", 5),
+    ("failure-cycle-legacy", True, None, 5),
+    ("failure-cycle-progress", True, None, 6),
+])
+def test_failure_cycle_policy_preserves_changed_evidence_and_older_turns(workspace, case, recorded, reason, requests):
+    (workspace / "repeat-failure").write_text(case)
+    if case == "failure-cycle-legacy":
+        turn = interrupted(workspace, "before-read-cycle")
+        assert turn.tool_stall_evidence(3) is None
+        flags = ["--resume-turn", turn.id]
+    else:
+        flags = [*(["--record-turn"] if recorded else []), "-p", PROMPT]
+    code, result, error = run_host(workspace, flags)
+    assert (code, result.get("tool_stop")) == (6 if reason else 0, reason), (result, error)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * requests
+    if case == "failure-cycle-progress":
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
 
 
 @pytest.mark.parametrize(("case", "recorded"), [("mixed", False), ("mixed-progress", True), ("mixed-progress", False)])

@@ -3,7 +3,7 @@
 from collections import deque
 
 from wairu.sessions.tool_outcomes import (
-    TOOL_READ_CYCLE_STALLED,
+    TOOL_CYCLE_STALL_REASONS,
     TOOL_READ_STALLED,
     TOOL_STALLED,
     shell_exit_details,
@@ -19,7 +19,7 @@ _RESULT_LIMIT = 8
 def tool_stall_steps(stop):
     end = stop["step"] + 1
     reason = stop.get("reason", TOOL_STALLED)
-    if reason == TOOL_READ_CYCLE_STALLED:
+    if reason in TOOL_CYCLE_STALL_REASONS:
         count = 2 * stop["cycle_length"]
     else:
         count = 3 if reason == TOOL_READ_STALLED else 2

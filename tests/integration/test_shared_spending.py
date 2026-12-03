@@ -4118,18 +4118,19 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
         await client.close()
 
 
-@pytest.mark.parametrize(("guarded", "mixed"), [(False, False), (True, False), (True, True)],
-                         ids=["buffered", "recorded", "unchanged-read"])
-async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes, guarded, mixed):
+@pytest.mark.parametrize(("guarded", "pattern"), [(False, "failure"), (True, "failure"),
+                                                 (True, "mixed"), (True, "cycle")],
+                         ids=["buffered", "recorded", "unchanged-read", "failure-cycle"])
+async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes, guarded, pattern):
     from io import StringIO
 
     from wairu.cli.headless_jsonl import HeadlessJsonl
-    from wairu.sessions.tool_outcomes import TOOL_MIXED_STALLED, TOOL_STALLED
+    from wairu.sessions.tool_outcomes import TOOL_FAILURE_CYCLE_STALLED, TOOL_MIXED_STALLED, TOOL_STALLED
 
     config, calls = pinned_routes
-    if mixed:
+    if pattern != "failure":
         (config.parent / "retained.py").write_text("Verified fixture source\n")
-    width = 2 if mixed else 1
+    width = 1 if pattern == "failure" else 2
 
     async def respond(payload, default):
         if payload["model"] == "kimi-fixture":
@@ -4142,12 +4143,13 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
             assert not payload.get("tools")
             return {"role": "assistant", "content": "False success. GOAL_COMPLETE"}
         assert len(feedback) < 2 * width
+        path = "retained.py" if pattern == "cycle" and len(feedback) % 2 else "missing.py"
         group = [{
             "id": f"missing-{len(feedback)}", "type": "function", "function": {
-                "name": "read_file_lines", "arguments": '{"path":"missing.py"}',
+                "name": "read_file_lines", "arguments": json.dumps({"path": path}),
             },
         }]
-        if mixed:
+        if pattern == "mixed":
             group.append({"id": f"retained-{len(feedback)}", "type": "function", "function": {
                 "name": "read_file_lines", "arguments": '{"path":"retained.py"}',
             }})
@@ -4166,15 +4168,18 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
         result = await swarm.run("inspect", "Inspect {{item}}", ["one", "two"], member_models=[DEEP, KIMI])
         assert "members" in result, result
         member, sibling = result["members"]
-        reason = TOOL_MIXED_STALLED if mixed else TOOL_STALLED
+        reason = {"failure": TOOL_STALLED, "mixed": TOOL_MIXED_STALLED, "cycle": TOOL_FAILURE_CYCLE_STALLED}[pattern]
         assert not member["ok"] and member["error"] == reason and sibling["ok"], result
-        assert member["tools_used"] == ["read_file_lines"] * (2 * width) and len(calls) == 4
+        assert member["tools_used"] == ["read_file_lines"] * (2 * width)
+        assert len(calls) == (6 if pattern == "cycle" else 4)
         frames = [json.loads(line) for line in output.getvalue().splitlines()]
         if not guarded:
             assert not frames
             return
         [stall] = [row for row in frames if row["type"] == "swarm.tools.stalled"]
         assert stall["ordinal"] == 1 and stall["reason"] == reason
+        if pattern == "cycle":
+            assert stall["cycle_length"] == 2 and len(stall["rounds"]) == 4
         [synthesis] = [row for row in frames if "tool_stall_at" in row]
         assert synthesis["worker_turn_id"] == stall["worker_turn_id"] and synthesis["tool_stall_at"] == stall["at"]
         receipts = [row for row in frames if row["type"] == "swarm.tool.settled"

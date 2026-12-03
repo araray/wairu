@@ -8,7 +8,8 @@ from uuid import UUID
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.tool_outcomes import (
-    TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED, shell_detached, shell_exit_details, tool_outcome_ok,
+    TOOL_FAILURE_CYCLE_STALLED, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
+    shell_detached, shell_exit_details, tool_outcome_ok,
 )
 from wairu.sessions.tool_stall import ToolStallFrames, tool_stall_steps
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -245,6 +246,8 @@ def format_trace_loops(report):
         outcome = "identical failed rounds"
         if stop.get("reason") == TOOL_READ_CYCLE_STALLED:
             outcome = f"a repeated {stop['cycle_length']}-round cycle of unchanged reads"
+        elif stop.get("reason") == TOOL_FAILURE_CYCLE_STALLED:
+            outcome = f"a repeated {stop['cycle_length']}-round cycle with failures"
         elif stop.get("reason") == TOOL_READ_STALLED:
             outcome = "unchanged local reads"
         elif stop.get("reason") == TOOL_MIXED_STALLED:

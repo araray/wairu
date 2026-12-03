@@ -40,8 +40,10 @@ from wairu.sessions.recorded_provider import (
 )
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
-    TOOL_READ_CYCLE_STALLED,
+    TOOL_CYCLE_STALL_REASONS,
+    TOOL_FAILURE_CYCLE_STALLED,
     TOOL_MIXED_STALLED,
+    TOOL_READ_CYCLE_STALLED,
     TOOL_READ_STALLED,
     TOOL_SYNTHESIS_EMPTY,
     format_tool_proposal_issue,
@@ -366,10 +368,10 @@ def project_coding_timeline(rows, needed=()):
                 entry["stall_reason"] = TOOL_READ_STALLED
             elif body.get("reason") == TOOL_MIXED_STALLED:
                 entry["stall_reason"] = TOOL_MIXED_STALLED
-            elif body.get("reason") == TOOL_READ_CYCLE_STALLED:
+            elif body.get("reason") in TOOL_CYCLE_STALL_REASONS:
                 length = body.get("cycle_length")
                 if type(length) is int and length in (2, 3):
-                    entry.update(stall_reason=TOOL_READ_CYCLE_STALLED, cycle_length=length)
+                    entry.update(stall_reason=body["reason"], cycle_length=length)
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
                     "attempt.throttled_retry"):
             source = body.get("attempt_sequence")
@@ -879,6 +881,8 @@ def format_timeline_entry(entry):
         label = "Repeated failures with unchanged reads stopped the loop"
     elif entry.get("stall_reason") == TOOL_READ_CYCLE_STALLED:
         label = f"Repeated {entry['cycle_length']}-round read cycle stopped the loop"
+    elif entry.get("stall_reason") == TOOL_FAILURE_CYCLE_STALLED:
+        label = f"Repeated {entry['cycle_length']}-round failure cycle stopped the loop"
     if rejected := entry.get("tool_rejection"):
         label = "Host rejected tool proposal" if rejected["reason"] == HOST_TOOL_REJECTION else "Tool proposal rejected"
         label += " · correction scheduled" if rejected["repair"] else " · turn stopped"

@@ -74,11 +74,11 @@ def test_shell_repeat_signature_requires_complete_output_and_keeps_legacy_policy
 
 def test_mixed_stall_requires_the_same_proven_reads_failures_and_inputs(tmp_path):
     from wairu.sessions.tool_outcomes import (
-        ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY, TOOL_MIXED_STALLED,
+        ORDER_INDEPENDENT_READ_POLICY, MIXED_TOOL_FAILURE_POLICY, TOOL_MIXED_STALLED,
     )
 
     turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
-    turn.opened = {"version": CODING_RECEIPT_VERSION, "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY}
+    turn.opened = {"version": CODING_RECEIPT_VERSION, "repeated_tool_failure": MIXED_TOOL_FAILURE_POLICY}
     for step in (0, 1):
         calls = []
         for path in ("existing.py", "missing.py"):
@@ -96,7 +96,7 @@ def test_mixed_stall_requires_the_same_proven_reads_failures_and_inputs(tmp_path
 
     turn.opened["repeated_tool_failure"] = ORDER_INDEPENDENT_READ_POLICY
     assert turn.tool_stall_evidence(1) is None
-    turn.opened["repeated_tool_failure"] = REPEATED_TOOL_FAILURE_POLICY
+    turn.opened["repeated_tool_failure"] = MIXED_TOOL_FAILURE_POLICY
     key = turn.call_key(1, "existing.py-1")
     proof = turn.effects.pop(key)
     assert turn.tool_stall_evidence(1) is None
@@ -114,7 +114,7 @@ def test_mixed_stall_requires_the_same_proven_reads_failures_and_inputs(tmp_path
 
 def test_read_cycle_requires_local_read_proof_and_respects_new_input(tmp_path):
     from wairu.sessions.tool_outcomes import (
-        ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICY, TOOL_READ_CYCLE_STALLED,
+        MIXED_TOOL_FAILURE_POLICY, ORDERED_READ_CYCLE_POLICY, TOOL_READ_CYCLE_STALLED,
     )
 
     turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
@@ -133,7 +133,7 @@ def test_read_cycle_requires_local_read_proof_and_respects_new_input(tmp_path):
         turn.effects[key] = {"proof": {"local_read": True}}
         turn._read_cycle_context[step] = (None, None, None)
     assert turn.tool_stall_evidence(3)["reason"] == TOOL_READ_CYCLE_STALLED
-    turn.opened["repeated_tool_failure"] = REPEATED_TOOL_FAILURE_POLICY
+    turn.opened["repeated_tool_failure"] = MIXED_TOOL_FAILURE_POLICY
     turn._read_cycle_context = {step: (None, None, None, "first:model", "runtime") for step in range(4)}
     assert turn.tool_stall_evidence(3)["reason"] == TOOL_READ_CYCLE_STALLED
     turn.steering_steps[2] = [{"command_id": "steer"}]
@@ -146,6 +146,41 @@ def test_read_cycle_requires_local_read_proof_and_respects_new_input(tmp_path):
     assert turn.tool_stall_evidence(3) is None
     turn._read_cycle_context[2] = turn._read_cycle_context[0]
     del turn.effects[keys[2]]
+    assert turn.tool_stall_evidence(3) is None
+
+
+def test_failure_cycle_requires_settled_reads_and_a_stable_notice_cursor(tmp_path):
+    from wairu.sessions.tool_outcomes import REPEATED_TOOL_FAILURE_POLICY, TOOL_FAILURE_CYCLE_STALLED
+
+    turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
+    turn.opened = {"version": CODING_RECEIPT_VERSION, "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY}
+    for step in range(4):
+        name = "patch_files" if step % 2 else "read_file_lines"
+        result = ({"status": "stopped", "error": "busy", "files": [{"state": "before"}]}
+                  if step % 2 else {"revision": "same"})
+        key = turn.call_key(step, str(step))
+        turn.steps[step] = {"calls": [{"id": str(step), "name": name, "arguments": {}}], "review_notice_cursor": 42}
+        turn.results[key] = {"executed": True, "result": {"call_id": str(step), "success": True, "result": result}}
+        if name == "read_file_lines":
+            turn.effects[key] = {"proof": {"local_read": True}}
+        turn._read_cycle_context[step] = (None, None, None, "route", "runtime", 42)
+    assert turn.tool_stall_evidence(3)["reason"] == TOOL_FAILURE_CYCLE_STALLED
+
+    expected_context = turn._read_cycle_context[2]
+    turn._read_cycle_context[2] = (*expected_context[:-1], 43)
+    assert turn.tool_stall_evidence(3) is None
+    turn._read_cycle_context[2] = expected_context
+    turn.steering_steps[2] = [{"command_id": "correction"}]
+    assert turn.tool_stall_evidence(3) is None
+    turn.steering_steps.clear()
+
+    first, second = (turn.results[turn.call_key(step, str(step))] for step in (1, 3))
+    for row in (first, second):
+        row["pending"] = {"tool_name": "patch_files"}
+    assert turn.tool_stall_evidence(3) is None
+    for row in (first, second):
+        row.pop("pending")
+        row["result"]["result"]["files"][0]["state"] = "after"
     assert turn.tool_stall_evidence(3) is None
 
 

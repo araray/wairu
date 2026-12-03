@@ -236,6 +236,7 @@ from wairu.sessions.tool_outcomes import (
     WORKSPACE_PATH_POLICIES,
     allow_tool_proposal_repair,
     compact_search_feedback,
+    cycle_round,
     empty_tool_synthesis,
     failed_tool_round,
     final_redraft_prompt,
@@ -243,6 +244,7 @@ from wairu.sessions.tool_outcomes import (
     local_read_round,
     mixed_failed_tool_round,
     output_limited_answer,
+    repeated_failure_cycle,
     repeated_local_reads,
     shell_activity_details,
     shell_detached,
@@ -3584,6 +3586,7 @@ class ToolDispatcher:
         previous_failure = None
         previous_mixed_failure = None
         recent_reads = []
+        recent_rounds = []
         read_context = None
         structured_output = None
         tool_rejection = None
@@ -4035,6 +4038,7 @@ class ToolDispatcher:
                 if tool_rejection:
                     proposal_rejections[_round] = tool_rejection
                 recent_reads.clear()
+                recent_rounds.clear()
                 if checkpoint_round and not rejected_round and not tool_rejection:
                     llmcore_tools = [tool for tool in ordinary_tools or () if self._is_tool_allowed(tool.name)] or None
                     exclusive = ordinary_exclusive
@@ -4127,6 +4131,7 @@ class ToolDispatcher:
             # the legacy and R-2 native tool-role paths identically.  Disabled
             # (the default) is a no-op.
             moderation_reason = await self._moderate_model_output(response_text, tool_calls)
+            pending_before = len(pending_approvals)
             round_options = {
                 "advertised_names": {tool.name for tool in llmcore_tools or []}
                 if self.coding_loop or peers or self._tool_catalog_permission is not None
@@ -4175,6 +4180,7 @@ class ToolDispatcher:
                     context = (tool_route, tuple(tool.name for tool in llmcore_tools or ()))
                     if input_changed or context != read_context:
                         recent_reads.clear()
+                        recent_rounds.clear()
                         previous_mixed_failure = None
                     read_context = context
                     read_proofs = [self._local_read_eligible(*self._resolve_tool(call["name"], tool_entries))
@@ -4192,6 +4198,13 @@ class ToolDispatcher:
                         tool_stall = repeated_local_reads(_round, recent_reads)
                     else:
                         recent_reads.clear()
+                    candidate = (cycle_round(tool_calls, round_results, read=read, failure=failure, mixed=mixed)
+                                 if len(pending_approvals) == pending_before else None)
+                    if candidate is None:
+                        recent_rounds.clear()
+                    elif tool_stall is None:
+                        recent_rounds = [*recent_rounds[-5:], candidate]
+                        tool_stall = repeated_failure_cycle(_round, recent_rounds)
 
             if receipts and receipts.local_stall_at is not None and (
                 not steering_enabled or not await asyncio.to_thread(queued_steering, receipts)
