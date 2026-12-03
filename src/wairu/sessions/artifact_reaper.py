@@ -13,6 +13,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
 )
 from wairu.sessions.tool_artifacts import (
+    _OUTPUT_CATEGORY_PARAMETERS,
     _TURN_DIRECTORY,
     OUTPUT_CATEGORIES,
     WorkspaceOutputQuota,
@@ -45,7 +46,7 @@ def _inspect(journal, store_fd):
             if not _TURN_DIRECTORY.fullmatch(stream):
                 continue
             scope = db.execute(
-                "SELECT workspace, category FROM streams WHERE id=? AND category IN (?, ?, ?, ?)",
+                f"SELECT workspace, category FROM streams WHERE id=? AND category IN ({_OUTPUT_CATEGORY_PARAMETERS})",
                 (stream, *OUTPUT_CATEGORIES),
             ).fetchone()
             if scope is None:
