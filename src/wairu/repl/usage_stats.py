@@ -407,10 +407,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             value = throttle_retry_status(recovery["retry_at_ms"])
         elif state == "unsettled" and recovery.get("credential_rejected"):
             value = "Authentication rejected (HTTP 401) · /recovery"
-        if activity and activity.current_turn_meter is not None:
-            provider_rows.append(("Provider recovery", value))
-        else:
-            recovery_action = ("Provider recovery", value)
+        recovery_action = ("Provider recovery", value)
     if not capacity or capacity["state"] != "queued":
         # A pool may have moved on while the journal was read off-thread.
         attempt = current_attempt_row(
