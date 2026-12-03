@@ -14,8 +14,8 @@ from contextvars import ContextVar
 from dataclasses import replace
 
 from wairu.sessions.resilience import RetryPolicy, retry_after_hint
-from wairu.sessions.trace_http import HttpProjection, http_fields
-from wairu.sessions.trace_provider import provider_fields
+from wairu.sessions.trace_http import MAX_EXCHANGES, HttpProjection, http_fields
+from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, provider_fields
 
 _active: ContextVar[ThrottleProbe | None] = ContextVar("recorded_throttle_probe", default=None)
 logger = logging.getLogger(__name__)
@@ -59,7 +59,7 @@ class ThrottleProbe:
             _active.reset(token)
 
     def _observe(self, event):
-        if self._invalid or len(self._events) == 3:
+        if self._invalid or len(self._events) == MAX_EXCHANGES + 3:
             self._invalid = True
             return
         try:
@@ -80,13 +80,14 @@ class ThrottleProbe:
         # Wairu wraps saved-stream consumption failures in UnsettledTurn.
         provider_error = error if isinstance(error, ProviderError) else error.__cause__
         if (self._invalid or not isinstance(provider_error, ProviderError) or provider_error.status_code != 429
-                or provider_error.retryable is not True or len(self._events) != 3):
+                or provider_error.retryable is not True or len(self._events) < 3):
             return None
         code = getattr(provider_error.original_exception, "code", None)
         if isinstance(code, str) and code in {"insufficient_quota", "billing_hard_limit_reached"}:
             return None
-        resolved, entered, finished = self._events
-        if ([event["phase"] for event in self._events] != ["resolved", "adapter_entered", "finished"]
+        resolved, entered, *prepared, finished = self._events
+        if ((resolved["phase"], entered["phase"], finished["phase"]) != ("resolved", "adapter_entered", "finished")
+                or any(event["phase"] != NATIVE_INPUT_PHASE for event in prepared)
                 or entered.get("http_observation") != "enabled" or finished.get("outcome") != "failed"
                 or finished.get("status_code") != 429 or finished.get("chunks", 0) != 0
                 or not resolved.get("configured_instance") or not resolved.get("model")):
@@ -110,6 +111,8 @@ class ThrottleProbe:
             and exchange.get("end", {}).get("outcome") in {"eof", "closed"}
             for exchange in exchanges.values()
         ):
+            return None
+        if prepared and [event["native_input"]["exchange"] for event in prepared] != sorted(exchanges):
             return None
         seconds = max(retry_after_hint(provider_error) or 0.0, policy.compute_delay(1))
         millis = time.time() * 1000 + seconds * 1000

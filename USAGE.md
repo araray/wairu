@@ -1041,6 +1041,11 @@ A cooldown longer than the interactive wait limit
 leaves the turn pending. Resume it when the cooldown has elapsed. Partial
 responses and ambiguous delivery use normal recovery.
 
+When Wairu schedules an OpenRouter request, it owns the retry and records
+the rejected HTTP exchange. Account cooldowns apply to configured aliases
+across checkouts. A rate limit explicitly attributed to the upstream
+provider applies to the affected model route.
+
 `benchmarks/replacement.py --cut post-edit-429` compares the public headless
 entry points against a loopback provider. After the model receives the edit
 result, the fixture returns HTTP 429 with a two-second retry delay. Use
@@ -2569,8 +2574,8 @@ Requests must have capacity under their route, workspace group and account
 group when each applies. A throttle on an active account-group member can
 pause all of its aliases across workspaces. The provider's delay sets a
 minimum wait when available. The scheduler also keeps local route cooldowns,
-including guarded OpenRouter rejections explicitly attributed to the
-upstream provider. A waiter whose account is cooling down leaves unrelated
+including OpenRouter rejections explicitly attributed to the upstream
+provider. A waiter whose account is cooling down leaves unrelated
 requests eligible. Active calls keep their slots.
 
 The account view shows aggregate ticket counts and any recorded cooldown

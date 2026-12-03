@@ -37,6 +37,9 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
             pass
 
         def do_POST(self):
+            if self.path == "/v1/tokenizers/estimate-token-count" and (provider == "kimi" or pool):
+                self.send_error(404)
+                return
             assert self.path == "/v1/chat/completions"
             wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append(wire)
@@ -636,16 +639,19 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
         assert harness.cli(*resume)["response"] == result["response"] and len(harness.calls) == 1
 
 
-@pytest.mark.parametrize(("provider", "model", "scheduled", "explicit"), [
-    ("deepseek", "deepseek-chat", True, False),
-    ("kimi", "moonshot-v1-8k", False, False),
-    ("openai", "gpt-4.1-mini", False, False),
-    ("openai", "gpt-4.1-mini", False, True),
-], ids=["scheduled-deepseek", "ungrouped-kimi", "buffered-openai", "explicit-buffered-openai"])
-def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider, model, scheduled, explicit):
+@pytest.mark.parametrize(("provider", "model", "scheduled", "explicit", "limit_source"), [
+    ("deepseek", "deepseek-chat", True, False, None),
+    ("kimi", "moonshot-v1-8k", False, False, None),
+    ("openai", "gpt-4.1-mini", False, False, None),
+    ("openai", "gpt-4.1-mini", False, True, None),
+    ("openrouter", "z-ai/glm-5.3-flash", True, True, "openrouter_free_tier_per_minute"),
+    ("openrouter", "z-ai/glm-5.3-flash", True, True, "upstream_provider_shared_pool"),
+], ids=["scheduled-deepseek", "ungrouped-kimi", "buffered-openai", "explicit-buffered-openai",
+        "openrouter-account", "openrouter-upstream"])
+def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider, model, scheduled, explicit, limit_source):
     from benchmarks import replacement
     from wairu.host.client import connect_host
-    from wairu.host.protocol import TURN_TOOLS_TRANSPORT
+    from wairu.host.protocol import TURN_PROVIDER_PHASES, TURN_TOOLS_TRANSPORT
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.tool_inventory_receipts import read_tool_inventory
@@ -663,7 +669,10 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
             assert source.read_text() == "answer = 1\n"
             if len(feedback) <= rejections:
                 code, headers = 429, {"Retry-After": "1.1"}
-                mime, body = "application/json", '{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
+                error = {"message": "Rate limit", "type": "rate_limit_error"}
+                if limit_source:
+                    error["metadata"] = {"limit_source": limit_source}
+                mime, body = "application/json", json.dumps({"error": error})
             else:
                 mime, body = replacement.completion(wire, "Finished after the cooldown.")
         else:
@@ -681,8 +690,12 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
     with guarded_coding(tmp_path, provider, model, respond=respond) as harness:
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         workspace = str(tmp_path)
+        scheduler = RouteScheduler(journal, workspace)
         if scheduled:
-            RouteScheduler(journal, workspace).set_capacity("team", 1, [provider])
+            if limit_source:
+                scheduler.set_capacity("team", 1, [provider, "router-alias"], account=True)
+            else:
+                scheduler.set_capacity("team", 1, [provider])
         trace = tmp_path / "throttle.jsonl"
         selection = ["--provider", provider, "--model", model] if explicit else []
         process = subprocess.run([
@@ -698,6 +711,9 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
         last_at, last_wire = feedback[-1]
         assert last_at - feedback[-2][0] >= 1.1
         assert all(wire == last_wire for _, wire in feedback[:-1])
+        if limit_source:
+            [group] = scheduler.capacities(account_only=True)
+            assert ("blocked_until" in group) == (limit_source == "openrouter_free_tier_per_minute")
         [turn] = journal.streams(workspace, "coding")
         events = journal.events(workspace, "coding", turn["id"])
         assert sum(row["kind"] == "effect.started" for row in events) == 1
@@ -728,7 +744,13 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
                 client.hello["capabilities"].remove(TURN_TOOLS_TRANSPORT)
                 legacy = await client.turn_tools(turn["id"], attempt=original)
                 legacy_route, = legacy["provider_outcome"]["routes"]
-                assert legacy_route == {key: value for key, value in route.items() if key != "http"}
+                assert legacy_route == {key: value for key, value in route.items()
+                                        if key not in {"http", "http_transfers"}}
+                client.hello["capabilities"].remove(TURN_PROVIDER_PHASES)
+                basic = await client.turn_tools(turn["id"], attempt=original)
+                [basic_route] = basic["provider_outcome"]["routes"]
+                assert basic_route == {key: value for key, value in legacy_route.items()
+                                       if key not in {"phases", "dispatch_timing", "context_packing"}}
 
         asyncio.run(inspect_rejected())
 

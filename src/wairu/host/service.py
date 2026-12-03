@@ -309,8 +309,11 @@ class HostService:
                     for route in outcome["routes"]:
                         if method == "turn.tools":
                             route.pop("http", None)
+                            route.pop("http_transfers", None)
                         if not include_phases:
                             route.pop("phases", None)
+                            route.pop("dispatch_timing", None)
+                            route.pop("context_packing", None)
                 return self._open_view("turn tools", view)
             case "turn.tools.page":
                 require_fields(params, ("snapshot_id", "offset"))
