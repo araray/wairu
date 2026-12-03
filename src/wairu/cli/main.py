@@ -396,6 +396,10 @@ def main_callback(
     max_tool_rounds: int | None = typer.Option(
         None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",
     ),
+    tool_schema_budget: int | None = typer.Option(
+        None, "--tool-schema-budget", min=0, metavar="TOKENS",
+        help="Limit estimated tool schema tokens for new Lite turns. Zero uses the regular catalog.",
+    ),
     engine: Optional[str] = typer.Option(
         None,
         "--engine",
@@ -446,6 +450,8 @@ def main_callback(
         raise typer.BadParameter("Use --key-from-dotenv with --print or --resume-turn. Omit it for context previews.")
     if max_tool_rounds is not None and ctx.invoked_subcommand is not None:
         raise typer.BadParameter("Place --max-tool-rounds after the run subcommand, or use it with --print.")
+    if tool_schema_budget is not None and ctx.invoked_subcommand is not None:
+        raise typer.BadParameter("Place --tool-schema-budget after the run subcommand, or use it with --print.")
 
     if require_check is not None:
         if ctx.invoked_subcommand is not None:
@@ -535,6 +541,7 @@ def main_callback(
                 **({"route": route} if route is not None else {}),
                 **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
                 **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
+                **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
                 output_format=output_format,
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 **({"require_check": require_check} if require_check is not None else {}),
@@ -577,6 +584,7 @@ def main_callback(
             **({"effort": effort} if effort is not None else {}),
             **({"route": route} if route is not None else {}),
             **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
+            **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
             **({"required_check": require_check} if require_check is not None else {}),
             **({"reserve_check_round": True} if reserve_check_round else {}),
             **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
@@ -957,6 +965,10 @@ def run(
     max_tool_rounds: int | None = typer.Option(
         None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",
     ),
+    tool_schema_budget: int | None = typer.Option(
+        None, "--tool-schema-budget", min=0, metavar="TOKENS",
+        help="Limit estimated tool schema tokens for new Lite turns. Zero uses the regular catalog.",
+    ),
     session: Optional[str] = typer.Option(
         None,
         "--session",
@@ -1091,6 +1103,7 @@ def run(
         **({"effort": effort} if effort is not None else {}),
         **({"route": route} if route is not None else {}),
         **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
+        **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
         **({"response_schema": schema} if schema is not None else {}),
         **({"required_check": require_check} if require_check is not None else {}),
         **({"reserve_check_round": True} if reserve_check_round else {}),

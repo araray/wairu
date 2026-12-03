@@ -158,7 +158,12 @@ implementation details stay out of model feedback and new tool receipts.
 
 #### Limit the tool schemas sent to the model
 
-Set a schema token budget for models with a smaller context window.
+Set the schema token budget for one launch or in your profile.
+
+```sh
+wairu --tool-schema-budget 2800 -p 'Inspect the test directory.'
+wairu run --tool-schema-budget 2800
+```
 
 ```toml
 [wairu.protocol]
@@ -171,8 +176,12 @@ The model discovers other permitted tools with `find_tools`. Its result reports
 which tools fit and will be callable on the next step. A persona that needs this
 discovery tool must allow `find_tools`.
 
-Use `/context PROMPT` to see the opening schema estimate. `wairu turn show TURN_ID`
-reports the recorded budget. Set the budget to zero for the regular catalog.
+Use `/tools schema-budget` to see the ceiling and `/tools schema-budget 2800`
+to set it for new Lite turns in the current terminal. `0` restores the regular
+catalog and `default` restores the configured ceiling. Inspect the opening
+schema estimate with `/context PROMPT` or `--preview-context` in a headless
+launch. `wairu turn show TURN_ID` reports the recorded budget. A resumed turn
+uses its original ceiling.
 Native Lite prompts use the current tool schemas as their catalog. The
 `wairu/tools/native_guidance` Grimoire spell supplies concise workspace and
 verification guidance that applies across tool rounds.

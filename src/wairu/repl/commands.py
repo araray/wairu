@@ -2981,7 +2981,7 @@ class REPLCommandHandler:
     @command(
         "tools",
         options=("all", "checks", "checks pick", "explain", "limit", "limit default", "live", "output", "receipt", "saved",
-                 "search", "sources"),
+                 "schema-budget", "schema-budget default", "search", "sources"),
         help=(
             "Inspect the session tool catalog and explain availability\n"
             "/tools all             Include persona-blocked tools\n"
@@ -2993,6 +2993,7 @@ class REPLCommandHandler:
             "/tools output [TURN [ARTIFACT [OFFSET]]]    Browse or read verified retained output\n"
             "/tools receipt NUMBER [--turn TURN_ID] [--output]    Open one exact result and its timings\n"
             "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a tool inventory and provider outcomes\n"
+            "/tools schema-budget [TOKENS|default]    Limit estimated tool schema tokens for new Lite turns\n"
             "/tools search TERMS    Search names, sources, and descriptions\n"
             "/tools sources [SOURCE]    Show readiness or one integration's details"
         ),
@@ -3004,6 +3005,8 @@ class REPLCommandHandler:
             parts = args.split(maxsplit=1)
             if parts and parts[0].casefold() == "limit":
                 report = self._tool_limit_report(parts[1].strip() if len(parts) == 2 else "")
+            elif parts and parts[0].casefold() == "schema-budget":
+                report = self._tool_schema_budget_report(parts[1].strip() if len(parts) == 2 else "")
             elif parts and parts[0].casefold() == "live":
                 raise ValueError("Use /tools live in AVUI during an approved local shell command.")
             elif parts and parts[0].casefold() == "output":
@@ -3030,6 +3033,17 @@ class REPLCommandHandler:
         if dispatcher is not None and not dispatcher.coding_loop:
             limit = min(limit, 1)
         return f"Tool rounds per new Lite turn · {limit}"
+
+    def _tool_schema_budget_report(self, value: str) -> str:
+        if value.casefold() == "default":
+            self.session.set_tool_schema_budget(None)
+        elif value:
+            if not value.isdecimal():
+                raise ValueError("Use /tools schema-budget [TOKENS|default] with a non-negative integer.")
+            self.session.set_tool_schema_budget(int(value))
+        budget = self.session.tool_schema_budget
+        label = f"{budget} estimated tokens" if budget else "off"
+        return f"Tool schema budget per new Lite turn · {label}"
 
     @command("diff", options=("workspace", "workspace --staged", "workspace --unstaged", "workspace --path",
                               "--operation", "--page"),

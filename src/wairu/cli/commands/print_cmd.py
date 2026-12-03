@@ -226,6 +226,7 @@ def print_command(
     effort: str | None = None,
     route: str | None = None,
     tool_round_limit: int | None = None,
+    tool_schema_budget_override: int | None = None,
     require_check: str | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
@@ -403,7 +404,9 @@ def print_command(
     try:
         offload_policy = offload_shell_feedback_from_config(protocol_section)
         offload_shell_feedback = record_turn and offload_policy
-        tool_schema_budget = tool_schema_budget_from_config(protocol_section)
+        tool_schema_budget = tool_schema_budget_from_config(
+            protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
+        )
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
         if reserve_check_round:
             check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
@@ -448,6 +451,9 @@ def print_command(
         return EXIT_FATAL
     if tool_round_limit is not None and effective_engine != "lite":
         print("Error: --max-tool-rounds requires --engine lite.", file=sys.stderr)
+        return EXIT_FATAL
+    if tool_schema_budget_override is not None and effective_engine != "lite":
+        print("Error: --tool-schema-budget requires --engine lite.", file=sys.stderr)
         return EXIT_FATAL
     if effort is not None:
         effort = effort.casefold()
@@ -672,6 +678,10 @@ def print_command(
                 ):
                     print("Error: Resume with the recorded tool round limit.", file=sys.stderr)
                     return EXIT_FATAL
+                tool_schema_budget = receipts.opened.get("tool_schema_budget", 0)
+                if tool_schema_budget_override is not None and tool_schema_budget_override != tool_schema_budget:
+                    print("Error: Resume with the recorded tool schema budget.", file=sys.stderr)
+                    return EXIT_FATAL
                 if "headless_route" in receipts.opened:
                     saved_route = read_route_record(receipts.opened["headless_route"])
                     selected = saved_route.choice
@@ -885,7 +895,7 @@ def print_command(
                 approval_callback=approval_callback,
                 **({"tool_catalog_permission": approval_callback.can_advertise} if approval_catalog is not None else {}),
                 tool_role=tool_role,
-                coding_loop=journaled or coding_loop_from_config(protocol_section),
+                coding_loop=journaled or coding_loop_from_config(protocol_section, schema_budget=tool_schema_budget),
                 **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
                 **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
                 **({"receipts": receipts} if receipts else {}),

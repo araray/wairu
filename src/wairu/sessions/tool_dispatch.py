@@ -455,9 +455,10 @@ def native_tool_feedback_supported(client, mode: str = "auto") -> bool:
     )
 
 
-def coding_loop_from_config(section: Any) -> bool:
+def coding_loop_from_config(section: Any, *, schema_budget: int | None = None) -> bool:
     """Enable dependent tool rounds for the coding loop or a configured schema budget."""
-    return isinstance(section, dict) and (section.get("tool_loop") == "coding" or bool(tool_schema_budget_from_config(section)))
+    return (isinstance(section, dict) and section.get("tool_loop") == "coding"
+            or bool(tool_schema_budget_from_config(section, override=schema_budget)))
 
 
 def tool_role_mode_from_config(section: Any) -> str:
@@ -2797,6 +2798,8 @@ class ToolDispatcher:
         return []
 
     def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0):
+        if max_tool_rounds == 0:
+            return None
         candidates = self._deferred_candidates(entries, max_tool_rounds, schema_budget=schema_budget)
         if not schema_budget:
             return DeferredTools(candidates, self._is_tool_allowed) if candidates else None

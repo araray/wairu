@@ -17,8 +17,8 @@ _ACTIVE_LIMIT = 12
 _WORDS = re.compile(r"[^\W_]+")
 
 
-def tool_schema_budget_from_config(section: object) -> int:
-    budget = section.get("tool_schema_budget", 0) if isinstance(section, dict) else 0
+def tool_schema_budget_from_config(section: object, *, override: int | None = None) -> int:
+    budget = override if override is not None else (section.get("tool_schema_budget", 0) if isinstance(section, dict) else 0)
     if type(budget) is not int or budget < 0:
         raise ValueError("wairu.protocol.tool_schema_budget must be a non-negative integer")
     return budget

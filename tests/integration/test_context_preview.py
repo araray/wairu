@@ -42,10 +42,11 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         profile.write_text(profile.read_text().replace(
             'default_provider="deepseek"', 'default_provider="openrouter"',
         ).replace('[providers.deepseek]', '[providers.openrouter]').replace(
-            '[wairu.protocol]\n', '[wairu.protocol]\ntool_schema_budget=3072\n',
+            '[wairu.protocol]\n', '[wairu.protocol]\ntool_schema_budget=10\n',
         ) +
             '\n[wairu.hooks]\nsession_start="touch session-started"\n')
         common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--record-turn",
+                  "--tool-schema-budget", "3072",
                   "--model", f"openrouter:{fixture.MODEL}", "--swarm", "--allowed-tools", "run_command,agent_swarm,edit_file",
                   "--require-check", check, "-p", draft]
 
@@ -401,7 +402,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
         profile = tmp_path / "wairu.toml"
         with profile.open("a") as config:
             if schema_budget:
-                config.write(f"tool_schema_budget={schema_budget}\n")
+                config.write("tool_schema_budget=10\n")
             config.write('\n[wairu.compaction]\nauto="literal"\n')
             config.write('\n[wairu.project]\nscoped_instructions = true\n[wairu.mcp.servers.demo]\ndeferred = true\n')
             config.write(f'command = {json.dumps(sys.executable)}\n')
@@ -412,12 +413,18 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
                          'default_model="team/default"\nfallback_context_length=16384\n')
         entry = Path(sys.executable).with_name("wairu")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--record-turns",
-                   "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "context"]
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "context",
+                   "--tool-schema-budget", "0"]
         session = tmp_path / "sessions" / "context.json"
         journal = tmp_path / "home/.local/share/wairu/journal/sessions.sqlite3"
         with Peer(command, env, workspace, 65, tmp_path / "terminal.log") as peer:
             peer.terminal(b"Enter sends")
             count = len(script.requests)
+            peer.send(b"/tools schema-budget\r")
+            peer.terminal("Tool schema budget per new Lite turn · off".encode())
+            if schema_budget:
+                peer.send(f"/tools schema-budget {schema_budget}\r".encode())
+                peer.terminal(f"Tool schema budget per new Lite turn · {schema_budget} estimated tokens".encode())
             peer.send(b"/context\r")
             peer.terminal(b"No context from a completed interaction")
             peer.send(f"/context {first}\r".encode())
@@ -477,6 +484,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             assert peer.process.wait(timeout=15) == 0
         with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as db:
             assert db.execute("SELECT count(*) FROM events WHERE kind='turn.closed'").fetchone() == (2,)
+            openings = db.execute("SELECT body FROM events WHERE kind='turn.opened'").fetchall()
+            assert [json.loads(body).get("tool_schema_budget", 0) for (body,) in openings] == [schema_budget] * 2
         assert not (journal.parent / "traces").exists()
         assert not calls.exists() and not script.failures
 
@@ -508,6 +517,9 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
             messages, tools = request["messages"], request.get("tools", ())
             if fixture.TITLE in json.dumps(messages) and not tools:
                 return "Tool schema budget fixture"
+            if "Answer without tools." in messages[-1]["content"]:
+                assert not tools
+                return "No tools needed."
             names = {item["function"]["name"] for item in tools}
             size = estimate_tool_schema_tokens(tools, counter=EstimateCounter())
             self.sizes[self.mode].append(size)
@@ -555,19 +567,26 @@ main()
                 "--allowed-tools", "edit_file,run_command"]
         open_turn = ["--record-turn", "-p", "Read evidence.txt with both file readers."]
         entry = Path(sys.executable).with_name("wairu")
-        code, timed_out, output, error = fixture.invoke(entry, [*args, *open_turn], env, workspace, 45)
+        config.write_text(original + "tool_schema_budget=10\n")
+        code, timed_out, output, error = fixture.invoke(
+            entry, [*args, *open_turn, "--tool-schema-budget", "0"], env, workspace, 45,
+        )
         assert code == 0 and not timed_out, error.decode()
         assert json.loads(output)["response"] == "Verified both file reads."
 
         script.mode = "compact"
-        config.write_text(original.replace('tool_loop="coding"', f"tool_schema_budget={budget}"))
-        code, timed_out, _, error = fixture.invoke(sys.executable, ["-c", cut, *args, *open_turn], env, workspace, 45)
+        code, timed_out, _, error = fixture.invoke(
+            sys.executable, ["-c", cut, *args, *open_turn, "--tool-schema-budget", str(budget)], env, workspace, 45,
+        )
         assert code == 75 and not timed_out, error.decode()
         assert len(script.sizes["compact"]) == 2
         match = re.search(r"Recorded coding turn ([a-f0-9]{32})", error.decode())
         assert match is not None
         config.write_text(original)
         resume = [*args, "--resume-turn", match[1]]
+        code, timed_out, _, error = fixture.invoke(entry, [*resume, "--tool-schema-budget", "0"], env, workspace, 45)
+        assert code == 1 and not timed_out and b"recorded tool schema budget" in error
+        assert len(script.sizes["compact"]) == 2
         code, timed_out, output, error = fixture.invoke(entry, resume, env, workspace, 45)
         assert code == 0 and not timed_out, (output.decode(), error.decode())
         assert json.loads(output)["response"] == "Verified both file reads."
@@ -581,3 +600,10 @@ main()
         assert code == 1 and not timed_out, error.decode()
         assert json.loads(output)["state"] == "tool_schema_budget_exceeded"
         assert len(script.requests) == previous
+
+        code, timed_out, output, error = fixture.invoke(
+            entry, [*args, "--record-turn", "--max-tool-rounds", "0", "-p", "Answer without tools."], env, workspace, 45,
+        )
+        assert code == 0 and not timed_out, error.decode()
+        assert json.loads(output)["response"] == "No tools needed."
+        assert len(script.requests) == previous + 1 and not script.failures

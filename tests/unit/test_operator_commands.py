@@ -200,6 +200,28 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
         parse_council_draft("What follows an escape?\x1b[1A")
 
 
+async def test_tools_schema_budget_can_override_disable_and_restore_the_profile(capsys):
+    from types import SimpleNamespace
+
+    from wairu.repl.session import REPLSession
+
+    session = REPLSession(engine="lite", tool_schema_budget_override=3200)
+    session._config = {"wairu": {"protocol": {"tool_schema_budget": 2800}}}
+    dispatcher = session._tool_dispatcher = SimpleNamespace(tool_schema_budget=3200, coding_loop=True)
+    handler = REPLCommandHandler(session)
+
+    assert await handler.handle("/tools schema-budget")
+    assert "3200 estimated tokens" in capsys.readouterr().out
+    assert await handler.handle("/tools schema-budget 0")
+    assert "· off" in capsys.readouterr().out
+    assert dispatcher.tool_schema_budget == 0 and dispatcher.coding_loop is False
+    assert await handler.handle("/tools schema-budget -2")
+    assert "non-negative integer" in capsys.readouterr().out and session.tool_schema_budget == 0
+    assert await handler.handle("/tools schema-budget default")
+    assert "2800 estimated tokens" in capsys.readouterr().out
+    assert dispatcher.tool_schema_budget == session.tool_schema_budget == 2800 and dispatcher.coding_loop is True
+
+
 async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_checkout(tmp_path, monkeypatch, capsys):
     from wairu.repl.session import REPLSession
     from wairu.sessions.required_check import read_workspace_check, read_workspace_check_selection

@@ -853,7 +853,7 @@ class WairuAvui:
                 return
             else:
                 self.inspection = asyncio.create_task(self._inspect_turn_recovery(token, args))
-        elif token == "tools" and command.casefold().split(maxsplit=2)[1:2] != ["limit"]:
+        elif token == "tools" and command.casefold().split(maxsplit=2)[1:2] not in (["limit"], ["schema-budget"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return

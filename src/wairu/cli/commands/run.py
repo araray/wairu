@@ -132,6 +132,7 @@ def run_command(
     route: str | None = None,
     response_schema: "ResponseSchema | None" = None,
     tool_round_limit: int | None = None,
+    tool_schema_budget_override: int | None = None,
     required_check: str | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
@@ -324,6 +325,8 @@ def run_command(
                 **({"response_schema": response_schema} if response_schema is not None else {}),
                 **({"required_check": check_selection} if check_selection is not None else {}),
                 **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
+                **({"tool_schema_budget_override": tool_schema_budget_override}
+                   if tool_schema_budget_override is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
                 **({"trace_workers": True} if trace_workers else {}),
                 **({"trace_http": True} if trace_http else {}),
@@ -401,6 +404,7 @@ async def _run_interactive(
     response_schema: "ResponseSchema | None" = None,
     scoped_instructions_default: bool = False,
     tool_round_limit: int | None = None,
+    tool_schema_budget_override: int | None = None,
     required_check: RequiredCheckOverride = None,
 ) -> SessionSelection | FreshConversation | None:
     """
@@ -428,6 +432,7 @@ async def _run_interactive(
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
         tool_round_limit = fresh.tool_round_limit
+        tool_schema_budget_override = fresh.tool_schema_budget_override
         required_check = fresh.required_check_override
         launch_effort = None
         named_launch_route = None
@@ -614,6 +619,7 @@ async def _run_interactive(
         **({"response_schema": response_schema} if response_schema is not None else {}),
         **({"required_check": required_check} if required_check is not None else {}),
         **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
+        **({"tool_schema_budget_override": tool_schema_budget_override} if tool_schema_budget_override is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool and receipts is None else {}),

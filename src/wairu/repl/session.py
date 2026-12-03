@@ -142,6 +142,7 @@ class FreshConversation:
     reloading: bool = False
     tool_round_limit: int | None = None
     required_check_override: RequiredCheckOverride = field(default=None, repr=False)
+    tool_schema_budget_override: int | None = None
 
 
 class _UnavailableReply(str):
@@ -278,6 +279,7 @@ class REPLSession:
         tool_round_limit: int | None = None,
         required_check: RequiredCheckOverride = None,
         route_sources: dict[str, str] | None = None,
+        tool_schema_budget_override: int | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
@@ -291,6 +293,7 @@ class REPLSession:
         self._tool_round_limit = (
             max_tool_rounds_from_config({"max_tool_rounds": tool_round_limit}) if tool_round_limit is not None else None
         )
+        self._tool_schema_budget_override = tool_schema_budget_override
         self._owns_provider_keys = provider_keys is None
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
@@ -1142,6 +1145,7 @@ class REPLSession:
             reloading=reloading,
             tool_round_limit=self._tool_round_limit,
             required_check_override=self._required_check_override,
+            tool_schema_budget_override=self._tool_schema_budget_override,
         )
         return pending
 
@@ -2973,8 +2977,10 @@ class REPLSession:
                 hooks=self._hook_runner,
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
-                coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
-                tool_schema_budget=tool_schema_budget_from_config(self._wairu_config_section("protocol")),
+                coding_loop=self._record_coding_turns or coding_loop_from_config(
+                    self._wairu_config_section("protocol"), schema_budget=self.tool_schema_budget,
+                ),
+                tool_schema_budget=self.tool_schema_budget,
                 max_tool_rounds=self.tool_round_limit,
                 tool_limit_synthesis=True,
                 local_skills=True,
@@ -3858,6 +3864,22 @@ class REPLSession:
         self._tool_round_limit = limit
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.max_tool_rounds = rounds
+
+    @property
+    def tool_schema_budget(self) -> int:
+        return tool_schema_budget_from_config(
+            self._wairu_config_section("protocol"), override=self._tool_schema_budget_override,
+        )
+
+    def set_tool_schema_budget(self, limit: int | None) -> None:
+        protocol = self._wairu_config_section("protocol")
+        budget = tool_schema_budget_from_config(protocol, override=limit)
+        self._tool_schema_budget_override = limit
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.tool_schema_budget = budget
+            self._tool_dispatcher.coding_loop = self._record_coding_turns or coding_loop_from_config(
+                protocol, schema_budget=budget,
+            )
 
     def _reserved_check_fields(self, rounds: int) -> dict:
         if rounds < 2:
