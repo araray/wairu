@@ -126,7 +126,7 @@ def valid_tool_inventory(inventory) -> bool:
     if counts["requested"] <= _ROW_LIMIT and inventory["request_sha256"] != contract_digest({"tools": inventory["requested"]}):
         return False
     if any(not _labels(row, _POLICY_FIELDS) or row["exposure"] not in {
-        "prepared", "withheld", "on demand", "persona blocked",
+        "prepared", "withheld", "on demand", "persona blocked", "approval blocked",
     } for row in inventory["catalog"]) or any(not _labels(row, _SOURCE_FIELDS) for row in inventory["sources"]):
         return False
     return inventory["sha256"] == contract_digest({key: value for key, value in inventory.items() if key != "sha256"})

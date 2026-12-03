@@ -50,7 +50,7 @@ from functools import partial
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from wairu.credentials import CredentialError, provider_instance_name
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
@@ -64,7 +64,7 @@ from wairu.repl.startup_route import (
     read_route_record,
     validate_launch_route,
 )
-from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
+from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
 from wairu.sessions.coding_program_contract import (
     EXIT_PROGRAM_APPROVAL_REQUIRED,
@@ -596,6 +596,9 @@ def print_command(
     direct_opening = None
     exit_code = EXIT_FATAL
     run_engine = _resolve_headless_engine(effective_engine, resolved_prompt)
+    approval_catalog = HEADLESS_APPROVAL_CATALOG_VERSION if (
+        run_engine == "lite" and not review_tools and (not journaled or CODING_RECEIPT_VERSION > 1)
+    ) else None
     try:
         receipts = (
             CodingReceipts(
@@ -626,6 +629,7 @@ def print_command(
                 headless_cancellation = receipts.cancellation_enabled
                 headless_pause = receipts.opened.get("headless_pause") is True
                 review_tools = receipts.opened.get("headless_review") is True
+                approval_catalog = receipts.opened.get("headless_approval_catalog")
                 allow_questions = receipts.opened.get("headless_questions") is True
                 cancellation = pending_cancellation(receipts) if headless_cancellation else None
                 if receipts.cancelled or cancellation:
@@ -760,6 +764,7 @@ def print_command(
                     **({"headless_cancellation": True} if headless_cancellation else {}),
                     **({"headless_pause": True} if headless_pause else {}),
                     **({"headless_review": True} if review_tools else {}),
+                    **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                     **({"headless_questions": True} if allow_questions else {}),
                     **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                 }
@@ -837,6 +842,7 @@ def print_command(
                         **({"headless_cancellation": True} if headless_cancellation else {}),
                         **({"headless_pause": True} if headless_pause else {}),
                         **({"headless_review": True} if review_tools else {}),
+                        **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
                            if allow_questions else {}),
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
@@ -876,6 +882,7 @@ def print_command(
                 **({"stream": stream} if stream else {}),
                 **({"response_schema": response_schema} if response_schema else {}),
                 approval_callback=approval_callback,
+                **({"tool_catalog_permission": approval_callback.can_advertise} if approval_catalog is not None else {}),
                 tool_role=tool_role,
                 coding_loop=journaled or coding_loop_from_config(protocol_section),
                 **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
@@ -1088,6 +1095,7 @@ async def _run_headless(
     opening_preview: dict | None = None,
     draft_context=None,
     key_from_dotenv: tuple[Path, str] | None = None,
+    tool_catalog_permission: Callable[[Any], bool] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -1262,6 +1270,10 @@ async def _run_headless(
         prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None
         native_tools = native_tool_feedback_supported(llmcore, tool_role)
         tools_for_prompt = [] if native_tools and not max_tool_rounds else tools
+        if tool_catalog_permission is not None:
+            tools_for_prompt = [td for td in tools_for_prompt
+                                if (persona_tool_allow is None or td.name in persona_tool_allow)
+                                and tool_catalog_permission(rune_catalog.inspect_policy(td) if rune_catalog else td)]
         recall = None
         if not opening_preview and draft_context is None and (
             (prompt_profile in HEADLESS_RECALL_PROMPT_VERSIONS and saved_prompt is None)
@@ -1286,6 +1298,7 @@ async def _run_headless(
             local_skills=True,
             skilldocs=runtime.skilldocs,
             approval_callback=approval_callback,
+            tool_catalog_permission=tool_catalog_permission,
             # Single-turn mode: feed denials back so the model can still
             # produce a final answer within this turn (REPL semantics).
             defer_pending_approvals=False,

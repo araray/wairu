@@ -142,6 +142,9 @@ def test_openrouter_budget_verifies_the_charge_before_the_native_edit(coding, re
     if reject_charge:
         billing["is_byok"] = True
     result = invoke(*start)
+    offered = {item["function"]["name"] for item in wire[0]["tools"]}
+    assert {"edit_file", "read_file_lines"} <= offered
+    assert not {"patch_file", "patch_files", "run_command"} & offered
     report = json.loads(invoke("budget", "show", budget, "--attempts").output)
     if reject_charge:
         assert result.exit_code != 0 and "budget_unconfirmed" in result.output
@@ -156,6 +159,10 @@ def test_openrouter_budget_verifies_the_charge_before_the_native_edit(coding, re
     workspace = str(Path.cwd())
     [turn] = journal.streams(workspace, "coding")
     rows = journal.events(workspace, "coding", turn["id"])
+    [opened] = [row["body"] for row in rows if row["kind"] == "turn.opened"]
+    assert opened["headless_approval_catalog"] == 1
+    catalog = next(row["body"]["tool_inventory"]["catalog"] for row in rows if row["kind"] == "attempt.started")
+    assert next(row["exposure"] for row in catalog if row["name"] == "patch_file") == "approval blocked"
     assert sum(row["kind"] == "effect.started" for row in rows) == 1
     usage = invoke("turn", "usage", turn["id"], "--json")
     assert usage.exit_code == 0, usage.output
@@ -163,6 +170,38 @@ def test_openrouter_budget_verifies_the_charge_before_the_native_edit(coding, re
     reopened = invoke("--resume-turn", turn["id"], "--output-format", "json")
     assert reopened.exit_code == 0, reopened.output
     assert json.loads(reopened.output)["response"] == "Updated the file." and len(wire) == len(accounting) == 2
+
+
+def test_openrouter_repairs_a_proposal_for_an_unadvertised_headless_tool(coding, router_script):
+    invoke, start, budget, source, wire, accounting, _ = coding
+
+    def respond(body):
+        offered = {item["function"]["name"] for item in body["tools"]}
+        assert "edit_file" in offered and "patch_file" not in offered
+        if len(wire) == 3:
+            assert source.read_text() == "answer = 1\n"
+            assert [item["tool_call_id"] for item in body["messages"] if item["role"] == "tool"] == ["allowed"]
+            return 200, [({"content": "Updated the file."}, "stop")]
+        assert len(wire) in (1, 2) and source.read_text() == "answer = 0\n"
+        if len(wire) == 1:
+            name, identity = "patch_file", "blocked"
+            args = {"path": "fixture.py", "old_string": "answer = 0", "new_string": "answer = 9"}
+        else:
+            name, identity = "edit_file", "allowed"
+            args = {"path": "fixture.py", "edits": [{"old": "answer = 0\n", "new": "answer = 1\n"}]}
+        call = {"index": 0, "id": identity, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        return 200, [({"tool_calls": [call]}, "tool_calls")]
+
+    router_script["respond"] = respond
+    result = invoke(*start)
+    assert result.exit_code == 0, result.output
+    turn = json.loads(result.stdout)["turn_id"]
+    rows = default_journal().events(str(Path.cwd()), "coding", turn)
+    assert sum(row["kind"] == "effect.started" for row in rows) == 1
+    [rejection] = [row["body"]["tool_rejection"] for row in rows if row["body"].get("tool_rejection")]
+    assert rejection["issue"]["code"] == "unadvertised_tool" and rejection["repair"] is True
+    assert len(wire) == len(accounting) == 3 and source.read_text() == "answer = 1\n"
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
 
 
 @pytest.mark.parametrize("effort", [None, "low"], ids=["default", "low"])
@@ -188,6 +227,9 @@ def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resu
     [turn] = journal.streams(workspace, "coding")
     options = ("--engine", "lite", "--model", f"router-fixture:{MODEL}", "--resume-turn", turn["id"],
                "--output-format", "json", "--allowed-tools", "edit_file")
+    changed_policy = invoke(*options[:-1], "edit_file,patch_file")
+    assert changed_policy.exit_code == 1 and "contract_changed" in changed_policy.output
+    assert len(wire) == 1 and source.read_text() == "answer = 0\n"
     with journal.transaction(write=True) as db:
         [original] = db.execute("SELECT receipt FROM spend_attempts WHERE budget=?", (budget,)).fetchone()
         altered = {**json.loads(original), "reported_fee_usd": "0.0000003565"}
@@ -201,6 +243,7 @@ def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resu
     resumed = invoke(*options)
     assert resumed.exit_code == 0, resumed.output
     assert source.read_text() == "answer = 1\n" and len(wire) == len(accounting) == 2
+    assert all("patch_file" not in {tool["function"]["name"] for tool in body["tools"]} for body in wire)
     rows = journal.events(workspace, "coding", turn["id"])
     assert sum(row["kind"] == "attempt.reconciled" for row in rows) == 1
     assert sum(row["kind"] == "effect.started" for row in rows) == 1

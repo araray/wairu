@@ -1989,6 +1989,7 @@ class ToolDispatcher:
         tools: Optional[list[Any]] = None,
         sources: Optional[list["ToolSource"]] = None,
         approval_callback: Optional[ApprovalCallback] = None,
+        tool_catalog_permission: Callable[[Any], bool] | None = None,
         workspace_edit_permission: Callable[[str, str], bool] | None = None,
         defer_pending_approvals: bool = True,
         retry_policy: Optional[RetryPolicy] = None,
@@ -2086,6 +2087,7 @@ class ToolDispatcher:
         # PR-1: additional tool sources aggregated with the direct tool list.
         self._sources: list[Any] = list(sources or [])
         self._approval_callback = approval_callback
+        self._tool_catalog_permission = tool_catalog_permission
         self._workspace_edit_permission = workspace_edit_permission
         self._defer_pending_approvals = defer_pending_approvals
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
@@ -2221,6 +2223,11 @@ class ToolDispatcher:
         """Whether ``tool_name`` is permitted by the active allowlist (F7)."""
         return self._tool_allowlist is None or tool_name in self._tool_allowlist
 
+    def _tool_is_advertisable(self, definition) -> bool:
+        return self._is_tool_allowed(definition.name) and (
+            self._tool_catalog_permission is None or self._tool_catalog_permission(definition)
+        )
+
     @contextmanager
     def capture(self, recorder: "TraceRecorder"):
         """Use a single recorder for the current turn while the host owns the dispatcher."""
@@ -2299,10 +2306,13 @@ class ToolDispatcher:
         """Project known tools and their current policy without activating sources."""
         omissions = []
         entries = self._aggregate_tools(preview_omissions=omissions, cached_only=True)
+        projected = self._tool_catalog_permission is not None and self._rune_catalog is not None
+        if projected:
+            entries = [(self._rune_catalog.inspect_policy(td), source) for td, source in entries]
         deferred = {tool.name for tool in self._deferred_candidates(
             entries, self.max_tool_rounds, schema_budget=self.tool_schema_budget,
         )}
-        return self._tool_inventory_rows(entries, deferred, inspect_policy=True), omissions
+        return self._tool_inventory_rows(entries, deferred, inspect_policy=not projected), omissions
 
     def _tool_inventory_rows(self, entries, deferred, *, inspect_policy=False):
         from wairu.plugins.base import WairuPlugin
@@ -2326,11 +2336,15 @@ class ToolDispatcher:
             else:
                 owner = getattr(definition.handler, "__self__", None)
                 origin = owner.name if isinstance(owner, WairuPlugin) else "plugins"
-            allowed = self._is_tool_allowed(definition.name)
+            exposure = "on demand" if definition.name in deferred else "eligible"
+            if not self._is_tool_allowed(definition.name):
+                exposure = "persona blocked"
+            elif not self._tool_is_advertisable(definition):
+                exposure = "approval blocked"
             tools.append({
                 "name": definition.name, "source": origin, "risk": definition.risk_level,
                 "approval": "ask" if definition.requires_approval else "no per-call prompt",
-                "exposure": "persona blocked" if not allowed else "on demand" if definition.name in deferred else "eligible",
+                "exposure": exposure,
                 "rune": definition.rune_id, "permissions": tuple(definition.permissions),
                 "description": definition.description, "execution_target": definition.execution_target,
             })
@@ -2666,7 +2680,7 @@ class ToolDispatcher:
         if (self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
                 and all(td.name != FIND_TOOLS for td, _ in entries)):
             return [
-                td for td, source in entries if self._is_tool_allowed(td.name) and (
+                td for td, source in entries if self._tool_is_advertisable(td) and (
                     (isinstance(source, MCPToolSource) and source.deferred)
                     or (schema_budget and td.name not in EAGER_CODING_TOOLS)
                 )
@@ -2683,7 +2697,7 @@ class ToolDispatcher:
 
         hidden = {td.name for td in candidates}
         eager = convert_tools_to_llmcore([
-            td for td, _ in entries if td.name not in hidden and self._is_tool_allowed(td.name)
+            td for td, _ in entries if td.name not in hidden and self._tool_is_advertisable(td)
         ])
         available = {tool.name: tool for tool in convert_tools_to_llmcore(candidates)}
         counter = EstimateCounter()
@@ -2715,6 +2729,8 @@ class ToolDispatcher:
         entries = await asyncio.to_thread(
             self._aggregate_tools, local_only=bool(planning), preview_omissions=omissions,
         )
+        registered_tools = ({id(td) for td, _ in entries}
+                            if self._tool_catalog_permission is not None and self._rune_catalog is not None else set())
         plan_tool = None
         if planning:
             if not self.supports_planning():
@@ -2745,11 +2761,14 @@ class ToolDispatcher:
                 omissions.append("The program tool requires sandbox admission at send time")
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))
+        if registered_tools:
+            entries = [(self._rune_catalog.inspect_policy(td) if id(td) in registered_tools else td, source)
+                       for td, source in entries]
         if self.coding_loop:
             entries = [(_coding_file_defaults(td, source), source) for td, source in entries]
         deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
                                           schema_budget=0 if planning else self.tool_schema_budget)
-        definitions = ([td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
+        definitions = ([td for td, _ in entries if td is plan_tool or self._tool_is_advertisable(td)]
                        if self.max_tool_rounds else [])
         if deferred:
             definitions = [td for td in definitions if td.name not in deferred.definitions]
@@ -3185,12 +3204,8 @@ class ToolDispatcher:
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         if self.coding_loop:
             tool_entries = [(_coding_file_defaults(td, source), source) for td, source in tool_entries]
-        # F7: hide tools the active persona disallows from the advertised list
-        # (the model never sees them).  The FULL entry list is still passed to
-        # the execution round so a disallowed tool called anyway resolves to a
-        # real definition and is blocked with a typed error there, not merely
-        # reported as "unknown".
-        advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name) or td is plan_tool]
+        # Keep blocked definitions available for diagnosis if a model invents a call.
+        advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         schema_budget = 0 if planning else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
         )
@@ -3500,6 +3515,8 @@ class ToolDispatcher:
             bound, source = self._resolve_tool("run_command", tool_entries)
             if source is None and _is_builtin_shell(bound) and bound.execution_target != "remote":
                 check_tool = next((tool for tool in llmcore_tools or () if tool.name == "run_command"), None)
+                if self._tool_catalog_permission is not None and not self._tool_catalog_permission(bound):
+                    raise UnsettledTurn("verification_approval_unavailable", "The required check needs run_command approval")
         if reserves_check and check_tool is None:
             raise UnsettledTurn("contract_changed", "A reserved check requires the built-in local shell tool")
         if reserves_check and start == 0 and (checkpoint := await asyncio.to_thread(
@@ -4020,7 +4037,7 @@ class ToolDispatcher:
             moderation_reason = await self._moderate_model_output(response_text, tool_calls)
             round_options = {
                 "advertised_names": {tool.name for tool in llmcore_tools or []}
-                if self.coding_loop or peers
+                if self.coding_loop or peers or self._tool_catalog_permission is not None
                 else None,
                 "tools_executed": tools_executed,
                 "pending_approvals": pending_approvals,
@@ -6022,17 +6039,16 @@ class ToolDispatcher:
                 )
                 continue
 
-            # F7 security boundary: enforce the persona tool allowlist at
-            # EXECUTION.  The tool is hidden from advertisement, but a model
-            # that calls it anyway (hallucination, replayed history) is
-            # stopped here — before approval, hooks, or the handler run.
-            if not self._is_tool_allowed(call["name"]) or (
-                advertised_names is not None and call["name"] not in advertised_names
-            ):
-                logger.warning(
-                    "Blocked disallowed tool call %r (not in active persona allowlist)",
-                    call["name"],
-                )
+            name = call["name"]
+            blocked = None
+            if not self._is_tool_allowed(name):
+                blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
+            elif self._tool_catalog_permission is not None and not self._tool_catalog_permission(tool_def):
+                blocked = f"Tool {name!r} requires approval unavailable in this headless run"
+            elif advertised_names is not None and name not in advertised_names:
+                blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
+            if blocked:
+                logger.warning("%s", blocked)
                 if recorder:
                     recorder.tool_event("call.denied", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "denied")
@@ -6040,7 +6056,7 @@ class ToolDispatcher:
                     {
                         "tool_name": call["name"],
                         "call_id": call["id"],
-                        **tool_failure("denied", TOOL_NOT_ALLOWED_ERROR.format(name=call["name"])),
+                        **tool_failure("denied", blocked),
                     }
                 )
                 continue

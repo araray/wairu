@@ -90,6 +90,7 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
                     assert time.monotonic() < deadline
                     time.sleep(.03)
                 identifier = streams[0]["id"]
+                assert tool in {item["function"]["name"] for item in script.requests[0]["body"]["tools"]}
                 review = cli("turn", "approval", identifier)
                 request_id, cursor = review["request_id"], review["through_seq"]
                 assert review["arguments"] == arguments and review["state"] == "pending"

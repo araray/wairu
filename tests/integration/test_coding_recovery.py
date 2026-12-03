@@ -198,6 +198,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
         print_cmd.CODING_RECEIPT_VERSION = 1
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
+    if (workspace / "legacy-approval-catalog").exists():
+        from wairu.cli.commands import print_cmd
+
+        print_cmd.HEADLESS_APPROVAL_CATALOG_VERSION = None
     historic_reader = workspace / "historic-reader"
     historic_shell = (workspace / "historic-shell-excerpt").exists()
     historic_shell_schema = (workspace / "historic-shell-schema").exists()
@@ -2572,6 +2576,7 @@ def test_recorded_tool_effects_join_their_own_journal_and_export_without_private
     trace = workspace / "tool trace.jsonl"
     flags = ["--record-turn", "-p", PROMPT, "--trace-file", str(trace)]
     if denied:
+        (workspace / "legacy-approval-catalog").touch()
         (workspace / "deny-patch").touch()
         flags.extend(["--permission-mode", "deny-all"])
     else:
@@ -3364,7 +3369,13 @@ def test_reserved_headless_round_preserves_exact_command_and_policy(workspace, c
     if case == "denied":
         options += ["--allowed-tools", "patch_file"]
     code, result, diagnostics = run_host(workspace, [*options, "-p", PROMPT])
-    expected = {"wrong": "missing", "denied": "denied", "already-passed": "passed"}[case]
+    if case == "denied":
+        assert code == 1 and result["state"] == "verification_approval_unavailable", (result, diagnostics)
+        assert "run_command approval" in result["detail"]
+        assert not (workspace / "checks").exists() and not (workspace / "requests").exists()
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        return
+    expected = {"wrong": "missing", "already-passed": "passed"}[case]
     assert result["required_check"]["status"] == expected, (result, diagnostics)
     assert result["required_check"]["ordinary_round_limit"] == rounds - 1
     assert (code == 0) is (case == "already-passed"), (result, diagnostics)
@@ -4947,6 +4958,8 @@ def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
     from wairu.sessions.turn_undo import undo_recorded_patch
 
     write_patch_group(workspace, ["after", "after"], denied=denied)
+    if denied:
+        (workspace / "legacy-approval-catalog").touch()
     flags = ["--record-turn", "-p", PROMPT]
     code, result, _ = run_host(workspace, [*flags, "--permission-mode", "deny-all"] if denied else flags)
     assert code == 0 and result["response"] == "Reported the patch outcomes.", result

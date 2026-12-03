@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.plugins.base import ToolDefinition
+from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION
 from wairu.sessions.coding_program_contract import (
     ACP_PROGRAM_TURN_VERSION,
     HEADLESS_PROGRAM_TURN_VERSION,
@@ -953,6 +954,13 @@ class CodingReceipts(JournalWriter):
                 body["headless_review"] is not True or body.get("headless_pause") is not True
             ):
                 raise ValueError("Invalid recorded headless tool review profile")
+            if "headless_approval_catalog" in body and (
+                type(body["headless_approval_catalog"]) is not int
+                or body["headless_approval_catalog"] != HEADLESS_APPROVAL_CATALOG_VERSION
+                or self.stream_category != "coding" or version not in _HEADLESS_CODING_VERSIONS
+                or self.parent or body.get("parent_session") or body.get("headless_review")
+            ):
+                raise ValueError("Invalid recorded headless approval catalog")
             if "offload_shell_feedback" in body:
                 offload = body["offload_shell_feedback"]
                 if (

@@ -9873,6 +9873,25 @@ JSON output is a single object:
 }
 ```
 
+### Authorize tools in an unattended Lite run
+
+Lite offers tools that can run under the effective approval policy.
+Ungated tools remain available. In `default` and `allow-low`, gated
+tools need low risk or a name in `--allowed-tools`. `deny-all` removes
+gated tools, and `approve-all` allows them. The persona and workspace
+policies still apply.
+
+```sh
+wairu -p 'Edit the failing handler and run its tests' --record-turn \
+  --allowed-tools edit_file,run_command
+```
+
+An unattended required check needs authorization for `run_command`.
+The opening context preview uses the same approval filter as the live
+request. A recorded turn keeps its opening catalog policy on resume.
+Use `--review-tools` when an operator will decide gated calls during the
+run. [Review an exact proposal](#review-one-tool-call-in-a-headless-run)
+
 ### Use a named dotenv key for one headless launch
 
 ```sh

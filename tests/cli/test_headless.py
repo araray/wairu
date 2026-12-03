@@ -324,7 +324,7 @@ class TestHeadlessOutput:
         assert payload["session_id"].startswith("headless-")
         assert payload["turns"] == 1
         assert payload["tokens_used"] == 0
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": False, "ok": False}]
+        assert payload["tool_calls"] == []
 
     def test_jsonl_unrecorded_turn_keeps_incidental_output_out_of_the_stream(self, monkeypatch, make_mock_llmcore):
         llm = make_mock_llmcore(final_text="All done.")
@@ -345,7 +345,7 @@ class TestHeadlessOutput:
         assert frames[0]["type"] == "start"
         assert [frame for frame in frames if frame["type"] == "result"] == [frames[-1]]
         assert frames[-1]["result"]["response"] == "All done."
-        assert any(frame["type"] == "tool.activity" and frame["status"] == "denied" for frame in frames)
+        assert not any(frame["type"] == "tool.activity" for frame in frames)
         assert "full prompt" not in result.stdout
         assert "plugin startup chatter" in result.stderr
         assert calls == []
@@ -478,21 +478,29 @@ class TestHeadlessApprovalPolicy:
             )
         assert result.exit_code == 0
         payload = json.loads(result.stdout)
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": False, "ok": False}]
+        assert payload["tool_calls"] == []
         assert calls == []
 
-    def test_denial_still_yields_final_text(self, monkeypatch, make_mock_llmcore):
-        """A denied tool surfaces as the standard not-approved result, not a crash."""
-        llm = make_mock_llmcore(final_text="Cannot run that tool.")
-        tool, _calls = make_tool()
-        with headless_env(monkeypatch, llm, [tool]):
+    def test_headless_catalog_keeps_ungated_tools_when_approval_is_disabled(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore(first_text="Cannot run that tool.", final_text="Cannot run that tool.")
+        tool, calls = make_tool()
+        reader, read_calls = make_tool(name="local_reader", requires_approval=False)
+        catalogs = []
+        chat = llm.chat
+
+        async def capture_tools(*args, **kwargs):
+            catalogs.append([item.name for item in kwargs.get("tools") or ()])
+            return await chat(*args, **kwargs)
+
+        monkeypatch.setattr(llm, "chat", capture_tools)
+        with headless_env(monkeypatch, llm, [tool, reader]):
             result = runner.invoke(
                 app, ["-p", "list files", "--permission-mode", "deny-all"]
             )
         assert result.exit_code == 0
         assert "Cannot run that tool." in result.stdout
-        # The denial was fed back to the model (REPL semantics).
-        assert any("denied" in msg for msg in llm.chat_messages[1:])
+        assert "local_reader" in catalogs[0] and "run_command" not in catalogs[0]
+        assert not calls and not read_calls
 
 
 class TestHeadlessHooks:
