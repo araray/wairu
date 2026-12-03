@@ -1,6 +1,11 @@
 import pytest
 
-from benchmarks.chess_observations import _explicit_captures, _verification_invocation, report_activity
+from benchmarks.chess_observations import (
+    _explicit_captures,
+    _link_capture_accounting,
+    _verification_invocation,
+    report_activity,
+)
 from benchmarks.chess_verifier_feedback import perft_checkpoint_feedback, project_test_feedback
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.pytest_output import pytest_summary_counts
@@ -130,3 +135,20 @@ def test_chess_observer_selects_only_distinct_capture_paths_inside_the_trial(tmp
     for invalid in ([first, first.relative_to(root)], [alias], [outside], ["../outside.jsonl"]):
         with pytest.raises(ValueError, match="distinct native capture paths"):
             _explicit_captures(root, invalid)
+
+
+def test_chess_observer_joins_accounting_before_and_after_resume_to_original_request():
+    request = {"start": {"step": 2}}
+    requests = {11: request}
+    interrupted, resumed = {"capture": "first"}, {"capture": "resumed"}
+    dispatch = {"journal_seq": 11, "step": 2, "lookups": 3, "http_status": {"404": 3}}
+    recovery = {"journal_seq": 11, "step": 2, "lookups": 1, "http_status": {"200": 1}}
+
+    _link_capture_accounting(requests, interrupted, {
+        "accounting": [dispatch], "counts": {"attempt.accounting_pending": 1},
+    })
+    _link_capture_accounting(requests, resumed, {"accounting": [recovery, {**recovery, "step": 3}]})
+
+    assert request["accounting_lookups"] == [{"capture": "first", **dispatch}, {"capture": "resumed", **recovery}]
+    assert interrupted["accounting_lookups"] == {"handoffs": 1, "linked": 3, "unlinked": 0}
+    assert resumed["accounting_lookups"] == {"handoffs": 0, "linked": 1, "unlinked": 1}

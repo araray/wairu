@@ -15,6 +15,7 @@ from wairu.sessions.headless_compaction import (
     INTERACTIVE_COMPACTION_SKIPPED,
 )
 from wairu.sessions.hooks import valid_hook_outcome
+from wairu.sessions.trace_accounting import ACCOUNTING_PENDING
 from wairu.sessions.trace_context import compare_contexts, context_progression
 from wairu.sessions.trace_links import model_start_link
 from wairu.sessions.trace_tools import inspect_tool_surfaces
@@ -469,6 +470,22 @@ def _recorded_trial_activity(db, journal, workspace, turn_id, through):
             "tool_outcomes": report["live_tool_outcomes"]}
 
 
+def _link_capture_accounting(requests, capture, trace):
+    handoffs = trace.get("counts", {}).get(ACCOUNTING_PENDING, 0)
+    lookups = trace.get("accounting", ())
+    if not handoffs and not lookups:
+        return
+    counts = {"handoffs": handoffs, "linked": 0, "unlinked": 0}
+    for row in lookups:
+        request = requests.get(row["journal_seq"])
+        if request is None or request["start"]["step"] != row["step"]:
+            counts["unlinked"] += row["lookups"]
+            continue
+        counts["linked"] += row["lookups"]
+        request.setdefault("accounting_lookups", []).append({"capture": capture["capture"], **row})
+    capture["accounting_lookups"] = counts
+
+
 def _compare_trial_context(requests, traces):
     previous = None
     for request in requests:
@@ -664,6 +681,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
                 slowest_hooks[phase] = {"name": proposal.get("name"), "call_id": call["call_id"],
                                         "step": call["step"], **hook}
     observation = turn_usage_observation(usage)
+    accounting = [row for request in activity["model_requests"] for row in request.get("accounting_lookups", ())]
     pressure_fields = ("at", "step", "before_tokens", "after_tokens", "watermark_tokens",
                        "before_bytes", "after_bytes", "watermark_bytes", "saved_text_read_count")
     headless_cuts = [{key: event[key] for key in pressure_fields if key in event}
@@ -705,10 +723,11 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         **({"interactive_compaction": interactive_cuts} if interactive_cuts else {}),
         **({"interactive_compaction_skips": interactive_skips} if interactive_skips else {}),
         **_request_evidence(trial, activity["model_requests"]),
+        **({"accounting_lookups": accounting} if accounting else {}),
         "observed_provider_outcomes": dict(outcomes), "omitted_captures": omitted,
         "captures": [{field: capture[field] for field in (
             "capture", "state", "workspace_grade", "missing_events", "missing_provider_observations",
-            "linked_attempts", "unlinked_attempts", "duplicate_attempts",
+            "linked_attempts", "unlinked_attempts", "duplicate_attempts", "accounting_lookups",
         ) if field in capture} for capture in captures],
     }
 
@@ -825,6 +844,7 @@ def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=No
         previous = at, checkpoint
     unlinked, outcomes, seen_attempts = [], Counter(), set()
     for capture, routes in sources:
+        _link_capture_accounting(requests, capture, traces[capture["capture"]])
         capture["linked_attempts"] = capture["unlinked_attempts"] = capture["duplicate_attempts"] = 0
         for route, mark in routes:
             identifier = route["provider_attempt"]
