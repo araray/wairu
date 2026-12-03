@@ -2,6 +2,9 @@
 
 import re
 import shlex
+from pathlib import Path
+
+from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, repeated_workspace_path, resolve_workspace_path
 
 SOURCE_READ_ADVICE_VERSION = 2
 SED_GREP_ADVICE_VERSION = 1
@@ -11,6 +14,8 @@ _RANGE_BATCH_SIZE = 4
 _FILE = re.compile(r"(?:[./])?[A-Za-z0-9_.-][A-Za-z0-9_./ -]{0,255}\Z")
 _ADDRESS = re.compile(r"([1-9][0-9]{0,7})(?:,([1-9][0-9]{0,7}))?p\Z")
 _CONTEXT = re.compile(r"-([ABC])([0-9]{1,2})?\Z")
+_READ_COMMANDS = frozenset({"grep", "ls", "head"})
+_MISSING_PATH = re.compile(r"(grep|ls): (.+): No such file or directory\Z")
 
 
 def _source_file(value):
@@ -119,8 +124,7 @@ def _grep_read(arguments):
     return {"pattern": native, "path": path, "max_results": cap, **settings}
 
 
-def source_read_calls(command, available, *, version=SOURCE_READ_ADVICE_VERSION):
-    """Return advice only when every statement is a recognized source read or label."""
+def _literal_tokens(command):
     if not isinstance(command, str) or not 0 < len(command) <= 2048:
         return None
     if any(ord(character) < 32 or character in "`$#" for character in command):
@@ -128,14 +132,71 @@ def source_read_calls(command, available, *, version=SOURCE_READ_ADVICE_VERSION)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
-    calls, statement = [], []
-    pages = 0
     try:
-        tokens = list(lexer)
+        return list(lexer)
     except ValueError:
+        return None
+
+
+def shell_workspace_feedback(command, payload, root: Path, allowed_dirs: list[str]):
+    """Add checked path hints to a failed local shell read's existing result."""
+    if type(payload.get("returncode")) is not int or payload["returncode"] <= 0 or payload.get("timed_out"):
+        return payload
+    stderr = payload.get("stderr")
+    if not isinstance(stderr, str) or "No such file or directory" not in stderr:
+        return payload
+    if not (tokens := _literal_tokens(command)):
+        return payload
+
+    operands, statement = {}, []
+    for token in (*tokens, ";"):
+        if token in {"|", ";", "&&"}:
+            if not statement or statement[0] not in _READ_COMMANDS:
+                return payload
+            operands.setdefault(statement[0], set()).update(statement[1:])
+            statement = []
+        elif re.fullmatch(r"[();<>|&]+", token):
+            return payload
+        else:
+            statement.append(token)
+
+    def resolve(path):
+        return resolve_workspace_path(str(root / path), allowed_dirs)
+
+    suggestions = {}
+    for line in stderr[-8192:].splitlines():
+        if not (match := _MISSING_PATH.fullmatch(line)):
+            continue
+        program, path = match.groups()
+        if program == "ls":
+            if not path.startswith("cannot access "):
+                continue
+            path = path.removeprefix("cannot access ")
+        path = path if path in operands.get(program, ()) else path.strip("'\"")
+        if path in suggestions or path not in operands.get(program, ()) or not _source_file(path):
+            continue
+        if (relative := repeated_workspace_path(path, resolve)) is not None:
+            suggestions[path] = relative
+            if len(suggestions) == _PAGE_LIMIT:
+                break
+    if not suggestions:
+        return payload
+    return {
+        "error_code": WORKSPACE_PATH_PREFIX,
+        "workspace_path_hints": [{"path": path, "suggested_path": relative} for path, relative in suggestions.items()],
+        "path_guidance": "The shell started inside the active workspace. Use the suggested relative paths in a new tool call.",
+        **payload,
+    }
+
+
+def source_read_calls(command, available, *, version=SOURCE_READ_ADVICE_VERSION):
+    """Return advice only when every statement is a recognized source read or label."""
+    if (tokens := _literal_tokens(command)) is None:
         return None
     if any(token not in {";", "|"} and re.fullmatch(r"[();<>|&]+", token) for token in tokens):
         return None
+    calls, statement = [], []
+    pages = 0
     for token in (*tokens, ";"):
         if token != ";":
             statement.append(token)

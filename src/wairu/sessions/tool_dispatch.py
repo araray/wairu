@@ -69,7 +69,7 @@ from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import observe_write_images
-from wairu.plugins.workspace import read_path_hint_scope
+from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
     EDITOR_HANDOFF_DIFF_LIMIT,
@@ -193,6 +193,7 @@ from wairu.sessions.source_read_advice import (
     SED_GREP_ADVICE_VERSION,
     SOURCE_READ_ADVICE_VERSION,
     SOURCE_READ_SUGGESTED,
+    shell_workspace_feedback,
     source_read_calls,
 )
 from wairu.sessions.shell_grants import ShellGrantExpired, require_current_shell_grant
@@ -213,7 +214,8 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
-    SHELL_WORKSPACE_PATH_POLICY,
+    SHELL_WORKSPACE_FEEDBACK_POLICY,
+    SHELL_WORKSPACE_PATH_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
     TOOL_SCHEMA_FIELD_POLICIES,
@@ -825,7 +827,8 @@ def _coding_builtin_defaults(tool, source, validation_policy):
             tool = _with_named_edit_fields(tool)
         if validation_policy in WORKSPACE_PATH_POLICIES:
             tool = _with_workspace_read_paths(tool)
-        if validation_policy == SHELL_WORKSPACE_PATH_POLICY and _is_builtin_shell(tool) and tool.execution_target != "remote":
+        if (validation_policy in SHELL_WORKSPACE_PATH_POLICIES and _is_builtin_shell(tool)
+                and tool.execution_target != "remote"):
             tool = replace(tool, description=tool.description + " The command starts inside the active workspace. "
                            "Use paths relative to that directory without repeating the workspace folder name.")
     return _with_dependency_filter_default(_with_grouped_grep_default(tool))
@@ -1825,6 +1828,11 @@ def _format_result_value(tool_name: str, result: Any) -> str:
             returncode = result.get("returncode", None)
             if returncode is not None:
                 lines.append(f"Exit code: {returncode}")
+            if tool_name == "run_command" and result.get("error_code") == WORKSPACE_PATH_PREFIX:
+                hints, guidance = result.get("workspace_path_hints"), result.get("path_guidance")
+                if isinstance(hints, list) and hints and isinstance(guidance, str):
+                    lines.append(f"[{WORKSPACE_PATH_PREFIX}] {guidance}")
+                    lines.append("Workspace path hints: " + json.dumps(hints, ensure_ascii=False))
 
             if stdout and stdout.strip():
                 lines.append("--- stdout ---")
@@ -5806,6 +5814,7 @@ class ToolDispatcher:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
+                payload = self._shell_path_feedback(receipts, shell, command, payload)
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
@@ -6802,7 +6811,7 @@ class ToolDispatcher:
             elif foreground:
                 effect_at = receipts.effect_sequences[receipts.call_key(step, call["id"])]
                 exec_result = await self._execute_foreground(
-                    tool_def, execution_arguments, foreground, step, call["id"], effect_at,
+                    tool_def, execution_arguments, foreground, receipts, step, call["id"], effect_at,
                 )
             elif tool_source is None and receipts and call["name"] == "run_command":
                 exec_result = await self._execute_recorded_shell(
@@ -6995,7 +7004,13 @@ class ToolDispatcher:
             tail_lines=tail_lines,
         )
 
-    async def _execute_foreground(self, tool, arguments, foreground, step, call_id, effect_at):
+    @staticmethod
+    def _shell_path_feedback(receipts, shell, command, payload):
+        if receipts.opened.get("host_tool_validation") == SHELL_WORKSPACE_FEEDBACK_POLICY:
+            return shell_workspace_feedback(command, payload, Path(receipts.workspace), shell.allowed_dirs)
+        return payload
+
+    async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, effect_at):
         from wairu.sessions.foreground_jobs import foreground_command
 
         token = foreground_command.set(foreground)
@@ -7005,6 +7020,7 @@ class ToolDispatcher:
             foreground_command.reset(token)
         if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
             result = await self._collect_foreground(foreground, step, call_id, effect_at)
+            result = self._shell_path_feedback(receipts, tool.handler.__self__, arguments["command"], result)
             return {"success": True, "result": result}
         return admission
 
@@ -7053,6 +7069,8 @@ class ToolDispatcher:
             saw_exit = True
             if preview is not None:
                 preview.finish(resource_usage)
+            if workspace_matches:
+                payload = self._shell_path_feedback(receipts, tool.handler.__self__, arguments["command"], payload)
             result = self._with_shell_outputs({"success": True, "result": payload})
             result = {"tool_name": "run_command", "call_id": call_id, **result}
             recover_command = cwd is not None and shell_receipt_allowed(self._llmcore, arguments["command"], result)
@@ -7068,9 +7086,9 @@ class ToolDispatcher:
             receipts.step_scoped and getattr(tool, "execution_target", None) != "remote"
             and receipts.approvals.get(key, {}).get("approved") is True
         )
+        workspace_matches = eligible and str(Path.cwd().resolve()) == receipts.workspace
         cwd = None
-        if (eligible and saved_commands_enabled(receipts.coding_rolling_policy)
-                and str(Path.cwd().resolve()) == receipts.workspace
+        if (workspace_matches and saved_commands_enabled(receipts.coding_rolling_policy)
                 and (proof := receipts.effects.get(key, {}).get("proof"))
                 and proof == local_shell_proof({"name": "run_command", "id": call_id, "arguments": arguments})):
             cwd = Path(receipts.workspace)

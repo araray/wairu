@@ -1,6 +1,8 @@
 """Filesystem policy shared by the built-in workspace tools."""
 
 import os
+import stat
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -27,6 +29,36 @@ def resolve_workspace_path(path: str, allowed_dirs: list[str], *, reference_dirs
             and not any(candidate.is_relative_to(root) for root in reference_dirs)):
         raise PermissionError(f"Path {path} is outside allowed directories")
     return candidate
+
+
+def repeated_workspace_path(path: str, resolve: Callable[[str], Path], *, kind: str | None = None) -> str | None:
+    """Suggest a relative name for a missing, mistakenly prefixed read path."""
+    requested = Path(path)
+    if requested.anchor or not requested.parts or ".." in requested.parts:
+        return None
+    try:
+        root = resolve(".")
+        if requested.parts[0] != root.name:
+            return None
+        original = resolve(path)
+        if original != root / requested or original.exists():
+            return None
+        relative = Path(*requested.parts[1:])
+        candidate = resolve(str(relative))
+        if candidate != root / relative:
+            return None
+        if candidate == root:
+            with open_canonical_directory(root):
+                mode = stat.S_IFDIR
+        else:
+            with open_canonical_directory(candidate.parent) as parent:
+                target = candidate if parent is None else candidate.name
+                mode = os.stat(target, dir_fd=parent, follow_symlinks=False).st_mode
+    except (OSError, RuntimeError, ValueError):
+        return None
+    directory_candidate = kind != "file" and stat.S_ISDIR(mode)
+    file_candidate = kind != "dir" and stat.S_ISREG(mode)
+    return str(relative) if directory_candidate or file_candidate else None
 
 
 @contextmanager

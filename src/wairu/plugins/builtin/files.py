@@ -73,6 +73,7 @@ from wairu.plugins.workspace import (
     file_reference_dirs,
     open_canonical_directory,
     read_path_hints,
+    repeated_workspace_path,
     resolve_workspace_path,
 )
 
@@ -209,39 +210,16 @@ class FilesPlugin(WairuPlugin):
             return checkout.resolve(path, self.allowed_dirs, write=write)
         return resolve_workspace_path(path, self.allowed_dirs, reference_dirs=() if write else file_reference_dirs.get())
 
-    def _missing_read_path(self, path: str, resolved: Path, *, label: str, kind: str | None = None) -> dict[str, Any]:
+    def _missing_read_path(self, path: str, *, label: str, kind: str | None = None) -> dict[str, Any]:
         error = {"error": f"{label} not found: {path}"}
         if not read_path_hints.get() or self.config.get("_canonical_search"):
             return error
-        requested = Path(path)
-        if requested.anchor or not requested.parts or ".." in requested.parts:
-            return error
-
-        try:
-            root = self._resolve(".")
-            if requested.parts[0] != root.name or resolved != root / requested:
-                return error
-            relative = Path(*requested.parts[1:])
-            candidate = self._resolve(str(relative))
-            if candidate != root / relative:
-                return error
-            if candidate == root:
-                with open_canonical_directory(root):
-                    mode = stat.S_IFDIR
-            else:
-                with open_canonical_directory(candidate.parent) as parent:
-                    target = candidate if parent is None else candidate.name
-                    mode = os.stat(target, dir_fd=parent, follow_symlinks=False).st_mode
-        except (OSError, RuntimeError, ValueError):
-            return error
-        directory_candidate = kind != "file" and stat.S_ISDIR(mode)
-        file_candidate = kind != "dir" and stat.S_ISREG(mode)
-        if not (directory_candidate or file_candidate):
+        if (relative := repeated_workspace_path(path, self._resolve, kind=kind)) is None:
             return error
         return {
             "error": error["error"] + ". The path repeats the workspace folder name. Retry with suggested_path as path.",
             "error_code": WORKSPACE_PATH_PREFIX,
-            "suggested_path": str(relative),
+            "suggested_path": relative,
         }
 
     @staticmethod
@@ -299,7 +277,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": str(exc)}
 
         if not resolved.exists():
-            return self._missing_read_path(path, resolved, label="Path", kind="dir")
+            return self._missing_read_path(path, label="Path", kind="dir")
         if not resolved.is_dir():
             return {"error": f"Not a directory: {path}"}
 
@@ -361,7 +339,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": str(exc)}
 
         if not resolved.exists():
-            return self._missing_read_path(path, resolved, label="Path", kind="dir")
+            return self._missing_read_path(path, label="Path", kind="dir")
         if not resolved.is_dir():
             return {"error": f"Not a directory: {path}"}
 
@@ -464,7 +442,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": "The search directory changed since it was selected", "code": "search_root_changed"}
 
         if not resolved.exists():
-            return self._missing_read_path(path, resolved, label="Path")
+            return self._missing_read_path(path, label="Path")
 
         try:
             pattern_regex = regex.compile(pattern, regex.VERSION0)
@@ -697,7 +675,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": str(exc)}
 
         if not resolved.exists():
-            return self._missing_read_path(path, resolved, label="File", kind="file")
+            return self._missing_read_path(path, label="File", kind="file")
         if not resolved.is_file():
             return {"error": f"Not a file: {path}"}
 

@@ -206,8 +206,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     historic_shell = (workspace / "historic-shell-excerpt").exists()
     historic_shell_schema = (workspace / "historic-shell-schema").exists()
     if crash and historic_shell_schema:
+        from wairu.cli.commands import print_cmd
         from wairu.plugins.builtin.shell import ShellPlugin
+        from wairu.sessions.tool_outcomes import NAMED_EDIT_FIELDS_POLICY
 
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = NAMED_EDIT_FIELDS_POLICY
         get_shell_tools = ShellPlugin.get_tools
 
         def historic_shell_tools(self):

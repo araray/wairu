@@ -1,6 +1,6 @@
 import pytest
 
-from wairu.sessions.source_read_advice import SED_GREP_ADVICE_VERSION, source_read_calls
+from wairu.sessions.source_read_advice import SED_GREP_ADVICE_VERSION, shell_workspace_feedback, source_read_calls
 
 
 def test_observed_source_inspection_maps_to_native_reads():
@@ -61,3 +61,31 @@ def test_chess_cat_inspection_suggests_all_five_paths_in_order():
 ])
 def test_unsupported_shell_syntax_keeps_normal_review(command):
     assert source_read_calls(command, {"grep", "read_file_lines", "read_file_ranges"}) is None
+
+
+def test_shell_feedback_matches_reported_operands_and_checks_the_workspace(tmp_path):
+    workspace = tmp_path / "chess"
+    (workspace / "engine").mkdir(parents=True)
+    (workspace / "tests with spaces").mkdir()
+    (workspace / "hidden-link").symlink_to(tmp_path, target_is_directory=True)
+    command = ("grep -rn perft chess/engine --include='*.cpp' | head -30; "
+               "ls chess/engine 'chess/tests with spaces' chess/hidden-link chess/missing")
+    stderr = ("grep: chess/engine: No such file or directory\n"
+              "ls: cannot access 'chess/engine': No such file or directory\n"
+              "ls: cannot access 'chess/tests with spaces': No such file or directory\n"
+              "ls: cannot access 'chess/hidden-link': No such file or directory\n"
+              "ls: cannot access 'chess/missing': No such file or directory\n"
+              "ls: cannot access 'chess': No such file or directory\n")
+    payload = {"returncode": 2, "stderr": stderr, "stdout": "", "timed_out": False}
+    observed = shell_workspace_feedback(command, payload, workspace, [str(workspace)])
+    assert observed["error_code"] == "workspace_path_prefix"
+    assert observed["workspace_path_hints"] == [
+        {"path": "chess/engine", "suggested_path": "engine"},
+        {"path": "chess/tests with spaces", "suggested_path": "tests with spaces"},
+    ]
+    assert {key: observed[key] for key in payload} == payload
+    assert shell_workspace_feedback("cd ..; " + command, payload, workspace, [str(workspace)]) is payload
+    assert shell_workspace_feedback(command, payload, workspace, [str(workspace / "engine")]) is payload
+    (workspace / "chess/engine").mkdir(parents=True)
+    observed = shell_workspace_feedback(command, payload, workspace, [str(workspace)])
+    assert observed["workspace_path_hints"] == [{"path": "chess/tests with spaces", "suggested_path": "tests with spaces"}]

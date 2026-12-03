@@ -43,8 +43,11 @@ NAMED_EDIT_FIELDS_POLICY = 9
 WORKSPACE_PATH_FIELDS_POLICY = 10
 # Version 11 describes the working directory of the native foreground shell.
 SHELL_WORKSPACE_PATH_POLICY = 11
-HOST_TOOL_VALIDATION_POLICY = SHELL_WORKSPACE_PATH_POLICY
-WORKSPACE_PATH_POLICIES = (WORKSPACE_PATH_FIELDS_POLICY, SHELL_WORKSPACE_PATH_POLICY)
+# Version 12 adds verified path feedback to settled native shell reads.
+SHELL_WORKSPACE_FEEDBACK_POLICY = 12
+HOST_TOOL_VALIDATION_POLICY = SHELL_WORKSPACE_FEEDBACK_POLICY
+SHELL_WORKSPACE_PATH_POLICIES = (SHELL_WORKSPACE_PATH_POLICY, SHELL_WORKSPACE_FEEDBACK_POLICY)
+WORKSPACE_PATH_POLICIES = (WORKSPACE_PATH_FIELDS_POLICY, *SHELL_WORKSPACE_PATH_POLICIES)
 NAMED_EDIT_FIELDS_POLICIES = (NAMED_EDIT_FIELDS_POLICY, *WORKSPACE_PATH_POLICIES)
 BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES = (BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, *NAMED_EDIT_FIELDS_POLICIES)
 TOOL_SCHEMA_FIELD_POLICIES = (SCHEMA_FIELDS_TOOL_VALIDATION_POLICY, *BOUNDED_TOOL_PROPOSAL_REPAIR_POLICIES)
@@ -317,9 +320,12 @@ def tool_error_summary(result: dict) -> dict[str, str]:
     if (
         "error_code" not in result and result.get("success") is True
         and isinstance(payload, dict)
-        and isinstance(payload.get("error"), str) and payload["error"]
     ):
         code, name = payload.get("error_code"), result.get("tool_name")
+        if code == WORKSPACE_PATH_PREFIX and name == "run_command" and payload.get("workspace_path_hints"):
+            return {"error_code": WORKSPACE_PATH_PREFIX}
+        if not isinstance(payload.get("error"), str) or not payload["error"]:
+            return {}
         if code == DIRECTORY_BUSY and name in ("write_file", "patch_file", "edit_file", PATCH_FILES):
             return {"error_code": DIRECTORY_BUSY}
         if code == WORKSPACE_PATH_PREFIX and name in ("list_dir", "grep", "glob", "read_file_lines"):

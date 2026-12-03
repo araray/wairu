@@ -258,6 +258,74 @@ def test_openrouter_recovers_the_workspace_path_hint_from_a_saved_read(coding, r
     assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
 
 
+@pytest.mark.parametrize("foreground", [False, True], ids=["direct", "supervised"])
+def test_openrouter_recovers_the_path_hint_from_a_saved_shell_failure(coding, router_script, monkeypatch, foreground):
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    workspace = source.parent
+    engine = workspace / "engine"
+    engine.mkdir()
+    (engine / "test.cpp").write_text("int perft();\n")
+    (workspace / "independent-tests").mkdir()
+    prefix = shlex.quote(f"{workspace.name}/engine")
+    tests = shlex.quote(f"{workspace.name}/independent-tests")
+    command = f"grep -rn perft {prefix} --include='*.cpp' | head -30; ls {prefix} {tests}"
+    start = tuple("run_command" if part == "edit_file" else part for part in start)
+    if foreground:
+        with (workspace / "wairu.toml").open("a") as config:
+            config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
+
+    def respond(body):
+        feedback = [row for row in body["messages"] if row["role"] == "tool"]
+        if len(wire) == 3:
+            assert feedback[-1]["tool_call_id"] == "corrected-search"
+            assert json.loads(feedback[-1]["content"])["count"] == 1
+            return 200, [({"content": "Found the chess source."}, "stop")]
+        if len(wire) == 1:
+            identity, name, arguments = "missing-path", "run_command", {"command": command}
+        else:
+            [failure] = feedback
+            observed = failure["content"]
+            assert failure["tool_call_id"] == "missing-path" and "Exit code: 2" in observed
+            assert "[workspace_path_prefix]" in observed and "No such file" in observed
+            assert ("Job ID:" in observed) == foreground
+            label = "Workspace path hints: "
+            [line] = [line for line in observed.splitlines() if line.startswith(label)]
+            hints = {row["path"]: row["suggested_path"] for row in json.loads(line.removeprefix(label))}
+            assert hints == {f"{workspace.name}/engine": "engine", f"{workspace.name}/independent-tests": "independent-tests"}
+            identity, name = "corrected-search", "grep"
+            arguments = {"pattern": "perft", "path": hints[f"{workspace.name}/engine"], "include": "*.cpp"}
+        call = {"index": 0, "id": identity, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments),
+        }}
+        return 200, [({"tool_calls": [call]}, "tool_calls")]
+
+    router_script["respond"] = respond
+    run_step = ToolDispatcher._run_tool_step
+
+    async def interrupt(self, *args, **kwargs):
+        result = await run_step(self, *args, **kwargs)
+        if kwargs["step"] == 0:
+            raise UnsettledTurn("fixture_interrupted", "Stopped after recording the shell path hint")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ToolDispatcher, "_run_tool_step", interrupt)
+        first = invoke(*start[:-1], "Find perft in the C++ source.")
+    assert first.exit_code == 1 and "Stopped after recording the shell path hint" in first.output
+    assert len(wire) == len(accounting) == 1
+    turn_id = json.loads(first.stdout)["turn_id"]
+    result = invoke("--resume-turn", turn_id, "--model", f"router-fixture:{MODEL}", "--allowed-tools", "run_command",
+                    "--output-format", "json")
+    assert result.exit_code == 0 and json.loads(result.stdout)["response"] == "Found the chess source.", result.output
+    assert len(wire) == len(accounting) == 3
+    rows = default_journal().events(str(workspace), "coding", turn_id)
+    assert [row["body"]["step"] for row in rows if row["kind"] == "effect.started"] == [0, 1]
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
+
+
 @pytest.mark.parametrize("effort", [None, "low"], ids=["default", "low"])
 def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resume(coding, router_script, monkeypatch, effort):
     from wairu.sessions.coding_receipts import UnsettledTurn
