@@ -15,15 +15,22 @@ from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJourna
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
 from wairu.sessions.swarm_capacity import (
     ACCOUNT_SCOPE,
+    account_cooldown,
+    account_for_slot,
     capacity_blockers,
     capacity_limits,
+    cool_account,
     enable_capacity,
     list_capacity,
     remove_capacity,
     replace_capacity,
 )
 from wairu.sessions.swarm_control import (
-    MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in, ensure_dispatch_control, ensure_stop_table,
+    MEMBER_STOP,
+    StopBeforeDispatch,
+    dispatch_hold_in,
+    ensure_dispatch_control,
+    ensure_stop_table,
 )
 
 MAX_ROUTE_CALLS = 3
@@ -136,10 +143,12 @@ class RouteScheduler:
             (self.workspace, provider, model),
         ))
         now = self.clock()
+        shared_until = account_cooldown(db, provider)
         return {
             "provider": provider, "model": model, "state": state,
             "seconds": max(0.0, now - ticket["started_at" if state == "active" else "queued_at"]),
-            "cooldown": max(0.0, ticket["blocked_until"] - now) if state == "queued" else 0.0,
+            "cooldown": max(0.0, max(ticket["blocked_until"], shared_until) - now) if state == "queued" else 0.0,
+            **({"cooldown_scope": "account"} if state == "queued" and shared_until > max(now, ticket["blocked_until"]) else {}),
             "limit": ticket["capacity"], "active": counts.get("active", 0), "queued": counts.get("queued", 0),
             "groups": [
                 {key: value for key, value in group.items() if key != "instances"}
@@ -227,12 +236,15 @@ class RouteScheduler:
                 WHERE workspace=? AND provider=? AND model=?""",
                 key,
             ).fetchone()
-            if route["blocked_until"] > now:
-                if route["blocked_until"] >= owner.deadline:
+            shared_until = account_cooldown(db, provider)
+            blocked_until = max(route["blocked_until"], shared_until)
+            if blocked_until > now:
+                if blocked_until >= owner.deadline:
                     # Commit the queued record so the caller can record its expiry.
                     return None
-                delay = route["blocked_until"] - now
-                return min(delay, POLL_SECONDS) if owner.check_admission is not None else delay
+                delay = blocked_until - now
+                # Recheck an account wait so a membership change can release it.
+                return min(delay, POLL_SECONDS) if owner.check_admission is not None or shared_until > now else delay
             others = db.execute(
                 """SELECT batch,state FROM swarm_slots
                 WHERE workspace=? AND provider=? AND model=? AND
@@ -254,7 +266,7 @@ class RouteScheduler:
             )
             return 0.0
 
-    def finish(self, token: str, state: str, hint: float | None = None) -> None:
+    def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> None:
         with self.journal.transaction(write=True) as db:
             now = self.clock()
             ticket = db.execute(
@@ -262,6 +274,9 @@ class RouteScheduler:
             ).fetchone()
             if not ticket or ticket["state"] not in {"active", "queued", "held"}:
                 return
+            account = account_for_slot(db, token) if (
+                share_cooldown and state == "throttled" and ticket["state"] == "active"
+            ) else None
             db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
             if ticket["state"] != "active" or state not in {"throttled", "completed"}:
                 return
@@ -282,6 +297,8 @@ class RouteScheduler:
                     backoff = min(60, 3 * 2 ** max(0, strikes - 1))
                     delay = max(hint or 0.0, random.uniform(backoff / 2, backoff))
                 until = max(route["blocked_until"], now + delay)
+                if account:
+                    cool_account(db, account, now + delay)
                 db.execute(
                     """UPDATE swarm_routes SET capacity=?,strikes=?,blocked_until=?,
                     last_shrink=?,probe_after=? WHERE workspace=? AND provider=? AND model=?""",
@@ -423,6 +440,7 @@ class MemberSchedule:
     async def slot(self, provider: str, model: str):
         token = uuid.uuid4().hex
         state, hint = "failed", None
+        share_cooldown = True
         try:
             while True:
                 delay = await _write(self.scheduler.poll, token, self, provider, model)
@@ -450,6 +468,7 @@ class MemberSchedule:
             if classify(provider_error) == ErrorClass.RATE_LIMIT:
                 self._throttled_error = exc
                 state, hint = "throttled", retry_after_hint(provider_error)
+                share_cooldown = getattr(provider_error, "rate_limit_scope", None) != "route"
             raise
         finally:
-            await _write(self.scheduler.finish, token, state, hint)
+            await _write(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)

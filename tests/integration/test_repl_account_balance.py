@@ -22,8 +22,8 @@ from wairu.repl.usage_stats import status_rows, usage_rows
 def intercept_requests(monkeypatch, respond):
     def transport(module):
         async def intercept(self, request):
-            status, payload = respond(request)
-            return module.Response(status, json=payload, request=request)
+            status, payload, *headers = respond(request)
+            return module.Response(status, json=payload, request=request, headers=headers[0] if headers else None)
 
         return intercept
 

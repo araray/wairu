@@ -84,7 +84,7 @@ def set_capacity(
     name: str,
     instances: list[str] = typer.Argument(..., metavar="INSTANCE..."),
     limit: int = typer.Option(..., "--limit", min=1),
-    account: bool = typer.Option(False, "--account", help="Share this limit across workspaces in the local journal."),
+    account: bool = typer.Option(False, "--account", help="Share capacity and cooldown across local workspaces."),
 ) -> None:
     """Set or replace a shared quota's limit and complete instance list."""
     try:
@@ -96,7 +96,7 @@ def set_capacity(
 
 @capacity_app.command("list")
 def list_capacity(account: bool = typer.Option(False, "--account", help="Show account groups only.")) -> None:
-    """Show the configured groups and their current ticket counts."""
+    """Show ticket counts and account cooldown deadlines for configured groups."""
     try:
         scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
         typer.echo(json.dumps(scheduler.capacities(account_only=account)))

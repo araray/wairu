@@ -1,6 +1,7 @@
 """Qualify a guarded council from roster preview to the exact OpenRouter account charge."""
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -72,7 +73,10 @@ def managed_council(tmp_path, monkeypatch):
                                         "max_price": {"prompt": "0.036", "completion": "0.082", "request": "0"}}
             assert body["transforms"] == body["plugins"] == []
             if completion["http_status"] != 200:
-                return completion["http_status"], {"error": {"message": "private provider diagnostic"}}
+                message = {"message": "private provider diagnostic"}
+                if source := completion.get("limit_source"):
+                    message["metadata"] = {"limit_source": source}
+                return completion["http_status"], {"error": message}, completion.get("headers")
             brief = json.loads(body["messages"][-1]["content"])
             if model == FACILITATOR:
                 ballot = {"challenges": [{"source": "critic", "target": "voter", "field": "strongest_objection",
@@ -420,3 +424,65 @@ def test_resume_of_paused_original_brief_reuses_pre_pause_completion(managed_cou
     assert resumed.exit_code == 0, resumed.output
     assert json.loads(resumed.output)["seats"][0]["completion_recovered"]
     assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+
+
+@pytest.mark.parametrize("source", [None, "upstream_provider_shared_pool", "openrouter_free_tier_per_minute"])
+def test_guarded_generation_applies_the_throttle_at_its_known_scope(managed_council, monkeypatch, source):
+    from wairu.sessions.journal import default_journal
+
+    invoke, command, budget, calls, _, _, completion = managed_council
+    checkout = Path.cwd()
+    profile = checkout / "council.toml"
+    with profile.open("a") as settings:
+        settings.write(
+            '\n[providers.router-alternate]\ntype="openrouter"\napi_key_env_var="WAIRU_FIXTURE_MANAGED_KEY"\n'
+            'default_model="vendor/critic"\nguarded_endpoint="upstream/fp4"\n'
+        )
+    group = invoke("swarm", "capacity", "set", "router-account", "--account", "--limit", "2",
+                   "router-fixture", "router-alternate")
+    assert group.exit_code == 0, group.output
+
+    reset_ms = int(time.time() * 1000) + 900000
+    completion.update(
+        http_status=429, limit_source=source,
+        headers={"X-RateLimit-Reset": str(reset_ms)} if source == "openrouter_free_tier_per_minute" else {"Retry-After": "900"},
+    )
+    started = time.time()
+    first = invoke(*command)
+    assert first.exit_code == 1, first.output
+    [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert attempt["state"] == "unknown"
+    assert "private provider diagnostic" not in first.output
+    with default_journal().transaction() as db:
+        [local] = db.execute("SELECT blocked_until FROM swarm_routes WHERE provider='router-fixture'").fetchone()
+        assert local > started
+
+    second_checkout = checkout / "another-checkout"
+    second_checkout.mkdir()
+    monkeypatch.chdir(second_checkout)
+    [account] = json.loads(invoke("swarm", "capacity", "list", "--account").output)
+    if source == "upstream_provider_shared_pool":
+        assert "blocked_until" not in account
+    elif source:
+        assert account["blocked_until"] == pytest.approx(reset_ms / 1000, abs=1)
+    else:
+        assert started + 900 <= account["blocked_until"] <= time.time() + 900
+    created = invoke("budget", "create", "--usd", "0.001", "--max-output-tokens", "64")
+    other_budget = json.loads(created.output)["budget_id"]
+    completion["http_status"] = 200
+    sibling = invoke(*(
+        other_budget if arg == budget else arg.replace(f"router-fixture:{MODEL}", f"router-alternate:{CRITIC}")
+        for arg in command
+    ))
+    [seat] = json.loads(sibling.output)["seats"]
+    sibling_attempts = json.loads(invoke("budget", "show", other_budget, "--attempts").output)["attempts"]
+    if source == "upstream_provider_shared_pool":
+        assert sibling.exit_code == 0 and seat["status"] == "voted", sibling.output
+        assert len(sibling_attempts) == 1 and sibling_attempts[0]["state"] == "settled"
+        assert calls.count(("POST", "/api/v1/chat/completions")) == 2
+        assert calls.count(("GET", "/api/v1/generation")) == 1
+    else:
+        assert sibling.exit_code == 1 and seat["status"] == "schedule_denied", sibling.output
+        assert sibling_attempts == []
+        assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+        assert calls.count(("GET", "/api/v1/generation")) == 0

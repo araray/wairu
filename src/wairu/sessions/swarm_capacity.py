@@ -18,6 +18,14 @@ def enable_capacity(db: Connection) -> None:
         FOREIGN KEY(workspace,name) REFERENCES swarm_capacity_groups(workspace,name) ON DELETE CASCADE)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_capacity_members
         ON swarm_capacity_instances(workspace,name)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_account_cooldowns (
+        workspace TEXT NOT NULL CHECK(workspace=''), name TEXT NOT NULL, blocked_until REAL NOT NULL,
+        PRIMARY KEY(workspace,name),
+        FOREIGN KEY(workspace,name) REFERENCES swarm_capacity_groups(workspace,name) ON DELETE CASCADE)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_slot_accounts (
+        slot TEXT PRIMARY KEY REFERENCES swarm_slots(id) ON DELETE CASCADE,
+        workspace TEXT NOT NULL CHECK(workspace=''), name TEXT NOT NULL,
+        FOREIGN KEY(workspace,name) REFERENCES swarm_capacity_groups(workspace,name) ON DELETE CASCADE)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_live
         ON swarm_slots(workspace,provider,state,seq) WHERE state='active' OR state='queued'""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_account_live
@@ -48,12 +56,59 @@ def enable_capacity(db: Connection) -> None:
                   WHERE m.workspace='' AND m.name=i.name AND s.state='active'
               )
         ) BEGIN SELECT RAISE(ABORT,'Account provider capacity is full'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS enforce_swarm_account_cooldown
+        BEFORE UPDATE OF state ON swarm_slots WHEN OLD.state!='active' AND NEW.state='active'
+        AND EXISTS (
+            SELECT 1 FROM swarm_capacity_instances i JOIN swarm_account_cooldowns c USING(workspace,name)
+            WHERE i.workspace='' AND i.provider=NEW.provider
+              AND c.blocked_until > COALESCE(NEW.started_at, CAST(strftime('%s','now') AS REAL))
+        ) BEGIN SELECT RAISE(ABORT,'Account provider is cooling down'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS bind_swarm_slot_account
+        AFTER UPDATE OF state ON swarm_slots WHEN OLD.state!='active' AND NEW.state='active'
+        BEGIN
+            INSERT INTO swarm_slot_accounts(slot,workspace,name)
+            SELECT NEW.id,workspace,name FROM swarm_capacity_instances WHERE workspace='' AND provider=NEW.provider;
+        END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS release_swarm_slot_account
+        AFTER UPDATE OF state ON swarm_slots WHEN OLD.state='active' AND NEW.state!='active'
+        BEGIN DELETE FROM swarm_slot_accounts WHERE slot=NEW.id; END""")
 
 
 def _capacity_exists(db: Connection) -> bool:
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='swarm_capacity_groups' AND type='table'"
     ).fetchone() is not None
+
+
+def _account_cooldowns_exist(db: Connection) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_account_cooldowns'"
+    ).fetchone() is not None
+
+
+def account_cooldown(db: Connection, provider: str) -> float:
+    if not _account_cooldowns_exist(db):
+        return 0.0
+    row = db.execute(
+        """SELECT c.blocked_until FROM swarm_capacity_instances i
+        JOIN swarm_account_cooldowns c USING(workspace,name) WHERE i.workspace='' AND i.provider=?""", (provider,),
+    ).fetchone()
+    return row["blocked_until"] if row else 0.0
+
+
+def account_for_slot(db: Connection, slot: str) -> str | None:
+    if not _account_cooldowns_exist(db):
+        return None
+    row = db.execute("SELECT name FROM swarm_slot_accounts WHERE slot=?", (slot,)).fetchone()
+    return row["name"] if row else None
+
+
+def cool_account(db: Connection, account: str, until: float) -> None:
+    db.execute(
+        """INSERT INTO swarm_account_cooldowns VALUES('',?,?)
+        ON CONFLICT(workspace,name) DO UPDATE SET blocked_until=max(blocked_until,excluded.blocked_until)""",
+        (account, until),
+    )
 
 
 def list_capacity(db: Connection, scope: str) -> list[dict]:
@@ -69,10 +124,14 @@ def list_capacity(db: Connection, scope: str) -> list[dict]:
         WHERE g.workspace=? GROUP BY g.name ORDER BY g.name""",
         (scope,),
     )
+    cooldowns = dict(db.execute("SELECT name,blocked_until FROM swarm_account_cooldowns")) if (
+        scope == ACCOUNT_SCOPE and _account_cooldowns_exist(db)
+    ) else {}
     return [
         {"name": row["name"], "limit": row["max_active"], "instances": sorted(row["instances"].split(",")),
          "active": row["active"] or 0, "queued": row["queued"] or 0,
-         **({"scope": "account"} if scope == ACCOUNT_SCOPE else {})}
+         **({"scope": "account"} if scope == ACCOUNT_SCOPE else {}),
+         **({"blocked_until": cooldowns[row["name"]]} if row["name"] in cooldowns else {})}
         for row in rows
     ]
 
@@ -141,6 +200,11 @@ def capacity_blockers(db: Connection, scope: str, group: str, limit: int, seq: i
                       AND a.provider=s.provider AND a.model=s.model AND a.state='active'
                 )
                 AND NOT EXISTS (
+                    SELECT 1 FROM swarm_capacity_instances account
+                    JOIN swarm_account_cooldowns cooling USING(workspace,name)
+                    WHERE account.workspace='' AND account.provider=s.provider AND cooling.blocked_until>?
+                )
+                AND NOT EXISTS (
                     SELECT 1 FROM swarm_capacity_instances peer
                     JOIN swarm_capacity_groups quota USING(workspace,name)
                     WHERE peer.provider=s.provider
@@ -154,7 +218,7 @@ def capacity_blockers(db: Connection, scope: str, group: str, limit: int, seq: i
                 )
             )
         )""",
-        (scope, group, seq, now),
+        (scope, group, seq, now, now),
     ).fetchall()
     if any(row["state"] == "queued" for row in contenders) or len(contenders) >= limit:
         return {(row["workspace"], row["batch"]) for row in contenders}

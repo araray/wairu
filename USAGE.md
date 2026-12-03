@@ -2566,12 +2566,17 @@ wairu swarm capacity remove kimi-account --account
 ```
 
 Requests must have capacity under their route, workspace group and account
-group when each applies. A request waiting for a workspace slot or a model
-cooldown can be passed by an eligible request from another checkout. The
-account view reports aggregate ticket counts. Routes, cooldowns, worker
-results and spending ledgers keep their workspace scopes. Use distinct
-provider instance names for separate accounts. Wairu stores names and limits
-for this feature. Provider credentials remain in their existing sources.
+group when each applies. A throttle on an active account-group member can
+pause all of its aliases across workspaces. The provider's delay sets a
+minimum wait when available. The scheduler also keeps local route cooldowns,
+including guarded OpenRouter rejections explicitly attributed to the
+upstream provider. A waiter whose account is cooling down leaves unrelated
+requests eligible. Active calls keep their slots.
+
+The account view shows aggregate ticket counts and any recorded cooldown
+deadline. Use distinct provider instance names for separate accounts.
+Wairu stores group names, limits, admissions and cooldown deadlines.
+Credentials and spending ledgers retain their existing scopes.
 
 Ordinary recorded Lite turns in AVUI, ACP, the classic terminal and headless
 print share these slots with workers and councils. A saved native stream waits

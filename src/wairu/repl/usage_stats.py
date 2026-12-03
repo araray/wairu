@@ -763,7 +763,8 @@ def _capacity_rows(capacity: dict) -> Rows:
         scope = "Account" if group.get("scope") == "account" else "Workspace"
         rows.append((f"{scope} group · {_display(group['name'])}", occupancy(group)))
     if capacity["cooldown"]:
-        rows.append(("Model route cooldown", f"{_duration(math.ceil(capacity['cooldown']))} remaining"))
+        label = "Account cooldown" if capacity.get("cooldown_scope") == "account" else "Model route cooldown"
+        rows.append((label, f"{_duration(math.ceil(capacity['cooldown']))} remaining"))
     return rows
 
 

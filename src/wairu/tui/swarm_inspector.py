@@ -82,6 +82,7 @@ _STATES = {
     "request active": AgentTaskState.RUNNING,
     "waiting for provider": AgentTaskState.PENDING,
     "provider cooldown": AgentTaskState.PENDING,
+    "account cooldown": AgentTaskState.PENDING,
     "dispatch held": AgentTaskState.PENDING,
     "stop_requested": AgentTaskState.RUNNING,
     "completed": AgentTaskState.SUCCEEDED,

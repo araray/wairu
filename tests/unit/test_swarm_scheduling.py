@@ -12,7 +12,10 @@ import pytest
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_control import (
-    StopBeforeDispatch, read_dispatch_hold, request_member_stop, set_dispatch_hold,
+    StopBeforeDispatch,
+    read_dispatch_hold,
+    request_member_stop,
+    set_dispatch_hold,
 )
 from wairu.sessions.swarm_scheduling import (
     RECOVERY_SECONDS,
@@ -256,6 +259,64 @@ def test_account_capacity_is_fifo_across_workspaces_and_fences_older_writers(tmp
         assert first.poll("later", left, "main", "another") == 0
         assert second.remove_capacity("team", account=True)
         assert first.capacities() == [{"name": "team", "limit": 2, "instances": ["main"], "active": 1, "queued": 0}]
+
+
+def test_account_cooldown_survives_reopen_and_preserves_unrelated_workspace_capacity(tmp_path):
+    journal = SessionJournal(tmp_path)
+    now = 1000.0
+    first, second = (RouteScheduler(journal, name, clock=lambda: now) for name in ("repo-a", "repo-b"))
+    first.set_capacity("team", 2, ["primary", "alternate"], account=True)
+    second.set_capacity("parallel", 1, ["alternate", "independent"])
+    a, b = (JournalWriter(journal, s.workspace, "parent", "swarm") for s in (first, second))
+    with a.claim(), b.claim():
+        first.start_generation(a.id, 1)
+        second.start_generation(b.id, 1)
+        left, right = first.bind(a.id, 1, 1, 2000), second.bind(b.id, 1, 1, 2000)
+        assert first.poll("throttled", left, "primary", "flash") == 0
+        assert first.poll("in-flight", left, "primary", "pro") == 0
+        assert second.poll("queued", right, "alternate", "another-model") > 0
+        first.finish("throttled", "throttled", 50)
+
+        reopened = RouteScheduler(SessionJournal(tmp_path), "repo-b", clock=lambda: now)
+        [account] = reopened.capacities(account_only=True)
+        assert account["blocked_until"] == 1050 and account["active"] == 1
+        assert reopened.poll("queued", right, "alternate", "another-model") > 0
+        with journal.transaction() as db:
+            wait = reopened.live_turn_capacity(db, b.id)
+            assert (wait["cooldown"], wait["cooldown_scope"]) == (50, "account")
+        with pytest.raises(sqlite3.IntegrityError, match="Account provider is cooling down"):
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_slots SET state='active',started_at=? WHERE id='queued'", (now,))
+        assert reopened.poll("independent", right, "independent", "fast") == 0
+        reopened.finish("independent", "completed")
+        first.finish("in-flight", "completed")
+        too_short = reopened.bind(b.id, 1, 2, 1030)
+        assert reopened.poll("too-short", too_short, "alternate", "another-model") is None
+        reopened.finish("too-short", "expired")
+
+        now = 1050
+        assert reopened.poll("queued", right, "alternate", "another-model") == 0
+        reopened.finish("queued", "completed")
+        assert reopened.remove_capacity("team", account=True)
+        assert reopened.capacities(account_only=True) == []
+
+
+def test_throttle_uses_the_account_bound_when_the_slot_was_admitted(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    scheduler.set_capacity("original", 2, ["main", "original-peer"], account=True)
+    writer = JournalWriter(journal, "repo", "parent", "swarm")
+    with writer.claim():
+        scheduler.start_generation(writer.id, 1)
+        member = scheduler.bind(writer.id, 1, 1, 2000)
+        assert scheduler.poll("granted", member, "main", "model") == 0
+        scheduler.set_capacity("original", 2, ["original-peer"], account=True)
+        scheduler.set_capacity("different", 2, ["main", "different-peer"], account=True)
+        scheduler.finish("granted", "throttled", 50)
+        groups = {group["name"]: group for group in scheduler.capacities(account_only=True)}
+        assert groups["original"]["blocked_until"] == 1050 and "blocked_until" not in groups["different"]
+        assert scheduler.poll("unrelated", member, "different-peer", "model") == 0
+        assert scheduler.poll("original-sibling", member, "original-peer", "other-model") > 0
 
 
 @pytest.mark.parametrize("occupied", ("workspace", "account"))

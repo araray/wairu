@@ -55,7 +55,8 @@ def test_watch_reads_again_when_recovery_advances_a_closed_roster(monkeypatch):
     assert seen == [stale, successor]
 
 
-async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("account", [False, True], ids=["route-cooldown", "account-cooldown"])
+async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, monkeypatch, account):
     from wairu.plugins import swarm
     from wairu.sessions.swarm_control import set_dispatch_hold
     from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -74,11 +75,12 @@ async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, mo
         await batch.member_event(1, None)
         await batch.member_event(2, None)
         scheduler.start_generation(batch.id, 1, dispatch_control=True)
-        scheduler.set_capacity("review", 1, ["openrouter"])
+        secondary = "openrouter-secondary" if account else "openrouter"
+        scheduler.set_capacity("review", 1, sorted({"openrouter", secondary}), account=account)
         first = scheduler.bind(batch.id, 1, 1, deadline)
         second = scheduler.bind(batch.id, 1, 2, deadline)
         assert scheduler.poll("first", first, "openrouter", "review") == 0
-        assert scheduler.poll("second", second, "openrouter", "review") > 0
+        assert scheduler.poll("second", second, secondary, "review") > 0
         cursor, text = await worker_swarm.active_progress()
         assert "1 running · 1 waiting for provider" in text
         before = cursor.revision
@@ -90,11 +92,15 @@ async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, mo
         scheduler.finish("first", "throttled", hint=30)
         assert scheduler.poll("retry", first, "openrouter", "review") > 0
         cursor, text = await worker_swarm.active_progress(replace(cursor, recheck_at=0))
-        assert cursor.revision == before and "2 in provider cooldown" in text
+        assert cursor.revision == before
+        assert ("1 in provider cooldown · 1 in account cooldown" if account else "2 in provider cooldown") in text
         roster = read_swarm(journal, "repo", batch.id)
-        nodes = project_swarm_view(batch.id, roster)["nodes"]
-        assert nodes[1]["state"] == "started" and nodes[1]["activity"] == "provider cooldown"
-        assert "openrouter/review · cooldown ends in" in nodes[1]["detail"]
+        nodes = {node["id"]: node for node in project_swarm_view(batch.id, roster)["nodes"]}
+        sibling = nodes[roster["members"][1]["id"]]
+        assert sibling["state"] == "started"
+        assert sibling["activity"] == ("account cooldown" if account else "provider cooldown")
+        detail = "account cooldown" if account else "cooldown"
+        assert f"{secondary}/review · {detail} ends in" in sibling["detail"]
 
         set_dispatch_hold(journal, "repo", batch.id, 1, pause=True)
         cursor, text = await worker_swarm.active_progress(replace(cursor, recheck_at=0))

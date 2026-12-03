@@ -120,9 +120,13 @@ def _provider_activity(roster: dict, now: float) -> dict[int, tuple[str, str]]:
     activity = {}
     for route in roster.get("routes", ()):
         target = f"{route['provider']}/{route['model']}"
-        wait = math.ceil(route["blocked_until"] - now)
+        account_until = route.get("account_capacity", {}).get("blocked_until", 0.0)
+        wait = math.ceil(max(route["blocked_until"], account_until) - now)
         if wait > 0:
-            waiting = ("provider cooldown", f"{target} · cooldown ends in {wait}s")
+            shared = account_until > route["blocked_until"]
+            label = "account cooldown" if shared else "provider cooldown"
+            detail = "account cooldown" if shared else "cooldown"
+            waiting = (label, f"{target} · {detail} ends in {wait}s")
         else:
             waiting = ("waiting for provider", target)
         for field, status in (
@@ -165,6 +169,7 @@ def format_swarm_progress(roster: dict) -> str:
         (states["started"], "running"),
         (states["waiting for provider"], "waiting for provider"),
         (states["provider cooldown"], "in provider cooldown"),
+        (states["account cooldown"], "in account cooldown"),
         (states["dispatch held"], "held before dispatch"),
         (states["queued"] + sum(states[label] for label in _SAVED_BOUNDARIES.values()), "queued"),
         (states["stop_requested"], "stopping"),
@@ -779,11 +784,13 @@ def _batch_detail(batch, roster, requests):
 
 def format_route_capacity(route):
     held = f" · {route['held']} held" if route.get("held") else ""
-    return held + "".join(
+    groups = "".join(
         f" · {group['name']} {label} {group['active']}/{group['limit']} active"
         for field, label in (("shared_capacity", "shared"), ("account_capacity", "account"))
         if (group := route.get(field))
     )
+    account_wait = math.ceil(route.get("account_capacity", {}).get("blocked_until", 0.0) - time.time())
+    return held + groups + (f" · account cooldown {account_wait}s" if account_wait > 0 else "")
 
 
 def project_swarm_view(batch, roster):
