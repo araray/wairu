@@ -8,6 +8,7 @@ import json
 import socket
 import time
 from contextlib import aclosing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1556,7 +1557,9 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
         assert stale["state"] == "generation_changed" and "activity" not in stale
         assert await asyncio.to_thread(cli, ["swarm", "live", batch, "1"]) == waiting
 
-        env = {**os.environ, "TERM": "xterm-256color"}
+        repo = Path(__file__).resolve().parents[2]
+        pythonpath = os.pathsep.join(filter(None, (str(repo), os.environ.get("PYTHONPATH"))))
+        env = {**os.environ, "TERM": "xterm-256color", "PYTHONPATH": pythonpath}
         companion = f"""
 import asyncio
 from wairu.sessions.journal import default_journal
@@ -1650,7 +1653,7 @@ async def test_route_admission_precedes_all_workers_and_budget_holds(pinned_rout
         )
         for options, reason in [
             ({"model": DEEP}, "not granted"),
-            ({"model": None}, "not granted"),
+            ({"model": None}, "Choose a configured INSTANCE:MODEL"),
             ({"member_models": [KIMI]}, "one route per item"),
             ({"member_models": None}, "one route per item"),
             ({"model": KIMI, "member_models": [KIMI, KIMI]}, "either"),
@@ -1662,7 +1665,7 @@ async def test_route_admission_precedes_all_workers_and_budget_holds(pinned_rout
             assert not result["ok"] and reason in result["error"], result
         assert not calls and not journal.streams(str(config.parent), "swarm")
         assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
-        result = await swarm.run("review", "Inspect {{item}}", ["one", "two"], model=KIMI)
+        result = await swarm.run("review", "Inspect {{item}}", ["one", "two"], model="kimi:kimi-fixture")
         assert result["ok"] and [b["model"] for _, b in calls] == ["kimi-fixture"] * 2
     finally:
         await client.close()
