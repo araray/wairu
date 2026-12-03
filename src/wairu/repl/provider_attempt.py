@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from wairu.credentials import provider_instance_name
-from wairu.sessions.trace_provider import provider_fields
+from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, provider_fields
 
 _OUTCOME_LABELS = {
     "returned": "returned",
@@ -26,6 +26,7 @@ _OUTCOME_LABELS = {
 _PROGRESS_LABELS = {
     "resolved": "Preparing request",
     "adapter_entered": "Provider adapter running",
+    NATIVE_INPUT_PHASE: "Native request prepared",
     "budget_denied": "Budget denied",
     "sdk_entered": "Spending admitted",
     "sdk_returned": "Provider response received",

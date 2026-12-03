@@ -173,10 +173,16 @@ async def test_status_tracks_native_attempts_through_failover_and_clears_when_sc
         assert dict(await status_rows(current))["Current provider attempt"].startswith(
             "first:model · Provider adapter running · "
         )
-        emit("first", 1, 3, "finished", outcome="failed", status_code=429)
+        emit("first", 1, 3, "native_input_prepared", native_input=SimpleNamespace(
+            version=1, exchange=1, input_tokens=25, input_bytes=100,
+        ))
+        assert dict(await status_rows(current, "attempts first"))["Current provider attempt"].startswith(
+            "first:model · Native request prepared · "
+        )
+        emit("first", 1, 4, "finished", outcome="failed", status_code=429)
         assert "Current provider attempt" not in dict(await status_rows(current))
-        emit("backup", 2, 4, "resolved")
-        emit("backup", 2, 5, "stream_consumed")
+        emit("backup", 2, 5, "resolved")
+        emit("backup", 2, 6, "stream_consumed")
         report = dict(await status_rows(current))
         assert report["Current provider attempt"].startswith("backup:model · Reading response stream · ")
         assert report["Last provider attempt · this session"].startswith("first:model · failed · HTTP 429")
