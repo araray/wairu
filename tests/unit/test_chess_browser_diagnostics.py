@@ -86,6 +86,33 @@ def test_chess_browser_reports_scoped_asset_failures_without_a_dom_snapshot(grad
     assert "static_asset_failures" not in page.failure_observations()
 
 
+@pytest.mark.parametrize(("present", "visible", "reason"), [
+    (False, False, "webgl_canvas_missing"),
+    (True, False, "webgl_canvas_hidden"),
+    (True, True, "visible_canvas_has_no_webgl_draws"),
+])
+def test_chess_browser_distinguishes_webgl_startup_failures(grader, monkeypatch, present, visible, reason):
+    origin = "http://127.0.0.1:4000/"
+    page = grader._Page(None, origin)
+    snapshot = {"canvas_present": present, "visible_canvas": visible, "draw_calls": 0}
+    if present:
+        snapshot["webgl_context"] = {"attempts": 2, "returned": 0}
+
+    def no_draws(*_args, **_kwargs):
+        raise grader.GradeFailure("visible_canvas_has_no_webgl_draws")
+
+    page.call = page.navigate = page.click = lambda *_args, **_kwargs: None
+    page.evaluate = lambda source: snapshot if source == grader._FAILURE_SNAPSHOT else True
+    page.find = lambda *_args, **_kwargs: "game"
+    page.canvas_draws = no_draws
+    monkeypatch.setattr(grader, "_initial", lambda _state: None)
+
+    [failed] = grader._grade_page(page, SimpleNamespace(get=lambda _query: {}), origin, "webgl")
+
+    assert failed["reason"] == reason and failed["passed"] is False
+    assert failed["observations"].get("webgl_context") == snapshot.get("webgl_context")
+
+
 def test_keyboard_move_http_evidence_is_scoped_to_the_fresh_game(grader):
     origin = "http://127.0.0.1:4000/"
     url = origin + "api/games/private-game-id/moves"

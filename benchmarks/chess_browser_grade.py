@@ -43,10 +43,13 @@ _FAILURE_SNAPSHOT = """
     const canvas = document.querySelector('canvas[data-chess-webgl]');
     const game = document.querySelector('[data-chess-game]');
     const draws = canvas ? window.__wairuChessDraws?.(canvas) : null;
+    const webgl = canvas ? window.__wairuChessContexts?.(canvas) : null;
     return {
         active_game_id_present: !!game?.dataset.chessGame,
+        canvas_present: !!canvas,
         visible_canvas: !!canvas?.getClientRects().length,
         draw_calls: Number.isSafeInteger(draws) ? draws : null,
+        ...(webgl ? {webgl_context: webgl} : {}),
         rendered_squares: Math.min(64, document.querySelectorAll('[data-chess-square]').length),
     };
 })();
@@ -54,9 +57,26 @@ _FAILURE_SNAPSHOT = """
 _DRAW_OBSERVATION = """
 (() => {
     const counts = new WeakMap();
+    const contexts = new WeakMap();
     Object.defineProperty(window, "__wairuChessDraws", {
         value: canvas => counts.get(canvas) || 0
     });
+    Object.defineProperty(window, "__wairuChessContexts", {
+        value: canvas => contexts.get(canvas) || {attempts: 0, returned: 0}
+    });
+    const canvasPrototype = HTMLCanvasElement.prototype;
+    const getContext = canvasPrototype.getContext;
+    canvasPrototype.getContext = function (...args) {
+        if (!["webgl", "webgl2", "experimental-webgl"].includes(args[0])) {
+            return Reflect.apply(getContext, this, args);
+        }
+        const observation = contexts.get(this) || {attempts: 0, returned: 0};
+        contexts.set(this, observation);
+        observation.attempts++;
+        const result = Reflect.apply(getContext, this, args);
+        if (result) observation.returned++;
+        return result;
+    };
     for (const gl of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
         for (const key of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]) {
             const prototype = gl?.prototype;
@@ -394,6 +414,11 @@ def _grade_page(page, client, origin, renderer, *, startup_only=False):
             snapshot = None
             with suppress(GradeFailure, OSError, ValueError, WebSocketException):
                 snapshot = page.evaluate(_FAILURE_SNAPSHOT)
+            if case["reason"] == "visible_canvas_has_no_webgl_draws" and snapshot:
+                if snapshot["canvas_present"] is False:
+                    case["reason"] = "webgl_canvas_missing"
+                elif snapshot["visible_canvas"] is False:
+                    case["reason"] = "webgl_canvas_hidden"
             case["observations"] = page.failure_observations(snapshot)
         except (OSError, ValueError, http.client.HTTPException, WebSocketException) as exc:
             case = {"passed": False, "reason": "browser_connection_failed", "detail": type(exc).__name__}
