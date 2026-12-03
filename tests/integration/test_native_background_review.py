@@ -12,6 +12,7 @@ from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, SWARM_REVIEW_TOOLS, ProcessJobs
+from wairu.sessions.spending import format_usd
 from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
 from wairu.sessions.trace import inspect_trace
@@ -272,7 +273,8 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                         assert usage["spending"]["settled"] > 0
                         assert usage["spending"]["held"] == usage["spending"]["unconfirmed_hold"] > 0
                         peer.send(b"/usage last\r")
-                        peer.terminal(b"Turn swarm spending")
+                        # The terminal can retain words from the previous frame when repainting the row.
+                        peer.terminal(f"{format_usd(usage['spending']['settled'])} settled".encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             finally:
