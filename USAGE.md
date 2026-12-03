@@ -6512,10 +6512,13 @@ Press **F6** in the AVUI composer to open the same picker with your draft in
 place. Choose a model, then use **Preview draft context** on the effort screen
 to estimate how much room the draft and current history leave on that route.
 In the effort menu, **Test chat** sends one short request and **Test native
-tools** checks a synthetic tool round trip with up to two requests. Both use
-the adapter's default effort. The picker keeps the current route and draft
-until you choose an effort to switch. If the
-provider rejects authentication, use **Manage provider keys** from the result.
+tools** checks a synthetic tool round trip with up to two requests. When the
+model offers multiple efforts, choose which one to test. The result shows the
+requested effort, and a successful result offers **Use tested route** to apply
+that exact provider, model, and effort. The picker keeps your draft and active
+route while running the test. `/status providers INSTANCE` shows the last
+probe's requested effort. If the provider rejects authentication, use
+**Manage provider keys** from the result.
 Esc returns to the draft. Enter `/model INSTANCE:` to open that provider's
 model list. Use `/model pick INSTANCE QUERY` to open it with a filter, for
 example `/model pick openrouter gemini has:tools`. The model list puts your saved

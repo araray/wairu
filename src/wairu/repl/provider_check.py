@@ -149,7 +149,8 @@ class ProviderProbeUsage:
         instance = report["instance"]
         self.latest.pop(instance, None)
         self.latest[instance] = {key: report[key] for key in
-                                 ("instance", "model", "status", "check", "http_status") if key in report}
+                                 ("instance", "model", "requested_effort", "status", "check", "http_status")
+                                 if key in report}
 
 
 def _chat_failure(exc):
@@ -243,6 +244,7 @@ async def _chat_probe(name, model, settings, session_keys, effort, *, tools=Fals
             if effort is not None:
                 from llmcore.model_cards import get_model_card_registry
 
+                advertised = None
                 registry = get_model_card_registry()
                 levels = instance_effort_choices(instance, effective, read_card=lambda: (
                     registry.get(name, effective) or registry.get(settings["type"], effective)
@@ -258,7 +260,7 @@ async def _chat_probe(name, model, settings, session_keys, effort, *, tools=Fals
                         levels = instance_effort_choices(instance, effective, advertised=advertised)
                 if effort not in levels:
                     return {"status": "unsupported_effort", "available_efforts": list(levels), "model": effective}
-                options.update(provider_effort_options(instance, effective, effort))
+                options.update(provider_effort_options(instance, effective, effort, listed_effort=advertised is not None))
             route = UsageRoute.observed(settings["type"], effective, name)
             send = partial(meter.request, instance, route, client)
             if tools:
@@ -412,6 +414,8 @@ def last_provider_probe_row(session, instance=None):
     if latest is None:
         return None
     route = latest["instance"] + (f":{latest['model']}" if latest.get("model") else "")
+    if effort := latest.get("requested_effort"):
+        route += f" · effort {effort}"
     return "Last provider probe · this run", f"{route} · {provider_check_status(latest)}"
 
 

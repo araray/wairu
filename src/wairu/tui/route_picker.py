@@ -625,7 +625,7 @@ class RoutePicker:
         if not worker and allows_metered_probe(self.session):
             for label, tools in (("Test chat · one provider request", False),
                                  ("Test native tools · up to two provider requests", True)):
-                options.append((label, partial(self.probe_model, provider, model, back, tools=tools)))
+                options.append((label, partial(self.choose_probe_effort, provider, model, back, tools=tools)))
         self._menu(
             f"{provider}:{model} · Choose effort",
             options,
@@ -640,29 +640,44 @@ class RoutePicker:
         elif choices == ("default",):
             self.hint.set_text("Enter selects provider default · Esc cancels")
 
-    def probe_model(self, provider, model, back, *, tools):
-        self.hint.set_text(f"Testing {'native tool calling' if tools else 'chat'} on {provider}…")
-        self.pending = asyncio.create_task(self._probe_model(provider, model, back, tools=tools))
+    def choose_probe_effort(self, provider, model, back, *, tools):
+        choices = effort_choices(self.session, provider, model, draft_client=self.draft_client)
+        if choices == ("default",):
+            self.probe_model(provider, model, back, effort="default", tools=tools)
+            return
+        label = "Test native tools" if tools else "Test chat"
+        self._menu(
+            f"{provider}:{model} · Choose effort to test",
+            [(f"{label} · effort {effort}", partial(self.probe_model, provider, model, back, effort=effort, tools=tools))
+             for effort in choices],
+            back=partial(self.select_model, provider, model, back=back),
+        )
+        self.hint.set_text("Enter runs the probe · " + ("Up to two provider requests" if tools else "One provider request"))
 
-    async def _probe_model(self, provider, model, back, *, tools):
+    def probe_model(self, provider, model, back, *, effort, tools):
+        self.hint.set_text(f"Testing {'native tool calling' if tools else 'chat'} on {provider}…")
+        self.pending = asyncio.create_task(self._probe_model(provider, model, back, effort=effort, tools=tools))
+
+    async def _probe_model(self, provider, model, back, *, effort, tools):
         from llmcore.exceptions import LLMCoreError
 
         from wairu.repl.provider_check import check_provider, format_provider_check
 
         try:
             report = await check_provider(self.session, f"{provider}:{model}", chat=not tools, tools=tools,
-                                          draft_client=self.draft_client)
+                                          effort=effort, draft_client=self.draft_client)
             lines = format_provider_check(report).splitlines()
-            # Keep the result, key source and metering visible in the existing details area.
-            detail = lines[1:3] + lines[-2:]
+            details = lines[1:3] + [f"Requested effort · {effort}", lines[-1]]
             choices = []
             if report["status"] in {"authentication_rejected", "missing_credentials"}:
                 reload_model = partial(self.select_provider, provider, model=model, back=back)
                 choices.append(("Manage provider keys", partial(self.show_keys, provider, back=reload_model)))
+            elif report["status"] == "responded" and report["inference"] in {"text_received", "tool_feedback_verified"}:
+                choices.append((f"Use tested route · effort {effort}", partial(self.apply, provider, model, effort)))
             self._menu(
                 f"{provider}:{model} · {'Tool test' if tools else 'Chat test'}", choices,
                 back=partial(self.select_model, provider, model, back=back),
-                details=tuple(dict.fromkeys(plain_output(line) for line in detail)),
+                details=tuple(dict.fromkeys(plain_output(line) for line in details)),
             )
         except (LLMCoreError, OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)).split("\n", 1)[0])

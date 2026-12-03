@@ -1158,7 +1158,12 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
         rejected = await check_provider(profile, f"openrouter:{model}", chat=True, effort="low")
         assert rejected["status"] == "unsupported_effort" and rejected["available_efforts"] == ["default", "high"]
         assert len(fake.requests) == before
-        probe = await check_provider(profile, f"openrouter:{model}", chat=True, effort="high")
+        # The current catalog approves high. The adapter's independent local
+        # cache must not clamp the probe to its previously observed levels.
+        with monkeypatch.context() as stale:
+            stale.setattr(openrouter_provider.OpenRouterProvider, "_listed",
+                          lambda _provider, _model: {"reasoning": {"supported_efforts": ["low"]}})
+            probe = await check_provider(profile, f"openrouter:{model}", chat=True, effort="high")
         assert probe["inference"] == "text_received", probe
         assert len(catalog_requests) == before_list + 3
         [request] = fake.requests[before:]
@@ -2209,20 +2214,30 @@ async def test_avui_opens_vision_picker_without_submitting_a_staged_draft(tmp_pa
         await run
 
 
-async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("adapter", "model", "effort"), [
+    ("openai", "team/diagnostic-model", "default"),
+    ("deepseek", "deepseek-v4-pro", "max"),
+])
+async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_path, monkeypatch, adapter, model, effort):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.core import Size
+    from avui.runtime import EventEmitter, VirtualClock
 
     from tests.unit.test_avui_app import wait_for
     from wairu.repl.usage_stats import status_rows, usage_rows
     from wairu.tui.avui_app import WairuAvui
 
-    draft, model, provider = "Preserve my unsent request.", "team/diagnostic-model", "gateway"
+    draft, provider = "Preserve my unsent request.", "gateway"
 
     class ProbeScript(Script):
         def answer(self, body):
             assert body["model"] == model
+            if effort != "default":
+                assert body["reasoning_effort"] == effort
+                assert body["thinking"] == {"type": "enabled"}
+            else:
+                assert "reasoning_effort" not in body
             if any(message.get("content") == "Reply with OK." for message in body["messages"]):
                 return replacement.HttpFailure(401, {"message": "private gateway rejection"})
             if any(tool["function"]["name"] == "wairu_probe" for tool in body.get("tools") or ()):
@@ -2235,11 +2250,11 @@ async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_pa
     script = ProbeScript()
     with replacement.serve(script) as endpoint:
         config = setup_workspace(tmp_path, monkeypatch, endpoint, startup="offline-startup", name=provider,
-                                 adapter="openai", model=model)
+                                 adapter=adapter, model=model)
         session = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
         await session.initialize()
         assert session._llmcore is None
-        backend = HeadlessBackend(HeadlessConfig(Size(112, 29)))
+        backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
         host = WairuAvui(session, backend)
         run = asyncio.create_task(host.run())
         try:
@@ -2253,10 +2268,40 @@ async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_pa
             await wait_for(lambda: picker.model_page is not None)
             assert picker.list.activate_cursor()
             await wait_for(lambda: "Test native tools" in backend.plain_text())
-            picker.list.move_cursor(1)
-            assert picker.list.activate_cursor()
+
+            def option_index(prefix):
+                return next(
+                    row for row in range(len(picker.list.actions))
+                    if picker.list.model.at(row)["label"].startswith(prefix)
+                )
+
+            def activate(prefix):
+                picker.list.move_cursor_edge(False)
+                picker.list.move_cursor(option_index(prefix))
+                assert picker.list.activate_cursor()
+
+            emitter = EventEmitter(lambda: 1, VirtualClock(), "effort-probe-test")
+
+            def keypress(key):
+                backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+            async def probe(label):
+                before = len(script.requests)
+                activate(label)
+                if effort != "default":
+                    assert "Choose effort to test" in picker.title.text
+                    index = option_index(f"{label} · effort {effort}")
+                    await wait_for(lambda: picker.list.tree.focused_widget is picker.list)
+                    for _ in range(index):
+                        keypress("Down")
+                    await wait_for(lambda: picker.list.cursor_key == index)
+                    assert len(script.requests) == before
+                    keypress("Enter")
+
+            await probe("Test chat")
             await wait_for(lambda: "Manage provider keys" in backend.plain_text())
             assert "Authentication rejected" in backend.plain_text()
+            assert f"Requested effort · {effort}" in backend.plain_text()
             assert "private gateway rejection" not in backend.plain_text()
             assert len(script.requests) == 1 and session._llmcore is None and host.composer.value == draft
 
@@ -2269,8 +2314,7 @@ async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_pa
             await wait_for(lambda: "Choose effort" in picker.title.text and picker.pending is None)
             assert picker.draft_client is not previous_client
 
-            picker.list.move_cursor(2)
-            assert picker.list.activate_cursor()
+            await probe("Test native tools")
             await wait_for(lambda: "Native tool round trip verified" in backend.plain_text())
             assert len(script.requests) == 3 and not script.failures
             assert session._llmcore is None and host.composer.value == draft
@@ -2280,12 +2324,13 @@ async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_pa
             assert "(2/3 reported)" in probe_usage[f"Probe · {provider}:{model}"]
             provider_status = dict(await status_rows(session, f"providers {provider}"))
             assert provider_status["Last provider probe · this run"].endswith("Native tool round trip verified")
+            assert f"effort {effort}" in provider_status["Last provider probe · this run"]
             assert len(script.requests) == 3
 
-            assert picker.list.activate_cursor()  # Back from the result.
-            assert picker.list.activate_cursor()  # Accept the model and its default effort.
+            activate(f"Use tested route · effort {effort}")
             await wait_for(lambda: host.route_picker is None)
             assert current_route(session).provider == provider and current_route(session).model == model
+            assert current_route(session).effort == (None if effort == "default" else effort)
             assert len(script.requests) == 3 and host.composer.value == draft
             assert host.composer.submit()
             await wait_for(lambda: "Wairu route verified." in backend.plain_text())
