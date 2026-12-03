@@ -1,6 +1,11 @@
 import pytest
 
-from wairu.sessions.source_read_advice import SED_GREP_ADVICE_VERSION, shell_workspace_feedback, source_read_calls
+from wairu.sessions.source_read_advice import (
+    CAT_ADVICE_VERSION,
+    SED_GREP_ADVICE_VERSION,
+    shell_workspace_feedback,
+    source_read_calls,
+)
 
 
 def test_observed_source_inspection_maps_to_native_reads():
@@ -42,11 +47,27 @@ def test_chess_cat_inspection_suggests_all_five_paths_in_order():
         {"tool": "read_file_lines", "arguments": page} for page in pages
     ]
     assert source_read_calls(command, {"read_file_lines"}, version=SED_GREP_ADVICE_VERSION) is None
+    assert source_read_calls(command, {"read_file_lines"}, version=CAT_ADVICE_VERSION) == [
+        {"tool": "read_file_lines", "arguments": page} for page in pages
+    ]
     assert source_read_calls(command, {"grep"}) is None
     assert source_read_calls('cat -- "project notes.txt"', {"read_file_ranges"}) == [{
         "tool": "read_file_ranges",
         "arguments": {"ranges": [{"path": "project notes.txt", "offset": 1, "limit": 200, "max_chars": 4096}]},
     }]
+
+
+def test_directory_advice_preserves_order_hidden_selection_and_native_read_scope():
+    command = '''ls -la -- tests/ 'support files'; echo ---; sed -n '1p' static/main.js; ls'''
+    readers = {"list_dir", "read_file_lines"}
+    assert source_read_calls(command, readers) == [
+        {"tool": "list_dir", "arguments": {"path": "tests", "include_hidden": True}},
+        {"tool": "list_dir", "arguments": {"path": "support files", "include_hidden": True}},
+        {"tool": "read_file_lines", "arguments": {"path": "static/main.js", "offset": 1, "limit": 1, "max_chars": 4096}},
+        {"tool": "list_dir", "arguments": {"path": ".", "include_hidden": False}},
+    ]
+    assert source_read_calls(command, {"read_file_lines"}) is None
+    assert source_read_calls(command, readers, version=CAT_ADVICE_VERSION) is None
 
 
 @pytest.mark.parametrize("command", [
@@ -58,9 +79,11 @@ def test_chess_cat_inspection_suggests_all_five_paths_in_order():
     "cat *.json", "cat file >copy", "cat file | head", "cat a b c d e f g h; cat i",
     "cat chess-api.json; echo ---; python3 -B /gate/check.py ready",
     "cat chess-api.json README.md Makefile chess_web -r 2>/dev/null; ls -R chess_web engine tests static",
+    "ls /judge", "ls /", "ls ../other", "ls -d tests", "ls -R tests", "ls tests/*", "ls tests | head",
+    "ls tests > listing", "ls tests; wc -l /judge/*.py 2>/dev/null", "ls a b c d e f g h; ls i",
 ])
 def test_unsupported_shell_syntax_keeps_normal_review(command):
-    assert source_read_calls(command, {"grep", "read_file_lines", "read_file_ranges"}) is None
+    assert source_read_calls(command, {"grep", "read_file_lines", "read_file_ranges", "list_dir"}) is None
 
 
 def test_shell_feedback_matches_reported_operands_and_checks_the_workspace(tmp_path):

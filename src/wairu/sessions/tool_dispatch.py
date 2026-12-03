@@ -191,6 +191,7 @@ from wairu.sessions.swarm_routes import (
 )
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.source_read_advice import (
+    CAT_ADVICE_VERSION,
     SED_GREP_ADVICE_VERSION,
     SOURCE_READ_ADVICE_VERSION,
     SOURCE_READ_SUGGESTED,
@@ -936,7 +937,8 @@ def _legacy_search_names(tools) -> set[str]:
 def _match_coding_runtime(runtime, expected, *, budgeted):
     versions = [runtime]
     if runtime.get("native_read_advice") == SOURCE_READ_ADVICE_VERSION:
-        versions.append({**runtime, "native_read_advice": SED_GREP_ADVICE_VERSION})
+        versions.extend({**runtime, "native_read_advice": version}
+                        for version in (CAT_ADVICE_VERSION, SED_GREP_ADVICE_VERSION))
     if "literal_edit_feedback" in runtime:
         versions += [{key: value for key, value in version.items() if key != "literal_edit_feedback"}
                      for version in versions]
@@ -5396,7 +5398,7 @@ class ToolDispatcher:
                 or key in receipts.approvals or key in receipts.effects):
             return None
         available = {
-            name for name in ("read_file_lines", "read_file_ranges", "grep")
+            name for name in ("read_file_lines", "read_file_ranges", "grep", "list_dir")
             if name in advertised and self._is_tool_allowed(name)
             and self._local_read_eligible(*self._resolve_tool(name, entries), receipts=receipts)
         }

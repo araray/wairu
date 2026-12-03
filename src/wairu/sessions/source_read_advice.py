@@ -6,7 +6,8 @@ from pathlib import Path
 
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, repeated_workspace_path, resolve_workspace_path
 
-SOURCE_READ_ADVICE_VERSION = 2
+SOURCE_READ_ADVICE_VERSION = 3
+CAT_ADVICE_VERSION = 2
 SED_GREP_ADVICE_VERSION = 1
 SOURCE_READ_SUGGESTED = "native_read_suggested"
 _PAGE_LIMIT = 8
@@ -58,6 +59,26 @@ def _cat_calls(ranges, available):
         else:
             calls.append({"tool": "read_file_ranges", "arguments": {"ranges": batch}})
     return calls
+
+
+def _ls_directories(arguments):
+    if arguments[:1] != ["ls"]:
+        return None
+    index, include_hidden = 1, False
+    while index < len(arguments) and arguments[index].startswith("-"):
+        flag = arguments[index]
+        index += 1
+        if flag == "--":
+            break
+        if not re.fullmatch(r"-[aAl1]+", flag):
+            return None
+        include_hidden |= "a" in flag or "A" in flag
+    paths = [path.rstrip("/") for path in arguments[index:]] or ["."]
+    if len(paths) > _PAGE_LIMIT or any(
+        path != "." and (not _source_file(path) or path.startswith("/")) for path in paths
+    ):
+        return None
+    return [{"path": path, "include_hidden": include_hidden} for path in paths]
 
 
 def _basic_pattern(pattern):
@@ -215,14 +236,17 @@ def source_read_calls(command, available, *, version=SOURCE_READ_ADVICE_VERSION)
         elif "grep" in available and (arguments := _grep_read(statement)):
             pages += 1
             calls.append({"tool": "grep", "arguments": arguments})
-        elif version == SOURCE_READ_ADVICE_VERSION and (ranges := _cat_ranges(statement)):
+        elif version >= CAT_ADVICE_VERSION and (ranges := _cat_ranges(statement)):
             pages += len(ranges)
             if not (reads := _cat_calls(ranges, available)):
                 return None
             calls.extend(reads)
+        elif version == SOURCE_READ_ADVICE_VERSION and "list_dir" in available and (paths := _ls_directories(statement)):
+            pages += len(paths)
+            calls.extend({"tool": "list_dir", "arguments": path} for path in paths)
         else:
             return None
-        if (pages > _PAGE_LIMIT if version == SOURCE_READ_ADVICE_VERSION else len(calls) > 4):
+        if (pages > _PAGE_LIMIT if version >= CAT_ADVICE_VERSION else len(calls) > 4):
             return None
         statement = []
     return calls or None

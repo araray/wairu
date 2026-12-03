@@ -4301,9 +4301,12 @@ native_read_advice = true
 
 Wairu recognizes plain `cat` on literal relative file paths, bounded
 `sed -n` ranges, and simple `grep` searches with supported context flags
-and `head` limits. A `cat` suggestion offers the first 200 lines and at most
-4,096 characters per file. With `batch_reads = true` under
-`[wairu.plugins.files]`, up to four pages share a `read_file_ranges` call.
+and `head` limits. It also suggests `list_dir` for `ls` on literal relative
+directories, including `ls -la` for an inspection with hidden entries. The
+native listing returns structured entry metadata. A `cat` suggestion offers
+the first 200 lines and at most 4,096 characters per file. With
+`batch_reads = true` under `[wairu.plugins.files]`, up to four pages share a
+`read_file_ranges` call.
 The suggestion uses only readers available in the current request. Large
 pages can be continued with the native reader's revision and cursor.
 
