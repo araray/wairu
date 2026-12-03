@@ -180,6 +180,78 @@ def test_stream_observation_keeps_the_latest_valid_reported_model():
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_trace_matches_each_sdk_retry_to_its_own_native_input(routes, observations, monkeypatch):
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+    from typer.testing import CliRunner
+
+    from benchmarks.chess_observations import _request_evidence
+    from wairu.cli.main import app
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    if not {"capture_native_input", "http_observer"} <= AttemptContextPolicy.__dataclass_fields__.keys():
+        pytest.skip("requires native input and HTTP observability")
+    config, sends = routes
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+    sends.record_raw_requests = True
+    sends.http_failure = lambda _: (503, "busy", {"Retry-After": "0.01"}) if len(sends) == 1 else None
+    path = config.parent / "retry.jsonl"
+    prompt = "Check the private retry fixture — διά."
+    response = cli(["--config", str(config), "-p", prompt, "--output-format", "json", "--trace-file", str(path),
+                    "--trace-context", "--trace-http"])
+    assert "Checked." in response["response"] and len(sends.raw_requests) == 2
+
+    report = cli(["trace", "show", str(path)])
+    [attempt] = report["provider_attempts"]
+    assert attempt["outcome"] == "returned"
+    exchanges = cli(["trace", "http", str(path), "1"])["exchanges"]
+    [progress] = cli(["trace", "context", str(path)])["attempts"]
+    assert [row["response_status"] for row in progress["http"]["requests"]] == [503, 200]
+    for number, (request, exchange, actual) in enumerate(zip(
+        progress["http"]["requests"], exchanges, sends.raw_requests, strict=True,
+    ), 1):
+        body = json.loads(actual)
+        normalized = json.dumps({key: body[key] for key in ("messages", "tools", "response_format") if key in body},
+                                ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        estimate = {"version": 1, "exchange": number, "input_tokens": (len(normalized) + 3) // 4,
+                    "input_bytes": len(normalized.encode())}
+        assert request["exchange"] == exchange["exchange"] == number
+        assert request["byte_count"] == exchange["request"]["byte_count"] == len(actual)
+        assert request["native_input"] == exchange["native_input"] == estimate == attempt["native_inputs"][number - 1]
+    assert attempt["native_input"] == progress["native_inputs"][-1]
+    assert prompt not in json.dumps(progress, ensure_ascii=False)
+    tree = CliRunner().invoke(app, ["trace", "context", str(path), "--tree"])
+    assert tree.exit_code == 0 and "HTTP 503" in tree.stdout and "HTTP 200" in tree.stdout
+    assert tree.stdout.count("Prepared Chat Completions input") == 2
+    summary = _request_evidence("run", [{"receipt": {"request_sequence": 4, "step": 0, "state": "settled"},
+                                         "provider_attempts": [{**progress, "capture": "run"}]}])
+    counts = summary["prepared_native_input"]
+    assert (counts["measured_attempts"], counts["measured_exchanges"], counts["paired_exchanges"]) == (1, 2, 2)
+    assert summary["largest_wire_request"]["native_input"]["exchange"] == summary["largest_wire_request"]["exchange"]
+    portable = config.parent / "retry-shareable.jsonl"
+    export_shareable_trace(path, portable)
+    shared = portable.read_text()
+    assert all(field not in shared for field in ('"native_inputs"', '"input_bytes"', '"input_tokens"', prompt))
+
+    # Losing one side of each measurement must not pair it with the other exchange.
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert rows[-1]["kind"] == "run.closed"
+    rows[-1]["dropped"] += 2
+    incomplete = config.parent / "retry-missing.jsonl"
+    incomplete.write_text("".join(json.dumps(row) + "\n" for row in rows if not (
+        (row.get("phase") == "native_input_prepared" and row["native_input"]["exchange"] == 1)
+        or (row.get("http_phase") == "request" and row["exchange"] == 2)
+    )))
+    capture = cli(["trace", "context", str(incomplete)])
+    [attempt] = capture["attempts"]
+    first, second = attempt["http"]["requests"]
+    assert capture["missing_provider_observations"] == attempt["http"]["missing_observations"] == 1
+    assert first["response_status"] == 503 and "native_input" not in first
+    assert second["response_status"] == 200 and "byte_count" not in second
+    assert second["native_input"]["exchange"] == 2
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize(("capture_context", "capture_http"), [(False, False), (True, False), (False, True), (True, True)])
 def test_headless_trace_preserves_failed_and_serving_routes(routes, observations, monkeypatch, capture_context, capture_http):
     from llmcore.memory.manager import MemoryManager

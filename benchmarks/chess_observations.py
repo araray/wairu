@@ -524,6 +524,7 @@ def workspace_grade(capture):
 
 def _request_evidence(trial, requests):
     prepared, native, wire, waits, changes = [], [], [], [], []
+    native_attempts = paired_exchanges = 0
     largest_measured = None
     drafts = []
     visible = {"journal_dispatch": [], "trace_host_attempt": []}
@@ -548,8 +549,10 @@ def _request_evidence(trial, requests):
                         "attempt": attempt["number"]}
             if draft := attempt.get("draft_context"):
                 drafts.append({**selector, "instance": attempt.get("configured_instance"), "model": attempt["model"], **draft})
-            if estimate := attempt.get("native_input"):
-                native.append({**selector, **estimate})
+            estimates = attempt.get("native_inputs") or ([attempt["native_input"]] if "native_input" in attempt else [])
+            if estimates:
+                native_attempts += 1
+                native.extend({**selector, **estimate} for estimate in estimates)
             if attempt["adapter_entry_observed"] and (context := attempt.get("input")) is not None:
                 coverage["prepared_attempts"] += 1
                 budget = context["estimated_budget"]
@@ -576,6 +579,11 @@ def _request_evidence(trial, requests):
                 coverage["measured_wire_summaries"] += summary.get("state") == "measured"
                 shape = {**selector, "exchange": number, "bytes": exchange["byte_count"], "retention_state": retention,
                          **({"retention_gap": gap} if gap is not None else {})}
+                if estimate := exchange.get("native_input"):
+                    shape["native_input"] = estimate
+                    paired_exchanges += 1
+                if "response_status" in exchange:
+                    shape["response_status"] = exchange["response_status"]
                 wire.append(shape)
                 if (size := summary.get("wire_size")) is not None and (
                     largest_measured is None or shape["bytes"] > largest_measured["bytes"]
@@ -603,7 +611,7 @@ def _request_evidence(trial, requests):
                                     key=lambda row: row["count_delta"]["estimated_input_tokens"], default=None),
         },
         "prepared_native_input": {
-            "measured_attempts": len(native),
+            "measured_attempts": native_attempts, "measured_exchanges": len(native), "paired_exchanges": paired_exchanges,
             "first": native[0] if native else None,
             "peak": max(native, key=lambda row: row["input_bytes"], default=None),
             "last": native[-1] if native else None,

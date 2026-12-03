@@ -211,6 +211,7 @@ class ProviderProjection:
             estimate = event["native_input"]
             if item["finished"] or estimate["exchange"] <= item.get("native_input", {}).get("exchange", 0):
                 raise ValueError("Inconsistent native input estimate order")
+            item.setdefault("native_inputs", []).append(estimate)
             item["native_input"] = estimate
             item["producer_dropped_before"] = event["dropped_before"]
             return
@@ -292,7 +293,11 @@ class ProviderProjection:
 
     def result(self):
         return {
-            "provider_attempts": [{**item, "phases": list(item["phases"])} for item in self.attempts.values()],
+            "provider_attempts": [
+                {**item, "phases": list(item["phases"]),
+                 **({"native_inputs": list(item["native_inputs"])} if "native_inputs" in item else {})}
+                for item in self.attempts.values()
+            ],
             "provider_capture": {
                 "missing_observations": self.missing,
                 "unavailable_calls": list(self.unavailable),

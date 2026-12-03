@@ -642,7 +642,7 @@ def context_progression(report, *, last=None):
             "attempt", "provider_attempt", "provider", "configured_instance", "model", "reported_model",
             "route_ordinal", "participant", "round", "seat", "darwin_phase", "outcome",
             "required_input_tokens", "available_input_tokens", "required_context_source",
-            "native_input",
+            "native_input", "native_inputs",
         ) if key in attempt}}
         item["adapter_entry_observed"] = "adapter_entered" in attempt["phases"]
         item["usage"] = {key: attempt[key] for key in _USAGE_FIELDS if key in attempt}
@@ -659,9 +659,14 @@ def context_progression(report, *, last=None):
         if (http := attempt.get("http")) is not None:
             item["http"] = {
                 **{key: http[key] for key in ("status", "missing_observations", "exchange_limit")},
-                "requests": [{"exchange": row["exchange"], **{key: row["request"][key] for key in (
-                    "state", "endpoint", "byte_count",
-                ) if key in row["request"]}} for row in http["exchanges"]],
+                "requests": [
+                    {"exchange": row["exchange"], **{key: row["request"][key] for key in (
+                        "state", "endpoint", "byte_count",
+                    ) if key in row["request"]},
+                     **({"response_status": row["response"]["status_code"]} if "status_code" in row["response"] else {}),
+                     **({"native_input": row["native_input"]} if "native_input" in row else {})}
+                    for row in http["exchanges"]
+                ],
             }
         if manifest and previous is not None:
             item["transition"] = _context_transition(previous, attempt)
@@ -701,8 +706,11 @@ def format_context_progression(report, *, capture_state=None):
                      f"{row.get('model') or 'unknown model'} · {row['outcome']}")
         if sequence := row.get("pressure_sequence"):
             lines.append(f"  Launch pressure decision · turn sequence {sequence}")
-        if native := format_native_input(row.get("native_input")):
-            lines.append(f"  Prepared Chat Completions input · {native}")
+        requests = row.get("http", {}).get("requests", ())
+        paired = {request["exchange"] for request in requests if "native_input" in request}
+        estimates = row.get("native_inputs") or ([row["native_input"]] if "native_input" in row else [])
+        lines.extend(f"  Prepared Chat Completions input · {format_native_input(estimate)}"
+                     for estimate in estimates if estimate["exchange"] not in paired)
         if (required := row.get("required_input_tokens")) is not None:
             lines.append(f"  Preflight refused · {required:,} required · {row['available_input_tokens']:,} available")
         elif evidence := row.get("input"):
@@ -739,8 +747,12 @@ def format_context_progression(report, *, capture_state=None):
                 _USAGE_FIELDS, ("prompt", "completion", "cached prompt"), strict=True,
             ) if key in usage)
             lines.append("  Reported tokens · " + " · ".join(parts))
-        lines.extend(f"  HTTP request {request['exchange']} · {request['byte_count']:,} bytes"
-                     for request in row.get("http", {}).get("requests", ()) if "byte_count" in request)
+        for request in requests:
+            size = f"{request['byte_count']:,} bytes" if "byte_count" in request else "size unavailable"
+            status = f" · HTTP {request['response_status']}" if "response_status" in request else ""
+            lines.append(f"  HTTP request {request['exchange']} · {size}{status}")
+            if native := format_native_input(request.get("native_input")):
+                lines.append(f"    Prepared Chat Completions input · {native}")
     return "\n".join(lines)
 
 

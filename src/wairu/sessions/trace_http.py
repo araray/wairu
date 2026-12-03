@@ -186,7 +186,12 @@ class HttpProjection:
             status = "observed" if attempt else {
                 "enabled": "exchange_unobserved", "unsupported": "unsupported",
             }.get(provider.get("http_observation"), "unavailable")
-            provider["http"] = {"status": status, **_exchange_summary(attempt)}
+            http = _exchange_summary(attempt)
+            estimates = {estimate["exchange"]: estimate for estimate in provider.get("native_inputs", ())}
+            for exchange in http["exchanges"]:
+                if native := estimates.get(exchange["exchange"]):
+                    exchange["native_input"] = native
+            provider["http"] = {"status": status, **http}
         return [{"provider_attempt": identifier, **_exchange_summary(attempt)}
                 for identifier, attempt in self.attempts.items() if identifier not in linked]
 
@@ -220,6 +225,8 @@ def inspect_http(report, selector):
 
 
 def format_http(report):
+    from wairu.sessions.recorded_provider import format_native_input
+
     state = report["status"].replace("_", " ")
     lines = [f"HTTP exchanges · attempt {report['provider_attempt_number']} · {state}"]
     for row in report["exchanges"]:
@@ -234,6 +241,8 @@ def format_http(report):
             part = row[direction]
             size = f" · {part['byte_count']} bytes" if "byte_count" in part else ""
             lines.append(f"  {direction.capitalize()} · {part['state']}{size}")
+        if native := format_native_input(row.get("native_input")):
+            lines.append(f"  Prepared Chat Completions input · {native}")
     if report["missing_observations"]:
         lines.append(f"{report['missing_observations']} missing HTTP observations")
     if report["exchange_limit"]:
