@@ -934,8 +934,7 @@ async def preview_roster(
         ledger = BudgetLedger(journal or default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
-        if not guarded_stream:
-            seats, moderator = await prepare_managed_council(llm, seats, moderator, limit)
+        seats, moderator = await prepare_managed_council(llm, seats, moderator, limit)
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method)
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}

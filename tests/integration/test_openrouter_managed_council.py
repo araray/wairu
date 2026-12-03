@@ -44,6 +44,19 @@ def managed_council(tmp_path, monkeypatch):
 
     def respond(request):
         calls.append((request.method, request.url.path))
+        if request.url.host == "native-council.invalid":
+            assert (request.method, request.url.path) == ("POST", "/v1/chat/completions")
+            body = json.loads(request.content)
+            assert body["stream"] is True and body["model"] == "deepseek-chat"
+            ballot = {"choice": "A", "rationale": "Native review", "strongest_objection": "Check types",
+                      "verification": "Run tests"}
+            head = {"id": "native-fixture", "object": "chat.completion.chunk", "created": 0, "model": body["model"]}
+            frames = [
+                {**head, "choices": [{"index": 0, "delta": {"content": json.dumps(ballot)}, "finish_reason": "stop"}]},
+                {**head, "choices": [], "usage": {"prompt_tokens": 55, "completion_tokens": 16, "total_tokens": 71}},
+            ]
+            events = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+            return 200, events.encode(), {"Content-Type": "text/event-stream"}
         assert request.url.host == "openrouter.ai"
         if request.url.path.startswith("/api/v1/model/"):
             requested = request.url.path.removeprefix("/api/v1/model/")
@@ -66,9 +79,14 @@ def managed_council(tmp_path, monkeypatch):
         if request.url.path == "/api/v1/chat/completions":
             assert request.method == "POST"
             body = json.loads(request.content)
-            assert set(body) == {"model", "messages", "stream", "max_tokens", "provider", "transforms", "plugins"}
+            expected = {"model", "messages", "stream", "max_tokens", "provider", "transforms", "plugins"}
             model = body["model"]
-            assert model in {MODEL, CRITIC, FACILITATOR} and body["stream"] is False and body["max_tokens"] == 64
+            assert model in {MODEL, CRITIC, FACILITATOR} and body["max_tokens"] == 64
+            assert body["stream"] is completion.get("stream", False)
+            if body["stream"]:
+                expected.add("stream_options")
+                assert body["stream_options"] == {"include_usage": True}
+            assert set(body) == expected
             assert body["provider"] == {"only": [ENDPOINT], "allow_fallbacks": False, "require_parameters": True,
                                         "max_price": {"prompt": "0.036", "completion": "0.082", "request": "0"}}
             assert body["transforms"] == body["plugins"] == []
@@ -88,6 +106,33 @@ def managed_council(tmp_path, monkeypatch):
                           "verification": "Check the rollback fixture"}
             generation = f"gen-council-fixture-{len(generations) + 1}"
             generations[generation] = model
+            if body["stream"]:
+                mode = completion.get("stream_mode")
+                head = {"id": generation, "object": "chat.completion.chunk", "created": 0,
+                        "provider": completion["provider"], "model": completion.get("model", model)}
+                output = json.dumps(ballot)
+
+                def chunk(content, reason=None):
+                    return {**head, "choices": [{"index": 0, "delta": {"content": content},
+                                                 "finish_reason": reason}]}
+
+                trailer = {**chunk("", "stop"), "usage": {
+                    "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+                }}
+                frames = [chunk(output[:16]), chunk(output[16:]), chunk("", "stop")]
+                if mode != "missing_usage":
+                    frames.append(trailer)
+                if mode == "wrong_id":
+                    frames[1]["id"] += "-other"
+                elif mode == "in_band_error":
+                    frames[1] = {"error": {"code": 502, "message": "private provider stream error"}}
+                elif mode == "after_usage":
+                    frames.append(chunk("Unexpected output"))
+                events = ": OPENROUTER PROCESSING\n\n" + "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+                if mode != "missing_done":
+                    events += "data: [DONE]\n\n"
+                header_id = generation + "-other" if mode == "wrong_header" else generation
+                return 200, events.encode(), {"Content-Type": "text/event-stream", "X-Generation-Id": header_id}
             return 200, {"id": generation, "object": "chat.completion", "created": 0,
                          "provider": completion["provider"], "model": completion.get("model", model), "choices": [{"index": 0,
                          "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(ballot)}}],
@@ -118,11 +163,27 @@ def managed_council(tmp_path, monkeypatch):
     return invoke, command, budget, calls, prices, billing, completion
 
 
-def test_managed_roster_rejects_a_repriced_endpoint_then_publishes_its_exact_charge(managed_council):
-    invoke, command, budget, calls, prices, _, _ = managed_council
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_managed_roster_rejects_a_repriced_endpoint_then_publishes_its_exact_charge(managed_council, stream):
+    from wairu.sessions.journal import default_journal
+
+    invoke, command, budget, calls, prices, _, completion = managed_council
+    if stream:
+        command = (*command, "--guarded-stream")
+        completion["stream"] = True
+
+        def check_release_boundary():
+            with default_journal().transaction() as db:
+                assert db.execute("SELECT state FROM swarm_slots").fetchone()[0] == "active"
+                assert db.execute("SELECT count(*) FROM openrouter_council_completions").fetchone()[0] == 1
+                assert db.execute("SELECT count(*) FROM events WHERE kind='seat.returned'").fetchone()[0] == 0
+
+        completion["on_account"] = check_release_boundary
     preview = invoke(*command, "--preview-roster")
     assert preview.exit_code == 0, preview.output
     roster = json.loads(preview.output)["roster_preview"]
+    if stream:
+        assert roster["transport"] == "guarded-managed-openrouter-stream-v1"
     [seat] = roster["seats"]
     assert seat["openrouter_quote"]["endpoint"] == ENDPOINT and seat["attempt_ceiling_nusd"] == 152704
     prices["prompt"] = "0.00000005"
@@ -146,6 +207,21 @@ def test_managed_roster_rejects_a_repriced_endpoint_then_publishes_its_exact_cha
         ("POST", "/api/v1/chat/completions"), ("GET", "/api/v1/generation"),
     ]
     assert "gen-council-fixture" not in json.dumps(memo)
+
+
+@pytest.mark.parametrize("mode", ["missing_done", "missing_usage", "wrong_id", "wrong_header", "in_band_error", "after_usage"])
+def test_incomplete_managed_stream_keeps_the_hold_and_never_publishes(managed_council, mode):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    completion.update(stream=True, stream_mode=mode)
+    result = invoke(*command, "--guarded-stream")
+    assert result.exit_code == 1, result.output
+    memo = json.loads(result.output)
+    assert memo["seats"][0]["status"] == "budget_unconfirmed" and not memo["recommendation"]
+    [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert attempt["state"] == "unknown"
+    assert "Verified scope" not in result.output and "private provider stream error" not in result.output
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert calls.count(("GET", "/api/v1/generation")) == 0
 
 
 @pytest.mark.parametrize("fault", ["unmatched_upstream", "changed_model", "byok", "overrun", "rate_limit"])
@@ -172,12 +248,16 @@ def test_unverified_managed_response_keeps_a_hold_or_overrun_without_a_vote(mana
     assert calls.count(("GET", "/api/v1/generation")) == (1 if fault in {"byok", "overrun"} else 0)
 
 
-def test_managed_facilitator_and_both_voters_settle_before_reopening_the_memo(managed_council):
-    invoke, command, budget, calls, *_ = managed_council
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_managed_facilitator_and_both_voters_settle_before_reopening_the_memo(managed_council, stream):
+    invoke, command, budget, calls, _, _, completion = managed_council
     command = (
         *("facilitated" if value == "single" else value for value in command),
         "--seat", f"critic=router-fixture:{CRITIC}", "--facilitator", f"router-fixture:{FACILITATOR}",
     )
+    if stream:
+        command = (*command, "--guarded-stream")
+        completion["stream"] = True
     result = invoke(*command)
     assert result.exit_code == 0, result.output
     memo = json.loads(result.output)
@@ -193,6 +273,38 @@ def test_managed_facilitator_and_both_voters_settle_before_reopening_the_memo(ma
     reopened = invoke("council", "show", memo["council_id"])
     assert reopened.exit_code == 0, reopened.output
     assert json.loads(reopened.output) == memo and calls == before_reopen
+
+
+def test_managed_stream_and_native_pool_preserve_their_distinct_receipts(managed_council):
+    invoke, command, original_budget, calls, _, _, completion = managed_council
+    completion["stream"] = True
+    with Path("council.toml").open("a") as profile:
+        profile.write(
+            '\n[providers.deepseek]\ntype="deepseek"\nbase_url="https://native-council.invalid/v1"\n'
+            'api_key_env_var="WAIRU_FIXTURE_MANAGED_KEY"\nresponses_api="never"\nthinking="disabled"\n'
+            '[routing.pools.native]\nstrategy="priority"\ntargets=["deepseek:deepseek-chat","deepseek:deepseek-reasoner"]\n'
+        )
+    created = invoke("budget", "create", "--usd", "0.5", "--max-output-tokens", "64")
+    assert created.exit_code == 0, created.output
+    budget = json.loads(created.output)["budget_id"]
+    command = (*(budget if arg == original_budget else arg for arg in (*command[:2], *command[4:])),
+               "--seat", "critic=pool:native", "--guarded-stream")
+    preview = invoke(*command, "--preview-roster")
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.output)["roster_preview"]
+    assert roster["transport"] == "guarded-managed-openrouter-stream-v1"
+    assert len(roster["seats"][1]["candidates"]) == 2
+    result = invoke(*command, "--expect-roster", roster["sha256"])
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.output)
+    router, native = memo["seats"]
+    assert memo["recommendation"] == "A"
+    assert router["openrouter_spend"]["reported_fee_usd"] == "0.0000003564"
+    assert native["pool_spend"]["price_revision"] and native["resolved"] == "deepseek:deepseek-chat"
+    assert calls.count(("POST", "/v1/chat/completions")) == 1
+    before_reopen = list(calls)
+    reopened = invoke("council", "show", memo["council_id"])
+    assert reopened.exit_code == 0 and json.loads(reopened.output) == memo and calls == before_reopen
 
 
 def test_pause_during_catalog_recheck_fences_spend_admission(managed_council):
@@ -312,11 +424,15 @@ def test_council_waits_for_late_accounting_without_repeating_inference(managed_c
     assert calls.count(("GET", "/api/v1/generation")) == 3
 
 
-def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monkeypatch, stream):
     from wairu.cli.commands.council import format_memo
     from wairu.sessions.journal import default_journal
 
     invoke, command, budget, calls, _, _, completion = managed_council
+    if stream:
+        command = (*command, "--guarded-stream")
+        completion["stream"] = True
     monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
     completion["account_statuses"] = [404] * 4
     result = invoke(*command)
@@ -427,10 +543,14 @@ def test_resume_of_paused_original_brief_reuses_pre_pause_completion(managed_cou
 
 
 @pytest.mark.parametrize("source", [None, "upstream_provider_shared_pool", "openrouter_free_tier_per_minute"])
-def test_guarded_generation_applies_the_throttle_at_its_known_scope(managed_council, monkeypatch, source):
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_guarded_generation_applies_the_throttle_at_its_known_scope(managed_council, monkeypatch, source, stream):
     from wairu.sessions.journal import default_journal
 
     invoke, command, budget, calls, _, _, completion = managed_council
+    if stream:
+        command = (*command, "--guarded-stream")
+        completion["stream"] = True
     checkout = Path.cwd()
     profile = checkout / "council.toml"
     with profile.open("a") as settings:

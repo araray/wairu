@@ -3305,7 +3305,7 @@ against the current balance. Each token rate rounds up to a billionth of a
 dollar before multiplication. The report includes the model's canonical
 billing ID from the public catalog and records no spending attempt.
 
-For a buffered OpenRouter council, set one exact endpoint tag per configured
+For a budgeted OpenRouter council, set one exact endpoint tag per configured
 provider instance. For example, add this to the profile used for the review.
 
 ```toml
@@ -3320,22 +3320,23 @@ reservation with the available balance. The roster also shows the billed
 model when the catalog assigns a different canonical ID. When you are
 ready to spend, rerun with `--expect-roster DIGEST` in place of
 `--preview-roster`. The digest covers the exact endpoint, model revision,
-tariff, configured route and token cap.
+tariff, configured route, transport and token cap.
 
 ```sh
 wairu council run --method single --budget BUDGET_ID --question-file migration.md \
     --option expand-first --option cutover \
-    --seat reviewer=router-review:AUTHOR/MODEL --preview-roster
+    --seat reviewer=router-review:AUTHOR/MODEL --guarded-stream --preview-roster
 wairu budget show BUDGET_ID --attempts
 ```
 
-Use the same buffered route syntax for a nonvoting facilitator, or use
+Use the same route syntax for a nonvoting facilitator, or use
 `--record` for a council without a named decision method. Wairu reserves
 spend before each send and publishes a ballot or challenge after its
 OpenRouter-managed charge is verified. It shows a held attempt after an
 ambiguous reply. A confirmed charge over the quote freezes new admissions
-on that budget. This transport accepts plain text and uses the quoted
-output cap.
+on that budget. With `--guarded-stream`, Wairu waits for the complete text
+stream and verifies the generation charge before publishing any ballot.
+OpenRouter seats can share a council with native guarded seats and pools.
 
 When OpenRouter has accepted a completion but its accounting record takes
 longer to appear, Wairu briefly retries the lookup. It keeps a verified

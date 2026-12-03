@@ -91,6 +91,9 @@ FINDING_COUNCIL_VERSION = 21
 FINDING_POOL_COUNCIL_VERSION = 22
 QUORUM_COUNCIL_VERSION = 23
 MANAGED_OPENROUTER_VERSION = 24
+MANAGED_OPENROUTER_STREAM_VERSION = 25
+MANAGED_OPENROUTER_STREAM_TRANSPORT = "guarded-managed-openrouter-stream-v1"
+_MANAGED_OPENROUTER_VERSIONS = {MANAGED_OPENROUTER_VERSION, MANAGED_OPENROUTER_STREAM_VERSION}
 _FINDING_VERSIONS = {FINDING_COUNCIL_VERSION, FINDING_POOL_COUNCIL_VERSION}
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
@@ -101,8 +104,9 @@ _STREAM_TRANSPORTS = {
     WORKFLOW_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
     FINDING_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
     FINDING_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
+    MANAGED_OPENROUTER_STREAM_VERSION: MANAGED_OPENROUTER_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, MANAGED_OPENROUTER_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, MANAGED_OPENROUTER_STREAM_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -176,7 +180,7 @@ class CouncilReview:
             voting_version = opened.get("voting_version")
             if (
                 type(voting_version) is not int or (not LIVE_VERSION <= voting_version < QUORUM_COUNCIL_VERSION
-                                                   and voting_version != MANAGED_OPENROUTER_VERSION)
+                                                   and voting_version not in _MANAGED_OPENROUTER_VERSIONS)
                 or type(opened.get("pause_between_rounds")) is not bool
                 or quorum != council_quorum(quorum, [seat["name"] for seat in opened["pinned_seats"]])
                 or roster.get("quorum") != quorum
@@ -228,7 +232,7 @@ class CouncilReview:
             if (
                 type(base) is not int
                 or (base != LIVE_VERSION and not SCHEDULED_STREAM_VERSION <= base <= WORKFLOW_POOL_COUNCIL_VERSION
-                    and base not in _FINDING_VERSIONS and base != MANAGED_OPENROUTER_VERSION)
+                    and base not in _FINDING_VERSIONS and base not in _MANAGED_OPENROUTER_VERSIONS)
                 or opened.get("order") != order or type(opened.get("pause_between_rounds")) is not bool
                 or opened.get("knowledge") != knowledge or knowledge not in (None, "latest")
                 or (by_facilitator and (not opened.get("pinned_facilitator") or opened["round_limit"] < 2))
@@ -400,11 +404,15 @@ class CouncilReview:
 
     @property
     def pooled(self) -> bool:
+        if self.stream_transport == MANAGED_OPENROUTER_STREAM_TRANSPORT:
+            return any(seat.get("pool") for seat in (
+                *self.opened["pinned_seats"], self.opened.get("pinned_facilitator") or {},
+            ))
         return self.stream_transport == POOLED_STREAM_TRANSPORT
 
     @property
     def managed_openrouter(self) -> bool:
-        return self.base_version == MANAGED_OPENROUTER_VERSION
+        return self.base_version in _MANAGED_OPENROUTER_VERSIONS
 
     @property
     def profiled_worktree(self) -> bool:

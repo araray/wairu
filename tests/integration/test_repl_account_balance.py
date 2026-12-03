@@ -23,7 +23,8 @@ def intercept_requests(monkeypatch, respond):
     def transport(module):
         async def intercept(self, request):
             status, payload, *headers = respond(request)
-            return module.Response(status, json=payload, request=request, headers=headers[0] if headers else None)
+            body = {"content": payload} if isinstance(payload, bytes) else {"json": payload}
+            return module.Response(status, request=request, headers=headers[0] if headers else None, **body)
 
         return intercept
 

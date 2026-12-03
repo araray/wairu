@@ -48,6 +48,8 @@ from wairu.sessions.council_review import (
     FINDING_POOL_COUNCIL_VERSION,
     LATEST_KNOWLEDGE_VERSION,
     LIVE_VERSION,
+    MANAGED_OPENROUTER_STREAM_TRANSPORT,
+    MANAGED_OPENROUTER_STREAM_VERSION,
     MANAGED_OPENROUTER_VERSION,
     ORDERED_VERSION,
     POOLED_STREAM_TRANSPORT,
@@ -172,11 +174,13 @@ class Seat:
         preview = getattr(llm, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Configured council presets require llmcore target preview")
+        if self.openrouter_quote and guarded_stream and getattr(llm, "supports_managed_openrouter_streams", False) is not True:
+            raise ValueError("This llmcore build cannot stream a managed OpenRouter quote")
         try:
             resolved = preview(
                 f"{self.provider}:{self.model}#{self.provider}",
                 guarded_output_tokens=None if self.openrouter_quote else output_limit,
-                **({"guarded_stream": True} if guarded_stream else {}),
+                **({"guarded_stream": True} if guarded_stream and not self.openrouter_quote else {}),
             )
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
@@ -196,9 +200,9 @@ class Seat:
                 raise ValueError(f"Choose an effort supported by {resolved.instance}:{self.model} ({', '.join(choices)}).")
         revision = None
         if self.openrouter_quote:
-            if (guarded_stream or resolved.instance != self.openrouter_quote["configured_instance"]
+            if (resolved.instance != self.openrouter_quote["configured_instance"]
                 or self.openrouter_quote["output_limit"] != output_limit):
-                raise ValueError("Managed OpenRouter requires its buffered council budget and quoted output limit")
+                raise ValueError("Managed OpenRouter requires its configured instance and quoted output limit")
             revision = checked_destination(llm, resolved.spec())
         elif bind_destinations is None:
             # A mixed unbudgeted roster can still use adapters without revisions.
@@ -237,7 +241,7 @@ class Seat:
 
 
 async def prepare_managed_council(llm, seats, facilitator, output_limit):
-    """Read configured endpoint tariffs before committing a buffered council roster."""
+    """Read configured endpoint tariffs before committing a council roster."""
     get_provider = getattr(llm, "get_provider", None)
     if output_limit is None or not callable(get_provider):
         return seats, facilitator
@@ -338,6 +342,9 @@ def council_roster(
         participants.append((moderator, rounds - 1, "facilitator"))
     rows = []
     pooled = any(seat.pool for seat, _, _ in participants)
+    managed = any(seat.openrouter_quote for seat, _, _ in participants)
+    transport = (MANAGED_OPENROUTER_STREAM_TRANSPORT if managed else
+                 POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT)
     voting_candidates = {}
     voting_routes = set()
     get_card = getattr(llm, "get_model_card", None)
@@ -392,8 +399,7 @@ def council_roster(
         **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
         **({"order": order} if ordered else {}),
         **({"knowledge": knowledge} if latest else {}),
-        **({"transport": POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT}
-           if guarded_stream else {}),
+        **({"transport": transport} if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
         **({"quorum": council_quorum(quorum, [s.name for s in seats])} if quorum is not None else {}),
         "seats": rows,
@@ -954,7 +960,7 @@ async def deliberate(
         POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT if guarded_stream else None
     )
     guarded_stream = transport is not None
-    scheduled = transport in {SCHEDULED_STREAM_TRANSPORT, POOLED_STREAM_TRANSPORT}
+    scheduled = transport in {SCHEDULED_STREAM_TRANSPORT, POOLED_STREAM_TRANSPORT, MANAGED_OPENROUTER_STREAM_TRANSPORT}
     if previous:
         system = previous.opened["voter_system"]
         facilitator_system = previous.opened.get("facilitator_system")
@@ -1002,12 +1008,16 @@ async def deliberate(
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
-    if previous is None and not guarded_stream:
+    if previous is None:
         seats, facilitator = await prepare_managed_council(llm, seats, facilitator, output_limit)
     managed = any(seat.openrouter_quote for seat in seats) or bool(facilitator and facilitator.openrouter_quote)
     if managed:
-        if writer is None or not budget_id or guarded_stream:
-            raise ValueError("Managed OpenRouter spending requires a recorded buffered council and --budget")
+        if writer is None or not budget_id:
+            raise ValueError("Managed OpenRouter spending requires a recorded council and --budget")
+        if guarded_stream:
+            if profiled or workflow_owned or finding_owned:
+                raise ValueError("Managed OpenRouter streams require a direct council opening")
+            transport = MANAGED_OPENROUTER_STREAM_TRANSPORT
         owner_review = True
         sort_brief_keys = True
     replay_only = previous is not None and previous.needs_no_provider()
@@ -1017,6 +1027,8 @@ async def deliberate(
     )
     has_effort = any(seat.effort is not None for seat in seats) or (facilitator is not None and facilitator.effort is not None)
     if not replay_only and review_seats:
+        if managed and guarded_stream and getattr(llm, "supports_managed_openrouter_streams", False) is not True:
+            raise ValueError("This llmcore build cannot stream a managed OpenRouter quote")
         if source_packet:
             passage_type()
         if "target" not in inspect.signature(llm.chat).parameters or not callable(
@@ -1351,7 +1363,7 @@ async def deliberate(
         if source_packet and source_packet["schema"] == WORKSPACE_SCHEMA:
             review_version = WORKSPACE_SOURCE_PROTOCOL
         if managed:
-            base_version = MANAGED_OPENROUTER_VERSION
+            base_version = MANAGED_OPENROUTER_STREAM_VERSION if guarded_stream else MANAGED_OPENROUTER_VERSION
         elif workflow_owned:
             base_version = WORKFLOW_POOL_COUNCIL_VERSION if pooled else WORKFLOW_COUNCIL_VERSION
         elif finding_owned:
