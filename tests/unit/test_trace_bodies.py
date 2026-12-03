@@ -95,6 +95,8 @@ def test_stalled_disk_writer_keeps_concurrent_fragment_seals_within_the_run_budg
         release.set()
         writer.close()
 
+    writer._thread.join(timeout=10)
+    assert not writer._thread.is_alive()
     directory = bodies._workspace_root() / writer.run
     assert len(list(directory.glob("*.body"))) == 13
     for attempt in attempts:
@@ -168,6 +170,9 @@ def test_full_chess_turn_retains_late_verification_within_the_direction_limit(tm
             }]}})
     finally:
         writer.close()
+    # The two-second production shutdown bound is independent of storage capacity.
+    writer._thread.join(timeout=45)
+    assert not writer._thread.is_alive()
     trace = {"run": writer.run, "closed": True, "http_bodies": {"expires_at": expiry},
              "provider_attempts": attempts}
     audit = bodies.summarize_http_retention(trace, info, summarize_requests=True)
