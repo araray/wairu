@@ -628,8 +628,10 @@ def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):
         if "goal" in effect:
             from wairu.sessions.goal_rounds import require_goal_effect
 
-            require_goal_effect(db, receipt, effect, opened=manifest)
+            round_ = require_goal_effect(db, receipt, effect, opened=manifest)
             parent = {"kind": "goal", "id": effect["goal"], "round": effect["ordinal"], "start_sequence": effect["at"]}
+            if baseline := round_.get("baseline"):
+                parent["baseline"] = {key: baseline[key] for key in ("id", "head", "state", "checks")}
         elif "workflow" in effect:
             parent = workflow_parent_start(db, receipt, effect, manifest)
         elif "root_batch" in effect:
@@ -731,6 +733,8 @@ def format_swarm_batch_entry(entry, parent):
                          f"journal #{parent['start_sequence']}")
         elif parent and parent["kind"] == "goal":
             lines.append(f"  Verified goal {parent['id']} · round {parent['round']} · journal #{parent['start_sequence']}")
+            if baseline := parent.get("baseline"):
+                lines.append(f"  Goal baseline {baseline['id']} · {baseline['state']} · {baseline['head']}")
         elif parent and parent["kind"] == "worker":
             lines.extend((
                 f"  Delegated by member {parent['member']} · origin {parent['origin']} · "

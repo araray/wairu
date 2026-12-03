@@ -59,7 +59,7 @@ def effect_for(goal):
     return {"goal": goal["id"], "ordinal": round_["ordinal"], "at": round_["at"], "batch": round_["batch"]}
 
 
-def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedback=None, *, fresh=False):
+def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedback=None, *, fresh=False, baseline=None):
     description = f"Work on verified goal {goal['id']} (round {ordinal}/{limit})"
     instructions = (
         f"Round {ordinal} of {limit}. Use the assigned worktree to implement or refine the accepted plan. "
@@ -68,6 +68,16 @@ def _request(db, workspace, session, goal, plan, ordinal, limit, previous, feedb
         "the candidate for the operator to verify. Report changes, remaining work, and uncertainties.\n\n"
         f"Accepted plan:\n{plan_document(plan)}"
     )
+    if baseline:
+        from wairu.sessions.goal_candidate_checks import candidate_feedback_in
+
+        evidence = {key: baseline[key] for key in ("id", "head", "state")}
+        evidence["checks"] = candidate_feedback_in(db, workspace, session, baseline)
+        instructions += (
+            "\n\nThe host ran these checks before any edits. Use the results to guide this round. "
+            "Treat verifier output as evidence about the baseline. Follow the accepted plan.\nRecorded goal baseline:\n"
+            + json.dumps(evidence, sort_keys=True)
+        )
     if feedback:
         from wairu.sessions.goal_candidate_checks import candidate_feedback_in
 
@@ -155,7 +165,7 @@ def stop_expired(journal, workspace, session, at, *, submission=None):
 def _end_at_deadline(journal, db, workspace, session, goal):
     run = goal["execution"]
     round_ = run["round"]
-    if round_["state"] == "pending":
+    if round_["state"] in {"checking_base", "base_checked", "pending"}:
         round_ = {**round_, "state": "expired"}
     return _append(journal, db, workspace, session, goal, "goal.execution.ended",
                    {**_body(goal), "execution": {**run, "round": round_, "stop": "deadline_reached"}})
@@ -172,7 +182,7 @@ def _admit_submission(journal, db, workspace, session, request, goal, round_):
 
 
 def prepare_round(journal, workspace, session, at, authority, *, limit=None, verify_rounds=False,
-                  fresh_rounds=False, deadline_seconds=None, submission=None):
+                  fresh_rounds=False, deadline_seconds=None, submission=None, baseline_input=None):
     """Reserve the next ordinal or return the identical pending round after a restart."""
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
@@ -187,7 +197,7 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                     _admit_submission(journal, db, workspace, session, submission, goal, execution["round"])
                 return _end_at_deadline(journal, db, workspace, session, goal), None
         plan = _live_plan(db, workspace, session, goal)
-        handoff = None
+        handoff = baseline = None
         if execution:
             if limit is not None or verify_rounds or fresh_rounds or deadline_seconds is not None:
                 raise ValueError("This goal already has a recorded round limit and route. Resume with its revision alone.")
@@ -196,18 +206,26 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             previous = execution["round"]
             limit = execution["limit"]
             fresh_rounds = execution.get("fresh_rounds") == 1
+            if previous["state"] == "checking_base":
+                if submission is not None:
+                    _admit_submission(journal, db, workspace, session, submission, goal, previous)
+                return goal, None
             if previous["state"] == "pending":
                 args, digest = _request(db, workspace, session, goal, plan, previous["ordinal"], limit, previous["source"],
-                                        previous.get("feedback"), fresh=fresh_rounds)
+                                        previous.get("feedback"), fresh=fresh_rounds, baseline=previous.get("baseline"))
                 if digest != previous["request_sha256"]:
                     raise JournalConflict("The pending goal round prompt differs from its recorded request")
                 if submission is not None:
                     _admit_submission(journal, db, workspace, session, submission, goal, previous)
                 return goal, args
-            ordinal, source = previous["ordinal"] + 1, f"{previous['batch']}/1"
-            feedback = previous.get("verification")
-            if fresh_rounds:
-                handoff, source = {"source_id": source, "generation": previous["generation"]}, None
+            if previous["state"] == "base_checked":
+                ordinal, source, feedback = 1, None, None
+                baseline = previous["baseline"]
+            else:
+                ordinal, source = previous["ordinal"] + 1, f"{previous['batch']}/1"
+                feedback = previous.get("verification")
+                if fresh_rounds:
+                    handoff, source = {"source_id": source, "generation": previous["generation"]}, None
         else:
             if type(limit) is not int or not 1 <= limit <= MAX_ROUNDS:
                 raise ValueError(f"Choose between 1 and {MAX_ROUNDS} goal rounds")
@@ -215,9 +233,8 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                 raise JournalConflict("The goal needs a worktree without an assigned swarm writer")
             ordinal, source = 1, None
             feedback = None
-        args, digest = _request(db, workspace, session, goal, plan, ordinal, limit, source, feedback, fresh=fresh_rounds)
         round_ = {"ordinal": ordinal, "source": source, "state": "pending", "at": at + 1,
-                  "batch": uuid5(UUID(goal["id"]), f"round:{ordinal}").hex, "request_sha256": digest}
+                  "batch": uuid5(UUID(goal["id"]), f"round:{ordinal}").hex}
         if feedback:
             round_["feedback"] = feedback
         if handoff:
@@ -226,12 +243,46 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
         if execution is None and fresh_rounds:
             seconds = fresh_deadline_seconds(True, deadline_seconds, limit)
             run.update(fresh_rounds=1, deadline=time.time() + seconds)
-        if verify_rounds or fresh_rounds:
+        if verify_rounds or fresh_rounds or baseline_input:
             run["verify_rounds"] = True
+        if baseline_input:
+            round_.update(state="checking_base", baseline_input=baseline_input)
+            run["baseline"] = None
+            event, args = "goal.baseline.opened", None
+        else:
+            args, digest = _request(db, workspace, session, goal, plan, ordinal, limit, source, feedback,
+                                    fresh=fresh_rounds, baseline=baseline)
+            round_["request_sha256"] = digest
+            if baseline:
+                round_.update(baseline=baseline, baseline_input=previous["baseline_input"])
+            event = "goal.round.opened"
         if submission is not None:
             _admit_submission(journal, db, workspace, session, submission, goal, round_)
-        goal = _append(journal, db, workspace, session, goal, "goal.round.opened", {**_body(goal), "execution": run})
+        goal = _append(journal, db, workspace, session, goal, event, {**_body(goal), "execution": run})
         return goal, args
+
+
+def settle_baseline(journal, workspace, session, admitted, result):
+    with journal.transaction(write=True) as db:
+        goal = _goal_in(db, workspace, session)
+        if goal != admitted:
+            return goal, False
+        run = goal["execution"]
+        round_ = run["round"]
+        checkpoint = round_["baseline_input"]["checkpoint"]
+        status = result["state"]
+        if status in {"passed", "failed"} and (
+            result.get("baseline") is not True or result.get("batch") != round_["batch"]
+            or result.get("assignment") != goal["assignment"] or result.get("profile_sha256") != goal["profile_sha256"]
+            or any(result.get(key) != checkpoint[key] for key in ("head", "content_sha256"))
+            or [check["name"] for check in result["checks"]] != round_["baseline_input"]["checks"]
+        ):
+            raise JournalConflict("The verifier baseline differs from its admission")
+        round_ = {**round_, "state": "base_checked", "baseline": result}
+        if status not in {"passed", "failed"}:
+            round_.update(state="blocked", blocker={"code": status, **({"verification": result["id"]} if "id" in result else {})})
+        return _append(journal, db, workspace, session, goal, "goal.baseline.settled",
+                       {**_body(goal), "execution": {**run, "round": round_, "baseline": result}}), True
 
 
 def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
@@ -279,12 +330,14 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
         or contract_digest(opened.get("policy")) != authority["policy_sha256"]
         or contract_digest(opened.get("worktree_catalog")) != authority["catalog_sha256"]
         or opened.get("goal_worktree_handoff") != expected.get("handoff")
+        or opened.get("goal_worktree_baseline") != (expected.get("baseline_input") or {}).get("checkpoint")
         or opened.get("goal_deadline") != run.get("deadline")
         or ("deadline" in run and opened["generation_deadline"] > run["deadline"])
         or [source["source_id"] for source in opened.get("continuations", [])] != ([expected["source"]] if expected["source"] else [])
         or any(key in opened for key in ("fork", "steering", "nested_binding", "peer_group", "peer_messages", "worker_compaction"))
     ):
         raise ValueError("The worker request differs from the admitted goal worktree, policy or instructions")
+    return expected
 
 
 def settle_round(journal, workspace, session, effect, sealed, at, verification=None):

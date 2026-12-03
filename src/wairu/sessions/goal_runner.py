@@ -19,6 +19,7 @@ from wairu.sessions.goal_rounds import (
     prepare_round,
     round_outcome,
     select_goal_run,
+    settle_baseline,
     settle_round,
     stop_expired,
 )
@@ -113,6 +114,8 @@ async def _drive_round(swarm, journal, workspace, session, goal, arguments):
         fresh = {"_goal_handoff": execution["round"].get("handoff"), "_goal_deadline": execution["deadline"]} if (
             "deadline" in execution
         ) else {}
+        if baseline := execution["round"].get("baseline_input"):
+            fresh["_goal_baseline"] = baseline["checkpoint"]
         outcome = await swarm.run(**arguments, _parent_effect=effect, _goal_at=goal["at"],
                                   **fresh)
     else:
@@ -153,9 +156,13 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
 
         if deadline_reached(goal.get("execution")):
             return await record_expiry()
+        baseline = None
         if "execution" not in goal:
+            from wairu.sessions.goal_candidate_checks import baseline_input
+
             worktrees = await asyncio.to_thread(Worktrees, journal, Path(workspace))
-            await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
+            binding = await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
+            baseline = await asyncio.to_thread(baseline_input, worktrees, binding, goal)
         instance, model, _ = split_worker_route(route)
         async with client_factory(instance, model) as client:
             catalog = (goal.get("execution") or {}).get("authority", {}).get("catalog_sha256")
@@ -173,18 +180,29 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
                             prepare_round, journal, workspace, session, at, authority, limit=limit,
                             verify_rounds=verify_rounds,
                             fresh_rounds=fresh_rounds, deadline_seconds=deadline_seconds,
-                            submission=submission,
+                            submission=submission, baseline_input=baseline,
                         )
-                        submission = None
-                        if arguments is None:
-                            return {"goal": goal, "outcome": round_outcome(goal["execution"])}
+                        submission = baseline = None
                         at, limit = goal["at"], None
                         verify_rounds = fresh_rounds = False  # Subsequent rounds use the enrolled policy.
                         deadline_seconds = None
+                        if outcome := round_outcome(goal["execution"]):
+                            return {"goal": goal, "outcome": outcome}
                     if local_idle is not None and (changed := await _while_busy(journal, workspace, session, at, local_idle)):
                         return {"goal": changed, "outcome": "disarmed"}
                     if deadline_reached(goal["execution"]):
                         return await record_expiry()
+                    if arguments is None:
+                        from wairu.sessions.goal_candidate_checks import verify_goal_baseline
+
+                        result = await verify_goal_baseline(journal, workspace, session, goal)
+                        goal, uninterrupted = await asyncio.to_thread(settle_baseline, journal, workspace, session, goal, result)
+                        if not uninterrupted:
+                            return {"goal": goal, "outcome": "disarmed"}
+                        if outcome := round_outcome(goal["execution"]):
+                            return {"goal": goal, "outcome": outcome}
+                        at = goal["at"]
+                        continue
                     sealed, error = await _drive_round(swarm, journal, workspace, session, goal, arguments)
                 except GoalConversationBusy:
                     if local_idle is None:

@@ -1133,7 +1133,7 @@ class LocalSwarm:
         return sources, routes, items, packets, writers
 
     async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store, *, target=None,
-                                    goal_handoff=None):
+                                    goal_handoff=None, goal_baseline=None):
         from wairu.subagents import subagent_system_prompt
 
         if not (self.guarded_streams or worker_store):
@@ -1159,13 +1159,15 @@ class LocalSwarm:
                 )
             elif assignment is not None:
                 bindings[ordinal - 1] = await asyncio.to_thread(manager.bind_worker, assignment, target=target)
-        checkouts = {ordinal: WorkerCheckout(manager, binding) for ordinal, binding in enumerate(bindings, 1) if binding}
+        checkouts = {ordinal: WorkerCheckout(manager, binding, baseline=goal_baseline)
+                     for ordinal, binding in enumerate(bindings, 1) if binding}
         for ordinal, checkout in checkouts.items():
             checkout.require_tool_scope(catalog, ordinal)
         system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
         return checkouts, worktree_scope, {
             "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
             **({"goal_worktree_handoff": goal_handoff} if goal_handoff else {}),
+            **({"goal_worktree_baseline": goal_baseline} if goal_baseline else {}),
             "worktree_binding": contract_digest({"members": bindings, "catalog": catalog, "system": system}),
         }
 
@@ -1214,6 +1216,7 @@ class LocalSwarm:
         _parent_effect: dict | None = None,
         _goal_at: int | None = None,
         _goal_handoff: dict | None = None,
+        _goal_baseline: dict | None = None,
         _goal_deadline: float | None = None,
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
@@ -1231,8 +1234,8 @@ class LocalSwarm:
             member_timeout_seconds = self.member_timeout_seconds
         workflow_review = (_parent_effect or {}).get("review")
         goal_round = (_parent_effect or {}).get("goal")
-        if not goal_round and (_goal_handoff is not None or _goal_deadline is not None):
-            raise ValueError("Fresh worktree handoffs require a recorded goal round")
+        if not goal_round and any(value is not None for value in (_goal_handoff, _goal_baseline, _goal_deadline)):
+            raise ValueError("Goal worktree options require a recorded goal round")
         tower_launch = _operator_submission is not None and _operator_submission.tower_plan is not None
         compare_models = _operator_submission is not None and _operator_submission.compare_models
         nested_parent = _parent_effect if _delegating_worker else None
@@ -1501,7 +1504,7 @@ class LocalSwarm:
                         target = plan["base"], plan["head"]
                     checkout_mounts, worktree_scope, worktree_manifest = await self._worktree_assignments(
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
-                        target=target, goal_handoff=_goal_handoff,
+                        target=target, goal_handoff=_goal_handoff, goal_baseline=_goal_baseline,
                     )
                 fresh_draft_checks = {}
                 if _operator_submission and _operator_submission.member_draft_checks:
@@ -2000,7 +2003,7 @@ class LocalSwarm:
                     for ordinal, binding in selected_bindings:
                         if binding["assignment"] not in self.worktree_grants:
                             raise ValueError("Reattach the original worktree grant before resuming")
-                        checkout = WorkerCheckout(manager, binding)
+                        checkout = WorkerCheckout(manager, binding, baseline=manifest.get("goal_worktree_baseline"))
                         origin = roster["members"][ordinal - 1].get("stream_origin", 1)
                         await asyncio.to_thread(
                             checkout.check_before_dispatch, receipt.workspace, receipt.parent, receipt.id, ordinal, origin,

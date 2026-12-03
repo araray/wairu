@@ -570,6 +570,20 @@ Copy the candidate verification ID from goal status or history to inspect the
 local receipt and its captured output. After reviewing a passing candidate,
 commit it and run `worktree verify-profile` before recording `goal complete`.
 
+##### Check the original worktree before the first goal round
+
+Set `goal_baseline = true` on the checks in `checks.toml` that should run
+before the first goal worker. Wairu uses the exact original Git revision and
+records that baseline in goal status and history. For checks with
+`goal_feedback = "diagnostics"`, the first worker sees the saved failure
+excerpt in its opening request. Candidate validation then runs the full
+pinned profile after each writer round. This works with CLI, AVUI and ACP goal
+runs and uses the same round limit. The baseline does not consume a round.
+
+Resume the recorded goal revision to reuse a settled baseline. An uncertain
+check or a changed starting worktree blocks the first worker. You can inspect
+the saved check with `goal checks` using the baseline verification ID.
+
 ##### Give each goal round a fresh worker
 
 ```sh

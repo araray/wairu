@@ -65,6 +65,8 @@ def _goal_in(db, workspace, session):
 
 
 def _version(body):
+    if "baseline" in body.get("execution", {}):
+        return 6
     if "plan_criteria" in body:
         return 5
     if "execution" in body:
@@ -184,7 +186,7 @@ def _require_active(journal, workspace, session, at):
     goal = read_verified_goal(journal, workspace, session)
     if goal["at"] != at or goal["state"] != "active":
         raise JournalConflict("The goal is not active at that revision. Use /goal status.")
-    if goal.get("execution", {}).get("round", {}).get("state") == "pending":
+    if goal.get("execution", {}).get("round", {}).get("state") in {"checking_base", "base_checked", "pending"}:
         raise JournalConflict("Settle the pending goal round before changing its verification")
     return goal
 
@@ -396,7 +398,7 @@ def _history(journal, workspace, session, after):
             event["decision"] = body["decision"]
         if row["kind"] == "goal.completed" and "completion" in body:
             event["completion"] = body["completion"]
-        if row["kind"] in {"goal.round.opened", "goal.round.settled", "goal.execution.ended"}:
+        if row["kind"] in {"goal.baseline.opened", "goal.baseline.settled", "goal.round.opened", "goal.round.settled", "goal.execution.ended"}:
             event["round"] = body["execution"]["round"]
         if row["kind"] == "goal.execution.ended":
             event["outcome"] = body["execution"]["stop"]
@@ -460,6 +462,17 @@ def parse_verified_goal_change(action, arguments):
     raise ValueError(_USAGE)
 
 
+def _format_verifier_check(check):
+    from wairu.sessions.worktree_verifiers import format_verifier_counters
+
+    details = f"  {check['name']} · {check['state']}"
+    if counters := check.get("counters"):
+        details += f" · {format_verifier_counters(counters)}"
+    if error := check.get("report_error"):
+        details += f" · {error} counter report"
+    return details
+
+
 def format_verified_goal(goal):
     if "events" in goal:
         lines = ["Verified goal history"]
@@ -474,6 +487,8 @@ def format_verified_goal(goal):
                     line += f" · {decision['criterion']} · waiver #{decision['waiver_at']}"
             if round_ := event.get("round"):
                 line += f" · round {round_['ordinal']} {round_['state']} · batch {round_['batch']}"
+                if baseline := round_.get("baseline"):
+                    line += f" · baseline {baseline['state']}"
                 if candidate := round_.get("verification"):
                     line += f" · candidate checks {candidate['state']} · {candidate['id']}"
             if criteria := event.get("criterion_status"):
@@ -501,17 +516,13 @@ def format_verified_goal(goal):
             lines.append(f"Fresh goal workers · deadline {deadline}")
         if stop := execution.get("stop"):
             lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")
+        if baseline := execution.get("baseline"):
+            receipt = f" · {baseline['id']}" if "id" in baseline else ""
+            lines.append(f"Baseline checks {baseline['state']}{receipt}")
+            lines.extend(_format_verifier_check(check) for check in baseline["checks"])
         if candidate := round_.get("verification"):
-            from wairu.sessions.worktree_verifiers import format_verifier_counters
-
             lines.append(f"Candidate checks {candidate['state']} · {candidate['id']}")
-            for check in candidate["checks"]:
-                details = f"  {check['name']} · {check['state']}"
-                if counters := check.get("counters"):
-                    details += f" · {format_verifier_counters(counters)}"
-                if error := check.get("report_error"):
-                    details += f" · {error} counter report"
-                lines.append(details)
+            lines.extend(_format_verifier_check(check) for check in candidate["checks"])
         if blocker := round_.get("blocker"):
             lines.append(f"Goal blocked · {blocker['code']}")
     evidence = goal.get("evidence", {})

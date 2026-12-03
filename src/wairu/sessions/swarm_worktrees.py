@@ -81,8 +81,9 @@ def goal_handoff_source(handoff) -> bool:
 def member_worktrees(manifest):
     bindings = manifest.get("member_worktrees")
     handoff = manifest.get("goal_worktree_handoff")
+    baseline = manifest.get("goal_worktree_baseline")
     if bindings is None:
-        if "worktree_binding" in manifest or "goal_worktree_handoff" in manifest:
+        if any(key in manifest for key in ("worktree_binding", "goal_worktree_handoff", "goal_worktree_baseline")):
             raise ValueError("Missing worktree assignments")
         return []
     if (
@@ -103,6 +104,12 @@ def member_worktrees(manifest):
         or not (manifest.get("parent_effect") or {}).get("goal") or "fork" in manifest
     ):
         raise ValueError("Invalid fresh goal worktree handoff")
+    if "goal_worktree_baseline" in manifest and (
+        not _valid_checkpoint(baseline) or len(bindings) != 1 or not isinstance(bindings[0], dict)
+        or baseline["head"] != bindings[0].get("base") or handoff is not None or sources
+        or not (manifest.get("parent_effect") or {}).get("goal") or "fork" in manifest
+    ):
+        raise ValueError("Invalid goal worktree baseline")
     for member, binding in enumerate(bindings, 1):
         if binding is None:
             continue
@@ -259,9 +266,10 @@ def worktree_progress(journal, bindings):
 class WorkerCheckout:
     """Resolve tools within the original assignment without changing process cwd."""
 
-    def __init__(self, worktrees, binding):
+    def __init__(self, worktrees, binding, *, baseline=None):
         self.worktrees = worktrees
         self.binding = binding
+        self.baseline = baseline
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
 
@@ -285,7 +293,7 @@ class WorkerCheckout:
 
     def check_before_dispatch(self, workspace, parent, batch, member, origin):
         self.worktrees.check_worker_checkout(self.binding)
-        checkpoint = self.binding.get("checkpoint")
+        checkpoint = self.baseline or self.binding.get("checkpoint")
         if checkpoint is None:
             return
         with self.worktrees.journal.transaction() as db:
@@ -297,8 +305,14 @@ class WorkerCheckout:
                 AND EXISTS(SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind='effect.started') LIMIT 1
             """, (workspace, parent, batch, member, origin)).fetchone()
         # Once this assignment has its own effects, recovery checks the per-file receipts.
-        if not effects and self.worktrees.worker_checkpoint(self.binding) != checkpoint:
-            raise ValueError("The continued worker's checkout changed after admission")
+        if effects:
+            return
+        if self.baseline:
+            manifest = self.worktrees._events(self.binding["assignment"])[0]["body"]
+            if self.worktrees._ref(manifest["target"]) != checkpoint["head"]:
+                raise ValueError("The goal target changed after its baseline check")
+        if self.worktrees.worker_checkpoint(self.binding) != checkpoint:
+            raise ValueError("The worker's checkout changed after admission")
 
     def owns(self, path: Path) -> bool:
         if not path.is_relative_to(self.root):

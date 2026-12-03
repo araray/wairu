@@ -27,6 +27,7 @@ from wairu.sessions.worktree_verifiers import (
 from wairu.sessions.worktrees import (
     _VERIFIER_PREVIEW_LIMIT,
     Worktrees,
+    _check_committed_content,
     _checkout_content,
     _checkout_entry,
     _exact_oid,
@@ -57,6 +58,20 @@ def _basis(journal, workspace, goal, sealed):
              "head": checkpoint["head"], "content_sha256": checkpoint["content_sha256"],
              "profile_sha256": profile["sha256"]}
     return worktrees, binding, manifest, checkpoint, proof
+
+
+def baseline_input(worktrees, binding, goal):
+    manifest = worktrees._events(binding["assignment"])[0]["body"]
+    profile = manifest["verification_profile"]
+    if profile["sha256"] != goal["profile_sha256"]:
+        raise JournalConflict("The enrolled goal verifier profile changed")
+    checks = [check["name"] for check in profile["checks"] if check.get("goal_baseline")]
+    if not checks:
+        return None
+    _check_committed_content(Path(binding["path"]), binding["base"])
+    checkpoint = worktrees.worker_checkpoint(binding)
+    _require_candidate(worktrees, binding, manifest, checkpoint, binding["base"])
+    return {"checkpoint": checkpoint, "checks": checks}
 
 
 def _require_candidate(worktrees, binding, manifest, checkpoint, base):
@@ -205,8 +220,36 @@ async def _run_check(writer, goal, check, context):
 async def verify_worker_candidate(journal, workspace, session, goal, sealed):
     """Adopt settled checks after restart and preserve uncertain local effects."""
     context = await asyncio.to_thread(_basis, journal, workspace, goal, sealed)
+    return await _verify_checks(journal, workspace, session, goal, context)
+
+
+def _baseline_basis(journal, workspace, goal):
+    worktrees = Worktrees(journal, Path(workspace))
+    round_ = goal["execution"]["round"]
+    binding = worktrees.bind_worker(goal["assignment"])
+    pin = baseline_input(worktrees, binding, goal)
+    if pin != round_["baseline_input"]:
+        raise CandidateChanged("The goal's original worktree baseline changed")
+    manifest = worktrees._events(goal["assignment"])[0]["body"]
+    checkpoint = pin["checkpoint"]
+    proof = {"version": 1, "batch": round_["batch"], "assignment": goal["assignment"], "base": binding["base"],
+             "head": checkpoint["head"], "content_sha256": checkpoint["content_sha256"],
+             "profile_sha256": goal["profile_sha256"], "baseline": True}
+    return worktrees, binding, manifest, checkpoint, proof
+
+
+async def verify_goal_baseline(journal, workspace, session, goal):
+    round_ = goal["execution"]["round"]
+    try:
+        context = await asyncio.to_thread(_baseline_basis, journal, workspace, goal)
+    except (OSError, ValueError):
+        return {"state": "candidate_changed", "checks": []}
+    return await _verify_checks(journal, workspace, session, goal, context, names=round_["baseline_input"]["checks"])
+
+
+async def _verify_checks(journal, workspace, session, goal, context, *, names=None):
     worktrees, binding, manifest, checkpoint, proof = context
-    identifier = uuid5(UUID(proof["batch"]), "candidate-checks/v1").hex
+    identifier = uuid5(UUID(proof["batch"]), "base-checks/v1" if names else "candidate-checks/v1").hex
     writer = JournalWriter(journal, workspace, session, _CATEGORY, identifier)
     rows = await asyncio.to_thread(_read_checks, writer)
     if rows:
@@ -220,6 +263,9 @@ async def verify_worker_candidate(journal, workspace, session, goal, sealed):
         await writer.record("open", "candidate.opened", proof,
                             before_insert=lambda db: _authorize(db, workspace, session, goal))
     previous = goal["execution"]["round"].get("feedback")
+    baseline = goal["execution"]["round"].get("baseline") if not names else None
+    if baseline and baseline["state"] == "failed":
+        previous = baseline
     if previous and all(previous[key] == proof[key] for key in ("base", "head", "content_sha256")):
         try:
             await asyncio.to_thread(_require_candidate, worktrees, binding, manifest, checkpoint, proof["base"])
@@ -232,6 +278,8 @@ async def verify_worker_candidate(journal, workspace, session, goal, sealed):
     check_rows = {row["body"]["name"]: row for row in rows[1:]}
     for check in manifest["verification_profile"]["checks"]:
         name = check["name"]
+        if names is not None and name not in names:
+            continue
         if previous := check_rows.get(name):
             seq = previous["seq"]
             result = previous["body"] if previous["kind"] == "candidate.check.finished" else {"state": "unconfirmed"}

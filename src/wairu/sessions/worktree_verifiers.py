@@ -84,12 +84,14 @@ def _profile_payload(document):
     seen = set()
     fields = {"name", "argv", "timeout_seconds"}
     for check in checks:
-        if not isinstance(check, dict) or not fields <= check.keys() <= fields | {"report", "goal_feedback"}:
+        if not isinstance(check, dict) or not fields <= check.keys() <= fields | {"report", "goal_feedback", "goal_baseline"}:
             raise ValueError("Each verifier check requires name, argv and timeout_seconds")
         if "report" in check and check["report"] != COUNTER_REPORT:
             raise ValueError("The verifier report must use counters-v1")
         if "goal_feedback" in check and check["goal_feedback"] != GOAL_DIAGNOSTICS:
             raise ValueError("Goal check feedback must use diagnostics")
+        if "goal_baseline" in check and type(check["goal_baseline"]) is not bool:
+            raise ValueError("Goal baseline must be true or false")
         name, argv, timeout = check["name"], check["argv"], check["timeout_seconds"]
         if not valid_check_name(name) or name in seen:
             raise ValueError("Verifier check names must be unique lowercase identifiers")

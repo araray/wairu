@@ -40,7 +40,8 @@ import time
 from pathlib import Path
 
 state, entered = map(Path, sys.argv[1:])
-entered.touch()
+with entered.open("a") as log:
+    log.write("checked\\n")
 while state.read_text() == "hold":
     time.sleep(0.02)
 passed = state.read_text() == "pass" and Path("answer.py").read_text() == "value = 2\\n"
@@ -76,7 +77,8 @@ def candidate(plan_host, request):
                                  "from pathlib import Path; import sys; assert Path(sys.argv[1]).read_text() == 'pass'", str(gate)]))
     profile.write_text("version = 1\n" + "".join(
         f'\n[[checks]]\nname = "{name}"\nargv = {json.dumps(argv)}\ntimeout_seconds = 30\n'
-        + ('report = "counters-v1"\ngoal_feedback = "diagnostics"\n' if mode == "diagnostics" and name == "behavior" else "")
+        + ('report = "counters-v1"\ngoal_feedback = "diagnostics"\n' if mode in ("diagnostics", "baseline") and name == "behavior" else "")
+        + ('goal_baseline = true\n' if mode == "baseline" and name == "behavior" else "")
         for name, argv in checks
     ))
 
@@ -588,6 +590,81 @@ async def test_goal_candidate_cannot_pass_without_its_required_report(plan_host,
     assert verification["checks"][1]["report_error"] == "missing"
     local = await asyncio.to_thread(cli, "goal", "checks", verification["id"], "behavior", "--session", session)
     assert local["returncode"] == 0 and local["state"] == "unavailable"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="cuts the coordinator at a real baseline check")
+@pytest.mark.parametrize("candidate", ["baseline"], indirect=True)
+@pytest.mark.parametrize("case", ["recovered", "unconfirmed", "changed"])
+async def test_goal_checks_its_baseline_before_any_writer_request(plan_host, candidate, case):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, entered = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    requests = []
+
+    def answer(body):
+        messages = body["messages"]
+        request = next(row["content"] for row in messages if row["role"] == "user" and "Recorded goal baseline:" in row["content"])
+        opening = json.loads(request.partition("Recorded goal baseline:\n")[2])
+        requests.append(opening)
+        assert opening["state"] == "failed" and opening["head"] == assignment["base"]
+        [check] = opening["checks"]
+        assert check["name"] == "behavior" and check["counters"] == {"tests_passed": 0}
+        assert "Expected value 2, authorization: Bearer [REDACTED]" in check["diagnostics"]["stderr"]
+        if not transport.native_feedback(messages, "repair"):
+            assert entered.read_text().splitlines() == ["checked"]
+            return "repair", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+        return "Candidate passes. GOAL_COMPLETE"
+
+    model.answer = answer
+    cut = """\
+import os, signal, sys
+from wairu.cli.main import app
+from wairu.sessions import goal_candidate_checks, goal_runner
+
+case = sys.argv.pop(1)
+def stop(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGKILL)
+
+if case == 'unconfirmed':
+    goal_candidate_checks._preserved = stop
+else:
+    goal_runner.settle_baseline = stop
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, case, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "2", "--route", f"deepseek/{transport.MODEL}", "--budget", budget["budget_id"],
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 30)
+        assert child.returncode == -signal.SIGKILL, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    round_ = pending["execution"]["round"]
+    assert round_["state"] == "checking_base" and round_["ordinal"] == 1
+    assert requests == [] and entered.read_text().splitlines() == ["checked"]
+    if case == "changed":
+        (checkout / "answer.py").write_text("value = 7\n")
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session, code=0 if case == "recovered" else 1)
+    settled = result["goal"]["execution"]["round"]
+    if case != "recovered":
+        assert result["outcome"] == "blocked" and requests == []
+        assert settled["blocker"]["code"] == ("unconfirmed" if case == "unconfirmed" else "candidate_changed")
+        assert entered.read_text().splitlines() == ["checked"]
+        return
+    assert result["outcome"] == "ready_for_review" and len(requests) == 2
+    assert settled["batch"] == round_["batch"] and settled["ordinal"] == 1
+    assert settled["baseline"]["state"] == "failed" and settled["verification"]["state"] == "passed"
+    assert settled["baseline"]["id"] != settled["verification"]["id"]
+    assert entered.read_text().splitlines() == ["checked", "checked"]
+    assert (checkout / "answer.py").read_text() == "value = 2\n"
+    timeline = await asyncio.to_thread(cli, "swarm", "timeline", settled["batch"])
+    assert timeline["parent"]["baseline"]["id"] == settled["baseline"]["id"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="stops a real coordinator after round admission")
