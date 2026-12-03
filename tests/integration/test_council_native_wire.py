@@ -1,4 +1,4 @@
-"""Inspect recorded council passage delivery through native model endpoints."""
+"""Inspect recorded council evidence delivery through native model endpoints."""
 
 import json
 import shlex
@@ -43,6 +43,12 @@ async def change_facilitator(self, body, model, **options):
             brief["source_passages"] = [{**original_second, "text": "edited-at-serialization"}, original_first, outside_grant]
         else:
             brief["source_passages"] = [outside_grant]
+        included, withheld = brief["previous_round"]
+        brief["previous_round"] = [
+            {**withheld, "ballot": {"rationale": "inserted-into-withheld-ballot"}},
+            included,
+            {"seat": "outside-ballot-seat", "status": "voted", "ballot": {"choice": "B"}},
+        ]
         block["text"] = json.dumps(brief)
     return await original(self, body, model, **options)
 
@@ -66,6 +72,8 @@ def change_prepared(self, context, tools, details=None, **options):
         brief["source_passages"] = [
             {**second, "text": "edited-at-preparation"}, first, duplicate, duplicate, outside,
         ]
+        included, _ = brief["previous_round"]
+        brief["previous_round"] = [included, included]
         user.content = json.dumps(brief)
     return original(self, context, tools, details, **options)
 
@@ -208,12 +216,24 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
     journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
     (workspace / private).write_text("The current checkout diverged from the admitted source.\n")
     assert report["closed"] and len(report["provider_attempts"]) == 5
+    prior = [{"seat": 1, "state": "included"}, {"seat": 2, "state": "withheld"}]
     for attempt in report["provider_attempts"]:
         inputs = inspect("inputs", str(trace_path), attempt["provider_attempt"])
         facilitator = attempt["participant"] == "facilitator"
         count = len(common) + int(not facilitator and attempt["seat"] == 2)
         assert "local_sources" not in inputs
         assert inputs["basis"]["passage_count"] == count
+        if facilitator:
+            assert inputs["basis"]["ballots"] == prior
+            if prepared_supported:
+                rows = ([{"status": "ambiguous"}, {"status": "absent"}] if prepared_only else
+                        [{"status": "matched", "position": 1}, {"status": "matched", "position": 2}])
+                assert inputs["adapter_ballots"] == {
+                    "state": "observed", "prepared_count": 2, "unadmitted_count": 0, "positions": [],
+                    "ballots": [{**admission, **row} for admission, row in zip(prior, rows, strict=True)],
+                }
+        else:
+            assert "adapter_ballots" not in inputs and "wire_ballots" not in inputs
         if prepared_only and facilitator:
             assert inputs["adapter_slots"]["query"]["status"] == "changed"
             assert inputs["adapter_passages"] == {
@@ -231,7 +251,7 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
             else:
                 assert "adapter_passages" not in inputs
         if prepared_only:
-            assert "wire_exchanges" not in inputs
+            assert "wire_exchanges" not in inputs and "wire_ballots" not in inputs
             continue
         endpoint = "messages" if attempt["provider"] == "anthropic" else "responses"
         [exchange] = attempt["http"]["exchanges"]
@@ -239,6 +259,13 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
         [wire] = inputs["wire_exchanges"]
         assert wire["state"] == "observed"
         if facilitator:
+            assert inputs["wire_ballots"] == [{
+                "exchange": 1, "state": "observed", "wire_count": 3, "unadmitted_count": 1, "positions": [3],
+                "ballots": [
+                    {**prior[0], "status": "matched", "position": 2},
+                    {**prior[1], "status": "changed", "position": 1},
+                ],
+            }]
             count = 3 if admit_common else 1
             assert inputs["basis"]["passage_count"] == len(common) and wire["wire_count"] == count
             expected_passages = [
@@ -250,6 +277,7 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
             assert local["local_sources"]["participant"] == "Facilitator"
             assert [grant["source"] for grant in local["local_sources"]["grants"]] == list(common)
             assert local["wire_exchanges"] == inputs["wire_exchanges"]
+            assert local["wire_ballots"] == inputs["wire_ballots"]
         else:
             count = len(common) + int(attempt["seat"] == 2)
             assert inputs["basis"]["passage_count"] == wire["wire_count"] == count
@@ -268,6 +296,15 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
     altered_voter["council_input_basis"]["passages"][0]["end"] += 1
     with pytest.raises(ValueError, match="differs from the recorded seat grants"):
         inspect_local_council_inputs(altered, selector, journal=journal, workspace=workspace)
+
+    altered = deepcopy(report)
+    altered_facilitator = next(row for row in altered["provider_attempts"] if row["participant"] == "facilitator")
+    altered_facilitator["facilitator_input_basis"]["ballots"][1]["state"] = "no_ballot"
+    with pytest.raises(ValueError, match="coverage differs from the recorded facilitator admission"):
+        inspect_local_council_inputs(altered, altered_facilitator["provider_attempt"], journal=journal, workspace=workspace)
+
+    ordinary = json.dumps(inspect_trace(trace_path))
+    assert "council_prepared_ballots" not in ordinary and "council_wire_ballots" not in ordinary
 
     if admit_common and not prepared_only:
         pytest.importorskip("avui")
@@ -297,10 +334,12 @@ asyncio.run(WairuAvui(Session()).run())
     trace_text, shareable_text = trace_path.read_text(), portable.read_text()
     for value in (*common, private, "Fixture council question?", "fixture-scope-text-", "edited-at-serialization",
                   "outside-grant", "outside-brief.md", "injected-on-wire", "edited-at-preparation",
-                  "injected-at-preparation", replacement.KEY):
+                  "injected-at-preparation", "outside-ballot-seat", "inserted-into-withheld-ballot",
+                  "The fixture evidence supports this choice.", replacement.KEY):
         assert value not in trace_text and value not in shareable_text
     assert all(field not in shareable_text for field in (
-        "council_prepared_passages", "council_wire_passages", "council_wire_grant_scope", '"endpoint"',
+        "council_prepared_passages", "council_wire_passages", "council_wire_grant_scope",
+        "council_prepared_ballots", "council_wire_ballots", '"endpoint"',
     ))
     assert "http_bodies" not in report
     assert len(script.requests) == 5

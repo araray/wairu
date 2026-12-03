@@ -3824,6 +3824,12 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
             "grant_scope": {"wire_count": 3, "unadmitted_count": 1, "positions": [3]} if changed_brief else
                            {"wire_count": 1, "unadmitted_count": 0, "positions": []},
         }]
+        assert info["wire_ballots"] == [{
+            "exchange": 1, "state": "observed", "wire_count": 2, "unadmitted_count": 0, "positions": [],
+            "ballots": [
+                {**row, "status": "matched", "position": row["seat"]} for row in info["basis"]["ballots"]
+            ],
+        }]
         voter = next(row for row in capture["provider_attempts"] if row.get("seat") == 1)
         voter_info = cli(["trace", "inputs", str(trace_path), voter["provider_attempt"]])
         assert voter_info["wire_exchanges"][0]["passages"] == [

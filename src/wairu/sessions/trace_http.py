@@ -7,12 +7,14 @@ import re
 from wairu.sessions.trace_context import _select_attempt
 from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
+    WIRE_BALLOTS,
     WIRE_FIELDS,
     WIRE_FINDINGS,
     WIRE_GRANT_SCOPE,
     WIRE_PASSAGES,
-    validate_wire_grant_scope,
+    validate_wire_ballots,
     validate_wire_findings,
+    validate_wire_grant_scope,
     validate_wire_passages,
 )
 
@@ -126,6 +128,8 @@ class HttpProjection:
             phase != "request" or scope.get("participant") not in ("seat", "facilitator")
         ):
             raise ValueError("Invalid council HTTP evidence boundary")
+        if WIRE_BALLOTS in row and scope.get("participant") != "facilitator":
+            raise ValueError("HTTP ballots require a facilitator attempt")
         if attempt["exchange_limit"] or (attempt["exchanges"] and number < max(attempt["exchanges"])):
             raise ValueError("Inconsistent HTTP exchange ordering")
         if phase == "exchange_limit":
@@ -150,12 +154,14 @@ class HttpProjection:
             grant_scope = validate_wire_grant_scope(row[WIRE_GRANT_SCOPE], evidence)
             if self.include_context:
                 fields[WIRE_GRANT_SCOPE] = grant_scope
-        if WIRE_FINDINGS in row:
-            findings = validate_wire_findings(row[WIRE_FINDINGS])
-            if findings["state"] == "observed" and not 0 < event.get("byte_count", 0) <= MAX_WIRE_REQUEST:
-                raise ValueError("Blind finding matches require a buffered HTTP request")
+        for key, validate in ((WIRE_FINDINGS, validate_wire_findings), (WIRE_BALLOTS, validate_wire_ballots)):
+            if key not in row:
+                continue
+            sample = validate(row[key])
+            if sample["state"] == "observed" and not 0 < event.get("byte_count", 0) <= MAX_WIRE_REQUEST:
+                raise ValueError("Council evidence matches require a buffered HTTP request")
             if self.include_context:
-                fields[WIRE_FINDINGS] = findings
+                fields[key] = sample
         fields["elapsed_ns"] = elapsed
         samples = exchange["response_samples"]
         if phase in ("progress", "end") and samples:

@@ -4,16 +4,25 @@ from __future__ import annotations
 
 import re
 
-from wairu.sessions.trace_context import context_summary, validate_draft_difference, validate_manifest
+from wairu.sessions.headless_prompt import validate_prepared_system
+from wairu.sessions.trace_context import (
+    context_summary,
+    validate_draft_difference,
+    validate_manifest,
+)
 from wairu.sessions.trace_council_inputs import (
     validate_council_input_basis,
     validate_council_input_matches,
     validate_facilitator_input_basis,
 )
-from wairu.sessions.trace_council_wire import PREPARED_PASSAGES, validate_prepared_passages
-from wairu.sessions.headless_prompt import validate_prepared_system
-from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
+from wairu.sessions.trace_council_wire import (
+    PREPARED_BALLOTS,
+    PREPARED_PASSAGES,
+    validate_prepared_ballots,
+    validate_prepared_passages,
+)
 from wairu.sessions.trace_feedback import validate_feedback_matches
+from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
 
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _DESTINATION = "destination_revision"
@@ -235,6 +244,9 @@ class ProviderProjection:
                     _DESTINATION, "http_observation"):
             if key in event:
                 item[key] = event[key]
+        participant = scope.get("participant")
+        if PREPARED_BALLOTS in row and participant != "facilitator":
+            raise ValueError("Prepared ballots require a facilitator attempt")
         for role, prefix, validate_basis in (
             ("seat", "council_input", validate_council_input_basis),
             ("facilitator", "facilitator_input", validate_facilitator_input_basis),
@@ -255,13 +267,17 @@ class ProviderProjection:
                 matches = validate_council_input_matches(row[matches_key], event.get("messages"))
                 if self.include_context:
                     item[matches_key] = matches
-            if PREPARED_PASSAGES in row and scope.get("participant") == role:
+            for key, validate in (
+                (PREPARED_PASSAGES, validate_prepared_passages), (PREPARED_BALLOTS, validate_prepared_ballots),
+            ):
+                if key not in row or participant != role:
+                    continue
                 if (phase != "adapter_entered" or matches_key not in row
                         or row[matches_key]["query"]["status"] not in ("matched", "changed")):
-                    raise ValueError("Prepared passages require a checked adapter query")
-                passages = validate_prepared_passages(row[PREPARED_PASSAGES])
+                    raise ValueError("Prepared council evidence requires a checked adapter query")
+                evidence = validate(row[key])
                 if self.include_context:
-                    item[PREPARED_PASSAGES] = passages
+                    item[key] = evidence
         context = None
         if "context_manifest" in row:
             if phase != "adapter_entered":

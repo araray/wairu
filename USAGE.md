@@ -4751,6 +4751,13 @@ voter. The same report shows the dedicated facilitator role and the two
 independent adapter-input checks. In the original workspace, `wairu trace
 timeline FILE --tree` follows the facilitator's start back to that source seal.
 
+The facilitator's **Previous ballots** observations compare each prior record
+in the prepared brief and, with `--trace-http`, in each supported HTTP request.
+They report matches, changes, missing or duplicated records, and positions
+outside the admitted roster. An exact match on a withheld record means the
+withheld placeholder arrived intact. The report samples up to 24 records,
+using seat numbers in place of names.
+
 Add `--trace-http` to the same recorded council to check individual passages
 in supported Chat Completions, Claude Messages and OpenAI Responses requests.
 The report labels each sampled grant
@@ -4768,9 +4775,10 @@ In the original workspace, add `--sources` to `wairu trace inputs` or
 `/trace inputs`. The report verifies the start and grant coordinates against
 the original journal, then labels each sampled passage with its saved path
 and revision. It uses the packet from that attempt, including after a source
-refresh or checkout edit. In the AVUI trace browser, select an attempt and
-press **F4** for the same local view. The trace file and shareable export omit
-these names.
+refresh or checkout edit. For a facilitator it also checks the reported ballot
+dispositions against the sealed round and applicable evidence grants. In the
+AVUI trace browser, select an attempt and press **F4** for the same local view.
+The trace file and shareable export omit these names.
 The check records positions and labels without retaining the request body.
 HTTP response status and provider outcomes remain separate observations.
 

@@ -6,8 +6,15 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.sessions.trace_council_wire import (
-    WIRE_FINDINGS, WIRE_GRANT_SCOPE, WIRE_PASSAGES, make_brief_probe, make_wire_probe,
-    validate_wire_findings, validate_wire_grant_scope, validate_wire_passages,
+    WIRE_BALLOTS,
+    WIRE_FINDINGS,
+    WIRE_GRANT_SCOPE,
+    WIRE_PASSAGES,
+    make_brief_probe,
+    make_wire_probe,
+    validate_wire_findings,
+    validate_wire_grant_scope,
+    validate_wire_passages,
 )
 
 
@@ -130,7 +137,7 @@ def test_wire_findings_handle_duplicate_identity_and_independent_passage_failure
     assert observe(brief)[WIRE_FINDINGS]["findings"] == [{"status": "absent"}, {"status": "absent"}]
 
 
-def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
+def test_a_parseable_request_prefix_does_not_prove_an_evidence_match(tmp_path):
     from wairu.sessions.trace import TraceRecorder
 
     context = pytest.importorskip("llmcore.routing.context_manifest")
@@ -143,6 +150,11 @@ def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
     path = tmp_path / "council.jsonl"
     brief = json.dumps({
         "question": "Proceed?", "options": ["yes", "no"],
+        "source_round": 1,
+        "previous_round": [
+            {"seat": "private-ballot-seat", "status": "voted", "ballot": {"rationale": "private ballot text"}},
+            {"seat": "second", "status": "withheld", "ballot": None},
+        ],
         "source_passages": [{"entry_id": "first", "text": "fixture grant"}],
         "review_evidence": {"findings": [{"id": "finding-secret", "summary": "private finding"}]},
     })
@@ -150,8 +162,9 @@ def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
     recorder = TraceRecorder(path, council_id="a" * 32, provider_attempts=True, trace_context=True, trace_http=True)
     try:
         options = recorder.provider_options(
-            chat, council_inputs=({"passage_count": 1, "blind_findings": {"count": 1}}, "Review independently.", brief),
-            participant="seat", round=1, brief_revision=1, seat=1, attempt=1,
+            chat, council_inputs=({"passage_count": 1, "blind_findings": {"count": 1}, "ballot_count": 2},
+                                  "Review independently.", brief),
+            participant="facilitator", round=2, brief_revision=1, attempt=1,
         )
         policy = options["attempt_context"]
         for exchange, (remainder, body_endpoint, metadata_endpoint) in enumerate([
@@ -192,5 +205,14 @@ def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
         {"state": "incomplete_body"},
         matched, matched, {"state": "unsupported_request"}, {"state": "unsupported_request"}, matched,
     ]
+    ballots = [record[WIRE_BALLOTS] for line in saved.splitlines()
+               if (record := json.loads(line))["kind"] == "provider.transport"]
+    matched = {"state": "observed", "wire_count": 2, "unadmitted_count": 0, "positions": [],
+               "ballots": [{"status": "matched", "position": pos} for pos in (1, 2)]}
+    assert ballots == [
+        {"state": "incomplete_body"},
+        matched, matched, {"state": "unsupported_request"}, {"state": "unsupported_request"}, matched,
+    ]
     assert "fixture grant" not in saved
     assert "private finding" not in saved and "finding-secret" not in saved
+    assert "private ballot text" not in saved and "private-ballot-seat" not in saved

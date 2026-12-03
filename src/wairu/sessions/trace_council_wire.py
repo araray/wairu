@@ -5,13 +5,15 @@ from __future__ import annotations
 import hmac
 import json
 
-from wairu.sessions.trace_council_inputs import MAX_FINDINGS, MAX_PASSAGES
+from wairu.sessions.trace_council_inputs import MAX_BALLOTS, MAX_FINDINGS, MAX_PASSAGES
 
 WIRE_PASSAGES = "council_wire_passages"
 WIRE_GRANT_SCOPE = "council_wire_grant_scope"
 WIRE_FINDINGS = "council_wire_blind_findings"
+WIRE_BALLOTS = "council_wire_ballots"
 PREPARED_PASSAGES = "council_prepared_passages"
-WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS})
+PREPARED_BALLOTS = "council_prepared_ballots"
+WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS, WIRE_BALLOTS})
 MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
 _POSITIONED = ("matched", "changed")
@@ -108,12 +110,16 @@ def _findings(brief):
     return brief["review_evidence"]["findings"]
 
 
-def _unavailable(state, finding_count):
-    return {field: {"state": state} for field in (WIRE_PASSAGES, WIRE_FINDINGS)
-            if field == WIRE_PASSAGES or finding_count is not None}
+def unavailable_evidence(state, *, finding_count=None, ballot_count=None):
+    fields = {WIRE_PASSAGES: {"state": state}}
+    if finding_count is not None:
+        fields[WIRE_FINDINGS] = {"state": state}
+    if ballot_count is not None:
+        fields[WIRE_BALLOTS] = {"state": state}
+    return fields
 
 
-def make_brief_probe(key, brief, admitted_count, *, finding_count=None):
+def make_brief_probe(key, brief, admitted_count, *, finding_count=None, ballot_count=None):
     """Retain keyed expectations instead of admitted IDs or text."""
     def digest(value):
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -125,14 +131,20 @@ def make_brief_probe(key, brief, admitted_count, *, finding_count=None):
     findings = None
     if finding_count is not None:
         findings = _evidence_probe(digest, _findings(material), finding_count, "id", MAX_FINDINGS)
+    ballots = None
+    if ballot_count is not None:
+        ballots = _evidence_probe(digest, material["previous_round"], ballot_count, "seat", MAX_BALLOTS)
+
+    def unavailable(state):
+        return unavailable_evidence(state, finding_count=finding_count, ballot_count=ballot_count)
 
     def compare(text):
         try:
             actual = json.loads(text, object_pairs_hook=_unique_object)
             if not hmac.compare_digest(digest(_brief_identity(actual)), scope):
-                return _unavailable("unrecognized_brief", finding_count)
+                return unavailable("unrecognized_brief")
         except (KeyError, TypeError, ValueError, RecursionError):
-            return _unavailable("unsupported_request", finding_count)
+            return unavailable("unsupported_request")
         fields = {}
         try:
             results, grant_scope = passages(actual.get("source_passages", []))
@@ -148,18 +160,24 @@ def make_brief_probe(key, brief, admitted_count, *, finding_count=None):
                 fields[WIRE_FINDINGS] = {"state": "observed", **finding_scope, "findings": results}
             except (KeyError, TypeError, ValueError, RecursionError):
                 fields[WIRE_FINDINGS] = {"state": "unsupported_request"}
+        if ballots is not None:
+            try:
+                results, ballot_scope = ballots(actual.get("previous_round", []))
+                fields[WIRE_BALLOTS] = {"state": "observed", **ballot_scope, "ballots": results}
+            except (TypeError, ValueError, RecursionError):
+                fields[WIRE_BALLOTS] = {"state": "unsupported_request"}
         return fields
 
     return compare
 
 
-def make_wire_probe(brief_probe, *, finding_count=None):
+def make_wire_probe(brief_probe, *, finding_count=None, ballot_count=None):
     def compare(body, *, endpoint=None):
         try:
             request = json.loads(body, object_pairs_hook=_unique_object)
             text = _request_user_text(request, endpoint)
         except (KeyError, TypeError, ValueError, RecursionError):
-            return _unavailable("unsupported_request", finding_count)
+            return unavailable_evidence("unsupported_request", finding_count=finding_count, ballot_count=ballot_count)
         return brief_probe(text)
 
     return compare
@@ -176,6 +194,33 @@ def prepared_passages(result):
         "passages": evidence["passages"] if evidence else [],
         "unadmitted_count": grant_scope["unadmitted_count"], "positions": grant_scope["positions"],
     }
+
+
+def prepared_ballots(evidence):
+    if evidence["state"] == "unsupported_request":
+        return {"state": "unsupported_brief"}
+    if evidence["state"] != "observed":
+        return evidence
+    return {
+        "prepared_count": evidence["wire_count"],
+        **{key: value for key, value in evidence.items() if key != "wire_count"},
+    }
+
+
+def validate_prepared_ballots(value):
+    if isinstance(value, dict) and value.keys() == {"state"} and value["state"] in (
+        "unsupported_brief", "unrecognized_brief",
+    ):
+        return value
+    if not isinstance(value, dict) or value.keys() != {
+        "state", "prepared_count", "ballots", "unadmitted_count", "positions",
+    }:
+        raise ValueError("Invalid prepared facilitator ballot observation")
+    validate_wire_ballots({
+        "wire_count": value["prepared_count"],
+        **{key: item for key, item in value.items() if key != "prepared_count"},
+    })
+    return value
 
 
 def validate_prepared_passages(value):
@@ -237,16 +282,23 @@ def validate_wire_grant_scope(scope, passages):
 
 
 def validate_wire_findings(value):
+    return _validate_scoped_sample(value, "findings", MAX_FINDINGS)
+
+
+def validate_wire_ballots(value):
+    return _validate_scoped_sample(value, "ballots", MAX_BALLOTS)
+
+
+def _validate_scoped_sample(value, field, limit):
     if isinstance(value, dict) and value.get("state") in _UNAVAILABLE and value.keys() == {"state"}:
         return value
     if not isinstance(value, dict) or value.keys() != {
-        "state", "wire_count", "findings", "unadmitted_count", "positions",
+        "state", "wire_count", field, "unadmitted_count", "positions",
     }:
-        raise ValueError("Invalid council HTTP blind finding observation")
-    sample = _validate_wire_sample({key: value[key] for key in ("state", "wire_count", "findings")},
-                                   "findings", MAX_FINDINGS)
+        raise ValueError(f"Invalid council HTTP {field} observation")
+    sample = _validate_wire_sample({key: value[key] for key in ("state", "wire_count", field)}, field, limit)
     scope = {key: value[key] for key in ("wire_count", "unadmitted_count", "positions")}
-    _validate_wire_scope(scope, sample, "findings", MAX_FINDINGS)
+    _validate_wire_scope(scope, sample, field, limit)
     return value
 
 

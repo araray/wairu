@@ -4,8 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from wairu.sessions.council_blind import blind_material, validate_blind_swarm
-from wairu.sessions.council_sources import packet_at, source_origin
+from wairu.sessions.council_blind import (
+    LINKED_BLIND_SWARM_PROTOCOL,
+    LINKED_BLIND_SWARM_PROTOCOLS,
+    blind_material,
+    finding_origins,
+    finding_source_links,
+    scoped_linked_ballots,
+    validate_blind_swarm,
+)
+from wairu.sessions.council_sources import packet_at, scoped_ballots, source_origin
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.trace_context import _select_attempt
 
@@ -96,9 +104,7 @@ def validate_council_input_basis(basis):
     return basis
 
 
-def facilitator_input_basis(sequence, source_seal, source_round, material, ordinals, *, blind_swarm=None):
-    prior = material["previous_round"]
-    passages = material.get("source_passages", ())
+def _ballot_basis(prior, ordinals):
     ballots = []
     for row in prior[:MAX_BALLOTS]:
         status = row["status"]
@@ -109,13 +115,19 @@ def facilitator_input_basis(sequence, source_seal, source_round, material, ordin
         else:
             state = "no_ballot"
         ballots.append({"seat": ordinals[row["seat"]], "state": state})
+    return ballots
+
+
+def facilitator_input_basis(sequence, source_seal, source_round, material, ordinals, *, blind_swarm=None):
+    prior = material["previous_round"]
+    passages = material.get("source_passages", ())
     return validate_facilitator_input_basis({
         "facilitator_started_sequence": sequence,
         "source_round": source_round,
         "source_seal_sequence": source_seal,
         "system_origin": "facilitator_role",
         "ballot_count": len(prior),
-        "ballots": ballots,
+        "ballots": _ballot_basis(prior, ordinals),
         "passage_count": len(passages),
         "passages": [
             {"origin": source_origin(row), "start": row["start"], "end": row["end"]}
@@ -184,9 +196,34 @@ def validate_council_input_matches(matches, message_count):
     return matches
 
 
+def _ballot_observation(observation, basis, *, adapter_matches=None):
+    if observation["state"] != "observed":
+        return observation
+    if basis is None:
+        return {"state": "admission_unavailable"}
+    rows, admitted = observation["ballots"], basis["ballots"]
+    if len(rows) != len(admitted):
+        raise ValueError("Ballot observations differ from the recorded facilitator admission")
+    count = observation["prepared_count"] if adapter_matches is not None else observation["wire_count"]
+    outside = observation["unadmitted_count"]
+    if (len(rows) == basis["ballot_count"] and all(row["status"] != "ambiguous" for row in rows)
+            and sum("position" in row for row in rows) + outside != count):
+        raise ValueError("Ballot observations leave unaccounted records")
+    if adapter_matches is not None and adapter_matches["query"]["status"] == "matched" and (
+        count != basis["ballot_count"] or outside
+        or any(row != {"status": "matched", "position": pos} for pos, row in enumerate(rows, 1))
+    ):
+        raise ValueError("Prepared ballots conflict with the verified brief")
+    return {**observation, "ballots": [
+        {**admission, **row} for admission, row in zip(admitted, rows, strict=True)
+    ]}
+
+
 def inspect_council_inputs(trace, selector: str) -> dict:
     from wairu.sessions.trace_council_wire import (
+        PREPARED_BALLOTS,
         PREPARED_PASSAGES,
+        WIRE_BALLOTS,
         WIRE_FINDINGS,
         WIRE_GRANT_SCOPE,
         WIRE_PASSAGES,
@@ -225,11 +262,17 @@ def inspect_council_inputs(trace, selector: str) -> dict:
                 or any(row != {"status": "matched", "position": pos} for pos, row in enumerate(rows, 1))
             ):
                 raise ValueError("Prepared passages conflict with the verified brief")
+    adapter_ballots = attempt.get(PREPARED_BALLOTS)
+    if adapter_ballots is not None:
+        adapter_ballots = _ballot_observation(adapter_ballots, basis, adapter_matches=matches)
     wire = []
+    wire_ballots = []
     wire_findings = []
     admitted_findings = basis.get("blind_findings") if basis else None
     for exchange in attempt.get("http", {}).get("exchanges", ()):
         request = exchange["request"]
+        if ballots := request.get(WIRE_BALLOTS):
+            wire_ballots.append({"exchange": exchange["exchange"], **_ballot_observation(ballots, basis)})
         if findings := request.get(WIRE_FINDINGS):
             if findings["state"] == "observed":
                 if admitted_findings is None:
@@ -274,13 +317,46 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
         **({"adapter_passages": prepared} if prepared is not None else {}),
+        **({"adapter_ballots": adapter_ballots} if adapter_ballots is not None else {}),
         **({"wire_exchanges": wire} if wire else {}),
         **({"wire_blind_findings": wire_findings} if wire_findings else {}),
+        **({"wire_ballots": wire_ballots} if wire_ballots else {}),
     }
 
 
+def _recorded_facilitator_ballots(events, basis, packet, grants, ordinals):
+    from wairu.sessions.council import ballot_projection
+
+    source_seal = basis["source_seal_sequence"]
+    [seal] = [event["body"] for event in events if event["seq"] == source_seal]
+    if "decision" in seal:
+        records = seal["decision"]["seats"]
+    else:
+        # Legacy automatic seals leave their ballots in the seat returns.
+        returns = {}
+        for event in events:
+            body = event["body"]
+            if (event["seq"] < source_seal and event["kind"] == "seat.returned"
+                    and body["round"] == basis["source_round"]):
+                record = body.get("record", body)
+                returns[record["seat"]] = record
+        records = [returns[seat] for seat in ordinals]
+    opening = events[0]["body"]
+    protocol = opening.get("source_protocol")
+    if protocol in LINKED_BLIND_SWARM_PROTOCOLS:
+        legacy_refresh = {
+            seat for event in events if event["kind"] == "owner.decided"
+            for seat in event["body"].get("applied_sources", {}).get("review_seats", ())
+        } if protocol == LINKED_BLIND_SWARM_PROTOCOL else ()
+        origins = finding_origins(opening["blind_swarm"])
+        links = finding_source_links(origins, packet, tuple(packet["seats"]), grants)
+        return scoped_linked_ballots(records, origins, grants, {"finding_sources": links}, legacy_refresh=legacy_refresh)
+    projected = ballot_projection(records)
+    return scoped_ballots(projected, packet, grants) if packet else projected
+
+
 def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=None):
-    """Resolve sampled grants and blind findings from their saved admission."""
+    """Verify the recorded admission and resolve private source references."""
     from wairu.sessions.trace_council_timeline import CouncilTimeline, council_route_scope
 
     report = inspect_council_inputs(trace, selector)
@@ -334,6 +410,13 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
         expected = [{"origin": source_origin(row), "start": row["start"], "end": row["end"]} for row in selected]
         if len(grants) != basis["passage_count"] or expected != basis["passages"]:
             raise ValueError("The trace passage coverage differs from the recorded common grants")
+        try:
+            prior = _recorded_facilitator_ballots(events, basis, packet, grants, timeline.roster)
+            expected_ballots = _ballot_basis(prior, timeline.roster)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("The facilitator's recorded ballot coverage is unavailable") from exc
+        if len(prior) != basis["ballot_count"] or expected_ballots != basis["ballots"]:
+            raise ValueError("The trace ballot coverage differs from the recorded facilitator admission")
     findings = []
     if "blind_findings" in basis:
         evidence, private = opening.get("review_evidence"), opening.get("blind_swarm")
@@ -425,6 +508,24 @@ def format_council_inputs(report: dict) -> str:
             for ordinal, row in enumerate(prepared["passages"], 1):
                 position = f" · prepared position {row['position']}" if "position" in row else ""
                 lines.append(f"  Admitted passage {ordinal} · {row['status']}{position}")
+    ballot_observations = [
+        (f"HTTP request {row['exchange']}", "wire", row) for row in report.get("wire_ballots", ())
+    ]
+    if prepared := report.get("adapter_ballots"):
+        ballot_observations.insert(0, ("Adapter", "prepared", prepared))
+    for label, boundary, observation in ballot_observations:
+        state = observation["state"].replace("_", " ")
+        lines.append(f"{label} · previous ballots · {state}")
+        if observation["state"] == "observed":
+            count, outside = observation[f"{boundary}_count"], observation["unadmitted_count"]
+            lines.append(f"  {count} ballot records · {outside} outside admitted seats")
+            for row in observation["ballots"]:
+                position = f" · {boundary} position {row['position']}" if "position" in row else ""
+                lines.append(f"  Seat {row['seat']} · {row['state'].replace('_', ' ')} · {row['status']}{position}")
+            if positions := observation["positions"]:
+                shown = ", ".join(str(pos) for pos in positions)
+                more = f" · {outside - len(positions)} more" if outside > len(positions) else ""
+                lines.append(f"    Outside positions {shown}{more}")
     for exchange in report.get("wire_exchanges", ()):
         state = exchange["state"].replace("_", " ")
         lines.append(f"HTTP request {exchange['exchange']} · {state}")
