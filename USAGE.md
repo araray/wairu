@@ -1954,6 +1954,14 @@ Ordinary file reads still show the live checkout. A resumed review or its
 follow-up keeps the original commit pair after `HEAD` moves. The swarm report
 shows the pair under `review_commits`.
 
+Use `wairu swarm reads BATCH --member 1` to list the worker's committed
+pages. In the AVUI roster, select the worker and press **l**. Open a
+confirmed page to see the exact numbered rows sent to the model together
+with the Git side, commit and blob. `wairu swarm read BATCH READ_ID --quote`
+includes those identifiers in a chat-ready quote. To cite the page in a
+council, pass `--cite-read SEAT=BATCH/READ_ID --source-ref COMMIT` with
+the commit printed on the receipt.
+
 Add `--verification ASSIGNMENT/RUN_ID` to either launch command to give
 reviewers a recorded worktree check for the exact commit pair. Use a
 commit-to-commit `--changes` selection. Repeat the option to select up to

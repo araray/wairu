@@ -440,6 +440,14 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             if prompt == f"Task: {assignment}":
                 assert "Trace the changed behavior" in messages[0]["content"]
                 assert ("read_review_file" in {tool["function"]["name"] for tool in body.get("tools", [])}) is committed
+                if committed:
+                    side = "base" if self.index else "head"
+                    return "commit-read", "read_review_file", {"path": "parser.py", "side": side}
+                return findings[self.index] + " GOAL_COMPLETE"
+            if committed and (pair := replacement.native_feedback(messages, "commit-read")):
+                page = json.loads(pair[-1][1])
+                side, row = ("base", "old parser") if self.index else ("head", "new parser")
+                assert page["commit"] == commits[side] and page["lines"] == [f"1|{row}"]
                 return findings[self.index] + " GOAL_COMPLETE"
             assert self.index == 0
             if git_review:
@@ -521,12 +529,22 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             if not staged:
                 peer.send(b"a")
             peer.terminal(f"> {findings[-1]}".encode())
-            assert len(primary.requests) == len(alternative.requests) == 1
+            assert len(primary.requests) == len(alternative.requests) == (2 if committed else 1)
             peer.send(b"\r")
             peer.terminal(b"The reviewed findings reached chat.")
-            peer.send(b"/quit\r")
-            assert peer.process.wait(timeout=10) == 0
-    assert len(primary.requests) == 2 and len(alternative.requests) == 1
+            if committed:
+                peer.send(f"/swarm watch {batch}\r".encode())
+                peer.terminal(b"l Reads/Wakes")
+                peer.send(b"\x1b[B")
+                peer.send(b"l")
+                peer.terminal(f"head {commits['head'][:12]}".encode())
+                peer.send(b"\r")
+                peer.terminal(f"Git head commit {commits['head']}".encode())
+                peer.terminal(b"1|new parser")
+            else:
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+    assert len(primary.requests) == (3 if committed else 2) and len(alternative.requests) == (2 if committed else 1)
     assert not primary.failures and not alternative.failures
 
 

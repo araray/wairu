@@ -4,6 +4,7 @@ from functools import partial
 
 from avui.core import Visibility
 from avui.layout import Length
+from avui.text import text_width
 from avui.widget import WidgetConfig
 from avui.widgets import (
     Dialog,
@@ -24,10 +25,10 @@ def format_worker_read(report):
     lines = [
         f"Read #{receipt['sequence']} · worker {receipt['member']} · generation {receipt['generation']}",
         f"{receipt['source']} · lines {receipt['first']} to {receipt['last']}",
-        f"Delivery · {read_confirmation_label(receipt)}",
-        f"Read ID {receipt['id']}",
-        f"File revision {receipt['revision']}",
     ]
+    if source := receipt.get("committed_source"):
+        lines.extend((f"Git {source['side']} commit {source['commit']}", f"Git blob {source['blob']}"))
+    lines.append(f"Delivery · {read_confirmation_label(receipt)}")
     if confirmation := receipt["confirmation"]:
         lines.append(f"Model · {confirmation.get('configured_instance') or confirmation.get('provider')}/{confirmation.get('model')}")
     if excerpt := report.get("excerpt"):
@@ -39,6 +40,7 @@ def format_worker_read(report):
         lines.extend(("", "Delivery was not confirmed."))
     else:
         lines.extend(("", "Historical display rows are unavailable for this receipt."))
+    lines.extend(("", f"Read ID {receipt['id']}", f"File revision {receipt['revision']}"))
     return safe_worker_read_text("\n".join(lines))
 
 
@@ -50,6 +52,13 @@ class _ReadList(ListView):
 
     def activate_cursor(self):
         return self.cursor_key is not None and self.select_read(self.cursor_key)
+
+
+def _read_list_label(row):
+    parts = [f"#{row['sequence']}"]
+    if source := row.get("committed_source"):
+        parts.append(f"{source['side']} {source['commit'][:12]}")
+    return safe_worker_read_text(" · ".join([*parts, row["source"], row["delivery"]]))
 
 
 class WorkerReadDialog(Dialog):
@@ -86,11 +95,11 @@ class WorkerReadDialog(Dialog):
         self._configure_actions(actions)
         self.set_title(f"Worker {page['member']} · file reads")
         rows = page["reads"]
-        self.list.model.replace_all([
-            {"id": row["id"], "label": safe_worker_read_text(f"#{row['sequence']} · {row['source']} · {row['delivery']}")}
-            for row in rows
-        ])
-        self.text.set_text("" if rows else "No file reads recorded for this worker")
+        labels = [{"id": row["id"], "label": _read_list_label(row)} for row in rows]
+        empty = "No file reads recorded for this worker"
+        self.set_body(max((item["label"] for item in labels), key=text_width, default=empty))
+        self.list.model.replace_all(labels)
+        self.text.set_text("" if rows else empty)
         self.list.set_visibility(Visibility.VISIBLE if rows else Visibility.HIDDEN)
         self.text.set_visibility(Visibility.HIDDEN if rows else Visibility.VISIBLE)
         self.panel.set_tracks([Length.fill(), Length.cells(0)] if rows else [Length.cells(0), Length.fill()])
@@ -107,7 +116,7 @@ class WorkerReadDialog(Dialog):
         self._configure_actions(actions)
         self.set_title("Worker file read · Quote adds to draft" if can_quote else "Worker file read")
         content = format_worker_read(report)
-        self.set_body(content.splitlines()[0])
+        self.set_body(max(content.splitlines(), key=text_width))
         if self.list is not None:
             self.list.set_visibility(Visibility.HIDDEN)
             self.panel.set_tracks([Length.cells(0), Length.fill()])
