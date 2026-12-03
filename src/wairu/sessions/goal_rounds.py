@@ -336,6 +336,7 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
         or opened.get("goal_worktree_handoff") != expected.get("handoff")
         or opened.get("goal_worktree_baseline") != (expected.get("baseline_input") or {}).get("checkpoint")
         or opened.get("worker_compaction") != authority.get("compaction")
+        or opened.get("code_index_grant") != authority.get("code_index")
         or opened.get("goal_deadline") != run.get("deadline")
         or ("deadline" in run and opened["generation_deadline"] > run["deadline"])
         or [source["source_id"] for source in opened.get("continuations", [])] != ([expected["source"]] if expected["source"] else [])

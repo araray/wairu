@@ -323,8 +323,8 @@ class LocalSwarm:
             routes = [canonical_worker_route(route) for route in routes]
         if enabled and code_index is not None:
             parse_review_index(code_index)
-            if not self.dispatcher.coding_loop or worktree_grants or nested_reviewers:
-                raise ValueError("Swarm code search requires independent read-only reviewers in the Lite coding loop")
+            if not self.dispatcher.coding_loop or nested_reviewers:
+                raise ValueError("Swarm code search requires independent recorded workers in the Lite coding loop")
         profiles = worker_profiles(worker_preset) if worker_preset is not None else {}
         if profiles:
             preset_routes, preset_roles = preset_grants(profiles)
@@ -1425,8 +1425,8 @@ class LocalSwarm:
                     raise ValueError("Operator swarms require a persistent llmcore session store for recovery")
                 index_reader = None
                 if self.code_index:
-                    if not (guarded or worker_store) or assignments or workflow_review or goal_round or nested_parent or _wake_request:
-                        raise ValueError("Swarm code search requires recoverable independent read-only workers")
+                    if not (guarded or worker_store) or workflow_review or nested_parent or _wake_request:
+                        raise ValueError("Swarm code search requires recoverable independent workers")
                     if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
                         raise ValueError("The active persona does not grant code search")
                     collection, selected_generation = parse_review_index(self.code_index)

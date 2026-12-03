@@ -453,6 +453,18 @@ class WorkspaceCodeIndex:
         from wairu.sessions.swarm_receipts import read_swarm
 
         prefix = str(self.root).rstrip("/") + "/"
+        goal = db.execute("""
+            SELECT json_extract(e.body,'$.id') AS goal FROM streams s
+            JOIN events e ON e.stream=s.id AND e.seq=s.tail
+            WHERE s.category='verified-goal' AND (s.workspace=? OR substr(s.workspace, 1, length(?))=?)
+              AND json_extract(e.body,'$.state') IN ('active','paused')
+              AND json_extract(e.body,'$.execution.authority.code_index.collection')=?
+              AND json_extract(e.body,'$.execution.authority.code_index.generation')=?
+              AND json_extract(e.body,'$.execution.authority.code_index.source_root')=?
+            ORDER BY s.id LIMIT 1
+            """, (str(self.root), prefix, prefix, collection, generation.generation, generation.source_root)).fetchone()
+        if goal is not None:
+            return {"status": "retained_for_goal", "goal": goal["goal"]}
         batches = db.execute(
             """SELECT s.id, s.workspace, CASE
                     WHEN a.kind<>'batch.closed' THEN 1
@@ -1159,6 +1171,7 @@ class WorkspaceCodeIndex:
         api_factory: Callable[[], Awaitable[Any]] | None = None,
         generation: str | None = None,
         journal: SessionJournal | None = None,
+        source_view: WorkspaceCodeIndex | None = None,
     ) -> dict:
         journal = journal if journal is not None else default_journal()
         report = _search_report(query, collection, strategy)
@@ -1189,6 +1202,7 @@ class WorkspaceCodeIndex:
                     retrieval_config or {},
                     report,
                     api_factory,
+                    source_view=source_view,
                 )
         except CoordinatorBusy:
             return {**report, "status": "error", "degradation": ["generation_busy"]}
@@ -1204,9 +1218,12 @@ class WorkspaceCodeIndex:
         retrieval_config,
         report,
         api_factory,
+        *,
+        source_view=None,
     ) -> dict:
-        source_root = self.root / active.source_root
-        if not self._allowed(source_root):
+        view = source_view or self
+        source_root = view.root / active.source_root
+        if not self._allowed(self.root / active.source_root) or not view._allowed(source_root):
             return {
                 **report,
                 "status": "error",
@@ -1243,7 +1260,7 @@ class WorkspaceCodeIndex:
         budget = _MAX_EXCERPT_BYTES
         seen = set()
         for rank, chunk in enumerate(results, 1):
-            evidence = await asyncio.to_thread(self._verify, source_root, chunk)
+            evidence = await asyncio.to_thread(view._verify, source_root, chunk)
             if evidence["status"] != "current":
                 report["withheld"].append(evidence)
                 continue

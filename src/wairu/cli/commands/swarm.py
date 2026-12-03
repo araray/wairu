@@ -272,7 +272,7 @@ def run_swarm(
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
     code_index: str | None = typer.Option(None, "--code-index", metavar="COLLECTION[@GENERATION]",
-                                         help="Give read-only workers a workspace keyword index."),
+                                         help="Give workers a pinned keyword index with checkout-verified matches."),
     changes: str | None = typer.Option(None, "--changes", metavar="BASE[..HEAD|...HEAD]",
                                       help="Capture tracked Git changes against a base, commit pair or merge base."),
     staged: bool = typer.Option(False, "--staged", help="Review the index against HEAD or --changes BASE."),

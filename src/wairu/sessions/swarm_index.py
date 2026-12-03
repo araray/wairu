@@ -40,7 +40,7 @@ def reviewed_index(opened):
             or not isinstance(grant["source_root"], str) or not grant["source_root"]
             or Path(grant["source_root"]).is_absolute() or ".." in Path(grant["source_root"]).parts
             or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))
-            or any(name in opened for name in ("worktree_binding", "nested_binding", "wake_ancestry"))):
+            or any(name in opened for name in ("nested_binding", "wake_ancestry"))):
         raise ValueError("Invalid recorded swarm code index grant")
     validate_index_collection(grant["collection"])
     return grant
@@ -91,11 +91,32 @@ async def bind_review_index(journal, workspace, scoped, *, collection, generatio
         yield reader
 
 
+class WorktreeIndexView(WorkspaceCodeIndex):
+    """Verify ranked paths in the assigned checkout under its file reader's grant."""
+
+    def __init__(self, checkout, allowed_dirs):
+        super().__init__(checkout.root, checkout.root, allowed_dirs)
+        self.checkout = checkout
+
+    def _allowed(self, path):
+        try:
+            return super()._allowed(path) and self.checkout.resolve(str(path), self.allowed_dirs) == path
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+
 class ReviewIndexReader:
-    def __init__(self, journal, index, grant):
+    def __init__(self, journal, index, grant, *, source_view=None):
         self.journal = journal
         self.index = index
         self.grant = grant
+        self.source_view = source_view
+
+    def mount(self, checkout, allowed_dirs):
+        if self.index.root != checkout.worktrees.origin:
+            raise ValueError("The retained keyword index belongs to a different source checkout")
+        return ReviewIndexReader(self.journal, self.index, self.grant,
+                                 source_view=WorktreeIndexView(checkout, allowed_dirs))
 
     def definition(self):
         return ToolDefinition(
@@ -103,6 +124,7 @@ class ReviewIndexReader:
             description=(
                 f"Search the pinned keyword index {self.grant['collection']} at generation {self.grant['generation']}. "
                 "Returns current source spans with revision-bound next_read arguments for read_file_lines."
+                + (" Every match is checked against the assigned worktree's current revision." if self.source_view else "")
             ),
             parameters={
                 "type": "object", "additionalProperties": False, "required": ["query"],
@@ -120,10 +142,13 @@ class ReviewIndexReader:
             return {"status": "error", "error": "Use a nonempty query of up to 512 characters"}
         if type(top_k) is not int or not 1 <= top_k <= 20:
             return {"status": "error", "error": "Choose 1 to 20 results"}
-        return await self.index.search(
+        report = await self.index.search(
             None, query, self.grant["collection"], top_k=top_k, strategy="sparse", retrieval_config=None,
-            generation=self.grant["generation"], journal=self.journal,
+            generation=self.grant["generation"], journal=self.journal, source_view=self.source_view,
         )
+        if self.source_view is not None:
+            report["worktree"] = self.source_view.checkout.binding["assignment"]
+        return report
 
 
 def is_review_index_reader(definition):

@@ -1,7 +1,7 @@
 """Drive recorded goal rounds with the native guarded swarm worker runtime."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from wairu.personas import default_persona_name, resolve_persona
@@ -68,7 +68,7 @@ async def _while_busy(journal, workspace, session, at, local_idle, submission=No
 
 
 async def _runtime(client, journal, workspace, session, assignment, route, budget, config, *,
-                   worktree_catalog_digest=None, worker_capture=None, search=True):
+                   worktree_catalog_digest=None, worker_capture=None, search=True, code_index=None):
     instance, model, _ = split_worker_route(route)
     section = config.get("wairu", {})
     settings = workspace_plugin_config(section.get("plugins")).get("files", {})
@@ -90,7 +90,12 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
     worker.configure_parent(dispatcher=dispatcher, provider=instance, model=model)
     swarm = LocalSwarm(dispatcher, worker, journal=journal, worktree_catalog_digest=worktree_catalog_digest,
                        worker_capture=worker_capture)
-    swarm.set_enabled(True, budget_id=budget, routes=[route], guarded_streams=True, worktree_grants=[assignment])
+    index_grant = None
+    if code_index is not None:
+        index_grant = (await asyncio.to_thread(swarm.preview_code_index, code_index)).grant
+        code_index = f"{index_grant['collection']}@{index_grant['generation']}"
+    swarm.set_enabled(True, budget_id=budget, routes=[route], guarded_streams=True, worktree_grants=[assignment],
+                      code_index=code_index)
     ledger = BudgetLedger(journal, workspace)
     output_limit = (await asyncio.to_thread(ledger.status, budget))["output_token_limit"]
     resolved = worker.preview_member_route(route, output_limit, guarded_stream=True)
@@ -101,7 +106,8 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
     _, worktree_catalog = worker.worktree_scope(admitted_digest=worktree_catalog_digest)
     return swarm, {"route": {**resolved.record(), "destination_revision": destination}, "budget": budget,
                    "store": storage_binding(client), "policy_sha256": contract_digest(policy),
-                   "catalog_sha256": contract_digest(worktree_catalog), **({"worktree_search": 1} if search else {})}
+                   "catalog_sha256": contract_digest(worktree_catalog), **({"worktree_search": 1} if search else {}),
+                   **({"code_index": index_grant} if index_grant is not None else {})}
 
 
 async def _drive_round(swarm, journal, workspace, session, goal, arguments):
@@ -170,14 +176,26 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
             binding = await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
             baseline = await asyncio.to_thread(baseline_input, worktrees, binding, goal)
         instance, model, _ = split_worker_route(route)
-        async with client_factory(instance, model) as client:
+        async with client_factory(instance, model) as client, AsyncExitStack() as scope:
             saved_authority = (goal.get("execution") or {}).get("authority")
             catalog = saved_authority.get("catalog_sha256") if saved_authority else None
+            if saved_authority is None:
+                code_index = config.get("wairu", {}).get("goal", {}).get("code_index")
+            else:
+                index = saved_authority.get("code_index")
+                code_index = f"{index['collection']}@{index['generation']}" if index else None
             swarm, authority = await _runtime(
                 client, journal, workspace, session, goal["assignment"], route, budget, config,
                 worktree_catalog_digest=catalog, worker_capture=worker_capture,
-                search=saved_authority is None or saved_authority.get("worktree_search") == 1,
+                search=saved_authority is None or saved_authority.get("worktree_search") == 1, code_index=code_index,
             )
+            if grant := authority.get("code_index"):
+                from wairu.sessions.swarm_index import bind_review_index
+
+                scoped, _ = await asyncio.to_thread(swarm.plugin.review_scope)
+                # The goal can verify its baseline before the first worker batch is opened.
+                await scope.enter_async_context(bind_review_index(journal, workspace, scoped,
+                                                                  collection=grant["collection"], saved=grant))
             if saved_authority is not None:
                 if "compaction" in saved_authority:
                     authority["compaction"] = saved_authority["compaction"]

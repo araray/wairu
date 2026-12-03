@@ -590,7 +590,7 @@ class SubagentsPlugin(WairuPlugin):
         return recorded_scope() or (entries, catalog)
 
     @staticmethod
-    def _mount_worktree(checkout, entries, catalog):
+    def _mount_worktree(checkout, entries, catalog, index_reader=None):
         from wairu.sessions.batch_patch import BatchPatch, bound_patch
 
         mounted = []
@@ -610,6 +610,10 @@ class SubagentsPlugin(WairuPlugin):
                 td, handler=getattr(owner, td.name),
             )
             mounted.append((mounted_tool, None))
+        if index_reader is not None:
+            policy, = [row for row in catalog if row["schema"]["name"] == "read_file_lines"]
+            reader = index_reader.mount(checkout, policy["roots"])
+            mounted.append((reader.definition(), None))
         return mounted
 
     @staticmethod
@@ -643,6 +647,7 @@ class SubagentsPlugin(WairuPlugin):
         review_files: list[dict] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
+        from wairu.sessions.swarm_index import is_review_index_reader
         from wairu.sessions.tower_surveys import is_survey
 
         if not scoped and not (recorded_workers and all(is_survey(worker) for worker in recorded_workers)):
@@ -651,9 +656,10 @@ class SubagentsPlugin(WairuPlugin):
             [(td, source) for td, source in scoped if td.name in names] if names is not None else scoped
             for names in (member_reader_tools or [None] * len(items))
         ]
+        index_reader = next((td.handler.__self__ for td, _ in scoped if is_review_index_reader(td)), None)
         runners = [
             self._runner_from_scope(
-                self._mount_worktree(worker.checkout, *worktree_scope)
+                self._mount_worktree(worker.checkout, *worktree_scope, index_reader=index_reader)
                 if worker and worker.checkout else self._mount_review_file(review_file, readers) if review_file
                 else [] if is_survey(worker) else readers,
                 self._max_iterations, prefix, guard, schedule,

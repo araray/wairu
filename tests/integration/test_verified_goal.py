@@ -931,6 +931,84 @@ app()
         assert any(row.get("tool") == "grep" for row in timeline["worker_events"])
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cuts a goal after an indexed tool result")
+async def test_goal_uses_the_retained_index_against_the_assigned_checkout(plan_host, candidate):
+    pytest.importorskip("semantiscan.indexing.passages")
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    build = ("index", "build", "--collection", "goal-source", "--keyword-only", "--foreground")
+    initial = await asyncio.to_thread(cli, *build)
+    generation = initial["generation"]
+    config = Path(command[-1])
+    original = config.read_text()
+    config.write_text(original + f'\n[wairu.goal]\ncode_index = "goal-source@{generation}"\n')
+    requests = []
+
+    def answer(body):
+        messages = body["messages"]
+        requests.append(messages)
+        assert "search_review_index" in {tool["function"]["name"] for tool in body["tools"]}
+        if feedback := transport.native_feedback(messages, "after-edit"):
+            report = json.loads(feedback[-1][1])
+            assert all(row["file_path"] != "answer.py" for row in report["results"])
+            assert any(row.get("file_path") == "answer.py" and row["status"] == "stale" for row in report["withheld"])
+            return "The matched file was fixed. GOAL_COMPLETE"
+        if transport.native_feedback(messages, "patch"):
+            return "after-edit", "search_review_index", {"query": "value"}
+        if feedback := transport.native_feedback(messages, "indexed"):
+            report = json.loads(feedback[-1][1])
+            assert report["generation"] == generation and report["worktree"] == assignment["assignment"]
+            hit = next(row for row in report["results"] if row["file_path"] == "answer.py")
+            assert hit["next_read"]["path"] == str(checkout / "answer.py")
+            assert "value = 1" in hit["content"]
+            assert "value = 99" not in feedback[-1][1]
+            return "patch", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2",
+                                           "expected_revision": hit["file_revision"]}
+        return "indexed", "search_review_index", {"query": "value"}
+
+    model.answer = answer
+    cut = """\
+import os
+from wairu.cli.main import app
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_match(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'tool.result' and kwargs['result'].get('call_id') == 'indexed':
+        os._exit(74)
+RecordedWorkerTurn.add = stop_after_match
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"], "--verify-rounds",
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 35)
+        assert child.returncode == 74, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert len(requests) == 1
+    pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    (workspace / "answer.py").write_text("value = 99\n")
+    current = await asyncio.to_thread(cli, *build)
+    assert current["generation"] != generation
+    prune = await asyncio.to_thread(cli, "index", "prune", "--collection", "goal-source", "--keep", "1", "--dry-run")
+    assert prune["generations"] == [{"status": "retained_for_goal", "generation": generation,
+                                     "vector_index": False, "goal": goal["id"]}]
+    config.write_text(original)
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
+    assert result["outcome"] == "ready_for_review" and len(requests) == 4
+    assert (checkout / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "answer.py").read_text() == "value = 99\n"
+
+
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):
     workspace, connect, model, transport, _, _ = plan_host
     cli, assignment, _, _, _ = candidate

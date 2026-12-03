@@ -66,6 +66,8 @@ def _goal_in(db, workspace, session):
 
 def _version(body):
     execution = body.get("execution", {})
+    if "code_index" in execution.get("authority", {}):
+        return 9
     if "worktree_search" in execution.get("authority", {}):
         return 8
     if "compaction" in execution.get("authority", {}):
@@ -528,6 +530,8 @@ def format_verified_goal(goal):
             lines.append("Worker compaction · " + " · ".join(details))
         if stop := execution.get("stop"):
             lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")
+        if index := execution["authority"].get("code_index"):
+            lines.append(f"Keyword index {index['collection']} · generation {index['generation']}")
         if baseline := execution.get("baseline"):
             receipt = f" · {baseline['id']}" if "id" in baseline else ""
             lines.append(f"Baseline checks {baseline['state']}{receipt}")

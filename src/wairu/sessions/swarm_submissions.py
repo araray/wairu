@@ -237,8 +237,6 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             args.pop("member_worktrees")
         elif "preset" in args:
             raise ValueError("Use explicit model and role fields for a writable swarm")
-        elif "code_index" in args:
-            raise ValueError("Code index grants require an independent read-only swarm")
     if "review_commits" in args and (
         not valid_review_commits(args["review_commits"]) or not items or instructions or "member_worktrees" in args
     ):

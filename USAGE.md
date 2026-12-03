@@ -644,6 +644,28 @@ checkout when the workspace and persona permit them. A grep hit carries
 the file revision for a targeted read or guarded patch. Search paths use
 the worktree root and the existing assignment grants.
 
+##### Give a writer a pinned local keyword index
+
+Build a keyword index from the original checkout, then select its
+collection in `[wairu.goal]` for a new verified goal.
+
+```sh
+wairu index build tests --collection repair --keyword-only --foreground
+```
+
+```toml
+[wairu.goal]
+code_index = "repair"
+```
+
+Use `repair@GENERATION` to select a particular retained generation. Goal
+resumes keep the configured index that was admitted on the first run.
+A standalone managed worker can select the same index with
+`wairu swarm run --code-index repair --worktree "1=$assignment" ...`.
+The worker gets `search_review_index`, which returns revision-bound
+matches from its assigned checkout. Files edited after the index was
+built remain searchable through `grep` and the native file reader.
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the
