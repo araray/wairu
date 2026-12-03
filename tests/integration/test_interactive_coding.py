@@ -62,6 +62,7 @@ BACKGROUND_ANSWER = "Mention single-question compatibility."
 BACKGROUND_RESULT = "The background note was applied."
 PROVIDER_TOOL_PROMPT = "Look up the fixture using the provider search tool."
 PROVIDER_TOOL_FINAL = "The provider search returned the fixture."
+SHELL_REVIEW_PROMPT = "Run the shell approval fixture: "
 
 
 def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False, mock_prompt=True):
@@ -146,6 +147,22 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     async def fixture_reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        shell_review = next((m.content.removeprefix(SHELL_REVIEW_PROMPT) for m in reversed(context)
+                             if m.role == "user" and m.content.startswith(SHELL_REVIEW_PROMPT)), None)
+        if shell_review is not None:
+            call_id = f"shell-review-{shell_review}"
+            if result := next((m for m in context if m.role == "tool" and m.tool_call_id == call_id), None):
+                if "file checked" in result.content:
+                    return {"message": {"role": "assistant", "content": "Shell fixture verified."}}
+                assert "approval" in result.content.casefold() or "denied" in result.content.casefold()
+                return {"message": {"role": "assistant", "content": "Shell fixture skipped."}}
+            arguments = {"command": f"{shlex.quote(sys.executable)} verify.py"}
+            if shell_review == "timed":
+                arguments["timeout"] = 10
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": call_id, "type": "function",
+                "function": {"name": "run_command", "arguments": json.dumps(arguments)},
+            }]}}
         if metered_tool == "get_context" and current.content.startswith("Verified source excerpts (JSON Lines):"):
             excerpt = json.loads(current.content.splitlines()[1])
             assert excerpt == {"file_path": "code-source.py", "start_line": 1, "end_line": 1, "content": "fixtureEvidence = 7"}
@@ -3317,6 +3334,72 @@ def test_avui_remembered_shell_grant_reopens_with_exact_scope(workspace, monkeyp
         assert detail["approval_source"] == "remembered-shell"
         [profile] = read_tool_profile(journal, str(workspace), parent, tool="run_command")["tools"]
         assert profile["approvals"]["by_source"] == {"remembered-shell": granted}
+
+
+@pytest.mark.parametrize("selection", ["avui-command", "avui-review", "classic-review"])
+def test_remember_local_shell_from_the_approval_prompt(workspace, monkeypatch, selection):
+    from wairu.sessions import shell_grants
+    from wairu.sessions.journal import contract_digest
+
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    (workspace / "answer.py").write_text("value = 2\n")
+    backend = selection.split("-", 1)[0]
+    entry = b"Enter sends" if backend == "avui" else b"wairu [owner]"
+
+    def settled(peer, call):
+        while peer.process.poll() is None and time.monotonic() < peer.deadline:
+            row = journal.streams(str(workspace), "coding")[0]
+            turn = CodingReceipts(journal, str(workspace), row["id"], parent="owner")
+            turn.load()
+            if turn.closed and turn.call_key(0, f"shell-review-{call}") in turn.approvals:
+                return turn
+            time.sleep(0.02)
+        pytest.fail(f"The {call} shell review did not settle")
+
+    with terminal("remember-from-review.log", "--session", "owner", "--record-turns", backend=backend) as peer:
+        peer.terminal(entry)
+        peer.send(f"{SHELL_REVIEW_PROMPT}first\r".encode())
+        if selection == "classic-review":
+            peer.terminal(b"r approves and remembers for 1h")
+            peer.send(b"r\r")
+        else:
+            peer.terminal(b"/allow 1 --remember")
+            if selection == "avui-review":
+                peer.send(b"\x1br")
+                peer.terminal(b"Alt+M allow + remember (1h)")
+                peer.send(b"\x1bm")
+            else:
+                peer.send(b"/allow 1 --remember\r")
+        peer.terminal(b"Shell fixture verified.")
+        first = settled(peer, "first")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    [grant] = shell_grants.read_shell_grants(journal, str(workspace), "owner")
+    assert grant["arguments_sha256"] == contract_digest({"command": f"{shlex.quote(sys.executable)} verify.py"})
+    assert "source" not in first.approvals[first.call_key(0, "shell-review-first")]
+
+    with terminal("remember-review-reopened.log", "--session", "owner", "--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(f"{SHELL_REVIEW_PROMPT}again\r".encode())
+        peer.terminal(b"Shell fixture verified.")
+        again = settled(peer, "again")
+        peer.send(f"{SHELL_REVIEW_PROMPT}timed\r".encode())
+        peer.terminal(b"run_command \xc2\xb7 /allow 1")
+        peer.send(b"/allow 1 --remember\r")
+        peer.terminal(b"Remembering is available for exact local shell commands.")
+        peer.send(b"\x01/deny 1\r")
+        peer.terminal(b"Shell fixture skipped.")
+        timed = settled(peer, "timed")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    assert shell_grants.read_shell_grants(journal, str(workspace), "owner") == [grant]
+    assert len({first.id, again.id, timed.id}) == 3
+    assert again.approvals[again.call_key(0, "shell-review-again")]["shell_grant"] == grant
+    assert timed.approvals[timed.call_key(0, "shell-review-timed")]["approved"] is False
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"] * 2
 
 
 def test_avui_recovery_shows_the_committed_edit_and_failed_verifier(workspace, monkeypatch):

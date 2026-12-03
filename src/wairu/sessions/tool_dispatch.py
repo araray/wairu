@@ -1887,6 +1887,8 @@ class ApprovalContext:
         approved_arguments_sha256: One-use grant's argument digest, checked after hooks.
         recorded_review: Whether the callback can return a durable denial reason.
         denial_reason: Text supplied by the operator with this specific denial.
+        can_remember_shell: Whether this review can create an exact local shell grant.
+        remember_shell: Whether the operator chose to approve and remember the command.
     """
 
     tool_name: str
@@ -1897,6 +1899,8 @@ class ApprovalContext:
     approved_arguments_sha256: str | None = None
     recorded_review: bool = False
     denial_reason: str | None = None
+    can_remember_shell: bool = False
+    remember_shell: bool = False
 
 
 @dataclass

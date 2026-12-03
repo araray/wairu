@@ -3396,11 +3396,16 @@ class REPLSession:
                         is_creation=bool(getattr(preview, "is_creation", False)),
                     )
                 )
+            can_remember = getattr(context, "can_remember_shell", False)
+            remember_option = "(r approves and remembers for 1h) " if can_remember else ""
             try:
-                answer = await self._prompt_turn_input(f"Approve {tool_def.name}? [y/N] ")
+                answer = (await self._prompt_turn_input(f"Approve {tool_def.name}? [y/N] {remember_option}")).strip().lower()
             except (EOFError, KeyboardInterrupt):
                 return False
-            return answer.strip().lower() in ("y", "yes")
+            if answer == "r" and can_remember:
+                context.remember_shell = True
+                return True
+            return answer in ("y", "yes")
         finally:
             if renderer is not None:
                 renderer.resume()

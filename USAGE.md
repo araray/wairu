@@ -9396,12 +9396,17 @@ authority.
 
 ### Remember an exact shell command
 
-In the owning terminal of a recorded Lite conversation, type
-`/permission shell remember make test` to authorize that exact local
-`run_command` for one hour. Wairu stores the command's argument digest
-with the checkout, conversation and current shell profile. The grant can
-be used again after a restart in that scope. Commands with different
-arguments, including a supplied timeout, go through ordinary review.
+When a recorded Lite turn asks for an eligible local shell approval,
+use `/allow ID --remember` in AVUI or press Alt+M in its Alt+R review.
+In the classic terminal, enter `r` at the approval prompt. The command
+runs with your approval, and the same command can run again in this
+conversation for one hour. You can also authorize an exact command in
+advance with `/permission shell remember make test`.
+
+Wairu binds the grant to the exact arguments, checkout, conversation and
+current shell profile. The grant can be used again after a restart in that
+scope. Commands with different arguments, including a supplied timeout,
+go through ordinary review.
 
 `/status` counts remembered shell grants. `/permission shell` shows their
 IDs and expiry times. Use

@@ -106,7 +106,9 @@ from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shel
 from wairu.sessions.shell_grants import (
     SHELL_GRANT_SOURCE,
     ShellGrantExpired,
+    can_remember_shell_command,
     matching_shell_grant,
+    remember_shell_grant,
     require_current_shell_grant,
     valid_shell_grant_proof,
 )
@@ -446,16 +448,21 @@ def workspace_edit_review(turn, request) -> bool:
     return True
 
 
-def _shell_grant_review(turn, request, grant) -> bool:
+def _reviewed_shell_command(turn, request) -> str | None:
     if (not turn.interactive or not turn.step_scoped or turn.stream_category != "coding"
             or turn.planning or request.get("tool") != "run_command" or request.get("file")
             or any(field in request for field in ("files", "managed_job", "index_job", "swarm_job", "swarm_message"))):
-        return False
+        return None
     call = turn._reviewed_call(request)
-    return (
-        call is not None and call["arguments"].keys() == {"command"}
-        and valid_shell_grant_proof(grant, turn.workspace, turn.parent, request["arguments_sha256"])
-    )
+    if call is None or call["arguments"].keys() != {"command"}:
+        return None
+    command = call["arguments"]["command"]
+    return command if can_remember_shell_command(command) else None
+
+
+def _shell_grant_review(turn, request, grant) -> bool:
+    return (_reviewed_shell_command(turn, request) is not None
+            and valid_shell_grant_proof(grant, turn.workspace, turn.parent, request["arguments_sha256"]))
 
 
 def reconcile_edit(
@@ -3486,6 +3493,9 @@ class CodingReceipts(JournalWriter):
                     pass
                 if await self.adopt_approval_decision(request):
                     return self.approvals[key]["approved"]
+        can_remember = shell_profile is not None and _reviewed_shell_command(self, request) is not None
+        if context is not None:
+            context.can_remember_shell = can_remember
         permitted = workspace_edits and not saved and workspace_edit_review(self, request)
         if permitted:
             task = asyncio.get_running_loop().create_future()
@@ -3497,12 +3507,14 @@ class CodingReceipts(JournalWriter):
                 done, _ = await asyncio.wait({task}, timeout=0.1)
                 prompt_error = None
                 if done:
+                    remember_profile = shell_profile if can_remember and getattr(context, "remember_shell", False) else None
                     try:
                         await asyncio.to_thread(
                             decide_interactive_approval, self.journal, self.workspace, self.id,
                             self.parent, request["request_id"], self.tail, task.result(),
                             source=WORKSPACE_EDIT_PERMISSION if permitted else None,
                             denial_reason=getattr(context, "denial_reason", None),
+                            remember_shell_profile=remember_profile,
                         )
                     except JournalConflict:
                         # A second client can commit while the prompt was open.
@@ -4053,7 +4065,7 @@ class RecordedOutputReader:
 
 def decide_interactive_approval(
     journal, workspace, turn_id, parent, request_id, cursor, approved, *, arguments_sha256=None, source=None,
-    shell_grant=None, denial_reason=None,
+    shell_grant=None, denial_reason=None, remember_shell_profile=None,
 ):
     turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
     turn.load()
@@ -4061,7 +4073,7 @@ def decide_interactive_approval(
         raise ValueError("This approval belongs to a different interactive session")
     return _decide_recorded_approval(
         turn, request_id, cursor, approved, arguments_sha256=arguments_sha256, source=source, shell_grant=shell_grant,
-        denial_reason=denial_reason,
+        denial_reason=denial_reason, remember_shell_profile=remember_shell_profile,
     )
 
 
@@ -4107,7 +4119,7 @@ def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, ap
 
 
 def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_sha256=None, source=None, shell_grant=None,
-                              denial_reason=None):
+                              denial_reason=None, remember_shell_profile=None):
     journal, workspace, parent = turn.journal, turn.workspace, turn.parent
     match = next(
         ((key, request) for key, request in turn.requests.items() if request["request_id"] == request_id),
@@ -4118,6 +4130,12 @@ def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_s
     key, request = match
     if arguments_sha256 is not None and request["arguments_sha256"] != arguments_sha256:
         raise JournalConflict("The approval differs from the reviewed proposal")
+    remembered_command = None
+    if remember_shell_profile is not None:
+        remembered_command = _reviewed_shell_command(turn, request)
+        if (approved is not True or source is not None or shell_grant is not None or denial_reason is not None
+                or remembered_command is None):
+            raise ValueError("Remembering a command requires an exact local shell approval")
     body = {field: request[field] for field in ("request_id", "step", "call_id", "file")}
     if "files" in request:
         body["files"] = request["files"]
@@ -4161,6 +4179,8 @@ def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_s
                 require_current_shell_grant(db, workspace, parent, shell_grant)
             if verify_budget is not None:
                 verify_budget(db)
+            if remembered_command is not None:
+                remember_shell_grant(journal, workspace, parent, remembered_command, remember_shell_profile, db=db)
 
         verify_budget = None
         if approved and turn.budget_id:

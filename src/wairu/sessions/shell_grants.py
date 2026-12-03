@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from contextlib import nullcontext
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
@@ -41,20 +42,24 @@ def _active(row, token):
     return {"id": token, "sequence": row["seq"], **body}
 
 
-def remember_shell_grant(journal, workspace, parent, command, profile):
-    if (not parent or not isinstance(command, str) or not command.strip() or len(command) > 8192
-            or any(ord(char) < 32 or ord(char) == 127 for char in command)):
+def can_remember_shell_command(command):
+    return (isinstance(command, str) and bool(command.strip()) and len(command) <= 8192
+            and all(ord(char) >= 32 and ord(char) != 127 for char in command))
+
+
+def remember_shell_grant(journal, workspace, parent, command, profile, *, db=None):
+    if not parent or not can_remember_shell_command(command):
         raise ValueError("Supply one nonempty shell command of at most 8192 characters.")
     if not isinstance(profile, str) or not _DIGEST.fullmatch(profile):
         raise ValueError("Remembering a shell command requires the built-in local shell without tool hooks.")
     digest = contract_digest({"command": command})
     token = _grant_id(workspace, parent, digest)
-    with journal.transaction(write=True) as db:
-        row = _row(db, workspace, parent, token)
+    with journal.transaction(write=True) if db is None else nullcontext(db) as connection:
+        row = _row(connection, workspace, parent, token)
         tail = row["seq"] if row else 0
         body = {"arguments_sha256": digest, "profile": profile, "expires_at": int(time.time()) + SHELL_GRANT_SECONDS}
         sequence = journal.append_in_transaction(
-            db, stream=token, workspace=workspace, parent=parent, category=_CATEGORY, expected_tail=tail,
+            connection, stream=token, workspace=workspace, parent=parent, category=_CATEGORY, expected_tail=tail,
             command=f"remember/{tail + 1}", kind="grant.remembered", body=body,
         )
     return {"id": token, "sequence": sequence, **body}

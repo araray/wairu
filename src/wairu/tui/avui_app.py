@@ -542,6 +542,8 @@ class WairuAvui:
             prompt += " [reason]"
         self.status.set_text(f"Alt+R review · {prompt}")
         notice = self.notices.waiting(f"Approval waiting · Alt+R review · /allow {self.decision_id} or /deny {self.decision_id}")
+        if getattr(context, "can_remember_shell", False):
+            prompt += f"\n/allow {self.decision_id} --remember · allow this exact command for 1h in this conversation"
         if self.question_inbox:
             self.question_inbox.attention.set_text("Current turn needs approval · F8 returns to chat")
         if self.swarm_board:
@@ -589,13 +591,18 @@ class WairuAvui:
                 or self._approval_content is None):
             return
 
-        async def decide(approved):
+        approval_context = self._approval_context
+
+        async def decide(approved, *, remember=False):
             if self.pending is not future or future.done():
                 raise ValueError("The approval has already been resolved.")
+            if remember:
+                approval_context.remember_shell = True
             future.set_result(approved)
 
         title, details = self._approval_content
-        view = ApprovalView(title, details, self._close_approval_view, decide=decide)
+        remember = partial(decide, True, remember=True) if getattr(approval_context, "can_remember_shell", False) else None
+        view = ApprovalView(title, details, self._close_approval_view, decide=decide, remember=remember)
         self._mount_view(view, view.details)
         self.approval_view = view
 
@@ -951,10 +958,16 @@ class WairuAvui:
                 from wairu.sessions.tool_outcomes import normalize_denial_reason
 
                 try:
-                    if operation != "/deny" or not getattr(self._approval_context, "recorded_review", False):
+                    if operation == "/allow" and decision[1] == "--remember":
+                        if not getattr(self._approval_context, "can_remember_shell", False):
+                            raise ValueError("Remembering is available for exact local shell commands.")
+                        self._approval_context.remember_shell = True
+                    elif operation != "/deny" or not getattr(self._approval_context, "recorded_review", False):
                         raise ValueError("A reason requires a recorded /deny decision")
-                    self._approval_context.denial_reason = normalize_denial_reason(decision[1])
+                    else:
+                        self._approval_context.denial_reason = normalize_denial_reason(decision[1])
                 except ValueError as exc:
+                    self.status.set_text(str(exc))
                     done(False, str(exc))
                     return
             self.pending.set_result(operation == "/allow")

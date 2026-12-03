@@ -10,17 +10,20 @@ from wairu.host.job_access import plain_output
 
 
 class ApprovalView(Stack):
-    def __init__(self, title, details, close, *, decide=None):
+    def __init__(self, title, details, close, *, decide=None, remember=None):
         self.details = TextView(WidgetConfig("approval-details", focusable=True))
         self.details.set_text(plain_output(details))
         self.details.set_wrap(TextWrap.CHAR)
         self.details.set_selectable(True)
         keys = "Alt+A allow · Alt+D deny" if decide else "Read-only"
-        self.hint = Label(f"{keys} · Page Up/Down scroll · Esc returns")
+        hint = ("Alt+A allow · Alt+M allow + remember (1h) · Alt+D deny · Esc returns"
+                if remember else f"{keys} · Page Up/Down scroll · Esc returns")
+        self.hint = Label(hint)
         super().__init__(Label(plain_output(title)), self.details, self.hint, id="approval-review")
         self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
         self.close = close
         self.decide = decide
+        self.remember = remember
         self.task = None
         self._router = None
         self._handler = None
@@ -44,7 +47,8 @@ class ApprovalView(Stack):
     def _key(self, context):
         payload = context.event.payload
         key = payload.get("key", "")
-        decision = key in ("Alt+A", "Alt+D") and self.decide is not None
+        decision = ((key in ("Alt+A", "Alt+D") and self.decide is not None)
+                    or (key == "Alt+M" and self.remember is not None))
         if key not in ("Esc", "Escape") and not decision:
             return
         context.mark_handled()
@@ -54,13 +58,14 @@ class ApprovalView(Stack):
             return
         if decision:
             self.hint.set_text("Recording decision…")
-            self.task = asyncio.create_task(self._apply(key == "Alt+A"))
+            action = self.remember if key == "Alt+M" else lambda: self.decide(key == "Alt+A")
+            self.task = asyncio.create_task(self._apply(action))
         else:
             asyncio.get_running_loop().call_soon(self.back)
 
-    async def _apply(self, approved):
+    async def _apply(self, action):
         try:
-            await self.decide(approved)
+            await action()
         except (OSError, ValueError) as exc:
             self.hint.set_text(plain_output(str(exc)))
         else:
