@@ -54,6 +54,11 @@ def strip_think_blocks(text: str | None) -> str:
     return _THINK_RE.sub("", text or "").strip()
 
 
+def strip_worker_control_tokens(text: str | None) -> str:
+    """Keep the visible part of an incomplete worker reply."""
+    return _NEEDS_ESCALATION_RE.sub("", _GOAL_COMPLETE_RE.sub("", strip_think_blocks(text))).strip()
+
+
 def parse_control_signal(text: str | None) -> ControlSignal:
     """Parse Wairu's autonomous control markers from visible model text."""
     raw_text = text or ""

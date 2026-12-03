@@ -129,22 +129,27 @@ def _valid_range_evidence(result, requirement):
 
 
 def verify_member_read_result(db, receipt, body):
-    """Require a completed native turn from the member before accepting success."""
+    """Bind required reads and output cutoffs to the member's closed native turn."""
+    from wairu.sessions.signals import strip_worker_control_tokens
     from wairu.sessions.swarm_streams import RecordedWorker
+    from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_NOTICE
 
     result, ordinal = body["result"], body["ordinal"]
-    if not result.get("ok"):
+    cutoff = result.get("output_truncated") is True
+    if cutoff and (result.get("ok") is not False or result.get("error") != OUTPUT_LIMIT_NOTICE):
+        raise ValueError("Invalid recorded worker output cutoff")
+    if not (result.get("ok") or cutoff):
         return
     opening = db.execute(
         "SELECT json_extract(body,?) AS ranges FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'",
         (f"$.member_required_reads[{ordinal - 1}]", receipt.id),
     ).fetchone()
     ranges = json.loads(opening["ranges"]) if opening and opening["ranges"] else []
-    if not ranges:
+    if not ranges and not cutoff:
         return
     evidence = result.get("read_evidence")
-    if not valid_read_evidence(evidence, ranges) or not evidence["verified"]:
-        raise ValueError("The completed worker lacks its required read evidence")
+    if ranges and (not valid_read_evidence(evidence, ranges) or result["ok"] and not evidence["verified"]):
+        raise ValueError("The worker result lacks its required read evidence")
     started = db.execute(
         "SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
         (receipt.id, f"{receipt.generation}:start-{ordinal}"),
@@ -160,10 +165,12 @@ def verify_member_read_result(db, receipt, body):
            WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn' AND s.id=? AND e.kind='turn.closed'""",
         (receipt.workspace, receipt.parent, turn),
     ).fetchone()
-    if result.get("session_id") != worker.session or not closed or (
-        json.loads(closed["body"]).get("read_evidence") != evidence
-    ):
+    closing = json.loads(closed["body"]) if closed else None
+    if result.get("session_id") != worker.session or not closing or closing.get("read_evidence") != evidence:
         raise ValueError("The worker result differs from its sealed read evidence")
+    if cutoff and (closing.get("output_truncated") is not True
+                   or result.get("summary") != strip_worker_control_tokens(closing.get("response"))):
+        raise ValueError("The worker result differs from its saved output cutoff")
 
 
 def read_evidence_summary(evidence):

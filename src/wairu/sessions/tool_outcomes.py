@@ -47,8 +47,11 @@ SHELL_WORKSPACE_PATH_POLICY = 11
 SHELL_WORKSPACE_FEEDBACK_POLICY = 12
 # Version 13 reports a guarded coding reply's output cutoff separately from redrafting.
 GUARDED_OUTPUT_LIMIT_POLICY = 13
-HOST_TOOL_VALIDATION_POLICY = GUARDED_OUTPUT_LIMIT_POLICY
-SHELL_WORKSPACE_FEEDBACK_POLICIES = (SHELL_WORKSPACE_FEEDBACK_POLICY, GUARDED_OUTPUT_LIMIT_POLICY)
+# Version 14 gives a recorded worker's verified output cutoff its own terminal outcome.
+WORKER_OUTPUT_LIMIT_POLICY = 14
+HOST_TOOL_VALIDATION_POLICY = WORKER_OUTPUT_LIMIT_POLICY
+GUARDED_OUTPUT_LIMIT_POLICIES = (GUARDED_OUTPUT_LIMIT_POLICY, WORKER_OUTPUT_LIMIT_POLICY)
+SHELL_WORKSPACE_FEEDBACK_POLICIES = (SHELL_WORKSPACE_FEEDBACK_POLICY, *GUARDED_OUTPUT_LIMIT_POLICIES)
 SHELL_WORKSPACE_PATH_POLICIES = (SHELL_WORKSPACE_PATH_POLICY, *SHELL_WORKSPACE_FEEDBACK_POLICIES)
 WORKSPACE_PATH_POLICIES = (WORKSPACE_PATH_FIELDS_POLICY, *SHELL_WORKSPACE_PATH_POLICIES)
 NAMED_EDIT_FIELDS_POLICIES = (NAMED_EDIT_FIELDS_POLICY, *WORKSPACE_PATH_POLICIES)
@@ -276,10 +279,10 @@ def output_limited_answer(step: dict) -> bool:
             and not step.get("tool_round_rejected") and not step.get("tool_rejection"))
 
 
-def empty_tool_synthesis(step: dict, limit: int | None) -> bool:
+def empty_tool_synthesis(step: dict, limit: int | None, *, worker_cutoff: bool = False) -> bool:
     return (limit is not None and step["step"] >= limit and isinstance(text := step.get("text"), str)
             and not text.strip() and not step.get("calls") and not step.get("tool_round_rejected")
-            and not step.get("tool_rejection"))
+            and not step.get("tool_rejection") and not (worker_cutoff and output_limited_answer(step)))
 
 
 def worker_synthesis_signal(policy: int | None) -> str | None:
@@ -291,10 +294,10 @@ def worker_synthesis_signal(policy: int | None) -> str | None:
 
 
 def final_redraft_prompt(step: dict, *, output_redraft: bool, empty_limit: int | None,
-                         worker_signal: str | None = None) -> str | None:
+                         worker_signal: str | None = None, worker_cutoff: bool = False) -> str | None:
     if output_redraft and output_limited_answer(step):
         return OUTPUT_LIMIT_REDRAFT
-    if empty_tool_synthesis(step, empty_limit):
+    if empty_tool_synthesis(step, empty_limit, worker_cutoff=worker_cutoff):
         return f"{EMPTY_SYNTHESIS_REDRAFT} {worker_signal}" if worker_signal else EMPTY_SYNTHESIS_REDRAFT
     return None
 

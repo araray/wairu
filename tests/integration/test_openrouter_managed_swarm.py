@@ -148,10 +148,12 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires a forked worker interruption")
-def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_loss(coding, router_script):
+@pytest.mark.parametrize("cutoff", [None, "Source verified. GOAL_COMPLETE", ""], ids=["complete", "partial", "empty"])
+def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_loss(coding, router_script, cutoff, monkeypatch):
     from llmcore.api import LLMCore
     from wairu.sessions.swarm_reads import read_receipts
     from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_NOTICE
 
     if not hasattr(LLMCore, "recover_openrouter_native_completion"):
         pytest.skip("Requires delayed native OpenRouter recovery")
@@ -162,6 +164,16 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
     ready = context.Event()
     stalled = context.Event()
     sent = source.with_name("worker-requests-before-kill.json")
+    finish = "length" if cutoff is not None else "stop"
+    if cutoff == "":
+        from wairu.subagents import SubagentRunner
+
+        initialize = SubagentRunner.__init__
+
+        def single_tool_round(self, *args, **kwargs):
+            initialize(self, *args, **{**kwargs, "max_tool_rounds": 1})
+
+        monkeypatch.setattr(SubagentRunner, "__init__", single_tool_round)
 
     def respond(body):
         if len(wire) == 1:
@@ -171,7 +183,9 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
         assert len(wire) == 2
         [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
         assert feedback["tool_call_id"] == "inspect" and "answer = 0" in feedback["content"]
-        return 200, [({"content": "Source verified. GOAL_COMPLETE"}, "stop")]
+        if cutoff == "":
+            assert not body.get("tools")
+        return 200, [({"content": cutoff if cutoff is not None else "Source verified. GOAL_COMPLETE"}, finish)]
 
     def cut_after_stage(generation):
         if generation != "gen-tool-fixture-2":
@@ -179,14 +193,19 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
         with journal.transaction() as db:
             [row] = db.execute("SELECT attempt, draft FROM openrouter_native_completions")
         draft = json.loads(row["draft"])
-        assert draft["finish_reason"] == "stop" and draft["tool_results"][0]["call_id"] == "inspect"
+        assert draft["finish_reason"] == finish and draft["tool_results"][0]["call_id"] == "inspect"
         sent.write_text(json.dumps({"wire": wire, "accounting": accounting, "charge": row["attempt"]}))
         ready.set()
         stalled.wait()
 
     router_script.update(respond=respond, on_accounting=cut_after_stage)
-    command = ("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
-               "--task", "Inspect fixture.py.", "--trace-dir", str(trace_dir))
+    manifest = source.with_name("worker-review.json")
+    manifest.write_text(json.dumps({
+        "description": "Inspect the required source line", "prompt_template": "Inspect {{item}}.",
+        "items": ["fixture.py"], "model": f"router-fixture:{MODEL}",
+        "member_required_reads": [[{"path": "fixture.py", "start": 1, "end": 1}]],
+    }))
+    command = ("swarm", "run", "--budget", budget, "--manifest", str(manifest), "--trace-dir", str(trace_dir))
     worker = context.Process(target=invoke, args=command)
     worker.start()
     try:
@@ -207,9 +226,16 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
 
     resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "1", "--retry-unknown",
                      "--trace-dir", str(trace_dir))
-    assert resumed.exit_code == 0, resumed.output
+    assert resumed.exit_code == (0 if cutoff is None else 1), resumed.output
     [member] = read_swarm(journal, workspace, batch)["members"]
-    assert member["state"] == "completed" and member["result"]["summary"] == "Source verified."
+    result = member["result"]
+    assert member["state"] == ("completed" if cutoff is None else "failed")
+    assert result["summary"] == ("" if cutoff == "" else "Source verified.")
+    assert result["ok"] is (cutoff is None) and result["read_evidence"]["verified"] is True
+    assert result["transcript"]["session_id"] == result["session_id"]
+    if cutoff is not None:
+        assert result["output_truncated"] is True and result["error"] == OUTPUT_LIMIT_NOTICE
+        assert result["tools_used"] == ["read_file_lines"] and result["iterations"] == 1
     assert len(wire) == 2 and accounting[-1] == "gen-tool-fixture-2"
     [checked_read] = read_receipts(journal, workspace, batch)
     assert checked_read["id"] == original_read["id"]
@@ -220,12 +246,20 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
     timeline = invoke("swarm", "timeline", batch, "--member", "1")
     assert timeline.exit_code == 0, timeline.output
     rows = json.loads(timeline.stdout)["worker_events"]
+    [closing] = [row for row in rows if row["kind"] == "turn.closed"]
+    if cutoff is not None:
+        assert closing["outcome"] == "answer incomplete"
+    if cutoff == "":
+        assert closing["tool_round_limit_reached"] == 1
     [origin] = [row for row in rows if any(
         observation.get("accounting", {}).get("source") == "recovery" for observation in row.get("observed_in", ())
     )]
     assert origin["kind"] == "attempt.started" and origin["step"] == 1 and origin["generation"] == 1
     watched = invoke("swarm", "watch", batch, "--once", "--recorded-captures", "--json")
     assert watched.exit_code == 0, watched.output
+    if cutoff is not None:
+        assert any(snapshot.get("members", [{}])[0].get("output_truncated") is True
+                   for snapshot in map(json.loads, watched.stdout.splitlines()))
     [lookup] = [row for row in map(json.loads, watched.stdout.splitlines())
                 if row.get("trace", {}).get("type") == "accounting.lookup" and row["generation"] == 2]
     assert lookup["link"] == "verified" and lookup["attempt_at"] == origin["sequence"]
@@ -242,6 +276,18 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
     assert metrics["requests"] == metrics["with_provider_observation"] == 1
     assert metrics["usage"] == original["usage"] and metrics["settled_nano_usd"] == 357
     assert len(wire) == 2 and len(accounting) == 3
+    if cutoff is not None:
+        def respond_to_follow_up(body):
+            [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
+            assert feedback["tool_call_id"] == "inspect" and "answer = 0" in feedback["content"]
+            return 200, [({"content": "The saved read shows the initial answer. GOAL_COMPLETE"}, "stop")]
+
+        router_script["respond"] = respond_to_follow_up
+        continued = invoke("swarm", "follow", member["agent_id"], "Summarize the saved read in one sentence.")
+        assert continued.exit_code == 0, continued.output
+        [successor] = json.loads(continued.stdout)["members"]
+        assert successor["agent_id"] == member["agent_id"] and successor["result"]["tools_used"] == []
+        assert successor["result"]["ok"] and len(wire) == 3 and len(accounting) == 4
 
 
 def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(coding, router_script):
@@ -268,13 +314,14 @@ def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(c
     assert not json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"]
 
 
-@pytest.mark.parametrize("hold_worker_reply", [False, True])
-def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_script, monkeypatch, hold_worker_reply):
+@pytest.mark.parametrize("mode", ["complete", "pending", "cutoff"])
+def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_script, monkeypatch, mode):
     from wairu.sessions.swarm_receipts import read_swarm
 
     invoke, start, budget, source, wire, accounting, _ = coding
     dispatch_trace = source.with_name("parent-before-worker-adoption.jsonl")
     resume_trace = source.with_name("parent-after-worker-adoption.jsonl")
+    hold_worker_reply = mode == "pending"
     if hold_worker_reply:
         monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
         monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0.005,))
@@ -296,7 +343,11 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
             [returned] = feedback
             assert returned["tool_call_id"] == "swarm"
             members = json.loads(returned["content"])["members"]
-            assert len(members) == 2 and all(member["ok"] for member in members)
+            first, second = members
+            assert first["ok"] is (mode != "cutoff") and second["ok"] is True
+            if mode == "cutoff":
+                assert first["output_truncated"] is True and first["summary"] == "Line checked."
+                assert first["tools_used"] == ["read_file_lines"] and first["transcript"]
             return 200, [({"content": "Both reviewers checked the file."}, "stop")]
         if not feedback:
             assert "read_file_lines" in names
@@ -304,11 +355,12 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
         assert feedback[-1]["tool_call_id"] == "read"
         if hold_worker_reply and delayed is None:
             delayed = router_script["unavailable_accounting"] = f"gen-tool-fixture-{len(wire)}"
-        return 200, [({"content": "Line checked. GOAL_COMPLETE"}, "stop")]
+        cutoff = mode == "cutoff" and any("reviewer one" in row["content"] for row in body["messages"] if row["role"] == "user")
+        return 200, [({"content": "Line checked. GOAL_COMPLETE"}, "length" if cutoff else "stop")]
 
     router_script["respond"] = respond
     command = tuple("agent_swarm,read_file_lines" if arg == "edit_file" else arg for arg in start[:-1])
-    if hold_worker_reply:
+    if hold_worker_reply or mode == "cutoff":
         command = tuple("jsonl" if arg == "json" else arg for arg in command)
     capture = ("--trace-file", str(dispatch_trace), "--trace-workers") if hold_worker_reply else ()
     result = invoke("--swarm", *capture, *command,
@@ -376,7 +428,14 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
         members = read_swarm(journal, workspace, batch["id"])["members"]
         assert [member["file_reads"] for member in members] == [{"confirmed": 1, "unconfirmed": 0}] * 2
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["response"] == "Both reviewers checked the file."
+    if mode == "cutoff":
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        [worker] = [frame for frame in frames if frame["type"] == "swarm.member.settled" and frame.get("output_truncated")]
+        [closed] = [frame for frame in frames if frame["type"] == "swarm.turn.closed" and frame.get("output_truncated")]
+        assert worker["ok"] is False and worker["ordinal"] == closed["ordinal"] == 1
+        assert frames[-1]["result"]["response"] == "Both reviewers checked the file."
+    else:
+        assert json.loads(result.stdout)["response"] == "Both reviewers checked the file."
     attempts = json.loads(invoke("budget", "show", budget, "--attempts").stdout)["attempts"]
     assert (len(set(accounting)) if hold_worker_reply else len(accounting)) == len(wire) == len(attempts) == 6
     assert all(row["state"] == "settled" for row in attempts)

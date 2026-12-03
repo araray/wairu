@@ -57,6 +57,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.signals import (
     parse_control_signal,
+    strip_worker_control_tokens,
     token_regex as _token_regex,
 )
 from wairu.sessions.spending import BudgetGuard
@@ -69,7 +70,7 @@ from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedW
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
-from wairu.sessions.tool_outcomes import CONTINUABLE_WORKER_SYNTHESIS_POLICY
+from wairu.sessions.tool_outcomes import CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +147,7 @@ class SubagentResult:
         input_tokens / output_tokens / cost_usd: Best-effort usage totals.
         priced_calls: Calls included in the local cost estimate.
         reported_fees_usd / fee_calls: Provider fees and their observed coverage.
+        output_truncated: The final native reply ended at the model's output limit.
     """
 
     ok: bool = False
@@ -168,7 +170,8 @@ class SubagentResult:
     recovery_state: str | None = None
     timed_out: bool = False
     read_evidence: dict[str, Any] | None = None
-    stall_output_pin: dict | None = field(default=None, repr=False, compare=False)
+    output_truncated: bool = False
+    terminal_output_pin: dict | None = field(default=None, repr=False, compare=False)
     priced_calls: int = 0
     reported_fees_usd: float = 0.0
     fee_calls: int = 0
@@ -195,6 +198,8 @@ class SubagentResult:
             payload["cancelled"] = True
         if self.timed_out:
             payload["timed_out"] = True
+        if self.output_truncated:
+            payload["output_truncated"] = True
         if self.error:
             payload["error"] = self.error
         if self.recovery_state:
@@ -691,13 +696,20 @@ class SubagentRunner:
                     result.tools_used.append(str(name))
 
             text = turn.response_text or ""
+            if turn.output_truncated:
+                result.summary = strip_worker_control_tokens(text)
+                result.error = OUTPUT_LIMIT_NOTICE
+                result.output_truncated = True
+                result.read_evidence = turn.read_evidence
+                result.terminal_output_pin = worker_output
+                break
             if turn.tool_stop:
                 result.summary = text
                 result.error = turn.tool_stop
                 from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS
 
                 if turn.tool_stop in TOOL_STALL_CONTINUATIONS:
-                    result.stall_output_pin = worker_output
+                    result.terminal_output_pin = worker_output
                 break
             complete = bool(_COMPLETE_RE.search(text))
             escalate = bool(_ESCALATE_RE.search(text))
@@ -829,6 +841,7 @@ class SubagentRunner:
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
                         tool_stop=receipts.closed.get("tool_stop"),
                         tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
+                        output_truncated=receipts.closed.get("output_truncated", False),
                         read_evidence=receipts.closed.get("read_evidence"),
                         draft_repair=repair,
                     ), receipts.closed["output_pin"], receipts.opened.get("tool_limit_synthesis"))
@@ -854,14 +867,15 @@ class SubagentRunner:
                     )
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 evidence = None
-                if self._recorded_worker.required_reads and not result.tool_stop and _COMPLETE_RE.search(result.response_text):
+                complete = not result.output_truncated and not result.tool_stop and bool(_COMPLETE_RE.search(result.response_text))
+                if self._recorded_worker.required_reads and (complete or result.output_truncated):
                     evidence = await asyncio.to_thread(receipts.read_evidence)
                     result.read_evidence = evidence
-                if (self._recorded_worker.draft_check and iteration + 1 < self._max_iterations
-                        and not result.tool_stop and _COMPLETE_RE.search(result.response_text)):
+                if self._recorded_worker.draft_check and iteration + 1 < self._max_iterations and complete:
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
+                                   **({"output_truncated": True} if result.output_truncated else {}),
                                    **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"tool_round_limit_reached": reached}

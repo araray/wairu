@@ -160,6 +160,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
         if members and ordinal not in members:
             continue
         row = {"member": ordinal, "generation": member.get("generation", 1), "state": member["state"]}
+        if (member.get("result") or {}).get("output_truncated") is True:
+            row["output_truncated"] = True
         if "stop_requested_at" in member:
             row["stop_requested_at"] = member["stop_requested_at"]
         if data := activity["workers"].get(ordinal):
@@ -258,6 +260,8 @@ def format_swarm_watch(snapshot):
         lines.append("Roster advanced during the observation")
     for member in snapshot["members"]:
         label = f"  Member {member['member']} · g{member['generation']} · {member['state']}"
+        if member.get("output_truncated"):
+            label += " · output limit reached"
         if member["state"] == "started" and snapshot["state"] != "open":
             label += " · result unconfirmed"
         if "stop_requested_at" in member:

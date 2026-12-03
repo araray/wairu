@@ -298,7 +298,8 @@ class HeadlessJsonl:
             result = body["result"]
             self.emit("swarm.member.settled", ordinal=body["ordinal"], ok=result["ok"],
                       cancelled=result.get("cancelled", False), timed_out=result.get("timed_out", False),
-                      iterations=result["iterations"], usage=result["usage"], **origin)
+                      iterations=result["iterations"], usage=result["usage"], **origin,
+                      **({"output_truncated": True} if result.get("output_truncated") else {}))
 
     def worker_receipt(self, worker, iteration, turn_id, kind, body, at, *, replayed=False, generation=None):
         origin = {
@@ -319,9 +320,9 @@ class HeadlessJsonl:
                 from wairu.sessions.swarm_evidence import read_evidence_summary
 
                 self.emit("swarm.reads.checked", **origin, **read_evidence_summary(evidence))
-            if limit := body.get("tool_round_limit_reached"):
-                self.emit("swarm.turn.closed", **origin, tool_round_limit_reached=limit,
-                          **({"tool_stop": body["tool_stop"]} if "tool_stop" in body else {}))
+            closure = {key: body[key] for key in ("tool_round_limit_reached", "output_truncated", "tool_stop") if key in body}
+            if "tool_round_limit_reached" in closure or "output_truncated" in closure:
+                self.emit("swarm.turn.closed", **origin, **closure)
         elif kind == "context.pressure":
             self.emit("swarm.context.pressure", **origin, **context_pressure_fields(body))
         elif kind == WORKER_COMPACTION_EVENT:

@@ -147,14 +147,14 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
-    GUARDED_OUTPUT_LIMIT_POLICY, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
+    GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
-    OPERATOR_DENIAL_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_SYNTHESIS_POLICIES,
+    OPERATOR_DENIAL_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_OUTPUT_LIMIT_POLICY, WORKER_SYNTHESIS_POLICIES,
     allow_tool_proposal_repair, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, normalize_denial_reason, output_limited_answer, shell_result_summary, stalled_tool_response,
     successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok,
@@ -2353,7 +2353,8 @@ class CodingReceipts(JournalWriter):
                 self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
                 else TOOL_REJECTED if last or post_rejection_check else None
             )
-            if not expected_stop and empty_tool_synthesis(final_step, self.empty_synthesis_limit):
+            empty = empty_tool_synthesis(final_step, self.empty_synthesis_limit, worker_cutoff=self.worker_reports_output_limit)
+            if not expected_stop and empty:
                 redraft = self.final_redraft
                 if not redraft or redraft[0] > final_step["step"] or body.get("response") != EMPTY_SYNTHESIS_NOTICE:
                     raise ValueError("The closing synthesis lacks its recorded redraft or empty-answer diagnostic")
@@ -2371,7 +2372,7 @@ class CodingReceipts(JournalWriter):
             if body.get("truncated_tool_stream") is not (True if truncated_tools else None):
                 raise ValueError("The closed result differs from the recorded tool cutoff")
             report_output_limit = not expected_stop or (
-                post_rejection_check and last is None and not empty_tool_synthesis(final_step, self.empty_synthesis_limit)
+                post_rejection_check and last is None and not empty
             )
             truncated = truncated_tools or (
                 self.reports_output_limit and report_output_limit and final != "stop"
@@ -3208,10 +3209,16 @@ class CodingReceipts(JournalWriter):
 
     @property
     def reports_output_limit(self) -> bool:
-        return self.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY or (
-            self.category == "coding" and self.budget_id is not None and self.response_schema is None
-            and self.opened.get("host_tool_validation") == GUARDED_OUTPUT_LIMIT_POLICY
+        return (
+            self.worker_reports_output_limit
+            or self.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY
+            or (self.category == "coding" and self.budget_id is not None and self.response_schema is None
+                and self.opened.get("host_tool_validation") in GUARDED_OUTPUT_LIMIT_POLICIES)
         )
+
+    @property
+    def worker_reports_output_limit(self) -> bool:
+        return self.category == "swarm-turn" and self.opened.get("host_tool_validation") == WORKER_OUTPUT_LIMIT_POLICY
 
     @property
     def final_redraft(self) -> tuple[int, str] | None:
@@ -3225,6 +3232,7 @@ class CodingReceipts(JournalWriter):
             if prompt := final_redraft_prompt(
                 step, output_redraft=output_redraft, empty_limit=empty_limit,
                 worker_signal=worker_synthesis_signal(self.opened.get("tool_limit_synthesis")),
+                worker_cutoff=self.worker_reports_output_limit,
             ):
                 return number + 1, prompt
         return None

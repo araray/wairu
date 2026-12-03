@@ -131,7 +131,7 @@ def _worker_instruction(session: Any) -> str:
 async def review_transcript(client: Any, result: dict, *, output_pin: dict | None = None) -> dict:
     """Identify a closed worker prefix by its actual messages and its terminal receipt."""
     from llmcore.context.messages import sanitize_tool_message_pairs
-    from wairu.sessions.signals import GOAL_COMPLETE, token_regex
+    from wairu.sessions.signals import GOAL_COMPLETE, strip_worker_control_tokens, token_regex
     from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS, stalled_tool_response
 
     session_id = result.get("session_id")
@@ -152,15 +152,17 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     text = (final.content or "").strip()
     stall = result.get("error")
     saved = result.get("transcript")
-    if not result["ok"] and isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS:
+    cutoff = result.get("output_truncated") is True
+    if not result["ok"] and (cutoff or isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS):
         if output_pin is not None:
             from llmcore.sessions.input_pin import SessionInputPin
 
             if asdict(SessionInputPin.from_session(session_id, session)) != output_pin:
-                raise ValueError("The recorded worker conversation changed after its tool stop")
+                boundary = "output cutoff" if cutoff else "tool stop"
+                raise ValueError(f"The recorded worker conversation changed after its {boundary}")
         elif not saved:
-            raise ValueError("The worker's tool stop has no verified saved conversation")
-        text = stalled_tool_response(stall, text)
+            raise ValueError("The worker result has no verified saved conversation")
+        text = strip_worker_control_tokens(text) if cutoff else stalled_tool_response(stall, text)
     elif not text:
         raise ValueError("The saved worker answer is empty")
     elif result["ok"] or (saved and result.get("failed_draft") and text != result.get("summary")):

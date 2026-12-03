@@ -2516,7 +2516,7 @@ class LocalSwarm:
                 and (result.last_service or {}).get("configured_instance")
             ):
                 try:
-                    result.transcript = await self.plugin.review_transcript(result.to_dict(), output_pin=result.stall_output_pin)
+                    result.transcript = await self.plugin.review_transcript(result.to_dict(), output_pin=result.terminal_output_pin)
                 except (ValueError, OSError) as exc:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__

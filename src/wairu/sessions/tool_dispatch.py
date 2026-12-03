@@ -3383,6 +3383,7 @@ class ToolDispatcher:
         start = 0
         output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
         report_output_limit = bool(receipts and receipts.reports_output_limit)
+        worker_cutoff = bool(worker_turn and worker_turn.worker_reports_output_limit)
         if receipts:
             if receipts.compact_feedback and not self._supports_required_feedback():
                 raise UnsettledTurn("contract_changed", "Saved compact feedback requires a compatible llmcore")
@@ -3491,7 +3492,8 @@ class ToolDispatcher:
                 cut_off = output_redraft and output_limited_answer(cached)
                 if (cached["calls"] or cached.get("tool_rejection") or worker_turn or receipts.steering_enabled
                         or (check_reminder_enabled and cached.get("history") is not None)
-                        or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit)) and not recovered:
+                        or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit,
+                                                         worker_cutoff=worker_cutoff)) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
                 if worker_turn:
@@ -3873,6 +3875,7 @@ class ToolDispatcher:
             empty_limit = (check_finish_step or limit_reached) if repair_empty else None
             redraft = final_redraft_prompt(
                 candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker_signal=worker_signal,
+                worker_cutoff=worker_cutoff,
             )
             needs_check = (check_tool is not None and not checkpoint_round
                            and check_step in (None, _round + 1) and not tool_calls
@@ -4088,7 +4091,7 @@ class ToolDispatcher:
                     continue
                 if response_schema:
                     break
-                empty_synthesis = not tool_stall and empty_tool_synthesis(candidate, empty_limit)
+                empty_synthesis = not tool_stall and empty_tool_synthesis(candidate, empty_limit, worker_cutoff=worker_cutoff)
                 output_truncated = saw_output_limit and not tool_stall and not empty_synthesis and finish_reason != "stop"
                 break
 
