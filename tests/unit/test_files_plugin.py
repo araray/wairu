@@ -146,7 +146,7 @@ async def test_batch_source_ranges_keep_order_limits_revisions_and_grants(tmp_pa
     pages = (await plugin.read_file_ranges([
         {"path": str(source), "limit": 1},
         {"path": str(workspace / "outside")},
-        {"path": str(source), "tail_lines": 1},
+        {"path": str(source), "tail_lines": 1, "limit": 1},
     ]))["results"]
     assert len(pages[0]["lines"][0]) == 4096
     assert "outside allowed directories" in pages[1]["error"] and "private bytes" not in str(pages)
@@ -157,6 +157,19 @@ async def test_batch_source_ranges_keep_order_limits_revisions_and_grants(tmp_pa
     source.write_text("new source bytes\n")
     [stale] = (await plugin.read_file_ranges([continuation]))["results"]
     assert "error" in stale and "new source bytes" not in str(stale)
+
+
+async def test_tail_read_accepts_redundant_count_and_rejects_conflicting_coordinates(initialized_plugin, tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("first\nsecond\nthird\nfourth\n")
+    args = {"path": str(source), "max_chars": 10, "tail_lines": 2}
+    original = await initialized_plugin.read_file_lines(**args)
+    assert original["lines"] == ["4|fourth"] and original["next_read"]
+    pinned = {**args, "expected_revision": original["revision"]}
+    assert await initialized_plugin.read_file_lines(**pinned, limit=2) == original
+    for coordinates in ({"limit": 1}, {"offset": 2}, {"column_offset": 1}):
+        result = await initialized_plugin.read_file_lines(**pinned, **coordinates)
+        assert "error" in result and "lines" not in result
 
 
 async def test_batch_source_ranges_validate_all_items_before_reading(initialized_plugin, monkeypatch):

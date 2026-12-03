@@ -146,6 +146,10 @@ class _FileRange(BaseModel):
     tail_lines: int = Field(default=0, ge=0, le=MAX_TAIL_LINES)
 
 
+def _tail_coordinates_match(offset: int, limit: int, column_offset: int, tail_lines: int) -> bool:
+    return offset == 1 and column_offset == 0 and limit in (500, tail_lines)
+
+
 class _AnchoredFileRange(_FileRange):
     anchor: str = Field(default="", max_length=256)
     before: int = Field(default=0, ge=0, le=GREP_CONTEXT_LIMIT)
@@ -568,7 +572,8 @@ class FilesPlugin(WairuPlugin):
             column_offset: Zero-based Unicode character position in the first line.
             expected_revision: File byte revision from a previous read of this range.
             max_chars: Returned character cap including line prefixes. Zero uses the configured limit.
-            tail_lines: Read this many rows from the end (1 to 10000). Use with default offset, limit and column_offset.
+            tail_lines: Read this many rows from the end (1 to 10000). Leave offset and column_offset at their defaults.
+                Leave limit at its default or set it to the same count.
 
         Returns:
             Dict with ``path``, ``offset``, ``limit``, ``total_lines`` and
@@ -578,8 +583,8 @@ class FilesPlugin(WairuPlugin):
             return {"error": "max_chars must be a nonnegative integer."}
         if type(tail_lines) is not int or not 0 <= tail_lines <= MAX_TAIL_LINES:
             return {"error": f"tail_lines must be an integer between 0 and {MAX_TAIL_LINES}."}
-        if tail_lines and (offset, limit, column_offset) != (1, 500, 0):
-            return {"error": "Use tail_lines with the default offset, limit and column_offset."}
+        if tail_lines and not _tail_coordinates_match(offset, limit, column_offset, tail_lines):
+            return {"error": "With tail_lines, omit offset, limit and column_offset or set limit to the same count."}
         budget = min(max_chars, self.max_read_size) if max_chars else self.max_read_size
         stop = Event()
         try:
@@ -618,8 +623,11 @@ class FilesPlugin(WairuPlugin):
                             "code": "invalid_args"}
             elif request.before or request.after:
                 return {"error": f"Context requires an anchor at range {index}.", "code": "invalid_args"}
-            if request.tail_lines and (request.offset, request.limit, request.column_offset) != (1, 500, 0):
-                return {"error": f"Use the default offset, limit and column_offset with tail_lines at range {index}.",
+            if request.tail_lines and not _tail_coordinates_match(
+                request.offset, request.limit, request.column_offset, request.tail_lines,
+            ):
+                return {"error": f"With tail_lines at range {index}, omit offset, limit and column_offset "
+                                 "or set limit to the same count.",
                         "code": "invalid_args"}
             requests.append(request)
         async with asyncio.TaskGroup() as group:

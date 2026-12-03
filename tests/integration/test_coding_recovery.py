@@ -73,7 +73,7 @@ def file_feedback_fixture(case, append_line):
         feedback = [m for m in context if m.role == "tool"]
         source = next((m for m in reversed(context) if m.tool_calls), None)
         if not feedback:
-            window = {"tail_lines": 2} if tail else {"offset": 2, "column_offset": 3, "limit": 2}
+            window = {"tail_lines": 2, "limit": 2} if tail else {"offset": 2, "column_offset": 3, "limit": 2}
             schema = next(t.parameters for t in tools if t.name == "read_file_lines")
             assert "tail_lines" in schema["properties"]
             calls = [proposal("page", {"path": "wide.txt", **window})]

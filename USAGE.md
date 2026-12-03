@@ -3770,7 +3770,7 @@ When `glob` or `grep` returns `next_search`, pass that object to the same tool t
 
 Both tools include ignored files by default. Set `include_ignored` to `false` to apply project `.gitignore`, `.ignore`, and `.rgignore` rules. If a search reports `search_timeout`, narrow the path or simplify the pattern and retry.
 
-To inspect the end of a log, use `read_file_lines` with `tail_lines` from 1 to 10,000. Leave `offset`, `limit`, and `column_offset` at their defaults. The newest whole rows fit within `max_chars`. If earlier rows in the requested tail were omitted, pass `next_read` to read them at the same revision. If a single newest row exceeds the page budget, start with the same `next_read` to read it in fragments.
+To inspect the end of a log, use `read_file_lines` with `tail_lines` from 1 to 10,000. Leave `offset` and `column_offset` at their defaults. Leave `limit` at its default or set it to the same count as `tail_lines`. The newest whole rows fit within `max_chars`. If earlier rows in the requested tail were omitted, pass `next_read` to read them at the same revision. If a single newest row exceeds the page budget, start with the same `next_read` to read it in fragments.
 
 `read_file_lines` can continue within a long line. When the text exceeds the
 configured character budget, pass its `next_read` object back to the same tool.
