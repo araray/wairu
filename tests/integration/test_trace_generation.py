@@ -111,3 +111,55 @@ def test_buffered_generation_identity_requires_a_complete_chat_completion():
     body = b'{"object":"chat.completion","id":"gen-buffered","choices":[]}'
     assert _generation_from_body({"state": "complete"}, body) == ("generation_observed", "gen-buffered")
     assert _generation_from_body({"state": "prefix"}, body) == ("generation_unobserved", None)
+
+
+def test_reconcile_a_historical_hold_from_a_retained_exchange(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    from llmcore.providers.openrouter_endpoint_prices import OpenRouterEndpointPrice
+    from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("WAIRU_FIXTURE_GENERATION_KEY", "fixture-only-account-key")
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[providers.router-lab]\ntype="openrouter"\napi_key_env_var="WAIRU_FIXTURE_GENERATION_KEY"\n')
+    journal = default_journal()
+    ledger = BudgetLedger(journal, str(tmp_path))
+    budget = ledger.create(100_000, 16)
+    endpoint = OpenRouterEndpointPrice(
+        "team/model", "fixture/fp4", "Fixture", 256, 32, ("max_tokens",),
+        (("prompt", Decimal("0.0000000356")), ("completion", Decimal("0.0000000815"))),
+    )
+    quote = OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 16, configured_instance="router-lab")
+    attempt, owner, generation = "fixture-attempt", "council/fixture", "gen-legacy-paid"
+    ledger.reserve(budget, owner, attempt, quote, dispatch=True)
+    ledger.bind_openrouter_generation(budget, owner, attempt, generation)
+    with journal.transaction(write=True) as db:
+        db.execute("DROP TABLE openrouter_pending_charges")
+
+    path, mismatch = tmp_path / "retained.jsonl", tmp_path / "wrong.jsonl"
+    _write_capture(path, _event(generation))
+    _write_capture(mismatch, _event("gen-different"))
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        assert request.method == "GET" and request.url.params["id"] == generation
+        return 200, {"data": {"id": generation, "model": endpoint.model, "provider_name": "Fixture",
+                             "total_cost": 0.0000003564, "is_byok": False, "cancelled": False,
+                             "native_tokens_prompt": 10, "native_tokens_completion": 3}}
+
+    intercept_requests(monkeypatch, respond)
+    command = ["--config", str(profile), "budget", "reconcile", budget, attempt]
+    assert CliRunner().invoke(app, command).exit_code == 2
+    rejected = CliRunner().invoke(app, [*command, "--capture", str(mismatch), "--exchange", "1.1"])
+    assert rejected.exit_code == 2 and requests == []
+    assert ledger.status(budget)["held"] == quote.ceiling_nusd
+    result = cli([*command, "--capture", str(path), "--exchange", "1.1"])
+    assert result["attempt"]["settled"] == 357 and generation not in json.dumps(result)
+    assert requests == [("GET", "/api/v1/generation")] and ledger.status(budget)["held"] == 0

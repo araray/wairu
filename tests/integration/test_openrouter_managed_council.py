@@ -91,6 +91,10 @@ def managed_council(tmp_path, monkeypatch):
         assert (request.method, request.url.path) == ("GET", "/api/v1/generation")
         generation = request.url.params["id"]
         model = generations[generation]
+        if statuses := completion.get("account_statuses"):
+            status = statuses.pop(0)
+            if status != 200:
+                return status, {"error": {"message": "private accounting diagnostic"}}
         return 200, {"data": {"id": generation, "model": completion["canonical"].get(model, model), "provider_name": PROVIDER,
                              "cancelled": False, "native_tokens_prompt": 90, "native_tokens_completion": 20, **billing}}
 
@@ -287,3 +291,53 @@ def test_paired_workflow_refuses_two_aliases_of_the_same_model(managed_council):
     assert result.exit_code == 2 and "distinct configured model identities" in diagnostic, result.output
     assert all(method == "GET" for method, _ in calls)
     assert json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"] == []
+
+
+def test_council_waits_for_late_accounting_without_repeating_inference(managed_council, monkeypatch):
+    invoke, command, budget, calls, _, _, completion = managed_council
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    completion["account_statuses"] = [404, 404, 200]
+    result = invoke(*command)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["recommendation"] == "A"
+    [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert attempt["state"] == "settled" and attempt["settled"] == 357
+    assert calls.count(("POST", "/api/v1/chat/completions")) == 1
+    assert calls.count(("GET", "/api/v1/generation")) == 3
+
+
+def test_reopen_and_reconcile_a_pending_openrouter_charge(managed_council, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    invoke, command, budget, calls, _, _, completion = managed_council
+    monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", (0, 0, 0))
+    completion["account_statuses"] = [404] * 4
+    result = invoke(*command)
+    assert result.exit_code == 1, result.output
+    memo = json.loads(result.output)
+    [pending] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert pending["state"] == "unknown" and pending["receipt"]["openrouter_generation_sha256"]
+    assert "gen-council-fixture" not in json.dumps(pending)
+    reconcile = ("budget", "reconcile", budget, pending["id"])
+
+    profile = Path("council.toml")
+    original = profile.read_text()
+    profile.write_text(original.replace('guarded_endpoint=', 'base_url="https://outside.invalid/api/v1"\nguarded_endpoint='))
+    before = list(calls)
+    denied = invoke(*reconcile)
+    diagnostic = " ".join(denied.output.replace("│", " ").split())
+    assert denied.exit_code == 2 and "official OpenRouter API root" in diagnostic, denied.output
+    assert calls == before
+    profile.write_text(original)
+
+    result = invoke(*reconcile)
+    assert result.exit_code == 0, result.output
+    charge = json.loads(result.output)["attempt"]
+    assert charge["state"] == "settled" and charge["settled"] == 357
+    assert "gen-council-fixture" not in result.output and "fixture-council-key" not in result.output
+    assert calls[len(before):] == [("GET", "/api/v1/generation")]
+    with default_journal().transaction() as db:
+        assert db.execute("SELECT count(*) FROM openrouter_pending_charges").fetchone()[0] == 0
+    assert json.loads(invoke(*reconcile).output)["attempt"] == charge
+    assert calls[len(before):] == [("GET", "/api/v1/generation")]
+    assert json.loads(invoke("council", "show", memo["council_id"]).output) == memo

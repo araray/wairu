@@ -5,7 +5,6 @@ import codecs
 import time
 import zlib
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 from wairu.sessions.trace_bodies import _load_http_body
 from wairu.sessions.trace_wire_diff import _selector
@@ -63,7 +62,7 @@ def _generation_from_body(receipt, data):
     return ("generation_observed", generation) if generation is not None else ("generation_unobserved", None)
 
 
-def _read_generation(path, selector):
+def read_trace_generation(path, selector):
     attempt, exchange = _selector(selector, GENERATION_USAGE)
     receipt, body = _load_http_body(path, attempt, exchange, "response", require_transport=True, include_route=True)
     report = {"schema": "wairu.trace.generation.v1", **{
@@ -82,7 +81,7 @@ def _read_generation(path, selector):
 
 
 def inspect_generation(path, selector):
-    return _read_generation(path, selector)[0]
+    return read_trace_generation(path, selector)[0]
 
 
 async def lookup_generation(path, selector, instance, *, config_path=None):
@@ -90,29 +89,18 @@ async def lookup_generation(path, selector, instance, *, config_path=None):
     from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL, OpenRouterProvider
 
     from wairu.credentials import (
-        CredentialError,
-        _load_provider_config,
-        _provider_entries,
         open_provider_instance,
+        openrouter_account_settings,
         provider_instance_name,
     )
 
-    report, identifier = await asyncio.to_thread(_read_generation, path, selector)
+    report, identifier = await asyncio.to_thread(read_trace_generation, path, selector)
     if identifier is None:
         return report
     name = provider_instance_name(instance)
     if name is None or name != report["instance"]:
         raise ValueError("Select the OpenRouter instance recorded in this capture.")
-    try:
-        config = await asyncio.to_thread(_load_provider_config, SimpleNamespace(config_path=config_path), load_dotenv_file=False)
-    except CredentialError as exc:
-        raise ValueError(str(exc)) from None
-    settings = _provider_entries(config).get(name)
-    if settings is None or settings["type"] != "openrouter":
-        raise ValueError("The recorded instance must be configured as OpenRouter in the selected profile.")
-    base = settings.get("base_url") or OPENROUTER_BASE_URL
-    if not isinstance(base, str) or base.rstrip("/") != OPENROUTER_BASE_URL:
-        raise ValueError("Generation usage lookups require the official OpenRouter API root.")
+    settings = await openrouter_account_settings(name, config_path)
     try:
         async with open_provider_instance(name, settings) as provider:
             if not isinstance(provider, OpenRouterProvider):

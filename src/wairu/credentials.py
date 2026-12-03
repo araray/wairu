@@ -19,6 +19,7 @@ from functools import partial
 from ipaddress import ip_address
 from pathlib import Path
 from stat import S_ISREG
+from types import SimpleNamespace
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -383,6 +384,25 @@ async def open_provider_instance(name: str, settings: dict, *, session_keys: Ses
         yield manager.get_provider(name)
     finally:
         await manager.close_providers()
+
+
+async def openrouter_account_settings(name: str, config_path: Path | None) -> dict:
+    """Resolve an explicitly configured account at OpenRouter's official API root."""
+    from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL
+
+    try:
+        config = await asyncio.to_thread(
+            _load_provider_config, SimpleNamespace(config_path=config_path), load_dotenv_file=False,
+        )
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from None
+    settings = _provider_entries(config).get(name)
+    if settings is None or settings["type"] != "openrouter":
+        raise ValueError("The recorded instance must be configured as OpenRouter in the selected profile.")
+    base = settings.get("base_url") or OPENROUTER_BASE_URL
+    if not isinstance(base, str) or base.rstrip("/") != OPENROUTER_BASE_URL:
+        raise ValueError("Generation usage lookups require the official OpenRouter API root.")
+    return settings
 
 
 def _load_provider_config(session: Any, *, load_dotenv_file: bool = True) -> Any:

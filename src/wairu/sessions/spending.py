@@ -114,6 +114,24 @@ def format_budget_choice(balance: dict) -> str:
     )
 
 
+def _attempt_record(row) -> dict:
+    return {
+        "id": row["attempt"],
+        "owner": row["owner"],
+        "state": row["state"],
+        "ceiling": row["ceiling"],
+        "quote": json.loads(row["quote"]),
+        "receipt": json.loads(row["receipt"]) if row["receipt"] else None,
+        "settled": int(row["amount"]) if row["amount"] is not None else None,
+    }
+
+
+def _has_openrouter_pending(db) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='openrouter_pending_charges'"
+    ).fetchone() is not None
+
+
 def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
     for method in ("chat", "chat_with_usage"):
         call = getattr(client, method, None)
@@ -266,18 +284,7 @@ class BudgetLedger:
             if owner_prefix is not None:
                 query += " AND substr(owner,1,?)=?"
                 params += (len(owner_prefix), owner_prefix)
-            summary["attempts"] = [
-                {
-                    "id": r["attempt"],
-                    "owner": r["owner"],
-                    "state": r["state"],
-                    "ceiling": r["ceiling"],
-                    "quote": json.loads(r["quote"]),
-                    "receipt": json.loads(r["receipt"]) if r["receipt"] else None,
-                    "settled": int(r["amount"]) if r["amount"] is not None else None,
-                }
-                for r in db.execute(query + " ORDER BY rowid", params)
-            ]
+            summary["attempts"] = [_attempt_record(row) for row in db.execute(query + " ORDER BY rowid", params)]
         return summary
 
     def list_balances(self, *, limit: int | None = None) -> list[dict]:
@@ -514,21 +521,54 @@ class BudgetLedger:
                 raise ValueError("This attempt has no OpenRouter managed charge quote")
             saved = json.loads(row["receipt"] or "{}")
             known = saved.get("openrouter_generation_sha256")
-            if known == generation:
-                return generation
-            if known or row["state"] in {"settled", "overrun"}:
+            if known != generation and (known or row["state"] in {"settled", "overrun"}):
                 raise ValueError("The attempt has a different recorded generation")
-            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS spend_openrouter_generations
-                ON spend_attempts(json_extract(receipt, '$.openrouter_generation_sha256'))
-                WHERE json_extract(receipt, '$.openrouter_generation_sha256') IS NOT NULL""")
-            record = {"usage": None, "model": None, "charge_basis": OPENROUTER_MANAGED_BILLING,
-                      "openrouter_generation_sha256": generation}
-            try:
-                db.execute("UPDATE spend_attempts SET state='unknown', receipt=? WHERE budget=? AND attempt=?",
-                           (json.dumps(record, sort_keys=True, separators=(",", ":")), budget, attempt))
-            except sqlite3.IntegrityError:
-                raise ValueError("The OpenRouter generation belongs to another spending attempt") from None
+            if known is None:
+                db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS spend_openrouter_generations
+                    ON spend_attempts(json_extract(receipt, '$.openrouter_generation_sha256'))
+                    WHERE json_extract(receipt, '$.openrouter_generation_sha256') IS NOT NULL""")
+                record = {"usage": None, "model": None, "charge_basis": OPENROUTER_MANAGED_BILLING,
+                          "openrouter_generation_sha256": generation}
+                try:
+                    db.execute("UPDATE spend_attempts SET state='unknown', receipt=? WHERE budget=? AND attempt=?",
+                               (json.dumps(record, sort_keys=True, separators=(",", ":")), budget, attempt))
+                except sqlite3.IntegrityError:
+                    raise ValueError("The OpenRouter generation belongs to another spending attempt") from None
+            if row["state"] in {"started", "unknown"} and self.journal.path.stat().st_mode & 0o077 == 0:
+                # Keep the lookup ID outside public attempt receipts and only while accounting is pending.
+                db.execute("""CREATE TABLE IF NOT EXISTS openrouter_pending_charges (
+                    budget TEXT NOT NULL, attempt TEXT NOT NULL, generation_id TEXT NOT NULL,
+                    PRIMARY KEY(budget, attempt),
+                    FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+                db.execute("""INSERT INTO openrouter_pending_charges VALUES (?, ?, ?)
+                    ON CONFLICT(budget, attempt) DO NOTHING""", (budget, attempt, generation_id))
         return generation
+
+    def openrouter_attempt(self, budget: str, attempt: str) -> tuple[dict, str | None]:
+        """Read a bound managed charge and its private recovery ID from one snapshot."""
+        from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING
+
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            row = db.execute(
+                "SELECT * FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Unknown spending attempt in this budget")
+            report = _attempt_record(row)
+            if report["quote"].get("charge_basis") != OPENROUTER_MANAGED_BILLING:
+                raise ValueError("This attempt has no OpenRouter managed charge quote")
+            if not (report["receipt"] or {}).get("openrouter_generation_sha256"):
+                raise ValueError("This attempt has no bound OpenRouter generation")
+            if report["state"] == "unknown" and _has_openrouter_pending(db):
+                pending = db.execute(
+                    "SELECT generation_id FROM openrouter_pending_charges WHERE budget=? AND attempt=?",
+                    (budget, attempt),
+                ).fetchone()
+                if pending is not None:
+                    return report, pending["generation_id"]
+            return report, None
 
     def finish(self, budget, owner, attempt, usage, model, *, charge=None):
         with self.journal.transaction(write=True) as db:
@@ -573,6 +613,8 @@ class BudgetLedger:
                 "UPDATE spend_attempts SET state=?, receipt=?, amount=? WHERE budget=? AND attempt=?",
                 (state, receipt, str(amount) if amount is not None else None, budget, attempt),
             )
+            if charge is not None and _has_openrouter_pending(db):
+                db.execute("DELETE FROM openrouter_pending_charges WHERE budget=? AND attempt=?", (budget, attempt))
 
 
     def require_settled(self, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None):

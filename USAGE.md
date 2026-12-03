@@ -3327,6 +3327,22 @@ ambiguous reply. A confirmed charge over the quote freezes new admissions
 on that budget. This transport accepts plain text and uses the quoted
 output cap.
 
+When OpenRouter has accepted a completion but its accounting record takes
+longer to appear, Wairu briefly retries the lookup. If the reservation is
+still held, find its attempt ID with `budget show --attempts` and reconcile
+it from the original workspace using the same provider profile.
+
+```sh
+wairu budget reconcile BUDGET_ID ATTEMPT_ID
+```
+
+The command queries the generation already bound to the attempt and
+updates only its spending receipt. The council memo keeps its original
+ballots and result. For a historical hold with a saved fingerprint and
+no lookup ID, add `--capture FILE --exchange ATTEMPT.EXCHANGE` to use a
+matching retained private trace. A hold with no bound generation still
+requires evidence from the provider.
+
 Enter `/swarm on --budget BUDGET_ID` in the lite REPL. Add `--fork` to allow
 parent-history forks. The budget covers child model requests, including tool
 feedback and resumed members. The interactive parent conversation is billed
