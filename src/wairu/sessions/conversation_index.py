@@ -68,6 +68,30 @@ def conversation_turn(db, workspace, parent, turn_id=None):
     """, (workspace, parent, turn_id, turn_id)).fetchone()
 
 
+def coding_turn(db, workspace, parent, turn_id, *, include_headless=False):
+    """Select a coding turn, with optional headless access by exact ID."""
+    if parent is not None:
+        row = conversation_turn(db, workspace, parent, turn_id)
+        if row is not None or not include_headless:
+            return row
+    if turn_id is None:
+        return None
+    return db.execute("""
+        SELECT id, parent FROM streams WHERE workspace=? AND category='coding' AND id=?
+          AND (NOT ? OR parent='')
+    """, (workspace, turn_id, include_headless)).fetchone()
+
+
+def coding_turn_choices(db, workspace, parent, prefix, *, limit):
+    """Return only the admission IDs visible to the local turn inspectors."""
+    return db.execute(f"""
+        SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        WHERE s.workspace=? AND s.category='coding' AND opening.kind='turn.opened' AND s.id LIKE ?
+          AND (s.parent='' OR (s.parent=? AND {INTERACTIVE_TURN}))
+        ORDER BY opening.rowid DESC LIMIT ?
+    """, (workspace, prefix + "%", parent, limit)).fetchall()
+
+
 def conversation_positions(db, workspace, parent):
     """Return the scoped query and bindings for the conversation's stable append order."""
     if has_conversation_index(db):

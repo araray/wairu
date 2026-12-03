@@ -4228,15 +4228,13 @@ class WairuAvui:
         from wairu.tui.attempt_history import AttemptHistoryView
 
         parent = self.session.get_session_info().get("session_id")
-        if not parent:
-            raise ValueError("No recorded conversation is selected")
         options = parse_turn_attempt_options(terms)
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         turn_id = options["turn_id"]
 
         async def read(before):
             return await asyncio.to_thread(read_turn_attempts, journal, workspace, turn_id, parent=parent,
-                                           limit=options.get("limit", 12), before=before)
+                                           limit=options.get("limit", 12), before=before, include_headless=True)
 
         async def tools(sequence):
             return await asyncio.to_thread(read_tool_inventory, journal, workspace, turn_id, sequence)

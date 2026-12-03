@@ -1236,6 +1236,63 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
         await usage_rows(session(client=None), f"turn {neighbor} --attempts")
 
 
+async def test_explicit_headless_inspection_and_completion_remain_scoped_to_the_checkout(tmp_path, monkeypatch):
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.recorded_provider import read_turn_attempts
+
+    workspace = str(tmp_path.resolve())
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+
+    async def interactive(parent):
+        turn = CodingReceipts(journal, workspace, parent=parent)
+        await turn.open_interactive(llmcore_session_id=parent, display_prompt="Private interactive prompt",
+                                    provider="deepseek", model="frontend")
+        return turn
+
+    current = await interactive("owner")
+    other = await interactive("neighbor")
+    foreign = CodingReceipts(journal, str(tmp_path / "other"))
+    await foreign.add("turn.opened", "", version=2, prompt="Private foreign prompt")
+    headless = CodingReceipts(journal, workspace)
+    await headless.add("turn.opened", "", version=2, prompt="Private headless prompt")
+    await headless.add("attempt.started", "0", step=0)
+    await headless.add("attempt.settled", "0", step=0, text="Private result", calls=[], model_usage={
+        "version": 1, "source": "provider-reported", "fields": {"provider": "openrouter", "model": "team/model",
+                                                                  "prompt_tokens": 7, "completion_tokens": 3},
+    })
+    await headless.add("turn.closed", "", response="Private result")
+
+    active = session(_record_coding_turns=True)
+    summary = dict(await usage_rows(active, f"turn {headless.id}"))
+    assert summary["Recorded headless turn"].startswith(headless.id)
+    assert summary["Recorded input / output"] == "7 / 3 tokens · 10 total"
+    assert "Private" not in str(summary)
+    attempts = dict(await usage_rows(active, f"turn {headless.id} --attempts"))
+    assert attempts["Model usage"] == "7 in / 3 out · provider-reported · openrouter:team/model"
+    assert dict(await status_rows(active, f"attempts --turn {headless.id}"))["Recorded turn"].startswith(headless.id)
+    assert dict(await usage_rows(active, "last"))["Last recorded turn"].startswith(current.id)
+
+    complete = REPLCommandHandler(active).registry.complete
+    assert complete("/usage turn ") == [
+        (f"/usage turn {headless.id}", "Recorded headless turn"),
+        (f"/usage turn {current.id}", "Recorded conversation turn"),
+    ]
+    assert complete(f"/status attempts --turn {headless.id[:12]}") == [
+        (f"/status attempts --turn {headless.id}", "Recorded headless turn"),
+    ]
+    unselected = SimpleNamespace(get_session_info=lambda: {})
+    assert dict(await usage_rows(unselected, f"turn {headless.id}")) == summary
+    with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):
+        read_turn_attempts(journal, workspace, headless.id, parent="owner")
+    for hidden in (other, foreign):
+        for reader, args in ((usage_rows, f"turn {hidden.id}"), (status_rows, f"attempts --turn {hidden.id}")):
+            with pytest.raises(ValueError, match="in this conversation or the workspace's headless journal"):
+                await reader(active, args)
+
+
 async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():
     tally = UsageTally()
     tally.begin_turn()

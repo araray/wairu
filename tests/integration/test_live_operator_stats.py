@@ -90,6 +90,17 @@ def test_workspace_status_follows_a_headless_turn_through_process_loss_and_recov
             peer.terminal(b"Pending headless turns")
             peer.terminal(b"Provider reply unconfirmed")
             peer.terminal(b"wairu turn recovery")
+            peer.send(f"/usage turn {ident[:12]}".encode())
+            peer.terminal(f"{ident} · Recorded headless turn".encode())
+            peer.send(b"\t\r")
+            peer.terminal(b"Model requests")
+            peer.terminal(b"1 unconfirmed")
+            peer.send(f"/status attempts --turn {ident} --limit 1\r".encode())
+            peer.terminal(b"Provider request history")
+            peer.terminal(b"step 1")
+            peer.terminal(b"unconfirmed")
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert len(model.requests) == 1 and list(journal.replay(str(workspace), "coding", ident)) == receipts

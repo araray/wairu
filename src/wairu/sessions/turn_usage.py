@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Mapping
 from math import ceil
 
-from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_turn
+from wairu.sessions.conversation_index import INTERACTIVE_TURN, coding_turn
 from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
 from wairu.sessions.provider_tool_usage import (
     provider_tool_usage_fields,
@@ -199,9 +199,9 @@ def pending_saved_reply(turn, snapshot):
             "binding": attempt["completion"]}
 
 
-def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
-    """Read a specific interactive turn or the newest admission in this conversation."""
-    return _read_turn_usage(journal, workspace, parent, turn_id)
+def read_last_turn_usage(journal, workspace, parent, *, turn_id=None, include_headless=False):
+    """Read a conversation turn or an explicitly selected headless turn."""
+    return _read_turn_usage(journal, workspace, parent, turn_id, include_headless=include_headless)
 
 
 def read_turn_usage(journal, workspace, turn_id):
@@ -301,28 +301,24 @@ def _first_text_stats(requests, observations):
     }
 
 
-def _read_turn_usage(journal, workspace, parent, turn_id):
+def _read_turn_usage(journal, workspace, parent, turn_id, *, include_headless=False):
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            return turn_usage_in(db, journal, workspace, parent, turn_id, include_provider_latency=True)
+            return turn_usage_in(db, journal, workspace, parent, turn_id, include_provider_latency=True,
+                                 include_headless=include_headless)
     except (FileNotFoundError, UninitializedJournal):
         return None
 
 
-def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=False, include_provider_latency=False):
+def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=False, include_provider_latency=False,
+                  include_headless=False):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.recorded_provider import read_first_stream_text_in
     from wairu.sessions.tool_inventory_receipts import recorded_tool_activity_in
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
-    if parent is None:
-        row = db.execute(
-            "SELECT id, parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
-            (workspace, turn_id),
-        ).fetchone()
-    else:
-        row = conversation_turn(db, workspace, parent, turn_id)
+    row = coding_turn(db, workspace, parent, turn_id, include_headless=include_headless)
     if row is None:
         return None
     turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])

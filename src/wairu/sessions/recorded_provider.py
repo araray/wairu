@@ -17,7 +17,7 @@ from hashlib import sha256
 from time import monotonic_ns
 from uuid import UUID
 
-from wairu.sessions.conversation_index import conversation_positions, conversation_turn
+from wairu.sessions.conversation_index import coding_turn, conversation_positions
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
 from wairu.sessions.provider_failure import (
     format_provider_failure,
@@ -876,7 +876,8 @@ def parse_turn_attempt_options(terms, *, default_turn=None, usage_command=False)
 
 
 def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None,
-                       include_timing=True, include_usage=False, include_phases=True, include_context_change=True):
+                       include_timing=True, include_usage=False, include_phases=True, include_context_change=True,
+                       include_headless=False):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
@@ -892,14 +893,12 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            if parent is not None:
-                stream = conversation_turn(db, workspace, parent, turn_id)
-                if stream is None:
-                    raise ValueError("Unknown recorded turn in this conversation")
-            else:
-                stream = db.execute("SELECT id, parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
-                                    (workspace, turn_id)).fetchone()
+            stream = coding_turn(db, workspace, parent, turn_id, include_headless=include_headless)
             if stream is None:
+                if include_headless:
+                    raise ValueError("Unknown recorded turn in this conversation or the workspace's headless journal")
+                if parent is not None:
+                    raise ValueError("Unknown recorded turn in this conversation")
                 raise ValueError("Unknown recorded turn in this workspace")
             turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
             turn.load_in(db)

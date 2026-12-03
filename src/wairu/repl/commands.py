@@ -315,6 +315,14 @@ class REPLCommandHandler:
                     from wairu.repl.usage_stats import budget_id_completions
 
                     return [(f"{action} {budget}", hint) for budget, hint in budget_id_completions(prefix)]
+            if command in {"status", "usage"}:
+                stem, space, fragment = suffix.rpartition(" ")
+                selector = stem.casefold().split()
+                if space and ((command == "usage" and selector == ["turn"])
+                              or (command == "status" and selector == ["attempts", "--turn"])):
+                    from wairu.repl.usage_stats import turn_id_completions
+
+                    return [(f"{stem}{space}{ident}", hint) for ident, hint in turn_id_completions(self.session, fragment)]
             from wairu.repl.route_completion import route_argument_completions
 
             return route_argument_completions(self.session, command, suffix)
@@ -651,7 +659,7 @@ class REPLCommandHandler:
             "/status providers [INSTANCE]\n"
             "/status routes [pool:NAME|lane:NAME|TARGET]    Current llmcore router health and configured destinations\n"
             "/status attempts [INSTANCE] [--darwin] [--limit N]\n"
-            "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N]\n"
+            "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N]    Current conversation or headless turn\n"
             "/status latency [INSTANCE] [--darwin] [--limit N]    Timing and outcome counts by provider route\n"
             "/status tools [TOOL] [--limit N] [--before TURN_ID]    Outcomes and timing by local tool"
         ),
@@ -3104,7 +3112,7 @@ class REPLCommandHandler:
             "/usage probes             Provider diagnostic requests and reported token coverage in this run\n"
             "/usage recorded           Read journaled model steps and provider tools for this conversation\n"
             "/usage workspace [--since YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N]   Read checkout-wide usage\n"
-            "/usage turn TURN_ID        Inspect a recorded turn in this conversation\n"
+            "/usage turn TURN_ID        Inspect a turn in this conversation or a headless turn in this checkout\n"
             "/usage history [--limit N] [--before TURN_ID]   Browse elapsed time, tokens and fees by turn\n"
             "/usage compare [LEFT RIGHT]   Compare two turns in this conversation, newest two by default\n"
             "/usage {last|turn TURN_ID} --attempts [--before RECEIPT] [--limit N]   Usage by model request\n"

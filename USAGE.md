@@ -6851,9 +6851,10 @@ to clear that target's client-local health. Journaled attempts and workspace
 scheduler cooldowns retain their own history and limits.
 
 For one recorded turn, use `/status attempts --turn TURN_ID` in that
-conversation, or `wairu turn attempts TURN_ID [--json]` from the same
-workspace. This shows requests refused before sending and requests still
-unconfirmed, alongside any saved route and HTTP observations. Completed
+conversation or for a headless turn in the current checkout. The shell
+equivalent is `wairu turn attempts TURN_ID [--json]`. This shows requests
+refused before sending and requests still unconfirmed, alongside any saved
+route and HTTP observations. Completed
 request boundaries show the wall-clock time from request start to receipt.
 The provider phases show each observed boundary and its elapsed time from
 route resolution. For an interrupted request, the last saved phase shows
@@ -6879,7 +6880,9 @@ to the selected request, then to the conversation.
 calls and spending holds, including receipts from before a restart. While idle
 it shows the newest recorded turn, including an interrupted one. Older turns
 use identifiable saved replies when available and mark gaps in token coverage.
-Use `/usage turn TURN_ID` for a specific recorded turn in this conversation.
+Use `/usage turn TURN_ID` for a specific recorded turn in this conversation or
+for a headless turn listed by `/status workspace`. Tab completes IDs for
+`/usage turn` and `/status attempts --turn` from the local journal.
 From the shell, `wairu turn usage TURN_ID [--json]` reads that turn's journal
 in the current workspace, including headless turns, without initializing a
 provider client. The shell report marks legacy usage as incomplete when its
