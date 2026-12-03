@@ -319,7 +319,10 @@ def exercise(command, root, workspace, script, env):
         peer.terminal(b"/allow 1")
         peer.send(b"/allow 1\r")
         peer.terminal(SEED_FINAL.encode())
-        peer.terminal(b"turn 1")
+        await_condition(peer, "reference parent turn closure", lambda: rows(
+            """SELECT 1 FROM events JOIN streams ON streams.id=events.stream
+               WHERE streams.category='coding' AND streams.parent='owner' AND events.kind='turn.closed'""",
+        ))
         peer.send(MIXED_PROMPT.encode() + b"\r")
         peer.terminal(b"/allow 2")
         before_approval = len(script.requests)

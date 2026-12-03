@@ -1202,6 +1202,7 @@ function tools for the selected model. Keep the full OpenRouter model ID after
 the provider separator, for example `openrouter:namespace/model`.
 
 ```sh
+wairu budget quote BUDGET_ID openrouter:namespace/model
 wairu --record-turn --budget BUDGET_ID --model openrouter:namespace/model \
   --allowed-tools patch_file,run_command -p 'Fix the failing test and verify it'
 wairu run --engine lite --record-turns --budget BUDGET_ID \
@@ -1209,6 +1210,10 @@ wairu run --engine lite --record-turns --budget BUDGET_ID \
 wairu turn usage TURN_ID --attempts
 wairu budget show BUDGET_ID --attempts
 ```
+
+The quote reads the selected instance’s guarded endpoint and checks its public
+tariff and native function support without sending a model request. Pass
+`--endpoint TAG` to inspect a different public catalog entry.
 
 Wairu rechecks the exact endpoint price before each model request and confirms
 the generation's managed charge before releasing tools. An unconfirmed charge
