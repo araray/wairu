@@ -255,6 +255,8 @@ def route_argument_completions(session, command, suffix):
         options = _model_options(session, fragment, providers, configured, main=command == "model")
     elif command == "model" and [word.casefold() for word in context] == ["pick"]:
         options = ((name, "Browse this provider's models") for name in providers)
+    elif command == "model" and len(context) == 2 and context[0].casefold() == "endpoints":
+        options = [("--endpoint", "Select one exact OpenRouter endpoint tag")]
     elif command == "model" and len(context) == 1 and context[0].casefold() in {"use", "forget"}:
         from wairu.repl.startup_route import read_named_routes
 

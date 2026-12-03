@@ -1135,12 +1135,13 @@ class REPLCommandHandler:
     @command(
         "model",
         aliases=("models",),
-        options=("auto", "back", "default", "default show", "default save", "default clear", "find", "forget", "pick",
+        options=("auto", "back", "default", "default show", "default save", "default clear", "endpoints", "find", "forget", "pick",
                  "recent", "reset-health", "save", "saved", "show", "use"),
         help=(
             "Choose a provider, model and reasoning effort\n"
             "/model [pick [INSTANCE [QUERY]]]             Open the picker, optionally with a filter\n"
             "/model INSTANCE:                            Browse that provider's models\n"
+            "/model endpoints AUTHOR/MODEL [--endpoint TAG]  Read public OpenRouter rates and limits by endpoint\n"
             "/model find [QUERY]                          Search local models across providers\n"
             "                                             Filters: has:tools, has:vision, has:schemas, has:reasoning\n"
             "/model recent                               Choose a previously selected route in this conversation\n"
@@ -1168,6 +1169,18 @@ class REPLCommandHandler:
 
         args = args.strip()
         words = args.lower().split()
+        if words[:1] == ["endpoints"]:
+            from wairu.repl.model_endpoints import format_openrouter_model_endpoints, openrouter_model_endpoints
+
+            try:
+                fields = shlex.split(args)
+                if len(fields) != 2 and (len(fields) != 4 or fields[2] != "--endpoint"):
+                    raise ValueError("Use /model endpoints AUTHOR/MODEL [--endpoint TAG].")
+                report = await openrouter_model_endpoints(fields[1], fields[3] if len(fields) == 4 else None)
+                console.print(Text(format_openrouter_model_endpoints(report)), soft_wrap=True)
+            except ValueError as exc:
+                console.print(Text(str(exc), style="yellow"))
+            return True
         if words[:1] == ["reset-health"]:
             from wairu.repl.routing_status import reset_route_health
 

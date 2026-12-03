@@ -6356,6 +6356,21 @@ tokens. A saved listing keeps those rates and its fetch time. Use
 `/provider changes INSTANCE` to see rate changes from the latest refresh.
 Budget estimates and provider-reported charges retain their own sources.
 
+For an exact OpenRouter model, compare the upstream endpoint tags, token
+limits, supported parameters and prices through the public catalog.
+
+```sh
+wairu model endpoints z-ai/glm-5.3-flash
+wairu model endpoints z-ai/glm-5.3-flash --endpoint relace/fp4 --json
+```
+
+Use `/model endpoints AUTHOR/MODEL [--endpoint TAG]` in AVUI or the classic
+terminal. The lookup uses no API key. The text view shows standard token
+rates per million. JSON preserves every published price field as an exact
+decimal string. `full_window_prompt_usd` is the listed context length
+multiplied by the input token rate. It measures only that prompt component.
+An exact tag filter requires one matching catalog row.
+
 For a loaded vLLM gateway, including one being selected in `/model`, refresh
 also gives llmcore the context window reported for each served model. Use
 `/context DRAFT` to see the window Wairu will use in its local preview. These
