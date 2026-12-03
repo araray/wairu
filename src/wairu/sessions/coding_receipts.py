@@ -3774,13 +3774,27 @@ class CodingReceipts(JournalWriter):
                 return record
         raise OutputNotLinked("Tool output is not linked to a settled result in this turn")
 
+    def _output_fallback(self, record):
+        if record["stream"] not in ("stdout", "stderr") or record["step"] is None:
+            return None
+        key = self.call_key(record["step"], record["call_id"])
+        job_id = (self.effects.get(key, {}).get("proof") or {}).get("foreground_job")
+        if job_id is None:
+            return None
+        from wairu.sessions.foreground_jobs import retained_foreground_output
+
+        return lambda: retained_foreground_output(self, job_id, record)
+
     def read_output(self, artifact_id: str, offset: int, limit: int, *, streams=None) -> tuple[dict[str, Any], bytes]:
         record = self._output_record(artifact_id, streams=streams)
-        return public_output_record(record), read_artifact(self.output_directory, record, offset, limit)
+        data = read_artifact(self.output_directory, record, offset, limit, fallback=self._output_fallback(record))
+        return public_output_record(record), data
 
     def find_output(self, artifact_id: str, offset: int, limit: int, literal: str):
         record = self._output_record(artifact_id)
-        match, start, data = find_artifact(self.output_directory, record, offset, limit, literal)
+        match, start, data = find_artifact(
+            self.output_directory, record, offset, limit, literal, fallback=self._output_fallback(record),
+        )
         return {**public_output_record(record), **output_match_fields(match, record["retained_bytes"])}, start, data
 
     def status(self) -> dict[str, Any]:
@@ -4024,19 +4038,21 @@ class RecordedOutputReader:
 
     def _output_binding(self, artifact_id):
         try:
-            return self.turn.output_directory, self.turn._output_record(artifact_id, streams=("stdout", "stderr"))
+            record = self.turn._output_record(artifact_id, streams=("stdout", "stderr"))
         except OutputNotLinked:
             if self.turn.opened.get("output_reader") not in _HANDOFF_OUTPUT_READERS:
                 raise
-        from wairu.sessions.handoff_recovery import handoff_output_binding
+            from wairu.sessions.handoff_recovery import handoff_output_binding
 
-        return handoff_output_binding(self.turn, artifact_id)
+            directory, record = handoff_output_binding(self.turn, artifact_id)
+            return directory, record, None
+        return self.turn.output_directory, record, self.turn._output_fallback(record)
 
     def _read_output(self, artifact_id, offset, limit, find):
-        directory, record = self._output_binding(artifact_id)
+        directory, record, fallback = self._output_binding(artifact_id)
         if find is None:
-            return record, offset, read_artifact(directory, record, offset, limit), {}
-        match, start, data = find_artifact(directory, record, offset, limit, find)
+            return record, offset, read_artifact(directory, record, offset, limit, fallback=fallback), {}
+        match, start, data = find_artifact(directory, record, offset, limit, find, fallback=fallback)
         return record, start, data, output_match_fields(match, record["retained_bytes"])
 
     async def read(self, artifact_id: str, offset: int = 0, limit: int = 1024, find: str | None = None) -> dict[str, Any]:

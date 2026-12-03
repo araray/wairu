@@ -10060,6 +10060,10 @@ The saved turn keeps the chosen feedback across restart. Headless JSONL emits
 `context.feedback_offloaded` with the original and projected byte counts.
 Final excerpts carry `reader: owner`. Use `wairu turn artifacts TURN` to find
 the artifact, then `wairu turn output` to inspect the retained log.
+For a settled supervised shell, the model's `read_tool_output` and the
+local `wairu turn output` can recover a missing artifact copy from the
+original job. Wairu verifies the saved byte range and digest and honors
+the original expiry.
 The policy also applies in recorded AVUI, classic, and
 ACP editor turns. In AVUI, `/tools live` still shows running output and
 `/usage last` reports the recorded projection bytes. `wairu turn usage TURN`

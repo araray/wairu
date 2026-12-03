@@ -11,7 +11,8 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
+from io import BytesIO
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -434,10 +435,16 @@ def _open_retained_artifact(directory: Path, record: dict):
         yield stream
 
 
-def _verify_artifact(directory: Path, record: dict, consume, *, block_size: int = 65_536) -> None:
+def _verify_artifact(directory: Path, record: dict, consume, *, block_size: int = 65_536, fallback=None) -> None:
     digest = hashlib.sha256()
     size = record["retained_bytes"]
-    with _open_retained_artifact(directory, record) as stream:
+    with ExitStack() as access:
+        try:
+            stream = access.enter_context(_open_retained_artifact(directory, record))
+        except FileNotFoundError:
+            if fallback is None:
+                raise
+            stream = access.enter_context(BytesIO(fallback()))
         for cursor in range(0, size, block_size):
             length = min(block_size, size - cursor)
             block = stream.read(length)
@@ -449,7 +456,7 @@ def _verify_artifact(directory: Path, record: dict, consume, *, block_size: int 
             raise ValueError("Tool output bytes differ from their receipt")
 
 
-def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> bytes:
+def read_artifact(directory: Path, record: dict, offset: int, limit: int, *, fallback=None) -> bytes:
     """Verify and extract a range from one receipt-bound byte stream."""
     size = record["retained_bytes"]
     if time.time() >= record["expires_at"]:
@@ -463,7 +470,7 @@ def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> byt
         if cursor < end and cursor + len(block) > offset:
             selected.extend(block[max(0, offset - cursor):end - cursor])
 
-    _verify_artifact(directory, record, select)
+    _verify_artifact(directory, record, select, fallback=fallback)
     return bytes(selected)
 
 
@@ -480,7 +487,7 @@ def artifact_search_needle(literal: str, limit: int) -> bytes:
 
 
 def find_artifact(
-    directory: Path, record: dict, offset: int, limit: int, literal: str,
+    directory: Path, record: dict, offset: int, limit: int, literal: str, *, fallback=None,
 ) -> tuple[tuple[int, int] | None, int, bytes]:
     """Find the first exact UTF-8 match and verify the complete retained stream."""
     size = record["retained_bytes"]
@@ -508,7 +515,7 @@ def find_artifact(
         if cursor < end and cursor + len(block) > start:
             selected.extend(block[max(0, start - cursor):end - cursor])
 
-    _verify_artifact(directory, record, select)
+    _verify_artifact(directory, record, select, fallback=fallback)
     bounds = (match, match + len(needle)) if match is not None else None
     return bounds, start, bytes(selected)
 

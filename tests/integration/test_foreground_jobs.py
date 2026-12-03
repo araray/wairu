@@ -299,7 +299,8 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
     assert not any(text in capture.read_text() for text in ("private-out", "private-error", "final-output"))
 
 
-def test_headless_resumes_a_supervised_output_artifact_without_the_jobs_plugin(tmp_path):
+@pytest.mark.parametrize("lose_copy", [False, True], ids=["published-copy", "supervisor-fallback"])
+def test_headless_resumes_a_supervised_output_artifact_without_the_jobs_plugin(tmp_path, lose_copy):
     from benchmarks import replacement as fixture
 
     entry = Path(sys.executable).with_name("wairu-next")
@@ -321,6 +322,7 @@ def test_headless_resumes_a_supervised_output_artifact_without_the_jobs_plugin(t
         def __init__(self):
             self.lock, self.requests, self.failures = Lock(), [], []
             self.artifact = None
+            self.snapshot_path = None
 
         def answer(self, body):
             if page := fixture.native_feedback(body["messages"], "log-page"):
@@ -334,6 +336,8 @@ def test_headless_resumes_a_supervised_output_artifact_without_the_jobs_plugin(t
                 assert "last visible line" in feedback and needle not in feedback
                 assert all(tool["function"]["name"] != "read_job" for tool in body["tools"])
                 self.artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32}) for stdout", feedback)[1]
+                if lose_copy:
+                    self.snapshot_path.unlink()
                 return "log-page", "read_tool_output", {"artifact_id": self.artifact, "find": needle, "limit": len(needle)}
             return "supervised-shell", "run_command", {"command": command, "output_tail_lines": 1}
 
@@ -378,6 +382,7 @@ next_main()
         turn.load()
         assert not turn.results
         artifact_path = turn.output_directory / f"{first_snapshot['artifact_id']}.bin"
+        model.snapshot_path = artifact_path
         published = artifact_path.stat()
         code, expired, stdout, stderr = fixture.invoke(
             entry, [*flags[:2], "--resume-turn", turn.id, "--output-format", "json", "--allowed-tools", tool_allow],
@@ -390,8 +395,21 @@ next_main()
     shell = turn.results[turn.call_key(0, "supervised-shell")]["result"]
     assert shell["output_artifacts"]["stdout"] == first_snapshot
     assert shell["result"]["job_id"] != model.artifact == first_snapshot["artifact_id"]
-    assert artifact_path.stat().st_ino == published.st_ino
-    assert artifact_path.read_bytes() == expected.encode()[-RETAIN_BYTES:]
+    if not lose_copy:
+        assert artifact_path.stat().st_ino == published.st_ino
+        assert artifact_path.read_bytes() == expected.encode()[-RETAIN_BYTES:]
+        return
+    start = len(prefix) - first_snapshot["source_offset"]
+    _, page = turn.read_output(model.artifact, start, len(needle))
+    assert page == needle.encode()
+    assert not artifact_path.exists()
+
+    jobs = ProcessJobs(journal, workspace, f"headless-{turn.id}")
+    with jobs.journal.transaction(write=True) as db:
+        db.execute("UPDATE local_job_bytes SET data=zeroblob(length(data)) WHERE job=? AND fd=1",
+                   (shell["result"]["job_id"],))
+    with pytest.raises(ValueError, match="bytes differ from their receipt"):
+        turn.read_output(model.artifact, start, len(needle))
 
 
 def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path):
@@ -705,7 +723,12 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
         assert check.get("output_tail_lines") == preview
         if action == "recover_tail":
             [artifact] = [record["artifact_id"] for record in receipts.output_records()]
-            assert receipts.read_output(artifact, 0, 4096)[1] == b"before detach\nafter release\n"
+            expected = b"before detach\nafter release\n"
+            assert receipts.read_output(artifact, 0, 4096)[1] == expected
+            (receipts.output_directory / f"{artifact}.bin").unlink()
+            owner_read = CodingReceipts(journal, str(workspace), turn)
+            owner_read.load()
+            assert owner_read.read_output(artifact, 0, 4096)[1] == expected
         if action == "recover_hooks":
             assert (workspace / "before-tool").read_text() == "guard\n"
             assert not (workspace / "after-tool").exists()

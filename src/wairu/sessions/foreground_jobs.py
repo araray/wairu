@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.local_process import last_output_lines, shell_command_argv
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError, ProcessJobs
 from wairu.sessions.tool_artifacts import (
     RETENTION_SECONDS, WorkspaceOutputQuota, publish_snapshot, recover_snapshot, shell_snapshot_record,
 )
@@ -169,6 +169,23 @@ def capture_foreground_output(turn, jobs, job_id, state, streams):
             continue
         records[stream] = record
     return records
+
+
+def retained_foreground_output(turn, job_id, record):
+    """Resolve the original supervisor bytes for one settled artifact receipt."""
+    stream = record["stream"]
+    owner = turn.opened.get("parent_session") or f"headless-{turn.id}"
+    jobs = ProcessJobs(turn.journal, turn.workspace, owner)
+    try:
+        snapshot = jobs.retained_foreground_streams(job_id, turn.id, (stream,)).get(stream)
+    except (JobError, sqlite3.Error):
+        raise FileNotFoundError("The original foreground output is unavailable") from None
+    if snapshot is None:
+        raise FileNotFoundError("The original foreground output is unavailable")
+    start, total, data = snapshot
+    if (start, total, len(data)) != (record.get("source_offset", 0), record["observed_bytes"], record["retained_bytes"]):
+        raise ValueError("The retained foreground output range differs from its receipt")
+    return data
 
 
 foreground_command: ContextVar[ForegroundCommand | None] = ContextVar("foreground_command", default=None)
