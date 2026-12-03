@@ -43,6 +43,7 @@ from wairu.sessions.swarm_index import (
     preview_review_index,
     reviewed_index,
 )
+from wairu.sessions.swarm_source import bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
@@ -1425,6 +1426,24 @@ class LocalSwarm:
                         self.journal, receipt.workspace, scoped, collection=collection, generation=selected_generation,
                     ))
                     scoped = [*scoped, (index_reader.definition(), None)]
+                commits = None
+                if _operator_submission:
+                    from wairu.sessions.swarm_follow_up import follow_review_commits
+
+                    inherited = await asyncio.to_thread(
+                        follow_review_commits, self.journal, receipt.workspace, _operator_submission,
+                    )
+                    commits = inherited or _operator_submission.review_commits
+                    if commits:
+                        if assignments:
+                            raise ValueError("Reviewers with committed source require a read-only batch")
+                        git_reader = bind_review_files(receipt.workspace, scoped, commits)
+                        if git_reader:
+                            scoped = [*scoped, (git_reader.definition(), None)]
+                        elif inherited:
+                            raise ValueError("The original Git review requires its numbered file reader")
+                        else:
+                            commits = None
                 checkout_mounts, worktree_scope, worktree_manifest = {}, None, {}
                 if any(selected_roles) or requests or worker_store or nested_limit or nested_parent:
                     scoped = freeze_readers(scoped)
@@ -1658,6 +1677,7 @@ class LocalSwarm:
                         "version": version,
                         **role_manifest,
                         **({"code_index_grant": index_reader.grant} if index_reader else {}),
+                        **({"review_commits": commits} if commits else {}),
                         **worktree_manifest,
                         **nested,
                         **(
@@ -1861,6 +1881,11 @@ class LocalSwarm:
                         self.journal, receipt.workspace, scoped, collection=index_grant["collection"], saved=index_grant,
                     ))
                     scoped = [*scoped, (index_reader.definition(), None)]
+                if commits := reviewed_commits(manifest):
+                    git_reader = bind_review_files(receipt.workspace, scoped, commits)
+                    if not git_reader:
+                        raise ValueError("The admitted Git review requires its numbered file reader")
+                    scoped = [*scoped, (git_reader.definition(), None)]
                 checkpoint = manifest.get("worker_checkpoint")
                 if checkpoint:
                     scoped = freeze_readers(scoped)

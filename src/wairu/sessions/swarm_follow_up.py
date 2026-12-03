@@ -12,6 +12,7 @@ from wairu.sessions.swarm_continuations import member_ref, source_pin, stable_wo
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_routes import MemberRoute, read_member_route
+from wairu.sessions.swarm_source import reviewed_commits
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     _selected_verification_run,
@@ -311,6 +312,13 @@ def follow_review_index(journal, workspace, submission, selected=None):
         if original is None or collection != original["collection"] or generation not in (None, original["generation"]):
             raise ValueError("Saved reviewers use their original code index grant")
     return f"{original['collection']}@{original['generation']}" if original else None
+
+
+def follow_review_commits(journal, workspace, submission):
+    commits = [reviewed_commits(opening) for opening in _follow_openings(journal, workspace, submission)]
+    if commits and any(value != commits[0] for value in commits[1:]):
+        raise ValueError("Use saved reviewers with the same original Git commit grants.")
+    return commits[0] if commits else None
 
 
 def _settled_reviewer(journal, workspace, agent, *, jobs=None, allow_failed_draft=False):

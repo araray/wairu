@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 from wairu.cli.commands.swarm import app
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_assignments import read_worker_assignment
-from wairu.sessions.swarm_changes import capture_git_assignments
+from wairu.sessions.swarm_changes import capture_git_assignments, capture_git_review
 from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_view import swarm_batch_report
 
@@ -77,8 +77,13 @@ async def test_git_review_scopes_keep_index_worktree_and_merge_base_diffs_distin
     git(tmp_path, "add", "upstream.py")
     commit("upstream")
     git(tmp_path, "checkout", "-q", "feature")
-    [branch] = (await capture_git_assignments(tmp_path, "main...HEAD", together=True)).values()
-    [endpoints] = (await capture_git_assignments(tmp_path, "main..HEAD", together=True)).values()
+    branch_review = await capture_git_review(tmp_path, "main...HEAD", together=True)
+    endpoint_review = await capture_git_review(tmp_path, "main..HEAD", together=True)
+    [branch] = branch_review.assignments.values()
+    [endpoints] = endpoint_review.assignments.values()
+    head = git(tmp_path, "rev-parse", "HEAD").strip()
+    assert branch_review.commits == {"base": base, "head": head}
+    assert endpoint_review.commits == {"base": git(tmp_path, "rev-parse", "main").strip(), "head": head}
     assert f"merge base {base}" in branch and "+staged feature" in branch
     assert "upstream.py" not in branch and "-upstream branch only" in endpoints
 

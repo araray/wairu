@@ -1946,6 +1946,14 @@ Git reviews accept 1–128 files, up to 48 KiB of patch per file and 384 KiB
 across the review. Use `--change-path` to review a single file or narrow a
 larger comparison. Multiple `--model` flags apply in sorted path order.
 
+For a commit-to-commit review, `read_review_file` opens a workspace-relative
+path at the captured head by default. Set `side` to `base` for the older
+version or a deleted file. Each page identifies the commit, blob and content
+revision. The tool uses the numbered file reader's directory grants.
+Ordinary file reads still show the live checkout. A resumed review or its
+follow-up keeps the original commit pair after `HEAD` moves. The swarm report
+shows the pair under `review_commits`.
+
 Add `--verification ASSIGNMENT/RUN_ID` to either launch command to give
 reviewers a recorded worktree check for the exact commit pair. Use a
 commit-to-commit `--changes` selection. Repeat the option to select up to

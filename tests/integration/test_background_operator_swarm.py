@@ -389,7 +389,7 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     assert len(script.requests) == members + 2
 
 
-@pytest.mark.parametrize("review_scope", ["typed-assignment", "whole-git-change", "staged-git-change"])
+@pytest.mark.parametrize("review_scope", ["typed-assignment", "whole-git-change", "staged-git-change", "committed-git-change"])
 def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatch, review_scope):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
@@ -401,6 +401,9 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
     assignment = "Check the parser boundary.\n\nCite one regression test."
     findings = ("The parser skips an empty token.", "The parser keeps its final separator.")
     git_review, staged = review_scope != "typed-assignment", review_scope == "staged-git-change"
+    committed = review_scope == "committed-git-change"
+    comparison = "HEAD"
+    commits = None
     if git_review:
         from wairu.sessions.swarm_changes import capture_git_assignments
 
@@ -413,10 +416,16 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
                         "commit", "-qm", "base")
         first.write_text("new parser\n")
         second.write_text("new consumer\n")
-        if staged:
+        if committed:
+            initial = replacement.git(tmp_path, "rev-parse", "HEAD").strip()
+            replacement.git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "-qam", "head")
+            commits = {"base": initial, "head": replacement.git(tmp_path, "rev-parse", "HEAD").strip()}
+            comparison = f"{initial}..HEAD"
+        elif staged:
             replacement.git(tmp_path, "add", "parser.py", "consumer.py")
             first.write_text("unstaged parser change\n")
-        [assignment] = asyncio.run(capture_git_assignments(tmp_path, "HEAD", together=True, staged=staged)).values()
+        [assignment] = asyncio.run(capture_git_assignments(tmp_path, comparison, together=True, staged=staged)).values()
         assert "+new parser" in assignment and "+new consumer" in assignment
         assert "unstaged parser change" not in assignment
 
@@ -426,9 +435,11 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             self.index = index
 
         def answer(self, body):
-            prompt = body["messages"][-1]["content"]
+            messages = body["messages"]
+            prompt = messages[-1]["content"]
             if prompt == f"Task: {assignment}":
-                assert "Trace the changed behavior" in body["messages"][0]["content"]
+                assert "Trace the changed behavior" in messages[0]["content"]
+                assert ("read_review_file" in {tool["function"]["name"] for tool in body.get("tools", [])}) is committed
                 return findings[self.index] + " GOAL_COMPLETE"
             assert self.index == 0
             if git_review:
@@ -456,12 +467,15 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
         command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
         with Peer(command, env, tmp_path, 65, tmp_path / "compare-models.log") as peer:
             peer.terminal(b"Enter sends")
-            verb = "/review --staged" if staged else "/review" if git_review else "/swarm launch"
+            verb = "/review --staged" if staged else f"/review {comparison}" if git_review else "/swarm launch"
             peer.send((f"{verb} --compare-models --model deepseek:{replacement.MODEL} --role {ROLE}\r").encode())
             peer.terminal(b"F3 add model")
             if git_review:
                 first.write_text("later working copy\n")
-                if staged:
+                if committed:
+                    replacement.git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                    "commit", "-qam", "advance HEAD")
+                elif staged:
                     replacement.git(tmp_path, "add", "parser.py")
             else:
                 peer.send(b"\x1b[200~" + assignment.encode() + b"\x1b[201~")
@@ -490,6 +504,7 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             batch = job["swarm_batch"]
             read = read_swarm(journal, jobs.workspace, batch, include_result_sequences=True)
             assert read["model_comparison"] and [member["item"] for member in read["members"]] == [assignment] * 2
+            assert read.get("review_commits") == commits
             assert [member["requested_route"]["instance"] for member in read["members"]] == ["deepseek", "review-backend"]
             if staged:
                 peer.send((f'/swarm brief {batch} --member 1@1 --member 2 --focus '

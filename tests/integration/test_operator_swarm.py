@@ -302,13 +302,14 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
-@pytest.mark.parametrize(("committed", "paths", "compare", "together", "unstaged"), [
-    (False, ("alpha", "beta"), False, False, False), (True, ("alpha", "beta"), False, False, False),
-    (False, ("alpha",), False, False, False), (True, ("alpha",), True, False, False),
-    pytest.param(False, ("alpha", "beta"), True, True, False, id="whole-change"),
-    pytest.param(False, ("alpha", "beta"), True, True, True, id="unstaged-change"),
+@pytest.mark.parametrize(("committed", "paths", "compare", "together", "unstaged", "legacy"), [
+    (False, ("alpha", "beta"), False, False, False, False), (True, ("alpha", "beta"), False, False, False, False),
+    (False, ("alpha",), False, False, False, False), (True, ("alpha",), True, False, False, False),
+    pytest.param(False, ("alpha", "beta"), True, True, False, False, id="whole-change"),
+    pytest.param(False, ("alpha", "beta"), True, True, True, False, id="unstaged-change"),
+    pytest.param(True, ("alpha",), False, False, False, True, id="replay-before-reader"),
 ])
-def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths, compare, together, unstaged):
+def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths, compare, together, unstaged, legacy):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
@@ -335,13 +336,16 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
     if committed:
         git("add", "-u")
         git("-c", "user.name=Wairu Test", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "head")
+        head = git("rev-parse", "HEAD")
         comparison = f"{base}..HEAD"
         (workspace / "alpha.txt").write_text("later working copy\n")
     observed = set()
+    has_reader = committed and not legacy
 
     class PatchReviews(DirectReviews):
         def answer(self, body):
-            prompt = body["messages"][-1]["content"]
+            messages = body["messages"]
+            prompt = next(row["content"] for row in messages if row["role"] == "user")
             if together:
                 path = "whole change"
                 assert "-old beta" in prompt and "interactions between files" in prompt
@@ -360,6 +364,19 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
                 assert body["model"] == "deepseek-v4-pro" and body["reasoning_effort"] == "high"
             else:
                 assert body["model"] == replacement.MODEL
+            names = {tool["function"]["name"] for tool in body.get("tools", ())}
+            if has_reader:
+                received = replacement.native_feedback(messages, "committed-read")
+                side = "base" if path == "beta" else "head"
+                if not received:
+                    assert "read_review_file" in names
+                    return "committed-read", "read_review_file", {"path": f"{path}.txt", "side": side}
+                assert received[0] == ("call", "read_review_file") and received[1][0] == "reply"
+                page = json.loads(received[1][1])
+                assert page["commit"] == (base if side == "base" else head)
+                assert page["lines"] == (["1|old beta"] if path == "beta" else ["1|staged alpha"])
+            else:
+                assert "read_review_file" not in names
             observed.add((path, body["model"]))
             return f"Verified {path}. GOAL_COMPLETE"
 
@@ -367,19 +384,37 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         path_arguments = [argument for path in paths for argument in ("--change-path", f"{path}.txt")]
         model_arguments = ["--model", f"deepseek:{replacement.MODEL}"]
-        if committed or together:
+        if (committed and not legacy) or together:
             model_arguments.extend(["--model", "deepseek:deepseek-v4-pro?effort=high"])
         if compare:
             model_arguments.append("--compare-models")
-        status, expired, output, error = replacement.invoke(
-            Path(sys.executable).with_name("wairu"),
-            ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", *(["--unstaged"] if unstaged else ["--changes", comparison]),
-             *(["--together"] if together else []), *model_arguments, *path_arguments, "--review", "Check the exceptional inputs"],
-            env, workspace, 45,
-        )
+        cli = Path(sys.executable).with_name("wairu")
+        command = ["--config", str(tmp_path / "wairu.toml"), "swarm", "run",
+                   *(["--unstaged"] if unstaged else ["--changes", comparison]),
+                   *(["--together"] if together else []), *model_arguments, *path_arguments,
+                   "--request-id", REQUEST_ID, "--review", "Check the exceptional inputs"]
+        if legacy:
+            before_reader = """
+from dataclasses import replace
+from wairu.cli.main import main
+from wairu.sessions import swarm_changes
+
+current_capture = swarm_changes.capture_git_review
+async def capture_without_reader(*args, **options):
+    return replace(await current_capture(*args, **options), commits=None)
+
+swarm_changes.capture_git_review = capture_without_reader
+main()
+"""
+            status, expired, output, error = replacement.invoke(
+                sys.executable, ["-B", "-c", before_reader, *command], env, workspace, 45,
+            )
+        else:
+            status, expired, output, error = replacement.invoke(cli, command, env, workspace, 45)
         assert not expired and status == 0, error.decode(errors="replace")
         report = json.loads(output)
         assert report["state"] == "completed" and len(report["members"]) == (2 if compare else len(paths))
+        assert report.get("review_commits") == ({"base": base, "head": head} if has_reader else None)
         assert report.get("model_comparison", False) is compare
         if compare:
             group = "whole change" if together else "alpha"
@@ -387,6 +422,14 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
             assert report["members"][0]["item"] == report["members"][1]["item"]
         else:
             assert {path for path, _ in observed} == set(paths)
+        if legacy:
+            status, expired, output, error = replacement.invoke(cli, command, env, workspace, 45)
+            assert not expired and status == 0, error.decode(errors="replace")
+            replay = json.loads(output)
+            assert replay["submission_reused"] and replay["batch_id"] == report["batch_id"]
+            assert "review_commits" not in replay and len(script.requests) == 1
+            status, expired, _, error = replacement.invoke(cli, [*command[:-1], "Another review"], env, workspace, 45)
+            assert not expired and status != 0 and b"already names a different swarm submission" in error
         assert not script.failures
 
 
@@ -445,9 +488,8 @@ def test_cli_git_review_delivers_exact_verifier_results_to_each_read_only_worker
             assert success["run"] == passed["run"] and success["exit_code"] == 0
             assert "fixture-verifier-secret" not in prompt and "[REDACTED]" in prompt
             assert "argv" not in failure and sys.executable not in prompt
-            assert {tool["function"]["name"] for tool in body["tools"]} <= {
-                "list_dir", "glob", "grep", "read_file", "read_file_lines",
-            }
+            assert "read_review_file" in {tool["function"]["name"] for tool in body["tools"]}
+            assert "run_command" not in {tool["function"]["name"] for tool in body["tools"]}
             return "The verifier found two legal moves. GOAL_COMPLETE"
 
     with replacement.serve(script := Review(False)) as endpoint:
@@ -484,6 +526,87 @@ def test_cli_git_review_delivers_exact_verifier_results_to_each_read_only_worker
         assert [member["item"] for member in read_swarm(journal, str(workspace), report["batch_id"])["members"]] == [draft, draft]
         assert len(script.requests) == 2
     assert not git(workspace, "status", "--porcelain") and not git(candidate, "status", "--porcelain")
+
+
+def test_committed_review_reader_survives_process_loss_and_worker_follow_up(tmp_path):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    path = workspace / "engine.txt"
+    replacement.git(workspace, "init", "-q")
+    author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+    commits = []
+    for text in ("base bytes", "reviewed head bytes"):
+        path.write_text(text + "\n")
+        replacement.git(workspace, "add", ".")
+        replacement.git(workspace, *author, "commit", "-qm", text)
+        commits.append(replacement.git(workspace, "rev-parse", "HEAD").strip())
+    base, head = commits
+    instruction = "Open the committed base, then settle the follow-up."
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            messages = body["messages"]
+            request = len(self.requests)
+            if request in (1, 3):
+                reader = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "read_review_file")
+                assert head in reader["description"] and base in reader["description"]
+                if request == 1:
+                    return "review-head", "read_review_file", {"path": "engine.txt"}
+                assert any(row["role"] == "user" and instruction in row["content"] for row in messages)
+                return "review-base", "read_review_file", {"path": "engine.txt", "side": "base"}
+            call_id, expected = {2: ("review-head", (head, ["1|reviewed head bytes"])),
+                                 4: ("review-base", (base, ["1|base bytes"]))}[request]
+            call, reply = replacement.native_feedback(messages, call_id)
+            assert call == ("call", "read_review_file") and reply[0] == "reply"
+            page = json.loads(reply[1])
+            assert (page["commit"], page["lines"]) == expected
+            return "Verified committed source. GOAL_COMPLETE"
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+async def interrupt_read(self, kind, key, **body):
+    if kind == "tool.result" and body["result"]["tool_name"] == "read_review_file":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    await add(self, kind, key, **body)
+
+RecordedWorkerTurn.add = interrupt_read
+main()
+"""
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        launch = ["swarm", "run", "--changes", f"{base}..{head}", "--model", f"deepseek:{replacement.MODEL}"]
+        status, expired, out, err = replacement.invoke(
+            sys.executable, ["-B", "-c", cut, *flags[:2], *launch], env, workspace, 45,
+        )
+        assert status == -signal.SIGKILL and not expired and len(script.requests) == 1, (out, err)
+
+        path.write_text("current checkout bytes\n")
+        replacement.git(workspace, "add", ".")
+        replacement.git(workspace, *author, "commit", "-qm", "advance HEAD after interruption")
+
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*arguments):
+            code, expired, out, err = replacement.invoke(cli, [*flags[:2], *arguments], env, workspace, 45)
+            assert code == 0 and not expired, (out, err, script.failures)
+            return json.loads(out)
+
+        [batch] = run("swarm", "list")
+        recovered = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        [member] = recovered["members"]
+        assert recovered["state"] == "completed" and recovered["review_commits"] == {"base": base, "head": head}
+        assert member["result"]["tools_used"] == ["read_review_file"]
+        continued = run("swarm", "follow", member["agent_id"], instruction)
+        assert continued["state"] == "completed" and continued["review_commits"] == recovered["review_commits"]
+        assert len(script.requests) == 4 and not script.failures
+    assert path.read_text() == "current checkout bytes\n"
 
 
 @pytest.mark.parametrize("compare", [False, True])

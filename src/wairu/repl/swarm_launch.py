@@ -386,6 +386,7 @@ class OperatorSwarmLaunch:
         self.reviewed_checks: dict[str, ReviewedCheck] = {}
         self.inherited_code_index = None
         self.change_assignments = {}
+        self.review_commits = None
         self.reused = None
 
     @classmethod
@@ -405,13 +406,14 @@ class OperatorSwarmLaunch:
 
     async def capture_changes(self):
         if self.flags.changes is not None and not self.change_assignments:
-            from wairu.sessions.swarm_changes import capture_git_assignments
+            from wairu.sessions.swarm_changes import capture_git_review
 
-            self.change_assignments = await capture_git_assignments(
+            captured = await capture_git_review(
                 self.workspace, self.flags.changes, paths=self.flags.change_path or (), focus=self.flags.review,
                 together=self.flags.together, staged=self.flags.staged, unstaged=self.flags.unstaged,
                 verifications=self.flags.verification,
             )
+            self.change_assignments, self.review_commits = captured.assignments, captured.commits
 
     async def capture_reused_assignments(self):
         if self.flags.reuse is not None:
@@ -656,6 +658,8 @@ class OperatorSwarmLaunch:
                 reviewed_preset=self.reviewed_preset, member_worktrees=member_worktrees,
                 expected_destinations=expected_destinations, reviewed_checks=self.reviewed_checks,
             )
+            if self.review_commits:
+                args["review_commits"] = self.review_commits
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):
             budget, submission, _ = self._bind_follow_up(jobs, args)

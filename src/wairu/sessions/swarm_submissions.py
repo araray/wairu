@@ -30,13 +30,14 @@ from wairu.sessions.swarm_routes import (
     pool_grant,
     split_worker_route,
 )
+from wairu.sessions.swarm_source import reviewed_commits, valid_review_commits
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
 
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
-    "compare_models", "expected_destinations", "member_required_reads", "stream",
+    "compare_models", "expected_destinations", "member_required_reads", "review_commits", "stream",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -84,7 +85,10 @@ def read_manifest(path: Path, label: str):
 
 def read_submission(path: Path, *, preset: str | None = None, code_index: str | None = None,
                     member_timeout: int | None = None, stream: bool = False) -> dict:
-    return validate_submission(read_manifest(path, "swarm"), preset=preset, code_index=code_index,
+    args = read_manifest(path, "swarm")
+    if isinstance(args, dict) and "review_commits" in args:
+        raise ValueError("Use --changes BASE..HEAD to capture the commits for a Git review.")
+    return validate_submission(args, preset=preset, code_index=code_index,
                                member_timeout=member_timeout, stream=stream)
 
 
@@ -229,6 +233,10 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("Use explicit model and role fields for a writable swarm")
         elif "code_index" in args:
             raise ValueError("Code index grants require an independent read-only swarm")
+    if "review_commits" in args and (
+        not valid_review_commits(args["review_commits"]) or not items or instructions or "member_worktrees" in args
+    ):
+        raise ValueError("Committed source requires exact base and head commits on fresh read-only assignments.")
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if compare and per_member == "member_models":
             continue
@@ -292,6 +300,8 @@ class OperatorSubmission:
     recheck: bool = False
     draft_failure: dict | None = None
     member_verifications: dict | None = None
+    review_commits: dict | None = None
+    legacy_review_sha256: str | None = None
 
     @property
     def verification_run(self):
@@ -336,11 +346,17 @@ class OperatorSubmission:
             if verification is not None or not worktrees or not source_pins:
                 raise ValueError("Per-worker verification requires continued writable workers")
             request["member_verifications"] = member_verifications
+        review_commits = args.get("review_commits")
+        legacy_review_sha256 = None
+        if review_commits is not None:
+            previous_arguments = {key: value for key, value in ordered.items() if key != "review_commits"}
+            legacy_review_sha256 = contract_digest({**request, "arguments": previous_arguments})
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
-                   member_verifications=member_verifications)
+                   member_verifications=member_verifications, review_commits=review_commits,
+                   legacy_review_sha256=legacy_review_sha256)
 
     def record(self):
         if self.tower_plan is not None:
@@ -420,6 +436,7 @@ def valid_reader_grants(workspace, readers):
 
 
 def operator_admission(body, workspace):
+    reviewed_commits(body)
     if "worker_replay_scope" in body and (
         type(body["worker_replay_scope"]) is not int or body["worker_replay_scope"] != OPERATOR_REPLAY_SCOPE
         or not isinstance(body.get("operator_submission"), dict) or body["operator_submission"].get("version") not in (1, 3, 4)
@@ -532,7 +549,12 @@ def operator_manifest(journal, workspace, batch, *, submission=None):
         raise ValueError("Invalid operator swarm admission")
     if submission is not None:
         saved = {key: value for key, value in marker.items() if key != "key_destination"}
-        if saved != replace(submission, key_destination=None).record():
+        expected = replace(submission, key_destination=None).record()
+        legacy_match = (
+            "review_commits" not in body and submission.legacy_review_sha256 is not None
+            and saved == {**expected, "sha256": submission.legacy_review_sha256}
+        )
+        if saved != expected and not legacy_match:
             raise ValueError("This request ID already names a different swarm submission")
     return body
 

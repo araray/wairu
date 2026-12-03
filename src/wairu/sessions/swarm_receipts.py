@@ -814,6 +814,7 @@ def read_swarm(
         **({"dispatch_control": True} if dispatch is not None else {}),
         **({"dispatch_paused_at": dispatch_paused_at} if dispatch_paused_at is not None else {}),
         **({"code_index_grant": index} if index else {}),
+        **({"review_commits": opened["review_commits"]} if "review_commits" in opened else {}),
         **({"submission": "tower" if operator.get("tower") else "operator"} if operator else {}),
         **({"verification_feedback": operator["verification"]} if operator and "verification" in operator else {}),
         **({"draft_failure_feedback": operator["draft_failure"]["failure"]} if operator and "draft_failure" in operator else {}),

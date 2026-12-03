@@ -5269,6 +5269,7 @@ class ToolDispatcher:
     def _local_read_eligible(self, definition, source, receipts=None):
         from wairu.sessions.session_plans import trusted_plan_read
         from wairu.sessions.swarm_index import is_review_index_reader
+        from wairu.sessions.swarm_source import is_review_file_reader
 
         worker = isinstance(receipts, RecordedWorkerTurn)
         if worker:
@@ -5287,6 +5288,7 @@ class ToolDispatcher:
             and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
             and (trusted_plan_read(definition) or (worker and (
                 is_review_index_reader(definition)
+                or is_review_file_reader(definition)
                 or (definition.name == "read_file" and _is_builtin_whole_file_reader(definition))
             )))
         )

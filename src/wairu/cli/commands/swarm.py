@@ -221,6 +221,7 @@ def _submit_operator(
         args.pop("expected_destinations", None)
         args.pop("stream", None)
         args.pop("resume_verifications", None)
+        args.pop("review_commits", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -305,7 +306,7 @@ def run_swarm(
     trace_http_bodies: _WorkerTraceBodies = None,
 ) -> None:
     """Run literal or templated assignments, a JSON manifest, or tracked Git reviews."""
-    from wairu.sessions.swarm_changes import capture_git_assignments, git_review_selector
+    from wairu.sessions.swarm_changes import capture_git_review, git_review_selector
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
@@ -362,15 +363,19 @@ def run_swarm(
         elif task or item or changes is not None:
             description = "Operator review"
             tasks = item or task
+            commits = None
             if changes is not None:
-                assignments = asyncio.run(capture_git_assignments(
+                captured = asyncio.run(capture_git_review(
                     Path(workspace), changes, paths=change_path, focus=review, together=together,
                     staged=staged, unstaged=unstaged, verifications=verification,
                 ))
-                tasks = list(assignments.values())
+                tasks = list(captured.assignments.values())
+                commits = captured.commits
                 description = "Git change review"
             args = {"description": "Model comparison" if compare_models else description,
                     "prompt_template": template or "{{item}}", "items": tasks}
+            if commits:
+                args["review_commits"] = commits
             if compare_models:
                 args.update(compare_models=True, member_models=model)
             elif len(model) > 1:

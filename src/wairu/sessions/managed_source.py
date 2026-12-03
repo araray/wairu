@@ -129,6 +129,18 @@ async def capture_source(workspace, ref, *, allowed_dirs=()):
     return {**asdict(binding), "file_count": len(files)}, archive
 
 
+async def read_committed_blob(workspace, ref, path, *, allowed_dirs=(), max_bytes=_MAX_BYTES):
+    """Read and verify one regular file from the specified Git revision."""
+    workspace = Path(workspace)
+    revision, entries = await _tree(workspace, ref, path)
+    if allowed_dirs:
+        await asyncio.to_thread(_check_paths, workspace, entries, allowed_dirs)
+    (oid, size, _), = entries.values()
+    if size > max_bytes:
+        raise ValueError(f"The committed file exceeds the {max_bytes:,}-byte read limit.")
+    return revision, oid, (await _blobs(workspace, entries))[oid]
+
+
 async def read_source(workspace, ref, path, offset=0, limit=4096, encoding="text", *, allowed_dirs=()):
     if (
         type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= _MAX_PAGE

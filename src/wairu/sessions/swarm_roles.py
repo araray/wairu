@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_index import INDEX_READER
+from wairu.sessions.swarm_source import REVIEW_FILE_READER
 
 REVIEW = "wairu.swarm.review.v1"
 SCOPED_REVIEW = "wairu.swarm.review.v2"
@@ -124,7 +125,7 @@ def _role_readers(packet, scoped):
     runes = set(packet["required_runes"]) | set(packet["suggested_runes"])
     readers = [(td, source) for td, source in scoped if getattr(td, "rune_id", None) in runes]
     if not any(td.name == "read_file_lines" for td, _ in readers):
-        readers = [(td, source) for td, source in readers if td.name != INDEX_READER]
+        readers = [(td, source) for td, source in readers if td.name not in {INDEX_READER, REVIEW_FILE_READER}]
     return readers
 
 
@@ -251,6 +252,7 @@ def manifest_roles(opened):
                 or len(set(names)) != len(names)
                 or names != [row.get("name") for row in catalog if isinstance(row, dict) and row.get("name") in names]
                 or (INDEX_READER in names and ("read_file_lines" not in names or "code_index_grant" not in opened))
+                or (REVIEW_FILE_READER in names and ("read_file_lines" not in names or "review_commits" not in opened))
             ):
                 raise ValueError("Invalid archived worker reader tools")
         elif "reader_tools" in packet:
