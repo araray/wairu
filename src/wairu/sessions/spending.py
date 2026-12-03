@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 _MAX = 2**63 - 1
 _HOLD_STATES = ("reserved", "started", "unknown")
+_BUDGET_CHANGES = "budget-changes"
 _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
     "wairu_openrouter_accounting", default=None,
 )
@@ -150,6 +151,10 @@ def _has_table(db, name: str) -> bool:
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,),
     ).fetchone() is not None
+
+
+def _budget_changes_stream(budget: str) -> str:
+    return contract_digest({"category": _BUDGET_CHANGES, "budget": budget})
 
 
 async def _finish_spend_write(operation):
@@ -341,6 +346,27 @@ class BudgetLedger:
             db.execute("INSERT INTO budget_native_accounting VALUES (?, ?)", (budget, accounting_wait_seconds))
         return budget
 
+    def extend(self, budget: str, cap: int) -> dict:
+        """Raise the workspace ceiling and journal the authorization with the update."""
+        if type(cap) is not int or not 0 < cap <= _MAX:
+            raise ValueError("Invalid spending limit")
+        if self.owner_limit is not None:
+            raise ValueError("An operation-scoped ledger cannot extend a workspace budget")
+        with self.journal.transaction(write=True) as db:
+            current = self._budget(db, budget)["cap"]
+            if cap < current:
+                raise ValueError(f"The new total must be at least the current limit of {format_usd(current)}")
+            if cap > current:
+                stream = _budget_changes_stream(budget)
+                head = db.execute("SELECT tail FROM streams WHERE id=?", (stream,)).fetchone()
+                self.journal.append_in_transaction(
+                    db, stream=stream, workspace=self.workspace, parent=budget, category=_BUDGET_CHANGES,
+                    expected_tail=head["tail"] if head else 0, command=f"extend/{cap}", kind="budget.extended",
+                    body={"previous_limit": current, "limit": cap},
+                )
+                db.execute("UPDATE budgets SET cap=? WHERE id=? AND workspace=?", (cap, budget, self.workspace))
+            return self.status_in(db, budget, changes=True)
+
     def _budget(self, db, budget):
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'"
@@ -377,20 +403,28 @@ class BudgetLedger:
 
     def status(
         self, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
-        by_route: bool = False,
+        by_route: bool = False, changes: bool = False,
     ) -> dict:
         with self.journal.transaction() as db:
             db.execute("BEGIN")
             return self.status_in(db, budget, attempts=attempts, owner_prefix=owner_prefix, by_workload=by_workload,
-                                  by_route=by_route)
+                                  by_route=by_route, changes=changes)
 
     def status_in(
         self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
-        by_route: bool = False,
+        by_route: bool = False, changes: bool = False,
     ) -> dict:
         """Read the shared balance and optionally project operation-scoped attempt receipts."""
         row = self._budget(db, budget)
         summary = self._balance(db, row, by_workload=by_workload, by_route=by_route)
+        if changes:
+            stream = _budget_changes_stream(budget)
+            history = db.execute("""
+                SELECT e.seq, e.at, e.body FROM streams s JOIN events e ON e.stream=s.id
+                WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=? AND e.kind='budget.extended'
+                ORDER BY e.seq
+            """, (stream, self.workspace, _BUDGET_CHANGES, budget))
+            summary["changes"] = [{"seq": event["seq"], "at": event["at"], **json.loads(event["body"])} for event in history]
         if attempts:
             query = "SELECT * FROM spend_attempts WHERE budget=?"
             params = (budget,)

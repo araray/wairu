@@ -4,6 +4,7 @@ import asyncio
 import multiprocessing as mp
 import signal
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import pytest
@@ -109,6 +110,42 @@ def test_receipt_idempotence_scope_and_overrun(tmp_path):
     assert s.status(b)["available"] == 0
     with pytest.raises(ValueError, match="insufficient"):
         s.reserve(b, "seat", "4", Quote(), dispatch=True)
+    assert s.extend(b, 150)["available"] == 0
+    with pytest.raises(ValueError, match="insufficient"):
+        s.reserve(b, "seat", "4", Quote(), dispatch=True)
+
+
+def test_budget_extension_preserves_held_attempts_and_only_records_each_increase_once(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(60, 5, accounting_wait_seconds=20)
+    store.reserve(budget, "worker", "original", Quote(), dispatch=True)
+    store.finish(budget, "worker", "original", None, None)
+    prior = store.status(budget, attempts=True, changes=True)
+    assert prior["held"] == 35 and prior["changes"] == []
+    with pytest.raises(ValueError, match="insufficient"):
+        store.reserve(budget, "worker", "retry", Quote(), dispatch=True)
+
+    with ThreadPoolExecutor(2) as pool:
+        extensions = list(pool.map(lambda cap: ledger(tmp_path).extend(budget, cap), [85, 85]))
+
+    reloaded = ledger(tmp_path)
+    after = reloaded.status(budget, attempts=True, changes=True)
+    [event] = after["changes"]
+    assert {k: event[k] for k in ("seq", "previous_limit", "limit")} == {"seq": 1, "previous_limit": 60, "limit": 85}
+    assert all(report["limit"] == 85 and report["changes"] == [event] for report in extensions)
+    assert after["attempts"] == prior["attempts"]
+    assert after["held"] == 35 and after["available"] == 50
+    assert after["output_token_limit"] == 5 and after["accounting_wait_seconds"] == 20
+    with pytest.raises(ValueError, match="current limit"):
+        reloaded.extend(budget, 80)
+    with pytest.raises(ValueError, match="Unknown budget"):
+        BudgetLedger(store.journal, "elsewhere").extend(budget, 100)
+    with pytest.raises(ValueError, match="operation-scoped"):
+        BudgetLedger(store.journal, "workspace", owner_limit=("worker", 50)).extend(budget, 100)
+    reloaded.reserve(budget, "worker", "retry", Quote(), dispatch=True)
+    final = reloaded.status(budget, attempts=True, changes=True)
+    assert final["attempts"][0] == prior["attempts"][0]
+    assert final["held"] == 70 and final["available"] == 15
 
 
 @pytest.mark.asyncio

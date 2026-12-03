@@ -2091,9 +2091,13 @@ async def test_steered_call_denied_before_transport_retries_from_its_saved_file(
         if guarded_streams:
             report = cli(["swarm", "timeline", batch, "--member", "1"])
             assert [row["inbox_delivery"] for row in report["worker_events"] if "inbox_delivery" in row] == [denied]
+            extended = cli(["budget", "extend", budget, "--usd", "0.000024651"])
+            assert extended["limit"] == 24651 and extended["held"] == 8217
+            assert extended == cli(["budget", "show", budget, "--changes"])
+            assert len(calls) == 1
         else:
             f.write_text("different revision\n")
-        ledger.transition_reserved(budget, "other", "other-request", release=True)
+            ledger.transition_reserved(budget, "other", "other-request", release=True)
         retried = await swarm.resume(batch, members=[1], generation=1)
         assert retried["members"][0]["ok"], retried["members"][0].get("error")
         assert len(calls) == 2 and "first revision" in json.dumps(calls[1])
@@ -2105,6 +2109,7 @@ async def test_steered_call_denied_before_transport_retries_from_its_saved_file(
             assert [row["inbox_delivery"] for row in report["worker_events"] if "inbox_delivery" in row] == [
                 denied, {"status": "verified", "entries": [delivered]},
             ]
+            assert ledger.status(budget)["held"] == 8217
             assert "Check the observed revision" not in json.dumps(report)
     finally:
         release.set()

@@ -36,17 +36,33 @@ def create(
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("extend")
+def extend(
+    budget_id: str,
+    usd: str = typer.Option(..., "--usd", help="New total limit in USD."),
+) -> None:
+    """Raise the total ceiling on a workspace budget and keep its attempt history."""
+    ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+    try:
+        typer.echo(json.dumps(ledger.extend(budget_id, usd_limit(usd))))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("show")
 def show(
     budget_id: str, attempts: bool = False, by_workload: bool = typer.Option(
         False, "--by-workload", help="Break down settled and held amounts by workload.",
     ),
     by_route: bool = typer.Option(False, "--by-route", help="Break down usage and spending by the quoted provider route."),
+    changes: bool = typer.Option(False, "--changes", help="Show authorized increases to the total limit."),
 ) -> None:
     """Read the remaining budget, workload totals, and optional wire attempts."""
     try:
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
-        typer.echo(json.dumps(ledger.status(budget_id, attempts=attempts, by_workload=by_workload, by_route=by_route)))
+        typer.echo(json.dumps(ledger.status(
+            budget_id, attempts=attempts, by_workload=by_workload, by_route=by_route, changes=changes,
+        )))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

@@ -3561,6 +3561,19 @@ no lookup ID, add `--capture FILE --exchange ATTEMPT.EXCHANGE` to use a
 matching retained private trace. A hold with no bound generation still
 requires evidence from the provider.
 
+If the remaining balance blocks recovery, raise the total limit on the
+same budget and then resume the saved worker or session.
+
+```sh
+wairu budget extend BUDGET_ID --usd 0.25
+wairu budget show BUDGET_ID --attempts --changes
+```
+
+`--usd` sets a new total ceiling. Repeating the current total leaves the
+limit history unchanged. The ledger retains existing charges and holds,
+the per-request output cap, and the accounting wait. A quote overrun
+continues to block admission.
+
 Enter `/swarm on --budget BUDGET_ID` in the lite REPL. Add `--fork` to allow
 parent-history forks. The budget covers child model requests, including tool
 feedback and resumed members. The interactive parent conversation is billed
