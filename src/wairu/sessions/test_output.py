@@ -26,6 +26,7 @@ RUNNER_LABELS = {"pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP"}
 _TAIL_PIPE = re.compile(r"(.+?)(?: +2>&1)? *\| *tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))? *\Z")
 _SHELL_EXPANSION = re.compile(r"[\x00-\x1f\x7f$`;&|<>(){}*?\[\]~#\\]")
 _PYTHON = re.compile(r"python(?:3(?:\.[0-9]+)?)?\Z")
+_PYTHON_TEST_FLAGS = {"-B", "-E", "-I", "-O", "-OO", "-s", "-S", "-u"}
 
 
 def ctest_summary_counts(tail: str) -> dict[str, int]:
@@ -93,8 +94,10 @@ def _test_runner(words: list[str]) -> str | None:
     program = basename(words[0])
     if program in ("pytest", "ctest"):
         return program
-    if _PYTHON.fullmatch(program) and words[1:3] == ["-m", "pytest"]:
-        return "pytest"
+    if _PYTHON.fullmatch(program):
+        for index, flag in enumerate(words[1:], start=1):
+            if flag not in _PYTHON_TEST_FLAGS:
+                return "pytest" if words[index:index + 2] == ["-m", "pytest"] else None
     if program in ("node", "nodejs") and "--test" in words[1:]:
         return "node_tap"
     return None

@@ -97,6 +97,7 @@ def test_conflicting_shell_feedback_keeps_the_original_exit_and_marks_the_summar
     ("python -m pytest -q 2>&1 | tail -n 8", "1 failed in 0.50s", "python -m pytest -q", 8),
     ("cd 'project tests' && .venv/bin/python3.11 -m pytest -q | tail -3", "1 failed in 0.50s",
      "cd 'project tests' && .venv/bin/python3.11 -m pytest -q", 3),
+    ("python -B -I -m pytest -q | tail -3", "1 failed in 0.50s", "python -B -I -m pytest -q", 3),
     ("ctest --output-on-failure | tail", CTEST, "ctest --output-on-failure", 10),
     ("node --test --test-reporter=tap | tail -n 11", TAP, "node --test --test-reporter=tap", 11),
 ])
@@ -114,6 +115,7 @@ def test_test_retry_uses_the_runner_and_native_output_limit(command, output, exp
     "pytest -q && echo done | tail -n 8",
     "cd $PROJECT && pytest | tail -n 8",
     "python -m pytest $(which fixture) | tail -n 8",
+    "python other.py -m pytest | tail -n 8",
     "pytest | tail -n 8; echo done",
     "pytest | tail -n 3000",
     "pytest | tail -n 0",
