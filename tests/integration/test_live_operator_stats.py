@@ -115,6 +115,8 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
     import replacement as fixture
     from replacement_interactive import Peer
 
+    from wairu.sessions.turn_usage import read_turn_usage
+
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     source = workspace / "quote.py"
@@ -229,11 +231,13 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.terminal(draft)
             assert len(model.requests) == 2
             peer.send(b"\x01/usage last\r")
-            peer.terminal(b"Turn complete")
-            peer.terminal(b"Journal wall time")
-            peer.terminal(b"covered once")
             peer.terminal("Saved model steps · 2 records · 2 provider-reported".encode())
-            peer.terminal("Recorded input / output · 40 / 10 tokens · 50 total".encode())
+            peer.terminal("40 / 10 tokens · 50 total".encode())
+            saved = read_turn_usage(ledger.journal, str(workspace), turn["id"])
+            assert saved["closed"] is True
+            wall = saved["wall_timing"]
+            assert wall["covered_us"] > 0
+            assert wall["covered_us"] + wall["outside_measured_windows_us"] == saved["journal_span_us"]
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
