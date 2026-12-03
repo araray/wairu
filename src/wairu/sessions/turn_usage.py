@@ -212,8 +212,12 @@ def read_turn_usage(journal, workspace, turn_id):
     return _read_turn_usage(journal, workspace, None, turn_id)
 
 
-def read_recorded_conversation_usage(journal, workspace, parent):
-    """Collect verified model and provider-tool receipts from the conversation journal."""
+def read_recorded_conversation_usage(journal, workspace, parent, *, include_swarm=True):
+    """Collect direct model, provider-tool and admitted worker usage in one snapshot."""
+    from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.swarm_job_notices import attach_review_job_store
+    from wairu.sessions.swarm_usage import conversation_swarm_usage_in
+
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -223,6 +227,16 @@ def read_recorded_conversation_usage(journal, workspace, parent):
                 ORDER BY opening.rowid
             """, (workspace, parent))
             report, _ = _recorded_turn_set(db, journal, workspace, ids)
+            if include_swarm:
+                try:
+                    jobs = ProcessJobs(journal, workspace, parent)
+                    has_reviews = attach_review_job_store(db, jobs)
+                    workers = conversation_swarm_usage_in(db, journal, jobs, has_reviews)
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    report["swarm_unavailable"] = True
+                else:
+                    if workers is not None:
+                        report["swarm"] = workers
             return report
     except (FileNotFoundError, UninitializedJournal):
         report, _ = _recorded_turn_set(None, journal, workspace, ())

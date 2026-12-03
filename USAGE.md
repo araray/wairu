@@ -7049,6 +7049,13 @@ ANCHOR_TURN_ID --socket PATH`. In `wairu turn attach --conversation`, enter
 The attached terminal and `wairu session usage` JSON include the same provider
 tool coverage when available.
 
+Conversation usage includes its native swarm workers and verified goal rounds.
+JSON reports these under `swarm` with token coverage, provider-reported fees
+and ledger totals. Each entry in `swarm.goal_rounds` identifies the goal's
+round, admission revision and worker batch. Use `wairu swarm usage BATCH
+--attempts` for each request and `wairu swarm timeline BATCH --tree` to follow
+the worker's tool calls and available captures.
+
 Use `/usage workspace` or `wairu session usage --workspace` to inspect journaled
 model requests, tokens and cost coverage in the current checkout. The report
 shows coding turns, provider tools, swarm batches, councils and interactive

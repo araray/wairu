@@ -1115,6 +1115,12 @@ async def test_recorded_usage_groups_requested_effort_on_the_same_serving_route(
             for row in report["requested_effort_routes"]] == [("high", 4, 3), ("max", 12, 11), (None, 3, 2)]
     assert "gateway:org/model · requested max · 10 in / 12 out" in format_attached_conversation_usage(report)
 
+    damaged_store = journal.path.parent / "process-jobs" / "sessions.sqlite3"
+    damaged_store.parent.mkdir()
+    damaged_store.write_bytes(b"unreadable review store")
+    unavailable = recorded_conversation_usage_json(read_recorded_conversation_usage(journal, workspace, "owner"))
+    assert unavailable == {**report, "swarm_unavailable": True}
+
 
 async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
     from typer.testing import CliRunner

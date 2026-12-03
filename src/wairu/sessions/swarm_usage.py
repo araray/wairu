@@ -30,6 +30,7 @@ from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_wo
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
 from wairu.sessions.swarm_wake import recorded_wake_source
+from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.usage import UsageRoute, format_estimated_cost, format_reported_fees, nonnegative_usd
 from wairu.sessions.usage import format_token_sources as format_swarm_token_sources
@@ -456,6 +457,34 @@ def _coding_batches(db, journal, workspace, parent, turn_id):
         yield receipt, row["root"]
 
 
+def _goal_batches(db, journal, workspace, parent):
+    from wairu.sessions.goal_rounds import require_goal_effect
+    from wairu.sessions.verified_goals import _stream
+
+    rows = db.execute("""
+        SELECT batch.id, opening.kind, opening.digest, opening.body, round.seq AS admission,
+               round.kind AS goal_kind, round.digest AS goal_digest, round.body AS goal_body
+        FROM streams goal JOIN events round ON round.stream=goal.id AND round.kind='goal.round.opened'
+        JOIN streams batch ON batch.id=json_extract(round.body,'$.execution.round.batch')
+          AND batch.workspace=goal.workspace AND batch.parent=goal.parent AND batch.category='swarm'
+        JOIN events opening ON opening.stream=batch.id AND opening.seq=1 AND opening.kind='batch.opened'
+        WHERE goal.id=? AND goal.workspace=? AND goal.parent=? AND goal.category='verified-goal'
+        ORDER BY round.seq
+        """, (_stream(workspace, parent), workspace, parent))
+    for row in rows:
+        receipt = swarm_reader(journal, db, workspace, row["id"])
+        manifest = _event_body(row, label="goal worker admission")
+        admitted = _event_body({"kind": row["goal_kind"], "digest": row["goal_digest"], "body": row["goal_body"]},
+                               label="goal round admission")
+        effect = {"goal": admitted["id"], "ordinal": admitted["execution"]["round"]["ordinal"],
+                  "at": row["admission"], "batch": receipt.id}
+        if manifest.get("parent_effect") != effect:
+            raise ValueError("The worker batch differs from the admitted goal round")
+        require_goal_effect(db, receipt, effect, opened=manifest)
+        yield receipt, {"goal_id": effect["goal"], "round": effect["ordinal"],
+                        "admission": effect["at"], "batch_id": receipt.id}
+
+
 def _recorded_review_jobs(db, turn):
     """Read only detached jobs that match the original native launch effect and approval."""
     for key, effect in turn.effects.items():
@@ -484,51 +513,62 @@ def _recorded_review_jobs(db, turn):
 def read_conversation_swarm_usage(
     journal, workspace: str, parent: str, *, turn_id: str | None = None,
 ) -> dict | None:
-    """Read review trees and detached jobs for a conversation or one exact recorded turn."""
-    rows, batches = [], {}
-    assignments = Counter()
-    background_batches, review_jobs = 0, []
+    """Read workers admitted by a conversation or one exact recorded turn."""
     jobs = ProcessJobs(journal, workspace, parent)
     try:
         with review_job_snapshot(journal, jobs) as (db, has_reviews):
-            for receipt, root in _coding_batches(db, journal, workspace, parent, turn_id):
-                identity, attempts = _batch_usage_in(db, receipt)
-                assignments.update(identity["assignments"])
-                rows.extend(attempts)
-                batches[receipt.id] = root
-            if has_reviews:
-                if turn_id is None:
-                    background = owned_background_batches(db, jobs)
-                else:
-                    from wairu.sessions.coding_receipts import CodingReceipts
-
-                    turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
-                    turn.load_in(db)
-                    if not turn.interactive or turn.opened.get("parent_session") != parent:
-                        return None
-                    review_jobs = [
-                        {"job_id": job, "batch_id": batch, "recorded_state": state}
-                        for job, batch, state in _recorded_review_jobs(db, turn)
-                    ]
-                    background = (row for job in review_jobs
-                                  for row in owned_background_batches(db, jobs, job_id=job["job_id"]))
-                for row in background:
-                    if row["id"] in batches:
-                        continue
-                    operator_admission(json.loads(row["body"]), workspace)
-                    receipt = swarm_reader(journal, db, workspace, row["id"])
-                    identity, attempts = _batch_usage_in(db, receipt)
-                    assignments.update(identity["assignments"])
-                    rows.extend(attempts)
-                    batches[receipt.id] = receipt.id
-                    background_batches += 1
+            return conversation_swarm_usage_in(db, journal, jobs, has_reviews, turn_id=turn_id)
     except (FileNotFoundError, UninitializedJournal):
         return None
+
+
+def conversation_swarm_usage_in(db, journal, jobs, has_reviews, *, turn_id=None):
+    workspace, parent = jobs.workspace, jobs.owner
+    rows, batches = [], {}
+    assignments = Counter()
+    background_batches, review_jobs, goal_rounds = 0, [], []
+
+    def collect(receipt, root):
+        identity, attempts = _batch_usage_in(db, receipt)
+        assignments.update(identity["assignments"])
+        rows.extend(attempts)
+        batches[receipt.id] = root
+
+    for receipt, root in _coding_batches(db, journal, workspace, parent, turn_id):
+        collect(receipt, root)
+    if turn_id is None:
+        for receipt, round_ in _goal_batches(db, journal, workspace, parent):
+            if receipt.id not in batches:
+                collect(receipt, receipt.id)
+                goal_rounds.append(round_)
+    if has_reviews:
+        if turn_id is None:
+            background = owned_background_batches(db, jobs)
+        else:
+            from wairu.sessions.coding_receipts import CodingReceipts
+
+            turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+            turn.load_in(db)
+            if not turn.interactive or turn.opened.get("parent_session") != parent:
+                return None
+            review_jobs = [
+                {"job_id": job, "batch_id": batch, "recorded_state": state}
+                for job, batch, state in _recorded_review_jobs(db, turn)
+            ]
+            background = (row for job in review_jobs for row in owned_background_batches(db, jobs, job_id=job["job_id"]))
+        for row in background:
+            if row["id"] in batches:
+                continue
+            operator_admission(json.loads(row["body"]), workspace)
+            receipt = swarm_reader(journal, db, workspace, row["id"])
+            collect(receipt, receipt.id)
+            background_batches += 1
     if not batches and not review_jobs:
         return None
     return {
         "batches": len(batches), "background_batches": background_batches, **summarize_swarm_attempts(rows),
         "assignments": dict(assignments),
+        **({"goal_rounds": goal_rounds} if goal_rounds else {}),
         **({"roots": list(dict.fromkeys(batches.values())), "jobs": review_jobs} if turn_id is not None else {}),
     }
 

@@ -122,7 +122,7 @@ def session_usage(
         help=f"Count up to this many records per workspace workload. Default {WORKSPACE_USAGE_LIMIT}.",
     ),
 ) -> None:
-    """Summarize journaled model and provider-tool usage for a conversation or checkout."""
+    """Summarize journaled model, provider-tool and worker usage for a conversation or checkout."""
     if workspace:
         if session_id is not None or socket_path is not None:
             raise typer.BadParameter("--workspace reads the local checkout without a conversation ID or --socket")

@@ -440,6 +440,22 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
             [capture] = timeline["captures"]
             assert capture["worker"]["batch"] == row["batch"]
             assert timeline["parent"]["candidate_verification"]["id"] == row["verification"]["id"]
+        from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
+
+        usage = (await asyncio.to_thread(cli, "session", "usage", session))["swarm"]
+        assert usage["goal_rounds"] == [
+            {"goal_id": goal["id"], "round": row["ordinal"], "admission": row["at"], "batch_id": row["batch"]}
+            for row in settled
+        ]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        workspace_path = str(workspace)
+        batches = [await asyncio.to_thread(read_swarm_usage, journal, workspace_path, row["batch"]) for row in settled]
+        for key in ("input_tokens", "output_tokens", "usage_samples"):
+            assert usage[key] == sum(batch[key] for batch in batches)
+        assert usage["spending"]["settled"] == sum(batch["settled"] for batch in batches) > 0
+        [plan_turn] = journal.streams(workspace_path, "coding")
+        assert read_conversation_swarm_usage(journal, workspace_path, session, turn_id=plan_turn["id"]) is None
+        assert read_conversation_swarm_usage(journal, workspace_path, "different-session") is None
     assert first["state"] == "failed" and first["checks"][1]["state"] == "failed"
     if deliver_diagnostics:
         assert first["checks"][1]["counters"] == {"tests_passed": 0}
@@ -1299,6 +1315,20 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                 assert receipt == await client.submit_verified_goal_run(anchor, queued["command_id"], at=active["at"], **fields)
                 assert round_["verification"]["state"] == "passed" and len(worker_requests) == 2
                 assert all(check["elapsed_us"] > 0 for check in settled["check_activity"]["candidate"]["checks"])
+                usage = await client.read_conversation_usage(anchor)
+                [goal_round] = usage["swarm"]["goal_rounds"]
+                assert goal_round == {"goal_id": goal["id"], "round": 1, "admission": round_["at"], "batch_id": round_["batch"]}
+                assert usage["swarm"]["usage_samples"] == 2
+
+                def observe_usage():
+                    with Peer(attached, terminal_env, workspace, 30, workspace.parent / "verified-usage.log") as peer:
+                        peer.terminal(b"Shared host connected")
+                        peer.send(b"/usage\r")
+                        peer.terminal(b"1 verified goal round")
+                        peer.send(b"/quit\r")
+                        assert peer.process.wait(timeout=8) == 0
+
+                await asyncio.to_thread(observe_usage)
                 assert (checkout / "answer.py").read_text() == "value = 2\n"
                 assert (workspace / "answer.py").read_text() == "value = 1\n"
                 head = await asyncio.to_thread(write_commit, checkout, "answer.py", "value = 2\n")

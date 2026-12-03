@@ -53,14 +53,15 @@ _REVIEW_RESULT_COLUMNS = """
 def review_job_snapshot(journal, jobs):
     """Open a read snapshot, including typed job admissions when the store exists."""
     with journal.transaction() as db:
-        attached = jobs.journal.path.is_file()
-        if attached:
-            db.execute("ATTACH DATABASE ? AS local_job_store", (jobs.journal.path.absolute().as_uri() + "?mode=ro",))
         db.execute("BEGIN")
-        has_reviews = attached and any(
-            row["name"] == "swarm_review" for row in db.execute("PRAGMA local_job_store.table_info(local_jobs)")
-        )
-        yield db, has_reviews
+        yield db, attach_review_job_store(db, jobs)
+
+
+def attach_review_job_store(db, jobs):
+    if not jobs.journal.path.is_file():
+        return False
+    db.execute("ATTACH DATABASE ? AS local_job_store", (jobs.journal.path.absolute().as_uri() + "?mode=ro",))
+    return any(row["name"] == "swarm_review" for row in db.execute("PRAGMA local_job_store.table_info(local_jobs)"))
 
 
 def _review_scope(jobs, *, with_saved_transcript=False):

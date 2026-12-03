@@ -141,7 +141,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if scope == "recorded":
         client = getattr(session, "_llmcore", None)
         parent = _text(session.get_session_info().get("session_id"))
-        return await _recorded_conversation_rows(str(Path.cwd().resolve()), parent, client, include_tools=True) or [
+        return await _recorded_conversation_rows(str(Path.cwd().resolve()), parent, client, include_related_usage=True) or [
             ("Journaled conversation", "No recorded coding turns in this workspace conversation"),
         ]
 
@@ -1668,20 +1668,22 @@ def _recorded_model_calls(report):
     return [_recorded_step_call(step) for step in report["steps"]]
 
 
-async def _recorded_conversation_rows(workspace, parent, client, *, include_tools=False) -> Rows:
+async def _recorded_conversation_rows(workspace, parent, client, *, include_related_usage=False) -> Rows:
     from wairu.sessions.journal import default_journal
     from wairu.sessions.turn_usage import read_recorded_conversation_usage
 
     if parent is None:
         return []
     try:
-        report = await asyncio.to_thread(read_recorded_conversation_usage, default_journal(), workspace, parent)
+        report = await asyncio.to_thread(read_recorded_conversation_usage, default_journal(), workspace, parent,
+                                         include_swarm=include_related_usage)
     except (OSError, ValueError, sqlite3.Error) as exc:
         logger.debug("Recorded conversation usage unavailable (%s)", type(exc).__name__)
         return [("Journaled conversation", "Recorded conversation usage could not be verified")]
     rows = recorded_conversation_usage_rows(report, client=client) if report["turns"] else []
-    if include_tools:
+    if include_related_usage:
         rows.extend(_provider_tool_rows(report["tools"], client, scope="Journaled"))
+        rows.extend(_journaled_swarm_rows(report))
     return rows
 
 
@@ -1738,25 +1740,26 @@ def _recorded_usage_rows(report, client) -> Rows:
     return rows
 
 
+def _coordination_usage_json(group):
+    routes = group["routes"]
+    return {
+        **group,
+        **({"spending_unit": "nanoUSD"} if group["spending"] is not None else {}),
+        "routes": [
+            {"route": label, "provider": route.provider if route else None,
+             "model": route.model if route else None, "instance": route.instance if route else None, **routes[route]}
+            for label, route in _route_labels(routes, json_v1=True)
+        ],
+    }
+
+
 def recorded_workspace_usage_json(report):
     fields = ("matching_turns", "verified_turn_kinds", "since", "before", "limit")
-    workloads = {}
-    for name, group in report["workloads"].items():
-        routes = group["routes"]
-        workloads[name] = {
-            **group,
-            **({"spending_unit": "nanoUSD"} if group["spending"] is not None else {}),
-            "routes": [
-                {"route": label, "provider": route.provider if route else None,
-                 "model": route.model if route else None, "instance": route.instance if route else None, **routes[route]}
-                for label, route in _route_labels(routes, json_v1=True)
-            ],
-        }
     return {
         **recorded_conversation_usage_json(report),
         **{key: report[key] for key in fields},
         "schema": "wairu.workspace.usage.v1",
-        "workloads": workloads,
+        "workloads": {name: _coordination_usage_json(group) for name, group in report["workloads"].items()},
     }
 
 
@@ -1788,6 +1791,8 @@ def recorded_conversation_usage_json(report):
             for label, route, effort, usage in _effort_groups(by_effort, json_v1=True)
         ]} if by_effort else {}),
         **({"provider_tools": _provider_tool_usage_json(tools)} if (tools := report.get("tools")) else {}),
+        **({"swarm": _coordination_usage_json(swarm)} if (swarm := report.get("swarm")) else {}),
+        **({"swarm_unavailable": True} if report.get("swarm_unavailable") else {}),
     }
 
 
@@ -1881,6 +1886,7 @@ def format_attached_conversation_usage(report) -> str:
             lines.append(f"  {label} · {detail}")
         if len(tools["routes"]) > 12:
             lines.append(f"  {len(tools['routes']) - 12:,} more tool routes · use wairu session usage with --socket for JSON")
+    lines.extend(f"{label} · {value}" for label, value in _journaled_swarm_rows(report, details=False))
     return "\n".join(lines)
 
 
@@ -1963,12 +1969,22 @@ def _swarm_usage_rows(label: str, report: dict, *, details: bool = True) -> Rows
     scope = f"{batches:,} {'batch' if batches == 1 else 'batches'}"
     if background := report.get("background_batches"):
         scope += f" ({background:,} background)"
+    if goal_rounds := report.get("goal_rounds"):
+        scope += f" · {len(goal_rounds):,} verified goal {'round' if len(goal_rounds) == 1 else 'rounds'}"
     if jobs := report.get("jobs"):
         scope += f" · {len(jobs):,} {'job' if len(jobs) == 1 else 'jobs'} admitted"
     rows = _saved_coordination_rows(label, scope, report, details=details)
     if assignments := format_assignment_outcomes(report.get("assignments", {})):
         rows.insert(1, (f"{label} assignments", assignments))
     return rows
+
+
+def _journaled_swarm_rows(report, *, details=True) -> Rows:
+    if swarm := report.get("swarm"):
+        return _swarm_usage_rows("Journaled swarm", swarm, details=details)
+    if report.get("swarm_unavailable"):
+        return [("Journaled swarm", "Recorded worker usage could not be verified")]
+    return []
 
 
 def _saved_council_rows(workspace: str, parent: str | None) -> Rows:
