@@ -302,6 +302,10 @@ class REPLSession:
         saved_route = (opening.get("options") or {}) if same_route else {}
         self.manual_route = saved_route.get("manual_route") is True
         self.reasoning_effort: str | None = saved_route.get("effort")
+        if same_route and (budget_route := getattr(resume_turn, "managed_budget_route", None)):
+            if (budget_effort := budget_route.openrouter_quote.get("reasoning_effort")) is not None:
+                self.manual_route = True
+                self.reasoning_effort = budget_effort
         if self.reasoning_effort is not None:
             self.route_sources["effort"] = "recorded turn"
         self.listed_effort_required = saved_route.get("listed_effort") is True
@@ -2000,10 +2004,12 @@ class REPLSession:
                     )
                     budget_fields.update(pool_name=self.recorded_pool_name, budget_pool=asdict(spending[1]))
                 else:
+                    provider = options.get("provider") or self.provider
+                    model = options.get("model") or self.model
+                    effort = self.reasoning_effort if self.manual_route and (provider, model) == (self.provider, self.model) else None
                     spending = await bind_coding_spend(
                         self._llmcore, receipts, self._recorded_budget,
-                        provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
-                        reactive=reactive,
+                        provider=provider, model=model, effort=effort, reactive=reactive,
                     )
                     budget_fields["budget_route"] = spending[1].record()
                 if compaction and compaction["auto"] == "model" and "summary_budget" not in compaction:

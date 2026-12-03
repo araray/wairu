@@ -633,6 +633,10 @@ Completions route, a [configured OpenRouter endpoint](#budget-openrouter-coding)
 or an explicit llmcore pool. The budget covers every model round in the recorded lite run,
 including the reply after approved tools finish.
 
+For a managed OpenRouter route, pass `--effort LEVEL` at launch or use
+`/model INSTANCE:AUTHOR/MODEL --effort LEVEL` before a new turn. A recorded
+headless turn accepts the same launch flag. Resume loads the effort from the journal.
+
 ```sh
 wairu run --engine lite --record-turns --budget BUDGET_ID \
   --provider deepseek --model deepseek-chat --tui-backend avui
@@ -3511,8 +3515,9 @@ wairu swarm usage BATCH_ID --attempts
 The roster pins each worker’s endpoint quote. A worker’s read becomes usable
 as evidence after the model receives it in a later request with a verified
 charge. A resumed worker can reuse a saved proposal and its original
-settlement. Managed OpenRouter routes use the model’s default reasoning
-settings.
+settlement. Add `?effort=LEVEL` to a managed OpenRouter worker route to
+select an advertised level. The worker keeps that choice across follow-up
+rounds and resume.
 
 #### Give a reviewer a provider pool
 

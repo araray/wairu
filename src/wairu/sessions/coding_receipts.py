@@ -742,12 +742,16 @@ class CodingReceipts(JournalWriter):
                 version = body.get("headless_route_profile_version")
                 if (
                     self.stream_category != "coding" or self.parent or body.get("parent_session")
-                    or "budget_id" in body or "pool_name" in body
+                    or "pool_name" in body
                     or version not in (CODING_RECEIPT_VERSION, STRUCTURED_CODING_VERSIONS[CODING_RECEIPT_VERSION],
+                                       BUDGETED_CODING_RECEIPT_VERSION,
+                                       STRUCTURED_CODING_VERSIONS[BUDGETED_CODING_RECEIPT_VERSION],
                                        HEADLESS_PROGRAM_TURN_VERSION, *_HEADLESS_CONTEXT_VERSIONS)
                 ):
                     raise ValueError("Invalid headless direct route profile")
-                read_route_record(body.get("headless_route"))
+                selected = read_route_record(body.get("headless_route"))
+                if "budget_id" in body and selected.choice.effort is None:
+                    raise ValueError("A budgeted direct route must pin its selected effort")
             elif {"headless_route", "headless_route_profile_version"} & body.keys():
                 raise ValueError("Unsupported headless direct route profile")
             if version in _HEADLESS_CONTEXT_VERSIONS:
@@ -1182,6 +1186,7 @@ class CodingReceipts(JournalWriter):
             route = MemberRoute(**record)
             if route.openrouter_quote is None:
                 raise ValueError("Missing managed coding quote")
+            self._check_headless_managed_choice(route)
             self.managed_budget_route = route
         elif kind == "context.headless_bound":
             needs_route = self.budget_id is not None and not self.pool_name
@@ -1203,6 +1208,7 @@ class CodingReceipts(JournalWriter):
                 if managed:
                     if admitted.openrouter_quote is None:
                         raise ValueError("Missing managed coding quote")
+                    self._check_headless_managed_choice(admitted)
                     self.managed_budget_route = admitted
             self.headless_context_binding = body
         elif kind == "response.repair_requested":
@@ -3221,6 +3227,14 @@ class CodingReceipts(JournalWriter):
     @property
     def budget_owner(self) -> str:
         return f"coding/{self.id}"
+
+    def _check_headless_managed_choice(self, route: MemberRoute) -> None:
+        if opening := self.opened.get("headless_route"):
+            from wairu.sessions.swarm_routes import worker_grant
+
+            choice = opening["choice"]
+            if route.grant != worker_grant(choice["provider"], choice["model"], choice.get("effort")):
+                raise ValueError("The managed coding quote differs from the recorded direct route")
 
     @property
     def tracks_file_instructions(self) -> bool:

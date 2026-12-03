@@ -377,9 +377,9 @@ class SubagentsPlugin(WairuPlugin):
             if guarded_stream and callable(get_provider):
                 candidate = get_provider(instance)
                 if getattr(candidate, "requires_explicit_managed_quote", False) is True:
-                    if (output_limit is None or effort is not None
+                    if (output_limit is None
                             or getattr(self._llmcore, "supports_saved_managed_openrouter_streams", False) is not True):
-                        raise ValueError("Managed OpenRouter workers require a budget and an exact route without an effort override")
+                        raise ValueError("Managed OpenRouter workers require a budget and an exact route")
                     destination = self._llmcore.preview_chat_destination(target_spec)
                     if not destination.revision or (destination.instance, destination.model) != (instance, model):
                         raise ValueError("Managed OpenRouter workers require a pinned native destination")

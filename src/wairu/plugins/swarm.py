@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
-from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.spending import BudgetLedger, format_usd, prepare_managed_coding_quote
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
 from wairu.sessions.swarm_broadcast import broadcast_message
 from wairu.sessions.swarm_continuations import (
@@ -949,7 +949,8 @@ class LocalSwarm:
 
         async def prepare(route):
             provider = client.get_provider(route.instance)
-            quote = await provider.prepare_managed_text_quote(route.model, limit, local_tools=True)
+            _, _, effort = split_worker_route(route.grant)
+            quote = await prepare_managed_coding_quote(provider, route.model, limit, effort)
             return replace(route, openrouter_quote=quote.record())
 
         # Recovered and continued workers retain the tariff admitted on their
@@ -1465,11 +1466,11 @@ class LocalSwarm:
                     observed = {route.grant: route.destination_bindings() for route in routes if route is not None}
                     if any(observed.get(grant) != bindings for grant, bindings in expected.items()):
                         raise ValueError("A saved worker destination changed. Choose the worker's route again.")
-                await verify_worker_efforts(self.dispatcher._llmcore, routes)
                 if guarded:
                     routes = await self._prepare_managed_worker_routes(
                         routes, budget_id, output_cap=workflow_review["output_limit"] if workflow_review else None,
                     )
+                await verify_worker_efforts(self.dispatcher._llmcore, routes)
                 if assignments or writers:
                     target = None
                     if tower_launch:

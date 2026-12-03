@@ -175,9 +175,19 @@ def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool =
         raise ValueError("This llmcore build lacks scheduled guarded text streams")
 
 
-async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None, reactive=False):
+async def prepare_managed_coding_quote(provider, model, output_limit, effort):
+    """Price a native tool route with the selected effort, if any."""
+    quote = provider.prepare_managed_text_quote
+    if effort is None:
+        return await quote(model, output_limit, local_tools=True)
+    if "reasoning_effort" not in inspect.signature(quote).parameters:
+        raise ValueError("This llmcore build cannot quote a managed OpenRouter reasoning effort")
+    return await quote(model, output_limit, local_tools=True, reasoning_effort=effort)
+
+
+async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None, effort=None, reactive=False):
     from wairu.sessions.coding_receipts import UnsettledTurn
-    from wairu.sessions.swarm_routes import MemberRoute
+    from wairu.sessions.swarm_routes import MemberRoute, worker_grant
 
     if getattr(client, "supports_saved_guarded_streams", False) is not True:
         raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded streams")
@@ -188,6 +198,8 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
     model = model or active.default_model
     target = f"{instance}:{model}#{instance}"
     managed = getattr(active, "requires_explicit_managed_quote", False) is True or receipts.managed_budget_route is not None
+    if effort is not None and not managed:
+        raise UnsettledTurn("contract_changed", "Budgeted reasoning effort requires a managed OpenRouter route")
 
     def check_retry_admission(db):
         # A separate no-send recovery can follow a refused admission for this
@@ -210,11 +222,12 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
             raise UnsettledTurn("contract_changed", "Managed OpenRouter requires its configured native destination")
         if pinned := receipts.managed_budget_route:
             if ((pinned.instance, pinned.model, pinned.destination_revision) != (instance, model, destination.revision)
-                    or pinned.openrouter_quote["output_limit"] != guard.output_limit):
+                    or pinned.openrouter_quote["output_limit"] != guard.output_limit
+                    or (effort is not None and effort != pinned.openrouter_quote.get("reasoning_effort"))):
                 raise UnsettledTurn("contract_changed", "The managed OpenRouter budget route changed")
             return guard, pinned
-        quote = await active.prepare_managed_text_quote(model, guard.output_limit, local_tools=True)
-        route = MemberRoute(f"{instance}/{model}", destination.provider, instance, destination.revision,
+        quote = await prepare_managed_coding_quote(active, model, guard.output_limit, effort)
+        route = MemberRoute(worker_grant(instance, model, effort), destination.provider, instance, destination.revision,
                             openrouter_quote=quote.record())
         if receipts.opened and not (receipts.interactive or receipts.headless_context):
             await receipts.add("turn.managed_route_admitted", "", budget_route=route.record())

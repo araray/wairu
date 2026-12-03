@@ -53,8 +53,11 @@ def coding(tmp_path, monkeypatch, router_script):
     def respond(request):
         assert request.url.host == "openrouter.ai"
         path = request.url.path
-        if path == f"/api/v1/model/{MODEL}":
-            return 200, {"data": {"id": MODEL, "canonical_slug": MODEL}}
+        if path in (f"/api/v1/model/{MODEL}", "/api/v1/models"):
+            row = {"id": MODEL, "canonical_slug": MODEL}
+            if reasoning := router_script.get("reasoning"):
+                row.update(reasoning=reasoning, supported_parameters=["max_tokens", "reasoning", "reasoning_effort", "tools"])
+            return 200, {"data": [row] if path == "/api/v1/models" else row}
         if path == f"/api/v1/models/{MODEL}/endpoints":
             if on_catalog := router_script.get("on_catalog"):
                 on_catalog()
@@ -161,11 +164,16 @@ def test_openrouter_budget_verifies_the_charge_before_the_native_edit(coding, re
     assert json.loads(reopened.output)["response"] == "Updated the file." and len(wire) == len(accounting) == 2
 
 
-def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resume(coding, monkeypatch):
+@pytest.mark.parametrize("effort", [None, "low"], ids=["default", "low"])
+def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resume(coding, router_script, monkeypatch, effort):
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     invoke, start, budget, source, wire, accounting, _ = coding
+    if effort:
+        router_script.update(reasoning={"supported_efforts": ["low", "high"]},
+                             catalog_parameters=["max_tokens", "tools", "reasoning"])
+        start = ("--effort", effort, *start)
 
     async def interrupt(self, spend, receipts):
         raise UnsettledTurn("budget_unconfirmed", "Fixture interruption after assistant save")
@@ -195,6 +203,41 @@ def test_saved_openrouter_tool_proposal_requires_the_original_settlement_on_resu
     rows = journal.events(workspace, "coding", turn["id"])
     assert sum(row["kind"] == "attempt.reconciled" for row in rows) == 1
     assert sum(row["kind"] == "effect.started" for row in rows) == 1
+    [admitted] = [row["body"]["budget_route"] for row in rows if row["kind"] == "turn.managed_route_admitted"]
+    assert admitted["openrouter_quote"].get("reasoning_effort") == effort
+    assert [request.get("reasoning", {}).get("effort") for request in wire] == [effort, effort]
+
+
+def test_openrouter_effort_survives_a_cut_before_the_first_budget_quote(coding, router_script, monkeypatch):
+    from wairu.cli.commands import print_cmd
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    router_script.update(reasoning={"supported_efforts": ["low"]},
+                         catalog_parameters=["max_tokens", "tools", "reasoning"])
+    opening = print_cmd._open_headless_turn
+
+    async def interrupt(receipts, body):
+        await opening(receipts, body)
+        raise UnsettledTurn("contract_changed", "Fixture cut after the route opening")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(print_cmd, "_open_headless_turn", interrupt)
+        stopped = invoke("--effort", "low", *start)
+    assert stopped.exit_code == 1 and "Fixture cut after the route opening" in stopped.output
+    assert not wire and not accounting
+    journal, workspace = default_journal(), str(Path.cwd())
+    [turn] = journal.streams(workspace, "coding")
+    opened, *remaining = journal.events(workspace, "coding", turn["id"])
+    assert opened["kind"] == "turn.opened"
+    assert all(row["kind"] != "turn.managed_route_admitted" for row in remaining)
+    assert opened["body"]["headless_route"]["choice"]["effort"] == "low"
+    resumed = invoke("--engine", "lite", "--resume-turn", turn["id"], "--allowed-tools", "edit_file",
+                     "--output-format", "json")
+    assert resumed.exit_code == 0, resumed.output
+    assert source.read_text() == "answer = 1\n" and len(wire) == len(accounting) == 2
+    assert all(row["reasoning"] == {"effort": "low"} for row in wire)
+    assert json.loads(invoke("budget", "show", budget).stdout)["held"] == 0
 
 
 @pytest.mark.parametrize("missing", [1, 2], ids=["native-proposal", "final-with-feedback"])
@@ -376,10 +419,14 @@ async def test_accounting_wait_stops_without_a_later_lookup(monkeypatch, cancel)
 
 
 @pytest.mark.parametrize("alter_charge", [False, True])
-def test_interactive_openrouter_edit_confirms_settlement_at_approval(coding, monkeypatch, alter_charge):
+def test_interactive_openrouter_edit_confirms_settlement_at_approval(coding, router_script, monkeypatch, alter_charge):
     from wairu.repl.session import REPLSession
 
     invoke, _, budget, source, wire, accounting, _ = coding
+    launch = () if alter_charge else ("--effort", "low")
+    if launch:
+        router_script.update(reasoning={"supported_efforts": ["low"]},
+                             catalog_parameters=["max_tokens", "tools", "reasoning"])
     journal = default_journal()
     workspace = str(Path.cwd())
     approvals = []
@@ -402,7 +449,7 @@ def test_interactive_openrouter_edit_confirms_settlement_at_approval(coding, mon
     monkeypatch.setattr(REPLSession, "_prompt_turn_input", prompt)
     monkeypatch.setattr(REPLSession, "run", submit)
     result = invoke("run", "--engine", "lite", "--record-turns", "--budget", budget, "--model", f"router-fixture:{MODEL}",
-                    "--session", "fixture", "--no-tui")
+                    "--session", "fixture", "--no-tui", *launch)
     assert len(approvals) == 1
     [turn] = journal.streams(workspace, "coding")
     rows = journal.events(workspace, "coding", turn["id"])
@@ -414,6 +461,8 @@ def test_interactive_openrouter_edit_confirms_settlement_at_approval(coding, mon
     else:
         assert result.exit_code == 0 and "Updated the file." in result.output, result.output
         assert source.read_text() == "answer = 1\n" and len(wire) == len(accounting) == 2
+        assert rows[0]["body"]["budget_route"]["openrouter_quote"]["reasoning_effort"] == "low"
+        assert all(row["reasoning"] == {"effort": "low"} for row in wire)
 
 
 @pytest.mark.parametrize("mode", ["recover", "output_limit", "second_rejection", "resume", "interactive"])

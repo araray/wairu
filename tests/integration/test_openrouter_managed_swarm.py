@@ -18,6 +18,8 @@ def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_
 
     invoke, _, budget, source, wire, accounting, _ = coding
     source.write_text("one café\ntwo réglages\n")
+    router_script.update(reasoning={"supported_efforts": ["high", "low"]},
+                         catalog_parameters=["max_tokens", "tools", "reasoning"])
 
     def respond(body):
         feedback = [row for row in body["messages"] if row["role"] == "tool"]
@@ -29,7 +31,8 @@ def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_
                                        "function": {"name": "read_file_lines", "arguments": arguments}}]}, "tool_calls")]
 
     router_script["respond"] = respond
-    result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+    result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}?effort=low",
+                    "--model", f"router-fixture:{MODEL}?effort=high",
                     "--task", "Inspect both lines of fixture.py and report what you find.",
                     "--task", "Independently check both lines of fixture.py.")
     assert result.exit_code == 0, result.output
@@ -46,6 +49,9 @@ def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_
     assert {row["call"] for row in reads} == {"read"}
     assert all(row["confirmation"]["provider"] == "openrouter" and row["confirmation"]["spend_attempt"] for row in reads)
     assert len(wire) == len(accounting) == 6
+    assert sorted(row["reasoning"]["effort"] for row in wire) == ["high"] * 3 + ["low"] * 3
+    assert [reviewer["requested_route"]["openrouter_quote"]["reasoning_effort"]
+            for reviewer in (member, sibling)] == ["low", "high"]
     usage = read_swarm_usage(journal, workspace, batch, details=True)
     assert usage["settled"] == 6 * 357 and usage["held"] == 0 and usage["fee_calls"] == 6
     assert usage["reported_fees_usd"] == pytest.approx(6 * 0.0000003564)
@@ -57,6 +63,7 @@ def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_
     assert continued["state"] == "completed" and continued["agent_id"] == member["agent_id"]
     assert continued["requested_route"] == member["requested_route"]
     assert len(wire) == len(accounting) == 7
+    assert wire[-1]["reasoning"] == {"effort": "low"}
     assert "Recheck your conclusion" in wire[-1]["messages"][-1]["content"]
 
     router_script["prompt_price"] = "0.0000000357"

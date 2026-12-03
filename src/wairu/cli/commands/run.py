@@ -226,8 +226,8 @@ def run_command(
         effort = effort.casefold()
         if effort not in ("default", *EFFORTS):
             raise ConfigurationError(f"Choose --effort from default, {', '.join(EFFORTS)}.")
-        if is_auto_model(model) or (resume_turn is not None and not resume_route_override) or budget is not None or pool is not None:
-            raise ConfigurationError("--effort requires a new direct route. Choose the effort in a saved or budgeted route.")
+        if is_auto_model(model) or (resume_turn is not None and not resume_route_override) or pool is not None:
+            raise ConfigurationError("--effort requires a new direct route.")
     named_launch_route = None
     try:
         if route is None:
@@ -248,7 +248,9 @@ def run_command(
         and normalize_engine(engine) != "darwin"
     )
     exact_launch = effort is not None or qualified or split_route
-    direct_launch = route is None and budget is None and (resume_route_override or (exact_launch and resume_turn is None))
+    direct_launch = route is None and (budget is None or effort is not None) and (
+        resume_route_override or (exact_launch and resume_turn is None)
+    )
     if named_launch_route is not None:
         if engine is not None and normalize_engine(engine) != "lite":
             raise ConfigurationError("--route requires the Lite engine.")

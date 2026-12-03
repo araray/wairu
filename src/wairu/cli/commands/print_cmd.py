@@ -45,7 +45,7 @@ import threading
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from inspect import signature
 from pathlib import Path
@@ -453,12 +453,14 @@ def print_command(
         if effort not in ("default", *EFFORTS):
             print(f"Error: choose --effort from default, {', '.join(EFFORTS)}", file=sys.stderr)
             return EXIT_FATAL
-        if resume_turn is not None or budget is not None:
+        if resume_turn is not None or pool is not None:
             print("Error: --effort requires a new direct route", file=sys.stderr)
             return EXIT_FATAL
+        if budget is not None and effort == "default":
+            effort = None
     explicit_instance = provider is not None and (provider_default_model or record_turn or effective_engine != "darwin")
-    direct_route = resume_turn is None and budget is None and (
-        qualified or effort is not None or explicit_instance or key_from_dotenv is not None
+    direct_route = resume_turn is None and (
+        effort is not None or (budget is None and (qualified or explicit_instance or key_from_dotenv is not None))
     )
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
@@ -1138,6 +1140,7 @@ async def _run_headless(
     registry: Optional[Any] = None
     try:
         route_options = {}
+        managed_effort = None
         if direct_route:
             catalog = SimpleNamespace(config_path=config, _llmcore=llmcore, _model_catalogs={})
             provider = provider or llmcore.config.get("llmcore.default_provider")
@@ -1147,8 +1150,15 @@ async def _run_headless(
             try:
                 local_model = (model or llmcore.get_provider(provider).default_model) if opening_preview else model
                 selected_effort = saved_route.choice.effort if saved_route else effort
+                budgeted = bool((receipts and receipts.budget_id)
+                                or (direct_opening and direct_opening[0].get("budget_id"))
+                                or (opening_preview and opening_preview.get("budget_id")))
+                if budgeted and selected_effort is not None:
+                    if getattr(llmcore.get_provider(provider), "requires_explicit_managed_quote", False) is not True:
+                        raise ValueError("Budgeted reasoning effort requires a managed OpenRouter route")
+                    managed_effort = selected_effort
                 choice, listed_effort = await validate_launch_route(
-                    catalog, llmcore, provider, local_model, None if opening_preview else selected_effort,
+                    catalog, llmcore, provider, local_model, None if opening_preview or managed_effort else selected_effort,
                     scope=saved_route.scope if saved_route else None,
                     listed_effort=saved_route.listed_effort if saved_route else False,
                     verify_listed_effort=saved_route is not None and not recovering_route,
@@ -1166,8 +1176,11 @@ async def _run_headless(
                     raise UnsettledTurn("contract_changed", str(exc)) from None
                 raise
             provider, model = choice.provider, choice.model
-            route_options = {"provider": provider, "model": model, "manual_route": True,
-                             "effort": choice.effort, "listed_effort": listed_effort}
+            if managed_effort is not None:
+                choice = replace(choice, effort=managed_effort)
+            else:
+                route_options = {"provider": provider, "model": model, "manual_route": True,
+                                 "effort": choice.effort, "listed_effort": listed_effort}
             if direct_opening is not None:
                 opening, binding_fields = direct_opening
                 if (scope := provider_config_scope(llmcore, provider)) is None:
@@ -1191,7 +1204,7 @@ async def _run_headless(
         elif receipts and receipts.budget_id:
             guard, route = await bind_coding_spend(
                 llmcore, receipts, receipts.budget_id, provider=provider, model=model,
-                reactive=receipts.headless_context,
+                effort=managed_effort, reactive=receipts.headless_context,
             )
             schedule = await guarded_turn_schedule(llmcore, receipts, route)
             enrollment = {"spend_guard": guard, "member_route": route, "request_schedule": schedule}

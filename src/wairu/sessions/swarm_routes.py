@@ -102,7 +102,7 @@ class MemberRoute:
             from llmcore.providers.openrouter_spending import OpenRouterTextQuote
 
             quote = OpenRouterTextQuote.from_record(self.openrouter_quote)
-            if not (quote.local_tools and self.destination_revision and effort is None
+            if not (quote.local_tools and self.destination_revision and effort == getattr(quote, "reasoning_effort", None)
                     and (self.provider, self.instance, grant_model) == (quote.provider, quote.configured_instance, quote.model)
                     and grant_instance == self.instance):
                 raise ValueError("Managed OpenRouter coding requires a pinned local-function quote")
@@ -123,6 +123,7 @@ class MemberRoute:
             from llmcore.providers.openrouter_spending import OpenRouterTextQuote
 
             options["openrouter_quote"] = OpenRouterTextQuote.from_record(self.openrouter_quote)
+            return options
         if self.listed_effort:
             options["reasoning_effort"] = effort
         elif effort is not None:
@@ -155,9 +156,10 @@ def read_member_route(record: dict) -> WorkerRoute:
     if isinstance(record, dict):
         fields = set(record)
         native = fields - {"listed_effort"}
-        if fields == {"grant", "provider", "instance", "destination_revision", "openrouter_quote"}:
-            if record["openrouter_quote"] is not None:
-                return MemberRoute(**record)
+        if native == {"grant", "provider", "instance", "destination_revision", "openrouter_quote"} and (
+            record["openrouter_quote"] is not None and ("listed_effort" not in record or record["listed_effort"] is True)
+        ):
+            return MemberRoute(**record)
         if native in ({"grant", "provider"}, {"grant", "provider", "instance"},
                       {"grant", "provider", "instance", "destination_revision"}) and (
             "listed_effort" not in record or record["listed_effort"] is True
@@ -172,7 +174,7 @@ async def verify_worker_efforts(client, routes) -> None:
     """Confirm provider-listed levels before writing a new swarm admission."""
     required = {
         (route.instance, route.model, split_worker_route(route.grant)[2])
-        for route in routes if isinstance(route, MemberRoute) and route.listed_effort
+        for route in routes if isinstance(route, MemberRoute) and route.listed_effort and route.openrouter_quote is None
     }
     if not required:
         return
