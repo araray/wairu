@@ -207,7 +207,7 @@ class TestModelAutoCommand:
     def mock_session(self, monkeypatch) -> REPLSession:
         monkeypatch.setattr("wairu.credentials.configured_providers", lambda session: {})
         session = REPLSession(provider="ollama", model="qwen2.5:14b", enable_tui=False)
-        provider = SimpleNamespace(default_model="qwen2.5:14b")
+        provider = SimpleNamespace(default_model="qwen2.5:14b", get_name=lambda: "ollama")
         session._llmcore = SimpleNamespace(
             get_available_providers=lambda: ["ollama"],
             get_provider=lambda name: provider,
@@ -308,12 +308,16 @@ class TestRunProviderPinning:
         class _FakeREPL:
             fresh_conversation = None
             session_selection = None
+            startup_route_notice = ""
 
             def __init__(self, **kwargs: Any) -> None:
                 captured.update(kwargs)
 
             async def initialize(self) -> None:
                 pass
+
+            def get_session_info(self) -> dict[str, Any]:
+                return {"provider": captured["provider"], "model": captured["model"]}
 
             async def run(self) -> None:
                 pass
@@ -340,6 +344,8 @@ class TestRunProviderPinning:
         kwargs = await self._capture_repl_kwargs(monkeypatch, provider="ollama", model=None)
         assert kwargs["explicit_model"] is True
         assert kwargs["router_enabled"] is None
+        assert kwargs["launch_provider_default"] is True
+        assert kwargs.get("launch_effort") is None
 
     @pytest.mark.asyncio
     async def test_explicit_model_pins_session(self, monkeypatch):

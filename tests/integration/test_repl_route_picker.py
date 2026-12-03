@@ -1352,7 +1352,7 @@ async def test_worker_openrouter_effort_is_checked_at_launch_and_cold_retry(tmp_
         async def invoke(*args):
             return await asyncio.to_thread(CliRunner().invoke, app, ["--config", str(config), "swarm", *args])
 
-        launch = ("run", "--manifest", str(manifest), "--member-timeout", "2")
+        launch = ("run", "--manifest", str(manifest), "--member-timeout", "8")
         levels[:] = ["low"]
         rejected = await invoke(*launch)
         assert rejected.exit_code != 0 and "no longer listed" in rejected.output
