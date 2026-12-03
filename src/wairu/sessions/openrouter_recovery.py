@@ -8,6 +8,12 @@ from wairu.sessions.managed_accounting import recover_with_accounting_wait
 from wairu.sessions.spending import BudgetLedger
 
 
+class OpenRouterReconciliationError(ValueError):
+    def __init__(self, outcome: str, message: str):
+        super().__init__(message)
+        self.outcome = outcome
+
+
 async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=None, capture=None, exchange=None,
                                       session_keys=None, provider=None, wait_seconds=None, after_dispatch=False,
                                       lookup_observer=None):
@@ -26,7 +32,9 @@ async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=No
         if identifier is None or captured["instance"] != instance:
             raise ValueError("The trace exchange did not confirm a generation from the recorded provider instance.")
     if identifier is None:
-        raise ValueError("This hold has no saved lookup ID. Supply a matching retained trace exchange.")
+        raise OpenRouterReconciliationError(
+            "trace_required", "This hold has no saved lookup ID. Supply a matching retained trace exchange.",
+        )
     if generation_fingerprint(identifier) != report["receipt"]["openrouter_generation_sha256"]:
         raise ValueError("The lookup ID differs from the generation bound to this attempt.")
 
@@ -55,19 +63,56 @@ async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=No
             async with open_provider_instance(instance, settings, session_keys=session_keys) as active_provider:
                 evidence = await read_charge(active_provider)
     except OpenRouterAccountingPending:
-        raise ValueError("OpenRouter has no accounting record yet. The reservation remains held.") from None
+        raise OpenRouterReconciliationError(
+            "pending", "OpenRouter has no accounting record yet. The reservation remains held.",
+        ) from None
     except TimeoutError:
-        raise ValueError("OpenRouter accounting timed out. The reservation remains held.") from None
+        raise OpenRouterReconciliationError(
+            "pending", "OpenRouter accounting timed out. The reservation remains held.",
+        ) from None
     except (CredentialError, LLMCoreError) as exc:
         status = getattr(exc, "status_code", None)
         if status == 404:
-            raise ValueError("OpenRouter has no accounting record yet. The reservation remains held.") from None
+            raise OpenRouterReconciliationError(
+                "pending", "OpenRouter has no accounting record yet. The reservation remains held.",
+            ) from None
         if status in {401, 403} or isinstance(exc, CredentialError):
-            raise ValueError("OpenRouter rejected the lookup. Check the recorded instance's credential.") from None
-        raise ValueError("Could not read the verified charge from the recorded OpenRouter instance.") from None
+            raise OpenRouterReconciliationError(
+                "credential_error", "OpenRouter rejected the lookup. Check the recorded instance's credential.",
+            ) from None
+        raise OpenRouterReconciliationError(
+            "lookup_failed", "Could not read the verified charge from the recorded OpenRouter instance.",
+        ) from None
     await asyncio.to_thread(ledger.finish, budget, report["owner"], attempt, None, None, charge=evidence)
     settled, _ = await asyncio.to_thread(ledger.openrouter_attempt, budget, attempt)
     return settled
+
+
+async def reconcile_openrouter_budget(ledger, budget, *, config_path=None):
+    """Check each outstanding managed hold once using its recorded instance."""
+    from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING
+
+    snapshot = await asyncio.to_thread(ledger.status, budget, attempts=True)
+    results = []
+    for attempt in snapshot["attempts"]:
+        quote = attempt["quote"]
+        if attempt["state"] != "unknown" or quote.get("charge_basis") != OPENROUTER_MANAGED_BILLING:
+            continue
+        row = {"id": attempt["id"], "configured_instance": quote["configured_instance"]}
+        if not (attempt["receipt"] or {}).get("openrouter_generation_sha256"):
+            results.append({**row, "outcome": "unbound"})
+            continue
+        try:
+            charge = await reconcile_openrouter_charge(ledger, budget, row["id"],
+                                                       config_path=config_path, wait_seconds=0)
+        except OpenRouterReconciliationError as exc:
+            results.append({**row, "outcome": exc.outcome, "message": str(exc)})
+        except ValueError:
+            results.append({**row, "outcome": "rejected", "message": "The record did not match the saved charge."})
+        else:
+            results.append({**row, "outcome": charge["state"], "settled": charge["settled"]})
+    balance = await asyncio.to_thread(ledger.status, budget)
+    return {**balance, "attempts": results}
 
 
 @dataclass(frozen=True)

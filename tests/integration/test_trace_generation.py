@@ -169,3 +169,69 @@ def test_reconcile_a_historical_hold_from_a_retained_exchange(tmp_path, monkeypa
     result = cli([*command, "--capture", str(path), "--exchange", "1.1"])
     assert result["attempt"]["settled"] == 357 and generation not in json.dumps(result)
     assert requests == [("GET", "/api/v1/generation")] and ledger.status(budget)["held"] == 0
+
+
+def test_reconcile_budget_checks_each_bound_hold_once_and_preserves_other_holds(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    from llmcore.providers.openrouter_endpoint_prices import OpenRouterEndpointPrice
+    from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    key = "fixture-only-account-key"
+    monkeypatch.setenv("WAIRU_FIXTURE_GENERATION_KEY", key)
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[providers.router-lab]\ntype="openrouter"\napi_key_env_var="WAIRU_FIXTURE_GENERATION_KEY"\n')
+    journal = default_journal()
+    ledger = BudgetLedger(journal, str(tmp_path))
+    budget = ledger.create(100_000, 16)
+    endpoint = OpenRouterEndpointPrice(
+        "team/model", "fixture/fp4", "Fixture", 256, 32, ("max_tokens",),
+        (("prompt", Decimal("0.0000000356")), ("completion", Decimal("0.0000000815"))),
+    )
+    quote = OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 16, configured_instance="router-lab")
+    owner = "coding/fixture"
+    generation_ids = {"pending": "gen-still-private", "ready": "gen-already-published", "legacy": "gen-trace-only"}
+    for attempt in ("pending", "ready", "legacy", "unbound", "in-flight"):
+        ledger.reserve(budget, owner, attempt, quote, dispatch=True)
+        if generation := generation_ids.get(attempt):
+            ledger.bind_openrouter_generation(budget, owner, attempt, generation)
+        elif attempt == "unbound":
+            ledger.finish(budget, owner, attempt, None, None)
+    with journal.transaction(write=True) as db:
+        db.execute("DELETE FROM openrouter_pending_charges WHERE budget=? AND attempt='legacy'", (budget,))
+
+    requests = []
+    pending_status = 404
+
+    def respond(request):
+        generation = request.url.params["id"]
+        requests.append(generation)
+        assert request.method == "GET" and request.url.path == "/api/v1/generation"
+        if generation == generation_ids["pending"] and pending_status != 200:
+            return pending_status, {"error": {"message": "not published"}}
+        return 200, {"data": {"id": generation, "model": endpoint.model, "provider_name": "Fixture",
+                             "total_cost": 0.0000003564, "is_byok": False, "cancelled": False,
+                             "native_tokens_prompt": 10, "native_tokens_completion": 3}}
+
+    intercept_requests(monkeypatch, respond)
+    command = ["--config", str(profile), "budget", "reconcile", budget]
+    assert CliRunner().invoke(app, [*command, "--capture", str(profile), "--exchange", "1.1"]).exit_code == 2
+    result = cli(command)
+    assert {row["id"]: row["outcome"] for row in result["attempts"]} == {
+        "pending": "pending", "ready": "settled", "legacy": "trace_required", "unbound": "unbound",
+    }
+    assert result["held"] == 4 * quote.ceiling_nusd and result["settled"] == 357
+    assert requests == [generation_ids["pending"], generation_ids["ready"]]
+    assert all(private not in json.dumps(result) for private in (key, *generation_ids.values()))
+
+    pending_status = 200
+    resumed = cli(command)
+    assert resumed["held"] == 3 * quote.ceiling_nusd and resumed["settled"] == 714
+    assert all(row["id"] != "ready" for row in resumed["attempts"])
+    assert requests == [generation_ids["pending"], generation_ids["ready"], generation_ids["pending"]]

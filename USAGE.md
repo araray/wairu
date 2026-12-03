@@ -3587,19 +3587,22 @@ empty response. The diagnostic follows a saved reply through `council resume`.
 wairu council resume COUNCIL_ID
 ```
 
-For accounting work on its own, find the attempt ID with
-`budget show --attempts` and reconcile it from the original workspace
-using the same provider profile.
+Use the original workspace and provider profile to reconcile accounting
+without opening the saved turns. Omit the attempt ID to check all pending
+managed OpenRouter holds in the budget once.
 
 ```sh
+wairu budget reconcile BUDGET_ID
 wairu budget reconcile BUDGET_ID ATTEMPT_ID
 ```
 
-The command queries the generation already bound to the attempt and updates
-its spending receipt. For a historical hold with a saved fingerprint and
-no lookup ID, add `--capture FILE --exchange ATTEMPT.EXCHANGE` to use a
-matching retained private trace. A hold with no bound generation still
-requires evidence from the provider.
+The budget-wide check reports each pending attempt's outcome and the updated
+balance. An unavailable generation stays held while the check moves to the
+next attempt. The single-attempt command checks the bound generation and
+briefly waits for the record to appear. For a historical hold with a saved
+fingerprint and no lookup ID, select the attempt and add `--capture FILE
+--exchange ATTEMPT.EXCHANGE` to use a matching retained private trace. A hold
+with no bound generation still requires evidence from the provider.
 
 If the remaining balance blocks recovery, raise the total limit on the
 same budget and then resume the saved worker or session.

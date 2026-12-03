@@ -79,18 +79,26 @@ def list_budgets() -> None:
 
 @app.command("reconcile")
 def reconcile(
-    ctx: typer.Context, budget_id: str, attempt_id: str,
+    ctx: typer.Context, budget_id: str,
+    attempt_id: str | None = typer.Argument(
+        None, help="Check just this attempt. Omit to check all pending OpenRouter charges once.",
+    ),
     capture: Path | None = typer.Option(None, "--capture", help="Retained private trace for an older attempt."),
     exchange: str | None = typer.Option(None, "--exchange", help="Select ATTEMPT.EXCHANGE in the private trace."),
 ) -> None:
-    """Verify and settle a bound OpenRouter charge without resending inference."""
-    from wairu.sessions.openrouter_recovery import reconcile_openrouter_charge
+    """Settle available OpenRouter charges without resending inference."""
+    from wairu.sessions.openrouter_recovery import reconcile_openrouter_budget, reconcile_openrouter_charge
 
     try:
         if (capture is None) != (exchange is None):
             raise ValueError("Use --capture FILE and --exchange ATTEMPT.EXCHANGE together.")
+        if capture is not None and attempt_id is None:
+            raise ValueError("Select a spending attempt when reconciling a retained trace exchange.")
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
         config = (ctx.obj or {}).get("config_path")
+        if attempt_id is None:
+            typer.echo(json.dumps(asyncio.run(reconcile_openrouter_budget(ledger, budget_id, config_path=config))))
+            return
         report = asyncio.run(reconcile_openrouter_charge(
             ledger, budget_id, attempt_id, config_path=config, capture=capture, exchange=exchange,
         ))
