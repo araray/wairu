@@ -1220,11 +1220,21 @@ tariff and native function support without sending a model request. Pass
 `--endpoint TAG` to inspect a different public catalog entry.
 
 Wairu rechecks the exact endpoint price before each model request and confirms
-the generation's managed charge before releasing tools. An unconfirmed charge
-leaves a hold and stops the turn. The pinned route uses text input and local
-functions. Select an ordinary route for pool routing or effort overrides.
+the generation's managed charge before releasing tools. When OpenRouter is
+late publishing a charge for a saved reply, Wairu polls for that generation
+without resending the prompt. The pinned route uses text input and local
+functions. Use an effort level the selected endpoint advertises.
 OpenRouter requests billed through bring-your-own-key are ineligible for this
 budget mode.
+
+New budgets allow up to 180 seconds of saved-reply accounting recovery in
+recorded coding turns and managed swarm workers. Set a different limit with
+`wairu budget create --usd 0.25 --accounting-wait-seconds 240`. Budget output
+reports the effective value in `accounting_wait_seconds`. Existing budgets
+without a stored value use the original 95-second policy. A value of 0 skips
+polling after the first lookup. Resuming explicitly still checks once. If the
+window ends before verification, Wairu keeps the hold and the saved reply for
+the next resume. Ctrl+C or a swarm member deadline can end the wait earlier.
 
 Enable `[wairu.compaction] reactive = true` to recover once from a typed
 OpenRouter context rejection before streaming starts. Wairu keeps the same
@@ -3515,9 +3525,11 @@ wairu swarm usage BATCH_ID --attempts
 The roster pins each worker’s endpoint quote. A worker’s read becomes usable
 as evidence after the model receives it in a later request with a verified
 charge. A resumed worker can reuse a saved proposal and its original
-settlement. Add `?effort=LEVEL` to a managed OpenRouter worker route to
-select an advertised level. The worker keeps that choice across follow-up
-rounds and resume.
+settlement. While the charge is pending, other workers can use the inference
+slot. The budget's `accounting_wait_seconds` and the member deadline limit
+how long the worker looks for its charge. Add `?effort=LEVEL` to a managed
+OpenRouter worker route to select an advertised level. The worker keeps that
+choice across follow-up rounds and resume.
 
 #### Give a reviewer a provider pool
 
