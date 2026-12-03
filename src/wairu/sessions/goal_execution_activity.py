@@ -103,6 +103,7 @@ def _worker_observations_in(db, journal, workspace, turns, before_event):
         "tool_timing": summarize_intervals(intervals),
         "context_pressure": counts["context.pressure"], "context_compactions": counts[WORKER_COMPACTION_EVENT],
         "context_rejections": counts["attempt.context_rejected"],
+        "context_retries": counts["context.retry.prepared"], "context_retry_stops": counts["context.retry.stopped"],
         **({"compaction_token_delta": {"estimated_tokens": sum(compaction_deltas), "measured": len(compaction_deltas)}}
            if compaction_deltas else {}),
     }

@@ -261,7 +261,7 @@ def _journal_timeline(journal, workspace, stream, category, needed):
 def project_coding_timeline(rows, needed=()):
     """Project safe receipt metadata, retaining full bodies only for selected links."""
     entries, receipts, proposals, effect_starts, requests, decisions = {}, {}, {}, {}, {}, {}
-    started_at = {}
+    started_at, model_starts = {}, {}
     tail = 0
     for row in rows:
         tail, kind, body = row["seq"], row["kind"], row["body"]
@@ -283,6 +283,7 @@ def project_coding_timeline(rows, needed=()):
             if body.get("independent") is True:
                 entry["independent"] = True
         if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
+            model_starts.pop(step, None)
             if body.get("stream_finish_reason") == "length":
                 entry["outcome"] = "output limit reached"
             calls = body.get("calls")
@@ -316,12 +317,33 @@ def project_coding_timeline(rows, needed=()):
                 entry["outcome"] = body["state"]
         elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:
             entry["memory_recall"] = recall
-        elif kind == "attempt.context_rejected" and body.get("request_not_sent") is True:
-            entry["request_not_sent"] = True
+        elif kind == "attempt.context_rejected":
+            if "step" in entry and _same_model_start(entries, source := model_starts.pop(step, None), step):
+                entry["original_attempt_sequence"] = source
+            if body.get("request_not_sent") is True:
+                entry["request_not_sent"] = True
             if isinstance(rejection := body.get("rejection"), dict):
+                measured = {key: rejection[key] for key in ("input_tokens", "input_bytes", "context_window", "reserved_tokens")
+                            if type(rejection.get(key)) is int and 0 <= rejection[key] < 2**63}
+                if measured:
+                    entry["context_rejection"] = measured
                 for field in ("image_count", "image_encoded_bytes", "offload_count"):
                     if type(rejection.get(field)) is int and 0 <= rejection[field] <= 2**63 - 1:
                         entry[field] = rejection[field]
+        elif kind == "context.retry.prepared" and "step" in entry:
+            rejection = body.get("rejection_sequence")
+            if type(rejection) is int:
+                previous = entries.get(rejection, {})
+                if previous.get("kind") == "attempt.context_rejected" and previous.get("step") == step:
+                    entry["rejection_sequence"] = rejection
+                    if isinstance(handoff := body.get("handoff"), dict) and isinstance(ids := handoff.get("source_ids"), list):
+                        entry["context_retry"] = {"projection": "history", "source_messages": len(ids)}
+                    elif isinstance(body.get("feedback"), dict):
+                        entry["context_retry"] = {"projection": "feedback", "tool_results": len(body["feedback"])}
+                    elif isinstance(body.get("target"), str):
+                        entry["context_retry"] = {"projection": "route"}
+        elif kind == "context.retry.stopped" and _same_model_start(entries, source := body.get("attempt_sequence"), step):
+            entry["original_attempt_sequence"] = source
         elif kind == "recovery.blocked":
             state = body.get("state")
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
@@ -358,6 +380,13 @@ def project_coding_timeline(rows, needed=()):
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
         if kind == "attempt.started":
+            if "step" in entry:
+                model_starts[step] = tail
+            context_retry = body.get("context_retry_sequence")
+            if "step" in entry and type(context_retry) is int:
+                recovery = entries.get(context_retry, {})
+                if recovery.get("kind") == "context.retry.prepared" and recovery.get("step") == step and "rejection_sequence" in recovery:
+                    entry["context_retry_sequence"] = context_retry
             if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft"):
                 entry["worker_synthesis"] = body["worker_synthesis"]
             pressure = body.get("pressure_sequence")
@@ -894,6 +923,17 @@ def format_timeline_entry(entry):
         lines.append(f"  {format_resource_usage(usage)}")
     if "image_count" in entry and "offload_count" in entry:
         lines.append(f"  Image occurrences · {entry['image_count']} present · {entry['offload_count']} to offload")
+    if measured := entry.get("context_rejection"):
+        units = (("input_bytes", "input bytes"), ("input_tokens", "estimated input tokens"),
+                 ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"))
+        lines.append("  Rejected input · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
+    if retry := entry.get("context_retry"):
+        parts = [retry["projection"]]
+        if "source_messages" in retry:
+            parts.append(f"{retry['source_messages']:,} source messages")
+        if "tool_results" in retry:
+            parts.append(f"{retry['tool_results']:,} tool results")
+        lines.append("  Retry projection · " + " · ".join(parts))
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
         lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
@@ -930,6 +970,7 @@ def format_timeline_entry(entry):
                        ("late_at", "Late after pause"), ("owner_boundary_sequence", "Owner boundary"),
                        ("retry_sequence", "Retry authorization"), ("prior_start_sequence", "Prior request start"),
                        ("retry_authorized_sequence", "Retry authorized at"),
+                       ("rejection_sequence", "Context rejection"), ("context_retry_sequence", "Context retry preparation"),
                        ("pressure_sequence", "History compaction decision"),
                        ("rolling_cut_sequence", "Active history handoff"),
                        ("start_sequence", "Request start"), ("return_sequence", "Request result"),

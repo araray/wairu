@@ -539,6 +539,9 @@ def _format_execution_activity(activity):
         if delta := worker.get("compaction_token_delta"):
             lines.append(f"  Compaction · {delta['estimated_tokens']:+,} estimated tokens · "
                          f"{delta['measured']:,}/{worker['context_compactions']:,} measured")
+        if worker.get("context_rejections"):
+            lines.append(f"  Context recovery · {worker['context_rejections']:,} rejected · "
+                         f"{worker['context_retries']:,} prepared · {worker['context_retry_stops']:,} stopped")
     for phase in activity.get("check_activity", {}).values():
         lines.extend(_format_verifier_check(check) for check in phase["checks"])
     return lines

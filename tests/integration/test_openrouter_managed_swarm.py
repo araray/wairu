@@ -78,6 +78,112 @@ def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_
         read_swarm_usage(journal, workspace, batch, details=True)
 
 
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="cuts a coordinator before dispatching its saved retry")
+def test_openrouter_worker_recovers_a_rejected_continuation_opening(coding, router_script, monkeypatch):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+    from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
+    from wairu.sessions.swarm_usage import read_swarm_usage
+
+    if not getattr(LLMCore, "supports_managed_openrouter_context_recovery", False):
+        pytest.skip("Requires managed OpenRouter context recovery")
+    invoke, _, budget, source, wire, accounting, _ = coding
+    source.write_text("historical fixture line " * 420 + "\n")
+    with source.with_name("wairu.toml").open("a") as settings:
+        settings.write('\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n')
+    followup = "Reconsider the original conclusion from your saved evidence."
+
+    def respond(body):
+        messages = body["messages"]
+        if len(wire) == 1:
+            args = json.dumps({"path": "fixture.py", "offset": 1, "limit": 1})
+            return 200, [({"tool_calls": [{"index": 0, "id": "read", "type": "function",
+                                           "function": {"name": "read_file_lines", "arguments": args}}]}, "tool_calls")]
+        if len(wire) == 2:
+            assert any(row.get("tool_call_id") == "read" for row in messages)
+            return 200, [({"content": "Original evidence reviewed. GOAL_COMPLETE"}, "stop")]
+        if len(wire) == 3:
+            assert followup in messages[-1]["content"]
+            return 400, {"code": 400, "message": "Controlled limit response",
+                         "metadata": {"error_type": "context_length_exceeded"}}
+        assert len(wire) == 4 and messages[-1] == wire[-2]["messages"][-1]
+        assert len(json.dumps(messages)) < len(json.dumps(wire[-2]["messages"]))
+        return 200, [({"content": "Reopened the saved evidence. GOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+                    "--task", "Read the original fixture and summarize the first line.")
+    assert result.exit_code == 0, result.output
+    journal, workspace = default_journal(), str(Path.cwd())
+    original = json.loads(result.stdout)["batch_id"]
+    [member] = read_swarm(journal, workspace, original)["members"]
+    assert member["state"] == "completed" and len(wire) == len(accounting) == 2
+
+    context = multiprocessing.get_context("fork")
+    saved = context.Event()
+    observed = source.with_name("before-context-retry.json")
+    record = RecordedWorkerTurn.add
+
+    async def interrupt(self, kind, *args, **kwargs):
+        await record(self, kind, *args, **kwargs)
+        if kind == "context.retry.prepared":
+            observed.write_text(json.dumps({"request": wire[-1], "accounting": accounting}))
+            saved.set()
+            await asyncio.Event().wait()
+
+    with monkeypatch.context() as cut:
+        cut.setattr(RecordedWorkerTurn, "add", interrupt)
+        process = context.Process(target=invoke, args=("swarm", "follow", member["agent_id"], followup))
+        process.start()
+        try:
+            assert saved.wait(25), f"The worker did not save the opening retry (exit {process.exitcode})"
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join(10)
+    stopped = json.loads(observed.read_text())
+    assert stopped["accounting"] == accounting
+    wire.append(stopped["request"])
+    [batch] = [row["id"] for row in journal.streams(workspace, "swarm") if row["id"] != original]
+    resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "1")
+    assert resumed.exit_code == 0, resumed.output
+    [continued] = read_swarm(journal, workspace, batch)["members"]
+    assert continued["state"] == "completed", continued.get("result")
+    assert continued["agent_id"] == member["agent_id"] and continued["requested_route"] == member["requested_route"]
+    assert len(read_receipts(journal, workspace, original)) == 1 and not read_receipts(journal, workspace, batch)
+    assert len(wire) == 4 and accounting == [f"gen-tool-fixture-{n}" for n in (1, 2, 4)]
+    assert wire[2]["provider"] == wire[3]["provider"]
+    usage = read_swarm_usage(journal, workspace, batch, details=True)
+    assert usage["states"] == {"settled": 1, "unknown": 1} and usage["fee_calls"] == 1
+    timeline = inspect_swarm_timeline(journal, workspace, batch)
+    worker_events = timeline["worker_events"]
+    before, after = [event for event in worker_events if event["kind"] == "attempt.started"]
+    [rejected] = [event for event in worker_events if event["kind"] == "attempt.context_rejected"]
+    [prepared] = [event for event in worker_events if event["kind"] == "context.retry.prepared"]
+    assert rejected["original_attempt_sequence"] == before["sequence"]
+    assert prepared["rejection_sequence"] == rejected["sequence"]
+    assert after["context_retry_sequence"] == prepared["sequence"]
+    assert prepared["context_retry"]["projection"] == "history" and prepared["context_retry"]["source_messages"] > 0
+    before_bytes = rejected["context_rejection"]["input_bytes"]
+    [route] = after["provider_diagnostics"]["routes"]
+    after_bytes = route["native_input"]["input_bytes"]
+    assert 0 < after_bytes < before_bytes
+    text = format_swarm_timeline(timeline)
+    assert f"Context rejection · journal #{rejected['sequence']}" in text
+    assert f"Context retry preparation · journal #{prepared['sequence']}" in text
+    assert "historical fixture line" not in json.dumps(timeline)
+    source.with_name("openrouter-worker-context-recovery.json").write_text(json.dumps({
+        "route": continued["requested_route"]["instance"], "endpoint": ENDPOINT,
+        "input_bytes": {"rejected": before_bytes, "retry": after_bytes},
+        "request_cursors": {"rejected": before["sequence"], "rejection": rejected["sequence"],
+                            "prepared_retry": prepared["sequence"], "retry": after["sequence"]},
+        "spend_states": usage["states"], "accounted_generations": accounting, "worker_state": continued["state"],
+    }, indent=2) + "\n")
+
+
 def test_openrouter_swarm_rejects_an_endpoint_without_native_tools(coding, router_script):
     invoke, _, budget, _, wire, accounting, _ = coding
     router_script["catalog_parameters"] = ["max_tokens"]

@@ -929,6 +929,13 @@ app()
     assert retry["body"]["rejection_sequence"] == rejected[0]["seq"]
     assert len([row for row in events if row["kind"] == "effect.started"]) == (2 if rejected_again else 3)
     from wairu.sessions.coding_handoff import CATEGORY
+    from wairu.sessions.verified_goals import verified_goal_command
+
+    history = verified_goal_command(journal, str(workspace), session, "history")
+    [activity] = [item["execution_activity"] for item in history["events"] if item["event"] == "goal.round.settled"]
+    worker = activity["worker"]
+    assert worker["context_rejections"] == len(rejected) and worker["context_retries"] == 1
+    assert worker["context_retry_stops"] == int(rejected_again)
 
     if rejected_again:
         assert any(row["kind"] == "context.retry.stopped" for row in events)

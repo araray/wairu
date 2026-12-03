@@ -668,6 +668,8 @@ rejection. Wairu keeps the admitted route, current assignment, and tool
 feedback. It journals the smaller history cut before retrying. A second
 rejection or an unavailable cut stops the worker. `goal status` and
 `goal watch` show the rejection and saved retry, including after a restart.
+`swarm timeline` links the rejected request and the retry. Goal history shows
+how many requests were rejected, prepared for retry, and stopped.
 
 Fresh verified goal workers can use `glob` and `grep` in their assigned
 checkout when the workspace and persona permit them. A grep hit carries
