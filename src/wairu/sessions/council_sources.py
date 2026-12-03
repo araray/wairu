@@ -335,9 +335,11 @@ def inspect_claim_worker_read(row, origin):
     report = inspect_read_evidence(default_journal(), str(Path.cwd().resolve()), origin["batch"], origin["id"],
                                    member=origin["member"])
     receipt = report["receipt"]
+    committed = receipt.get("committed_source")
     passage = row["original"]
     if (
         not receipt["confirmation"] or passage["source"] != receipt["source"]
+        or (committed and origin.get("commit") != committed["commit"])
         or hashlib.sha256(passage["text"].encode()).hexdigest() != passage["content_sha256"]
         or any(receipt[key] != origin[key] for key in ("batch", "id", "member", "generation", "request", "call", "confirmation"))
     ):
@@ -455,6 +457,11 @@ def freeze_sources(
         expected = {receipts[key]["revision"] for selection in ranges if (key := _receipt_key(selection))}
         if len(expected) > 1:
             raise ValueError(f"Worker reads reference different file revisions: {source}")
+        committed = [receipts[key]["committed_source"] for selection in ranges
+                     if (key := _receipt_key(selection)) and "committed_source" in receipts[key]]
+        for origin in committed:
+            if commit != origin["commit"]:
+                raise ValueError(f"Use --source-ref {origin['commit']} for the committed worker read of {source}")
         windows = [_coordinates(selection, receipts) for selection in ranges]
         scan_options = {"stop": stop, "expected_revision": next(iter(expected), None)}
         if workspace:
@@ -465,6 +472,8 @@ def freeze_sources(
             size, revision = _blob(commit, source, max_mib=max_mib)
             if size is None:
                 raise ValueError(f"Missing cited source {source}")
+            if any(origin["blob"] != revision for origin in committed):
+                raise ValueError(f"Git blob differs from the committed worker read of {source}")
             passages, _ = _scan_blob(source, revision, size, windows, **scan_options)
         for selection, span in zip(ranges, passages, strict=True):
             if isinstance(span, JsonSelectionError):

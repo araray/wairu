@@ -10,6 +10,7 @@ from wairu.sessions.managed_source import read_committed_blob
 from wairu.sessions.session_plans import trusted_plan_read
 
 REVIEW_FILE_READER = "read_review_file"
+REVIEW_SOURCE_RECEIPTS = 1
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _FILE_LIMIT = 1024 * 1024
@@ -26,6 +27,12 @@ def valid_review_commits(value):
 
 
 def reviewed_commits(opened):
+    if "review_source_receipts" in opened and (
+        type(opened["review_source_receipts"]) is not int
+        or opened["review_source_receipts"] != REVIEW_SOURCE_RECEIPTS
+        or "review_commits" not in opened
+    ):
+        raise ValueError("Invalid committed source receipt policy")
     if "review_commits" not in opened:
         return None
     commits = opened["review_commits"]
@@ -36,6 +43,14 @@ def reviewed_commits(opened):
     ):
         raise ValueError("Invalid recorded Git review commits")
     return commits
+
+
+def valid_committed_source(source, commits):
+    side, commit, blob = (source.get(field) for field in ("side", "commit", "blob"))
+    return (
+        side in ("base", "head") and commit == commits[side]
+        and isinstance(blob, str) and bool(_OID.fullmatch(blob)) and len(blob) == len(commit)
+    )
 
 
 def bind_review_files(workspace, scoped, commits):

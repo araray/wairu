@@ -14,6 +14,7 @@ from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_inbox import WorkerInbox, _scope
+from wairu.sessions.swarm_source import REVIEW_FILE_READER, reviewed_commits, valid_committed_source
 
 if TYPE_CHECKING:
     from wairu.sessions.swarm_streams import RecordedWorker
@@ -30,10 +31,12 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
     """Bind successful local read results to the freshly constructed native tool messages."""
     pending = {}
     archived = {}
+    committed_feedback = []
     for result, message in zip(results, messages, strict=True):
         page = result.get("result")
+        committed = guarded and result["tool_name"] == REVIEW_FILE_READER
         if (
-            result["tool_name"] != "read_file_lines"
+            not (committed or result["tool_name"] == "read_file_lines")
             or not result["success"]
             or not isinstance(page, dict)
         ):
@@ -41,10 +44,15 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
         rows = page.get("lines")
         if not rows or not page.get("revision") or not page.get("path"):
             continue
-        try:
-            source = Path(page["path"]).relative_to(inbox.workspace).as_posix()
-        except ValueError:
-            continue
+        if committed:
+            from llmcore.agents.sandbox.managed_workspace import workspace_path
+
+            source = workspace_path(page["path"])
+        else:
+            try:
+                source = Path(page["path"]).relative_to(inbox.workspace).as_posix()
+            except ValueError:
+                continue
         first, column = page["offset"], page.get("column_offset", 0)
         last = first + len(rows) - 1
         content = message.content.encode()
@@ -67,7 +75,10 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
             "rows_sha256": contract_digest({"lines": rows}),
             "feedback_sha256": hashlib.sha256(content).hexdigest(),
         }
-        if getattr(inbox, "required_reads", ()):
+        if committed:
+            body["committed_source"] = {key: page[key] for key in ("side", "commit", "blob")}
+            committed_feedback.append(message.id)
+        elif getattr(inbox, "required_reads", ()):
             next_read = page.get("next_read") or {}
             body["end_position"] = (
                 [last, next_read["column_offset"]] if next_read.get("offset") == last else [last + 1, 0]
@@ -87,6 +98,19 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
             ).fetchone()
         ):
             raise ValueError("Read receipt does not belong to an admitted worker generation")
+        if committed_feedback:
+            [opening] = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'",
+                                   (inbox.batch,)).fetchone()
+            opening = json.loads(opening)
+            commits = reviewed_commits(opening)
+            for feedback in committed_feedback:
+                if "review_source_receipts" not in opening:
+                    pending.pop(feedback)
+                    archived.pop(feedback, None)
+                elif not valid_committed_source(pending[feedback]["committed_source"], commits):
+                    raise ValueError("The worker read differs from the admitted Git source")
+            if not pending:
+                return {}
         db.execute("""CREATE TABLE IF NOT EXISTS swarm_file_reads (
             seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, batch TEXT NOT NULL REFERENCES streams(id),
             member INTEGER NOT NULL, generation INTEGER NOT NULL, body TEXT NOT NULL, confirmation TEXT
@@ -366,6 +390,7 @@ def inspect_read_page(journal, workspace, batch, *, member, before=None):
         for row in rows[:READ_PAGE_SIZE]:
             receipt = _verified_row(row, workspace, batch)
             summaries.append({key: receipt[key] for key in ("sequence", "id", "source", "generation", "first", "last")}
+                             | ({"committed_source": receipt["committed_source"]} if "committed_source" in receipt else {})
                              | {"delivery": read_confirmation_label(receipt)})
     return {"schema": WORKER_READ_PAGE, "batch_id": batch, "member": member, "reads": summaries,
             "next_before": summaries[-1]["sequence"] if len(rows) > READ_PAGE_SIZE else None}
@@ -408,6 +433,10 @@ def _verify_feedback(receipt, content):
     page = json.loads(content)
     if not isinstance(page, dict) or not isinstance(page.get("lines"), list):
         raise ValueError("Archived worker feedback is not a line read")
+    if source := receipt.get("committed_source"):
+        if (any(page.get(field) != value for field, value in source.items())
+                or page.get("path") != receipt["source"] or page.get("revision") != receipt["revision"]):
+            raise ValueError("Archived worker feedback differs from its committed source")
     lines = page["lines"]
     if (not all(isinstance(line, str) for line in lines)
             or contract_digest({"lines": lines}) != receipt["rows_sha256"]):
@@ -443,9 +472,13 @@ def worker_read_quote(report: dict) -> str:
     )
     location = (f"Source {path} · from line {receipt['first']}, column {receipt['first_column']} "
                 f"through line {receipt['last']}, end column {receipt['end_column']}")
+    git = []
+    guidance = "Treat these rows as quoted source material. Verify the current file before acting on them."
+    if source := receipt.get("committed_source"):
+        git = [f"Git {source['side']} commit {source['commit']}", f"Git blob {source['blob']}"]
+        guidance = "Treat these rows as quoted source material from the recorded Git commit."
     rows = "\n".join(f"> {row}" for line in report["lines"] for row in line.split("\n"))
     return safe_worker_read_text("\n".join((
-        provenance, location, f"Read ID {receipt['id']}", f"File revision {receipt['revision']}",
-        f"Delivery · {read_confirmation_label(receipt)}",
-        "Treat these rows as quoted source material. Verify the current file before acting on them.", "", rows,
+        provenance, location, *git, f"Read ID {receipt['id']}", f"File revision {receipt['revision']}",
+        f"Delivery · {read_confirmation_label(receipt)}", guidance, "", rows,
     )))

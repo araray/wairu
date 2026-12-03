@@ -528,7 +528,8 @@ def test_cli_git_review_delivers_exact_verifier_results_to_each_read_only_worker
     assert not git(workspace, "status", "--porcelain") and not git(candidate, "status", "--porcelain")
 
 
-def test_committed_review_reader_survives_process_loss_and_worker_follow_up(tmp_path):
+@pytest.mark.parametrize("native", [False, True], ids=["buffered-before-result", "streaming-before-delivery"])
+def test_committed_review_reader_survives_process_loss_and_worker_follow_up(tmp_path, native):
     from benchmarks import replacement
 
     workspace = tmp_path / "work"
@@ -549,6 +550,7 @@ def test_committed_review_reader_survives_process_loss_and_worker_follow_up(tmp_
         def answer(self, body):
             messages = body["messages"]
             request = len(self.requests)
+            assert body["stream"] is (native and request in (1, 2))
             if request in (1, 3):
                 reader = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "read_review_file")
                 assert head in reader["description"] and base in reader["description"]
@@ -569,7 +571,20 @@ import os
 import signal
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
+"""
+    if native:
+        cut += """
+feedback = RecordedWorkerTurn.feedback
+def interrupt_delivery(self, *args, **options):
+    messages, pending = feedback(self, *args, **options)
+    if any('committed_source' in receipt for receipt in pending.values()):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return messages, pending
 
+RecordedWorkerTurn.feedback = interrupt_delivery
+"""
+    else:
+        cut += """
 add = RecordedWorkerTurn.add
 async def interrupt_read(self, kind, key, **body):
     if kind == "tool.result" and body["result"]["tool_name"] == "read_review_file":
@@ -577,13 +592,13 @@ async def interrupt_read(self, kind, key, **body):
     await add(self, kind, key, **body)
 
 RecordedWorkerTurn.add = interrupt_read
-main()
 """
     with replacement.serve(script := Review(False)) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
         launch = ["swarm", "run", "--changes", f"{base}..{head}", "--model", f"deepseek:{replacement.MODEL}"]
         status, expired, out, err = replacement.invoke(
-            sys.executable, ["-B", "-c", cut, *flags[:2], *launch], env, workspace, 45,
+            sys.executable, ["-B", "-c", cut + "\nmain()\n", *flags[:2], *launch, *(["--stream"] if native else [])],
+            env, workspace, 45,
         )
         assert status == -signal.SIGKILL and not expired and len(script.requests) == 1, (out, err)
 
@@ -599,12 +614,64 @@ main()
             return json.loads(out)
 
         [batch] = run("swarm", "list")
+        batch_id = batch["id"]
+        pending = run("swarm", "reads", batch_id, "--member", "1")["reads"]
+        if native:
+            [waiting] = pending
+            assert waiting["delivery"] == "unconfirmed"
+            assert run("swarm", "read", batch_id, waiting["id"])["lines"] is None
+        else:
+            assert not pending
         recovered = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
         [member] = recovered["members"]
         assert recovered["state"] == "completed" and recovered["review_commits"] == {"base": base, "head": head}
         assert member["result"]["tools_used"] == ["read_review_file"]
+        [archived] = run("swarm", "reads", batch_id, "--member", "1")["reads"]
+        head_blob = replacement.git(workspace, "rev-parse", f"{head}:engine.txt").strip()
+        assert archived["committed_source"] == {"side": "head", "commit": head, "blob": head_blob}
+        if native:
+            assert archived["id"] == waiting["id"] and archived["delivery"] == "confirmed in generation 2"
+        details = run("swarm", "read", batch_id, archived["id"])
+        assert details["status"] == "verified" and details["lines"] == ["1|reviewed head bytes"]
+        args = [*flags[:2], "swarm", "read", batch_id, archived["id"], "--quote"]
+        code, expired, quote, stderr = replacement.invoke(cli, args, env, workspace, 45)
+        assert code == 0 and not expired, stderr
+        assert f"Git head commit {head}".encode() in quote and b"> 1|reviewed head bytes" in quote
         continued = run("swarm", "follow", member["agent_id"], instruction)
         assert continued["state"] == "completed" and continued["review_commits"] == recovered["review_commits"]
+        [older] = run("swarm", "reads", continued["batch_id"], "--member", "1")["reads"]
+        assert older["committed_source"]["side"] == "base"
+        assert run("swarm", "read", continued["batch_id"], older["id"])["lines"] == ["1|base bytes"]
+        if native:
+            same_blob = replacement.git(workspace, *author, "commit-tree", f"{head}^{{tree}}", "-p", head,
+                                        "-m", "Different commit containing the same source").strip()
+            citation = """
+import json
+import sys
+from wairu.sessions.council_sources import freeze_sources
+
+reference, grant = sys.argv[1:]
+try:
+    packet = freeze_sources([], ['reviewer'], reference, [grant])
+except ValueError as problem:
+    print(str(problem), file=sys.stderr)
+    raise SystemExit(2)
+print(json.dumps(packet))
+"""
+            grant = f"reviewer={batch_id}/{archived['id']}"
+            code, expired, output, error = replacement.invoke(
+                sys.executable, ["-B", "-c", citation, head, grant], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            packet = json.loads(output)
+            [key] = packet["seats"]["reviewer"]
+            assert packet["entries"][key]["text"].rstrip("\n") == "reviewed head bytes"
+            [origin] = packet["worker_reads"]["reviewer"][key]
+            assert origin["commit"] == head and origin["id"] == archived["id"]
+            code, expired, _, error = replacement.invoke(
+                sys.executable, ["-B", "-c", citation, same_blob, grant], env, workspace, 30,
+            )
+            assert code == 2 and not expired and f"Use --source-ref {head}".encode() in error
         assert len(script.requests) == 4 and not script.failures
     assert path.read_text() == "current checkout bytes\n"
 

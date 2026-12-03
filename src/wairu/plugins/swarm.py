@@ -43,7 +43,7 @@ from wairu.sessions.swarm_index import (
     preview_review_index,
     reviewed_index,
 )
-from wairu.sessions.swarm_source import bind_review_files, reviewed_commits
+from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
@@ -1677,7 +1677,7 @@ class LocalSwarm:
                         "version": version,
                         **role_manifest,
                         **({"code_index_grant": index_reader.grant} if index_reader else {}),
-                        **({"review_commits": commits} if commits else {}),
+                        **({"review_commits": commits, "review_source_receipts": REVIEW_SOURCE_RECEIPTS} if commits else {}),
                         **worktree_manifest,
                         **nested,
                         **(
