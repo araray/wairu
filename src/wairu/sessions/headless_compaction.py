@@ -82,16 +82,17 @@ def valid_headless_compaction_policy(policy):
             and all(type(value) is int and 0 < value < 2**53 for value in base.values()))
 
 
-def worker_rolling_policy(opened):
+def worker_rolling_policy(opened, *, reactive=False):
     from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
 
     policy = opened.get("compaction") or {}
-    if "rolling_threshold_tokens" in policy:
+    if reactive or "rolling_threshold_tokens" in policy:
         preserve = (policy.get("rolling_read_evidence") == WORKTREE_ROLLING_READ_EVIDENCE
                     and opened.get("worker", {}).get("worktree"))
         coalesce = preserve and policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY
         return {
-            "threshold_tokens": policy["rolling_threshold_tokens"], "keep_recent": policy["keep_recent"],
+            "keep_recent": policy["keep_recent"],
+            **({"threshold_tokens": policy["rolling_threshold_tokens"]} if not reactive else {}),
             **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
@@ -272,7 +273,7 @@ def _replay_bytes(messages):
 
 
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
-                       checkout=None, diagnose_skip=False, receipts=None):
+                       checkout=None, diagnose_skip=False, receipts=None, reactive_step=None):
     from llmcore.context.history_handoff import (
         MAX_HANDOFF_BYTES,
         history_handoff_digest,
@@ -317,19 +318,22 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             active = resolve_history_handoff(session, _handoff(current)) if current else base_range
     except ContextError as exc:
         raise UnsettledTurn("handoff_changed", "The recorded history projection no longer matches the session") from exc
-    # Keep the task at its original position unless extending an earlier handoff.
-    start = base_range.start if base_range else task_index + 1
-    covered, _, _ = _select_sources(messages[start:-1], policy["keep_recent"] - 1)
+    # Preserve the final assistant declaration when tool feedback is pending.
+    opening = reactive_step == 0
+    start = base_range.start if base_range else (0 if opening else task_index + 1)
+    retained = policy["keep_recent"] if opening else policy["keep_recent"] - 1
+    covered, _, _ = _select_sources(messages[start:] if opening else messages[start:-1], retained)
     ids = [message.id for message in covered]
     old = current["source_ids"] if current else list(base.source_message_ids) if base else []
-    eligible = len(ids) > len(old) and ids[:len(old)] == old and task_index != len(messages)
+    eligible = len(ids) > len(old) and ids[:len(old)] == old and (opening or task_index != len(messages))
     if not eligible and not diagnose_skip:
         return None
     projected = _project_replay(messages, prior_range, active)
     # The assistant declaration in extras repeats the last saved assistant message.
-    feedback = options["extra_messages"][1:]
+    extras = options.get("extra_messages") or ()
+    feedback = extras if opening else extras[1:]
     guidance = options.get("request_guidance")
-    retain_assignment = bool(worker and start <= task_index < start + len(covered))
+    retain_assignment = bool(worker and not opening and start <= task_index < start + len(covered))
     before_guidance = _assignment_guidance(guidance, task) if (current or {}).get("retain_assignment") else guidance
     after_guidance = _assignment_guidance(guidance, task) if retain_assignment else guidance
     if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
@@ -346,7 +350,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return totals
 
     before = await measures(projected, before_guidance)
-    if not any(before[unit] >= bound for unit, bound in watermarks.items()):
+    if reactive_step is None and not any(before[unit] >= bound for unit, bound in watermarks.items()):
         return None
     observation = {**{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
                    **{f"before_{unit}": count for unit, count in before.items()}}
@@ -361,7 +365,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         from wairu.sessions.worktree_read_context import active_worktree_read_pages
 
         exact_pages = await asyncio.to_thread(
-            active_worktree_read_pages, checkout, [*messages[:-1], *options["extra_messages"]], {m.id for m in sources},
+            active_worktree_read_pages, checkout, [*(messages if opening else messages[:-1]), *extras], {m.id for m in sources},
         )
     text_policy = not worker and saved_text_reads_enabled(policy)
     matched_reads = {}
@@ -407,7 +411,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         except (ValueError, ContextError):
             continue
         after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
-        if _reduces_pressure(before, after, watermarks):
+        reduced = after["tokens"] < before["tokens"] if reactive_step is not None else _reduces_pressure(before, after, watermarks)
+        if reduced:
             decision = {**cut, "outcome": "compacted", **observation,
                         **{f"after_{unit}": count for unit, count in after.items()}}
             if not byte_policy or all(after[unit] < bound for unit, bound in watermarks.items()):

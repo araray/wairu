@@ -1460,9 +1460,14 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid native context rejection receipt")
             if self.pool:
                 self.pool.offer(rejection)
-            elif self.budget_id:
-                binding = self.headless_context_binding if self.headless_context else self.opened
-                route = MemberRoute(**binding["budget_route"])
+            elif self.budget_id or self.stream_category == "swarm-turn":
+                if self.stream_category == "swarm-turn":
+                    route = self.worker.route
+                else:
+                    binding = self.headless_context_binding if self.headless_context else self.opened
+                    route = MemberRoute(**binding["budget_route"])
+                if not isinstance(route, MemberRoute):
+                    raise ValueError("The context rejection lacks its recorded route")
                 if (rejection.get("provider"), rejection.get("instance"), rejection.get("model")) != (
                     route.provider, route.instance, route.model,
                 ):
@@ -1489,6 +1494,14 @@ class CodingReceipts(JournalWriter):
             else:
                 valid = ("target" not in body and isinstance(proposal, dict)
                          and proposal.get("source_session") == self.opened["llmcore_session_id"])
+                if valid and self.stream_category == "swarm-turn":
+                    active = self.active_handoff or {}
+                    valid = (proposal.get("source_turn") == self.id
+                             and proposal.get("through_seq") == (rejected or {}).get("sequence")
+                             and proposal.get("storage") == (self.provider_attempt or {}).get("completion", {}).get("store")
+                             and proposal.get("previous") == active.get("proposal")
+                             and proposal.get("previous_sequence") == active.get("sequence", 0)
+                             and type(proposal.get("retain_assignment")) is bool)
             if (
                 self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
                 or body.get("rejection_sequence") != rejected["sequence"] or body.get("step") != rejected["step"]
@@ -3300,7 +3313,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def reactive_context(self) -> bool:
-        return self.headless_context or self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
+        return (self.headless_context or self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
+                or (self.stream_category == "swarm-turn" and self.opened.get("compaction", {}).get("reactive") is True))
 
     @property
     def feedback_context_retry(self) -> bool:

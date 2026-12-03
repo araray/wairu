@@ -846,6 +846,104 @@ app()
 
 @pytest.mark.skipif(os.name != "posix", reason="cuts a coordinator after a worktree history checkpoint")
 @pytest.mark.parametrize("candidate", ["compaction"], indirect=True)
+@pytest.mark.parametrize("rejected_again", [False, True], ids=["retry-passes", "retry-rejected"])
+async def test_goal_recovers_a_definitive_worker_context_rejection(plan_host, candidate, rejected_again):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, entered = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    config = Path(command[-1])
+    config.write_text(config.read_text() + '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n')
+    requests = []
+    rejection = transport.HttpFailure(400, {"type": "invalid_request_error", "code": "context_length_exceeded",
+                                           "message": "This worker input exceeded the fixture context limit"})
+
+    def answer(body):
+        assert body["model"] == transport.MODEL and body["stream"] is True
+        messages = body["messages"]
+        assert "Accepted plan:" in json.dumps(messages)
+        requests.append(messages)
+        if len(requests) == 1:
+            return "older", "read_file_lines", {"path": "reference.txt", "limit": 1}
+        if len(requests) == 2:
+            return "current", "read_file_lines", {"path": "answer.py", "limit": 2}
+        if len(requests) == 3:
+            assert transport.native_feedback(messages, "current")
+            return rejection
+        if len(requests) == 4:
+            assert transport.native_feedback(messages, "current") == transport.native_feedback(requests[2], "current")
+            assert not transport.native_feedback(messages, "older")
+            assert len(json.dumps(messages)) < len(json.dumps(requests[2]))
+            if rejected_again:
+                return rejection
+            return "edit", "patch_file", {"path": "answer.py", "old_string": "value = 1\n# candidate note",
+                                           "new_string": "value = 2"}
+        assert len(requests) == 5 and transport.native_feedback(messages, "edit")
+        return "Verified candidate ready for review. GOAL_COMPLETE"
+
+    model.answer = answer
+    cut = """\
+import os
+from wairu.cli.main import app
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.prepared':
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"],
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 35)
+        assert child.returncode == 74, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert len(requests) == 3 and entered.read_text().splitlines() == ["checked"]
+    pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    status = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+    worker = status["worker_activity"]
+    assert worker["observation"] == "last_observed" and worker["activity"]["phase"] == "context_recovery"
+    assert worker["activity"]["context_retry_sequence"] > worker["activity"]["at"]
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session,
+                                     code=1 if rejected_again else 0)
+    expected_outcome = "failed" if rejected_again else "ready_for_review"
+    assert result["outcome"] == expected_outcome and len(requests) == (4 if rejected_again else 5)
+    assert (checkout / "answer.py").read_text() == ("value = 1\n# candidate note\n" if rejected_again else "value = 2\n")
+    assert entered.read_text().splitlines() == ["checked"] * (1 if rejected_again else 2)
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [turn] = journal.streams(str(workspace), "swarm-turn")
+    events = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+    rejected = [row for row in events if row["kind"] == "attempt.context_rejected"]
+    assert len(rejected) == (2 if rejected_again else 1)
+    [retry] = [row for row in events if row["kind"] == "context.retry.prepared"]
+    assert retry["body"]["rejection_sequence"] == rejected[0]["seq"]
+    assert len([row for row in events if row["kind"] == "effect.started"]) == (2 if rejected_again else 3)
+    from wairu.sessions.coding_handoff import CATEGORY
+
+    if rejected_again:
+        assert any(row["kind"] == "context.retry.stopped" for row in events)
+        assert not journal.streams(str(workspace), CATEGORY)
+    else:
+        [handoff] = journal.streams(str(workspace), CATEGORY)
+        [published] = journal.events(str(workspace), CATEGORY, handoff["id"])
+        assert published["body"] == retry["body"]["handoff"]
+    spend = await asyncio.to_thread(cli, "budget", "show", budget["budget_id"], "--attempts")
+    expected_spend = ["settled", "settled", "unknown", "unknown"] if rejected_again else ["settled"] * 4 + ["unknown"]
+    assert sorted(item["state"] for item in spend["attempts"]) == expected_spend
+
+
+@pytest.mark.skipif(os.name != "posix", reason="cuts a coordinator after a worktree history checkpoint")
+@pytest.mark.parametrize("candidate", ["compaction"], indirect=True)
 async def test_verified_goal_recovers_compacted_owned_evidence(plan_host, candidate):
     workspace, _, model, transport, command, env = plan_host
     cli, assignment, checkout, _, entered = candidate

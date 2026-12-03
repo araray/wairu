@@ -21,7 +21,8 @@ LIVE_BOUNDARY = """
     SELECT seq,kind,at,json_extract(body,'$.step') AS step,
            CASE WHEN json_type(body,'$.completion')='object'
                 THEN coalesce(json_extract(body,'$.completion.stream'),0) END AS streaming,
-           json_extract(body,'$.worker_generation') AS worker_generation
+           json_extract(body,'$.worker_generation') AS worker_generation,
+           json_extract(body,'$.context_retry_sequence') AS context_retry_sequence
     FROM events
     WHERE stream=? AND kind IN (
         'attempt.started','attempt.settled','attempt.reconciled','attempt.not_sent',

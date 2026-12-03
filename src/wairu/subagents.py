@@ -877,6 +877,10 @@ class SubagentRunner:
                     result = await dispatcher.run_turn(
                         prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
                     )
+                    if receipts.context_retry:
+                        from wairu.sessions.reactive_compaction import publish_recovered_handoff
+
+                        await publish_recovered_handoff(self._llmcore, receipts)
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 evidence = None
                 complete = not result.output_truncated and not result.tool_stop and bool(_COMPLETE_RE.search(result.response_text))

@@ -662,6 +662,13 @@ policy and any saved cuts. `swarm timeline` shows the measured pressure and
 the exact read pages kept by each cut. `swarm receipt` can still open the
 original tool result. [Worker compaction options](#compact-recorded-swarm-worker-history)
 
+Set `reactive = true` in `[wairu.swarm_compaction]` to let a native streaming
+worker recover once per recorded turn after a definitive provider context
+rejection. Wairu keeps the admitted route, current assignment, and tool
+feedback. It journals the smaller history cut before retrying. A second
+rejection or an unavailable cut stops the worker. `goal status` and
+`goal watch` show the rejection and saved retry, including after a restart.
+
 Fresh verified goal workers can use `glob` and `grep` in their assigned
 checkout when the workspace and persona permit them. A grep hit carries
 the file revision for a targeted read or guarded patch. Search paths use

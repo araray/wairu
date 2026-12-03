@@ -4479,13 +4479,16 @@ class ToolDispatcher:
         reactive = receipts.reactive_context
         if reactive:
             from wairu.sessions.reactive_compaction import (
-                recovery_options, require_reactive_context, stop_context_retry,
+                recovery_options, require_reactive_context, require_worker_context_recovery, stop_context_retry,
             )
 
-            require_reactive_context(
-                self._llmcore, targeted="context_retry_target" in receipts.opened, guarded=bool(receipts.budget_id),
-                pooled=bool(receipts.pool),
-            )
+            if worker_turn:
+                require_worker_context_recovery(self._llmcore, worker_turn)
+            else:
+                require_reactive_context(
+                    self._llmcore, targeted="context_retry_target" in receipts.opened, guarded=bool(receipts.budget_id),
+                    pooled=bool(receipts.pool),
+                )
             from llmcore.context import ContextRequestRejected, ContextRetryRefused
 
         while True:
@@ -4550,6 +4553,7 @@ class ToolDispatcher:
                 if prior_guidance := prepared_options.get("request_guidance"):
                     guidance = f"{prior_guidance}\n\n{guidance}"
                 prepared_options = {**prepared_options, "request_guidance": guidance}
+            worker_options = prepared_options if worker_turn and reactive else None
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
@@ -4560,8 +4564,11 @@ class ToolDispatcher:
                 )
             if reactive:
                 input_options = (prepared_options if receipts.steering_enabled or reviews is not None
-                                 or interactive_compaction else options)
+                                 or interactive_compaction or worker_turn else options)
                 request = request_fingerprint(request_text, runtime_digest, input_options)
+                if worker_turn and (handoff := input_options.get("history_handoff")):
+                    request = contract_digest({"request": request, "source_digest": handoff.source_digest,
+                                               "text": handoff.text})
                 compact_feedback = None
                 if receipts.feedback_context_retry and input_options.get("required_tool_result_ids"):
                     compact_feedback = partial(
@@ -4570,6 +4577,7 @@ class ToolDispatcher:
                     )
                 prepared_options = await recovery_options(
                     self._llmcore, receipts, step, request, input_options, compact_feedback=compact_feedback,
+                    worker_options=worker_options, request_text=attempt_text,
                 )
             retry = receipts.context_retry
             if retry and retry["step"] == step and (feedback := retry.get("feedback")):
@@ -4631,7 +4639,7 @@ class ToolDispatcher:
                     throttle = ThrottleProbe()
             ancestry = None
             if (self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None
-                    and not (worker_turn and receipts.rolling_cut)):
+                    and not (worker_turn and (receipts.rolling_cut or receipts.context_retry))):
                 ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
             traced_inputs = None
             traced_feedback = None

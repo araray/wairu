@@ -31,6 +31,7 @@ _PHASES = {
     "model_request": "provider request", "tools": "tool group", "between_requests": "between requests",
     "draft_check": "worktree verification",
     "finalizing": "finalizing result", "recovery": "recovery boundary", "prior_generation": "earlier generation",
+    "context_recovery": "context recovery",
 }
 _PENDING_LIMIT = 8
 
@@ -106,6 +107,20 @@ def worker_activity_in(db, worker, check_source=None):
     if owner is None or owner[0] != worker.generation:
         return {**common, "phase": "prior_generation"} if owner is not None else None
     kind = boundary["kind"]
+    if kind == "attempt.context_rejected":
+        measured = db.execute("""
+            SELECT json_extract(body,'$.rejection.input_tokens') AS input_tokens,
+                   json_extract(body,'$.rejection.context_window') AS context_window
+            FROM events WHERE stream=? AND seq=?
+            """, (turn_id, sequence)).fetchone()
+        retry = db.execute("""
+            SELECT seq FROM events WHERE stream=? AND kind='context.retry.prepared' AND seq>?
+              AND json_extract(body,'$.rejection_sequence')=? ORDER BY seq LIMIT 1
+            """, (turn_id, sequence, sequence)).fetchone()
+        counts = {key: measured[key] for key in ("input_tokens", "context_window")
+                  if type(measured[key]) is int and measured[key] > 0}
+        return {**common, "phase": "context_recovery", **counts,
+                **({"context_retry_sequence": retry["seq"]} if retry else {})}
     if kind == "attempt.started" and "step" in common:
         provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
@@ -117,6 +132,7 @@ def worker_activity_in(db, worker, check_source=None):
                 db, worker.budget, worker.owner(owner[0]), turn_id, sequence,
             )
         return {**common, "phase": "model_request",
+                **({"context_retry_sequence": retry} if type(retry := boundary["context_retry_sequence"]) is int and retry > 0 else {}),
                 **({"streaming": boundary["streaming"] == 1} if boundary["streaming"] in (0, 1) else {}),
                 **provider,
                 **({"openrouter_native_reply": accounting} if accounting is not None else {}),
@@ -242,6 +258,13 @@ def format_worker_activity(row):
             details.append(f"check generation {generation}")
         return phase, " · ".join(details)
     details = [f"{phase.capitalize()} · journal #{row['at']}"]
+    if retry := row.get("context_retry_sequence"):
+        details.append(f"context retry #{retry}")
+    if row["phase"] == "context_recovery":
+        if estimate := row.get("input_tokens"):
+            details.append(f"{estimate:,} estimated input tokens rejected")
+        if limit := row.get("context_window"):
+            details.append(f"{limit:,} token window")
     if row["phase"] == "model_request":
         if route := ":".join(part for key in ("instance", "model") if (part := row.get(key))):
             details.append(route)

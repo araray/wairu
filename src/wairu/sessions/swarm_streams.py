@@ -440,6 +440,9 @@ class RecordedWorkerTurn(CodingReceipts):
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
 
+            if self.worker.compaction["policy"].get("reactive") and not (self.worker.guarded or self.worker.native_stream):
+                raise ValueError("Worker context recovery requires recorded native streaming")
+
             def read_pin(db):
                 return handoff_pin(db, self.workspace, self.parent, self.worker.session)
 

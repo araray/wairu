@@ -21,8 +21,11 @@ def _base_policy(settings):
             if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
                 raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive token threshold")
             policy[setting] = threshold
-    if policy is not None and (policy.get("reactive") or (policy["auto"] == "model" and not policy.get("summary_budget"))):
-        raise ValueError("Swarm compaction is proactive and model mode needs an explicit summary budget")
+    if policy and (policy.get("retry_target") or policy.get("feedback_retry")
+                   or {"max_request_images", "max_encoded_image_bytes"} & policy.keys()):
+        raise ValueError("Worker context retries use the recorded route and a literal history cut")
+    if policy and policy["auto"] == "model" and not policy.get("summary_budget"):
+        raise ValueError("Swarm model compaction needs an explicit summary budget")
     return policy
 
 
@@ -30,7 +33,7 @@ def worker_compaction_policy(settings):
     policy = _base_policy(settings)
     if policy is None:
         return None
-    if "rolling_threshold_tokens" in policy:
+    if "rolling_threshold_tokens" in policy or policy.get("reactive"):
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
@@ -59,7 +62,7 @@ def validate_worker_compaction_policy(policy):
     if "rolling_read_evidence" in base:
         read_version = base.pop("rolling_read_evidence")
         if (type(read_version) is not int or read_version not in (ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE)
-                or "rolling_threshold_tokens" not in base):
+                or ("rolling_threshold_tokens" not in base and not base.get("reactive"))):
             raise ValueError("Invalid recorded swarm rolling read policy")
     if type(version) is not int or version != HISTORICAL_EVIDENCE or _base_policy(base) != base:
         raise ValueError("Invalid recorded swarm compaction policy")

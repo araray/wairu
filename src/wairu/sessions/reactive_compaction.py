@@ -44,6 +44,19 @@ def require_reactive_context(client, *, targeted=False, image_limits=False, guar
     raise UnsettledTurn("context_recovery_unavailable", f"Reactive compaction requires llmcore {mode} context recovery")
 
 
+def require_worker_context_recovery(client, turn):
+    require_reactive_context(client, guarded=turn.worker.guarded, pooled=bool(turn.pool))
+    if not (turn.worker.guarded or turn.worker.native_stream):
+        raise UnsettledTurn("context_recovery_unavailable", "Worker context recovery requires recorded native streaming")
+    route = turn.worker.route
+    if route is None:
+        raise UnsettledTurn("context_recovery_unavailable", "Worker context recovery needs an exact admitted route")
+    instances = {offer["instance"] for offer in turn.pool.offers} if turn.pool else {route.instance}
+    capability = "supports_guarded_context_recovery" if turn.worker.guarded else "supports_native_stream_context_recovery"
+    if any(getattr(client.get_provider(instance), capability, False) is not True for instance in instances):
+        raise UnsettledTurn("context_recovery_unavailable", "An admitted worker route cannot report a definitive context rejection")
+
+
 def pin_retry_target(client, target):
     from llmcore.exceptions import LLMCoreError
 
@@ -78,14 +91,18 @@ async def stop_context_retry(receipts, step, reason, *, not_sent=False):
     raise UnsettledTurn("context_recovery_stopped", reason)
 
 
-def _completed_headless_history(client, receipts, session):
+def _require_rejected_history(client, receipts, session):
     from llmcore.sessions import SessionInputPin
 
     binding = receipts.provider_attempt["completion"]
     if storage_binding(client) != binding["store"] or (
         SessionInputPin.from_session(session.id, session) != SessionInputPin(**binding["session"])
     ):
-        raise UnsettledTurn("history_changed", "The rejected headless request's saved history changed")
+        raise UnsettledTurn("history_changed", "The rejected request's saved history changed")
+
+
+def _completed_headless_history(client, receipts, session):
+    _require_rejected_history(client, receipts, session)
     # Keep the original task and the latest assistant turn in their original
     # roles. The current native results are separate request extras.
     start = next((i + 1 for i, message in enumerate(session.messages) if message.role == "user"), len(session.messages))
@@ -164,7 +181,34 @@ async def _candidate(client, receipts, rejection, active):
     return result
 
 
-async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None):
+async def _worker_candidate(client, receipts, step, request_text, options):
+    from wairu.sessions.headless_compaction import _prepare_cut, worker_rolling_policy
+
+    source = receipts.opened["llmcore_session_id"]
+    session = await client.get_session(source)
+    _require_rejected_history(client, receipts, session)
+    policy = worker_rolling_policy(receipts.opened, reactive=True)
+    decision = await _prepare_cut(
+        session, policy, receipts.rolling_cut, receipts.opened["prompt"], request_text, options,
+        worker=True, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
+        reactive_step=step,
+    )
+    if decision is None:
+        raise ValueError("No smaller settled worker history handoff is available")
+    prior = receipts.active_handoff
+    ids = set(decision["source_ids"])
+    covered = [message for message in session.messages if message.id in ids]
+    return {
+        "policy": POLICY, "source_turn": receipts.id, "through_seq": receipts.last_context_rejection["sequence"],
+        "source_session": source, "storage": storage_binding(client),
+        "previous": prior["proposal"] if prior else None, "previous_sequence": prior["sequence"] if prior else 0,
+        **{key: decision[key] for key in ("source_ids", "source_digest", "text", "retain_assignment")},
+        "estimate": await _local_estimate(covered, decision["text"]),
+    }
+
+
+async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None,
+                           worker_options=None, request_text=None):
     from llmcore.context import ChatInputRejection
 
     authorized = receipts.opened.get("context_retry_target")
@@ -189,7 +233,10 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 projection = {"target": authorized}
             else:
                 try:
-                    handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
+                    if worker_options is not None:
+                        handoff = await _worker_candidate(client, receipts, step, request_text, worker_options)
+                    else:
+                        handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
                 except UnsettledTurn:
                     raise
                 except ValueError as exc:
@@ -219,6 +266,14 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
     if retry and (handoff := retry.get("handoff")):
         if handoff["storage"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
+        if worker_options is not None and handoff.get("retain_assignment"):
+            from wairu.sessions.headless_compaction import _assignment_guidance
+            from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+            guidance = _assignment_guidance(worker_options.get("request_guidance"), receipts.opened["prompt"])
+            if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
+                raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
+            options = {**options, "request_guidance": guidance}
         options = {**options, "history_handoff": _handoff(handoff)}
     target = retry.get("target") if retry else None
     return {**options, "context_recovery": policy(
@@ -242,7 +297,12 @@ async def publish_recovered_handoff(client, receipts):
     writer.tail = body["previous_sequence"]
 
     def check(db):
-        if pending_interactive_in(db, receipts.workspace, receipts.parent) != receipts.id:
+        if receipts.stream_category == "swarm-turn":
+            receipts.worker.require_current(db)
+            turn = db.execute("SELECT tail FROM streams WHERE id=? AND category='swarm-turn'", (receipts.id,)).fetchone()
+            if turn is None or turn["tail"] != receipts.tail:
+                raise JournalConflict("The recovered worker changed before handoff publication")
+        elif pending_interactive_in(db, receipts.workspace, receipts.parent) != receipts.id:
             raise JournalConflict("The recovered turn changed before handoff publication")
         _, previous = _event(db, receipts.workspace, receipts.parent, source)
         if (contract_digest(previous) if previous else None) != body["previous"]:
