@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -249,7 +250,9 @@ async def test_avui_compares_sealed_council_rounds_during_a_pending_approval(tmp
     await writer.record("open", "council.opened", {})
     await writer.record("seal1", "round.sealed", {"round": 1, "decision": decision("Earlier question", 1)})
     await writer.record("seal2", "round.sealed", {"round": 2, "decision": decision("Revised question", 2)})
-    program = """import asyncio
+    program = f"""import asyncio
+import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
 asyncio.run(WairuAvui(ReviewSession()).run())
@@ -275,7 +278,9 @@ async def test_avui_compares_council_decisions_selected_from_history(tmp_path):
         await writer.record("open", "council.opened", {"question": question, "conversation_id": "owner"})
         await writer.record("seal", "round.sealed", {"round": 1, "decision": saved})
         await writer.record("close", "council.closed", {**saved, "council_id": writer.id, "rounds": [saved]})
-    program = """import asyncio
+    program = f"""import asyncio
+import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
 

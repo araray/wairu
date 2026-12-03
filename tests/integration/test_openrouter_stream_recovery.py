@@ -700,7 +700,8 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 if activity_supported:
                     peer.terminal(b"2 chunks")
                 peer.terminal(b"Estimated context tokens")
-                peer.terminal(b"Prepared message sources")
+                # The terminal update can reuse the existing "Prepared " prefix.
+                peer.terminal(b"message sources")
                 send_more.set()
                 latest = wait_for_prefix(len(prefix) + len(heartbeat))
                 peer.terminal(f"{len(prefix) + len(heartbeat):,} B".encode())
