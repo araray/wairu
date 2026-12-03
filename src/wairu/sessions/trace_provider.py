@@ -19,8 +19,8 @@ _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _DESTINATION = "destination_revision"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _PHASE_ORDER = {
-    "resolved": 0, "adapter_entered": 1, "budget_denied": 2, "sdk_entered": 2, "sdk_returned": 3,
-    "stream_opened": 2, "stream_consumed": 3, "finished": 4,
+    "resolved": 0, "adapter_entered": 1, "stream_opened": 2, "stream_consumed": 3,
+    "budget_denied": 4, "sdk_entered": 4, "sdk_returned": 5, "finished": 6,
 }
 _OUTCOMES = frozenset({
     "returned", "failed", "cancelled", "closed", "schedule_denied", "schedule_release_failed",
@@ -132,6 +132,7 @@ def _validate_provider_fields(row):
         raise ValueError("Only a terminal provider observation has an outcome")
     if (row["phase"].startswith("stream_") and not row["streaming"]) or (
         row["phase"] in {"sdk_entered", "sdk_returned", "budget_denied"} and row["streaming"]
+        and row.get("reservation_id") is None
     ):
         raise ValueError("Invalid provider stream boundary")
     status = row.get("status_code")
@@ -228,6 +229,8 @@ class ProviderProjection:
             raise ValueError("Required feedback preflight followed adapter entry")
         if _DESTINATION in event and _DESTINATION in item and event[_DESTINATION] != item[_DESTINATION]:
             raise ValueError("Inconsistent provider destination revision")
+        if "reservation_id" in event and "reservation_id" in item and event["reservation_id"] != item["reservation_id"]:
+            raise ValueError("Inconsistent provider reservation")
         for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code",
                     _DESTINATION, "http_observation"):
             if key in event:
