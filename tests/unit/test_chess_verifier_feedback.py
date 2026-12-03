@@ -1,4 +1,6 @@
-from benchmarks.chess_observations import _verification_invocation, report_activity
+import pytest
+
+from benchmarks.chess_observations import _explicit_captures, _verification_invocation, report_activity
 from benchmarks.chess_verifier_feedback import perft_checkpoint_feedback, project_test_feedback
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.pytest_output import pytest_summary_counts
@@ -108,3 +110,23 @@ def test_chess_observer_supports_older_timelines_without_the_finish_result_link(
     del frames[0]["result_sequence"]
     [historic] = report_activity(frames)["verification_steps"]
     assert historic == {key: value for key, value in verification.items() if key != "result_sequence"}
+
+
+def test_chess_observer_selects_only_distinct_capture_paths_inside_the_trial(tmp_path):
+    root = tmp_path / "trial"
+    first = root / "interrupted" / "trace.jsonl"
+    successor = root / "resumed" / "native" / "trace.jsonl"
+    for trace in (first, successor):
+        trace.parent.mkdir(parents=True)
+        trace.touch()
+    assert _explicit_captures(root, [first.relative_to(root), successor]) == [
+        ("interrupted/trace.jsonl", first.parent, first),
+        ("resumed/native/trace.jsonl", successor.parent.parent, successor),
+    ]
+    outside = tmp_path / "outside.jsonl"
+    outside.touch()
+    alias = root / "alias.jsonl"
+    alias.symlink_to(outside)
+    for invalid in ([first, first.relative_to(root)], [alias], [outside], ["../outside.jsonl"]):
+        with pytest.raises(ValueError, match="distinct native capture paths"):
+            _explicit_captures(root, invalid)

@@ -713,7 +713,26 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
     }
 
 
-def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=None):
+def _explicit_captures(run, paths):
+    root = run.resolve()
+    if len(paths) > _TRIAL_CAPTURE_LIMIT:
+        raise ValueError(f"Select up to {_TRIAL_CAPTURE_LIMIT} native captures")
+    selected, seen = [], set()
+    for item in paths:
+        path = root / item
+        try:
+            resolved = path.resolve()
+        except RuntimeError as exc:
+            raise ValueError("Select native capture paths without symbolic links") from exc
+        if path == root or not path.is_relative_to(root) or path != resolved or path in seen:
+            raise ValueError("Select distinct native capture paths within this trial")
+        seen.add(path)
+        directory = path.parent.parent if path.parent != root and path.parent.name == "native" else path.parent
+        selected.append((str(path.relative_to(root)), directory, path))
+    return selected
+
+
+def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=None, capture_paths=()):
     """Join one workspace's durable turn and its original and successor observations."""
     from wairu.sessions.recorded_provider import prepared_request_change, provider_summary
     from wairu.sessions.trace_catalog import recorded_turn_captures
@@ -725,7 +744,9 @@ def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=No
     bindings = {item.path: item.binding for item in recorded_turn_captures(
         journal, workspace, turn_id, limit=_TRIAL_CAPTURE_LIMIT + int(interactive),
     )}
-    if interactive:
+    if capture_paths:
+        selected, omitted = _explicit_captures(run, capture_paths), 0
+    elif interactive:
         directory = run.absolute() / "trace"
         paths = [path for path in bindings if path.parent == directory]
         omitted = max(0, len(paths) - _TRIAL_CAPTURE_LIMIT)
@@ -841,14 +862,18 @@ def main():
     import argparse
     from pathlib import Path
 
-    parser = argparse.ArgumentParser(description="Inspect an AVUI chess trial without contacting the provider.")
+    parser = argparse.ArgumentParser(description="Inspect a recorded chess trial without contacting the provider.")
     parser.add_argument("trial", type=Path, help="Trial directory with its isolated journal and trace folder.")
     parser.add_argument("--turn", help="Recorded turn ID for a trial with multiple turns.")
+    parser.add_argument("--headless", action="store_true", help="Inspect a headless trial instead of an AVUI turn.")
+    parser.add_argument("--capture", type=Path, action="append", default=[],
+                        help="Select a native trace path within the trial. Repeat for successor captures.")
     parser.add_argument("--summary", action="store_true", help="Show counts, timing and verification boundaries.")
     options = parser.parse_args()
     root = options.trial.resolve()
     try:
-        report = report_trial(root, root / "chess", summary=options.summary, interactive=True, turn_id=options.turn)
+        report = report_trial(root, root / "chess", summary=options.summary, interactive=not options.headless,
+                              turn_id=options.turn, capture_paths=options.capture)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, ensure_ascii=False, indent=2))
