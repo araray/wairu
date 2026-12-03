@@ -87,6 +87,7 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert "Available Tools" not in system and "web_search" not in system
         wire_tools = {row["function"]["name"]: row["function"] for row in script.requests[0]["body"]["tools"]}
         assert preview["tools"] == list(wire_tools)
+        assert "starts inside the active workspace" in wire_tools["run_command"]["description"]
         items = wire_tools["edit_file"]["parameters"]["properties"]["edits"]["items"]
         assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old"]
         from wairu.sessions.trace import inspect_trace

@@ -45,6 +45,7 @@ from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _PHASE_ORDER, prov
 logger = logging.getLogger(__name__)
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _activity = ContextVar("recorded_provider_activity", default=None)
+_accounting_wait = ContextVar("recorded_accounting_wait", default=None)
 _LIMIT = 8
 _TRANSFER_INTERVAL = 1.0
 _MAX_PHASES = max(_PHASE_ORDER.values()) + 1
@@ -364,13 +365,23 @@ def recorded_provider_options(method, options):
 
 
 @contextmanager
-def observe_request_activity(factory):
+def observe_request_activity(factory, *, accounting_wait=None):
     """Install a volatile observer for native requests in one host operation."""
     token = _activity.set(factory)
+    wait_token = _accounting_wait.set(accounting_wait)
     try:
         yield
     finally:
+        _accounting_wait.reset(wait_token)
         _activity.reset(token)
+
+
+def observe_accounting_wait(writer, step, sequence):
+    if (observer := _accounting_wait.get()) is not None:
+        try:
+            observer(writer, step, sequence)
+        except Exception as exc:
+            logger.debug("Accounting wait observer unavailable (%s)", type(exc).__name__)
 
 
 def observe_provider_options(method, options, observation: ProviderObservation):

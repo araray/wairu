@@ -203,7 +203,7 @@ class HeadlessJsonl:
         mode = "preview" if options.get("preview_context") else "resume" if resume else "print"
         self.emit("start", mode=mode)
         try:
-            with observe_request_activity(self.model_request_activity):
+            with observe_request_activity(self.model_request_activity, accounting_wait=self.accounting_wait):
                 code = command(**options, stream=self)
         except KeyboardInterrupt:
             print("Interrupted", file=sys.stderr)
@@ -244,17 +244,24 @@ class HeadlessJsonl:
                              stdout_bytes=job["stdout_bytes"], stderr_bytes=job["stderr_bytes"],
                              **{field: job[field] for field in ("resource_usage", "process_sample") if field in job})
 
-    def model_request_activity(self, receipts, step, attempt_at, started_ns):
+    def _model_activity_emitter(self, kind, receipts, step, attempt_at):
         if receipts.category not in ("coding", "swarm-turn"):
             return None
         fields = {"step": step, "attempt_at": attempt_at, "replayed": False}
-        kind = "model.progress"
         if receipts.category == "swarm-turn":
-            kind = "swarm.model.progress"
+            kind = f"swarm.{kind}"
             worker = receipts.worker
             fields.update(batch_id=worker.batch, ordinal=worker.member, generation=worker.generation,
                           stream_origin=worker.origin, worker_turn_id=receipts.id, iteration=receipts.iteration)
-        return _ModelProgress(partial(self.emit, kind, **fields), started_ns)
+        return partial(self.emit, kind, **fields)
+
+    def model_request_activity(self, receipts, step, attempt_at, started_ns):
+        if emit := self._model_activity_emitter("model.progress", receipts, step, attempt_at):
+            return _ModelProgress(emit, started_ns)
+
+    def accounting_wait(self, receipts, step, attempt_at):
+        if emit := self._model_activity_emitter("model.accounting_wait", receipts, step, attempt_at):
+            emit()
 
     def replay(self, turn):
         with turn.journal.transaction() as db:

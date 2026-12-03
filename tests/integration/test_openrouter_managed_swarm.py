@@ -264,7 +264,7 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
     resume_trace = source.with_name("parent-after-worker-adoption.jsonl")
     if hold_worker_reply:
         monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
-        monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0,))
+        monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0.005,))
     delayed = None
 
     def tool(name, call_id, arguments):
@@ -295,6 +295,8 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
 
     router_script["respond"] = respond
     command = tuple("agent_swarm,read_file_lines" if arg == "edit_file" else arg for arg in start[:-1])
+    if hold_worker_reply:
+        command = tuple("jsonl" if arg == "json" else arg for arg in command)
     capture = ("--trace-file", str(dispatch_trace), "--trace-workers") if hold_worker_reply else ()
     result = invoke("--swarm", *capture, *command,
                     "Have two independent reviewers inspect fixture.py and summarize their results.")
@@ -311,6 +313,14 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
         assert not roster.get("coding_result_sealed")
         [parked] = [m for m in roster["members"] if m["state"] == "failed"]
         [sibling] = [m for m in roster["members"] if m["state"] == "completed"]
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        [wait] = [row for row in frames if row["type"] == "swarm.model.accounting_wait"]
+        [started] = [row for row in frames if row["type"] == "swarm.model.started"
+                     and (row["worker_turn_id"], row["at"]) == (wait["worker_turn_id"], wait["attempt_at"])]
+        assert not wait["replayed"] and wait["batch_id"] == batch["id"]
+        assert wait["ordinal"] == started["ordinal"] == parked["ordinal"]
+        assert wait["step"] == started["step"] and started["seq"] < wait["seq"]
+        assert "gen-tool-fixture" not in json.dumps(wait)
         assert parked["result"]["recovery_state"] == "budget_accounting_pending"
         [parent] = journal.streams(workspace, "coding")
         receipts = CodingReceipts(journal, workspace, parent["id"])

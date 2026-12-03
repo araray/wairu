@@ -878,14 +878,14 @@ async def test_native_edit_declaration_names_item_fields_and_keeps_deletion_argu
     from jsonschema import Draft202012Validator
 
     from wairu.plugins.builtin.files import FilesPlugin
-    from wairu.sessions.tool_dispatch import _coding_file_defaults, tool_argument_schema
+    from wairu.sessions.tool_dispatch import _coding_builtin_defaults, tool_argument_schema
     from wairu.sessions.tool_outcomes import BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, NAMED_EDIT_FIELDS_POLICY
 
     plugin = FilesPlugin()
     await plugin.initialize()
     definition = next(tool for tool in plugin.get_tools() if tool.name == "edit_file")
-    original = _coding_file_defaults(definition, None, BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY)
-    current = _coding_file_defaults(definition, None, NAMED_EDIT_FIELDS_POLICY)
+    original = _coding_builtin_defaults(definition, None, BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY)
+    current = _coding_builtin_defaults(definition, None, NAMED_EDIT_FIELDS_POLICY)
     legacy_items = tool_argument_schema(original)["properties"]["edits"]["items"]
     current_schema = tool_argument_schema(current)
     items = current_schema["properties"]["edits"]["items"]
@@ -896,7 +896,28 @@ async def test_native_edit_declaration_names_item_fields_and_keeps_deletion_argu
     assert check.is_valid({"path": "sample", "edits": [{"old": "a", "new": "", "note": "reason"}]})
     assert not check.is_valid({"path": "sample", "edits": [{"new": "b"}]})
     assert not check.is_valid({"edits": [{"path": "sample", "edits": [{"old": "a", "new": "b"}]}]})
-    assert _coding_file_defaults(definition, object(), NAMED_EDIT_FIELDS_POLICY) is definition
+    assert _coding_builtin_defaults(definition, object(), NAMED_EDIT_FIELDS_POLICY) is definition
+
+
+async def test_workspace_shell_guidance_is_pinned_to_local_builtin_declarations():
+    from dataclasses import replace
+
+    from wairu.plugins.builtin.shell import ShellPlugin
+    from wairu.sessions.tool_dispatch import _coding_builtin_defaults
+    from wairu.sessions.tool_outcomes import SHELL_WORKSPACE_PATH_POLICY, WORKSPACE_PATH_FIELDS_POLICY
+
+    plugin = ShellPlugin()
+    await plugin.initialize()
+    definition = next(tool for tool in plugin.get_tools() if tool.name == "run_command")
+    remote = replace(definition, execution_target="remote")
+    external = replace(definition, handler=AsyncMock())
+    assert _coding_builtin_defaults(definition, None, WORKSPACE_PATH_FIELDS_POLICY) is definition
+    assert _coding_builtin_defaults(remote, None, SHELL_WORKSPACE_PATH_POLICY) is remote
+    assert _coding_builtin_defaults(external, object(), SHELL_WORKSPACE_PATH_POLICY) is external
+    assert _coding_builtin_defaults(external, None, SHELL_WORKSPACE_PATH_POLICY) is external
+    current = _coding_builtin_defaults(definition, None, SHELL_WORKSPACE_PATH_POLICY)
+    assert current.parameters == definition.parameters and current.requires_approval is True
+    assert "starts inside the active workspace" in current.description
 
 
 async def test_unresolved_schema_ref_stops_group_before_effects():

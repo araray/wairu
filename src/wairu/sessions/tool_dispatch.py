@@ -213,6 +213,7 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
+    SHELL_WORKSPACE_PATH_POLICY,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
     TOOL_SCHEMA_FIELD_POLICIES,
@@ -226,7 +227,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
-    WORKSPACE_PATH_FIELDS_POLICY,
+    WORKSPACE_PATH_POLICIES,
     allow_tool_proposal_repair,
     compact_search_feedback,
     empty_tool_synthesis,
@@ -817,13 +818,16 @@ def _with_workspace_read_paths(tool):
     return replace(tool, parameters=parameters)
 
 
-def _coding_file_defaults(tool, source, validation_policy):
+def _coding_builtin_defaults(tool, source, validation_policy):
     if source is None:
         tool = _with_atomic_edit_default(tool)
         if validation_policy in NAMED_EDIT_FIELDS_POLICIES:
             tool = _with_named_edit_fields(tool)
-        if validation_policy == WORKSPACE_PATH_FIELDS_POLICY:
+        if validation_policy in WORKSPACE_PATH_POLICIES:
             tool = _with_workspace_read_paths(tool)
+        if validation_policy == SHELL_WORKSPACE_PATH_POLICY and _is_builtin_shell(tool) and tool.execution_target != "remote":
+            tool = replace(tool, description=tool.description + " The command starts inside the active workspace. "
+                           "Use paths relative to that directory without repeating the workspace folder name.")
     return _with_dependency_filter_default(_with_grouped_grep_default(tool))
 
 
@@ -2815,7 +2819,7 @@ class ToolDispatcher:
             entries = [(self._rune_catalog.inspect_policy(td) if id(td) in registered_tools else td, source)
                        for td, source in entries]
         if self.coding_loop:
-            entries = [(_coding_file_defaults(td, source, host_validation_policy), source) for td, source in entries]
+            entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source) for td, source in entries]
         deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
                                           schema_budget=0 if planning else self.tool_schema_budget)
         definitions = ([td for td, _ in entries if td is plan_tool or self._tool_is_advertisable(td)]
@@ -3254,7 +3258,7 @@ class ToolDispatcher:
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         if self.coding_loop:
-            tool_entries = [(_coding_file_defaults(td, source, host_validation_policy), source)
+            tool_entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source)
                             for td, source in tool_entries]
         # Keep blocked definitions available for diagnosis if a model invents a call.
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
@@ -4096,7 +4100,7 @@ class ToolDispatcher:
             with provider_tool_scope(
                 tool_route, guarded=self._spend_guard is not None,
                 observe_usage=lambda name, usage: self._record_usage(usage, provider_tool=name),
-            ), read_path_hint_scope(self.coding_loop and host_validation_policy == WORKSPACE_PATH_FIELDS_POLICY):
+            ), read_path_hint_scope(self.coding_loop and host_validation_policy in WORKSPACE_PATH_POLICIES):
                 round_results = await self._run_tool_step(
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,
@@ -4907,6 +4911,7 @@ class ToolDispatcher:
         from llmcore.routing.reservations import SpendUnconfirmed
         from llmcore.sessions import SessionInputPin
         from wairu.sessions.managed_accounting import recover_with_accounting_wait
+        from wairu.sessions.recorded_provider import observe_accounting_wait
         from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING
 
         recover = getattr(self._llmcore, "recover_openrouter_native_completion", None)
@@ -4918,6 +4923,12 @@ class ToolDispatcher:
         if isinstance(receipts, RecordedWorkerTurn):
             # Selective recovery keeps the original request's generation and charge.
             guard = guard.ledger.bind(guard.budget, receipts.spend_owner(binding["key"]))
+
+        def on_wait(message):
+            observe_accounting_wait(receipts, attempt["step"], attempt["sequence"])
+            if self._on_provider_wait is not None:
+                self._on_provider_wait(message)
+
         try:
             deferred = self._supports_deferred_accounting()
             lookup = partial(
@@ -4928,7 +4939,7 @@ class ToolDispatcher:
             with self._accounting_scope(binding, attempt["step"], attempt["sequence"], source="recovery"):
                 if deferred:
                     return await recover_with_accounting_wait(
-                        lookup, after_dispatch=after_dispatch, on_wait=self._on_provider_wait,
+                        lookup, after_dispatch=after_dispatch, on_wait=on_wait,
                         wait_seconds=guard.accounting_wait_seconds,
                     )
                 return await lookup()

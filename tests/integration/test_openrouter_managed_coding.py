@@ -573,13 +573,26 @@ def test_extended_budget_wait_recovers_original_reply_past_the_first_poll_sequen
                 del router_script["unavailable_accounting"]
 
     router_script["on_accounting"] = publish_charge
-    result = invoke(*start)
+    result = invoke(*(argument if argument != "json" else "jsonl" for argument in start))
     assert result.exit_code == 0, result.output
+    frames = [json.loads(line) for line in result.stdout.splitlines()]
+    [wait] = [frame for frame in frames if frame["type"] == "model.accounting_wait"]
+    first_start, first_settlement = (next(frame for frame in frames if frame["type"] == kind and frame["step"] == 0)
+                                     for kind in ("model.started", "model.settled"))
+    assert wait["replayed"] is False and wait["step"] == 0
+    assert wait["attempt_at"] == first_start["at"] == first_settlement["attempt_at"]
+    assert first_start["seq"] < wait["seq"] < first_settlement["seq"]
+    assert len([frame for frame in frames if frame["type"] == "tool.started"]) == 1
+    assert first_settlement["seq"] < next(frame["seq"] for frame in frames if frame["type"] == "tool.started")
+    assert "gen-tool-fixture" not in json.dumps(wait)
     assert accounting == [target] * 6 + ["gen-tool-fixture-2"]
     assert len(wire) == 2 and source.read_text() == "answer = 1\n"
     report = json.loads(invoke("budget", "show", budget, "--attempts").output)
     assert report["held"] == 0 and report["accounting_wait_seconds"] == 240
     assert [row["state"] for row in report["attempts"]] == ["settled", "settled"]
+    replay = invoke("--resume-turn", frames[-1]["turn_id"], "--allowed-tools", "edit_file", "--output-format", "jsonl")
+    assert replay.exit_code == 0 and "model.accounting_wait" not in replay.stdout
+    assert len(wire) == 2 and len(accounting) == 7
 
 
 def test_budget_accounting_wait_defaults_and_reads_original_rows(coding):
