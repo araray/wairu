@@ -53,7 +53,10 @@ def list_budgets() -> None:
 
 
 @app.command("quote")
-def quote(ctx: typer.Context, budget_id: str, route: str) -> None:
+def quote(
+    ctx: typer.Context, budget_id: str, route: str,
+    endpoint: str | None = typer.Option(None, "--endpoint", help="Preview one public OpenRouter endpoint tariff."),
+) -> None:
     """Price a guarded route, or quote each member with pool:NAME."""
     try:
         from llmcore.model_cards import get_model_card_registry
@@ -63,22 +66,31 @@ def quote(ctx: typer.Context, budget_id: str, route: str) -> None:
 
     try:
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+        balance = ledger.status(budget_id)
         if route.startswith("pool:"):
+            if endpoint is not None:
+                raise ValueError("Use --endpoint with an exact OpenRouter model")
             config = ctx.obj.get("config_path") if ctx.obj else None
-            balance = ledger.status(budget_id)
             typer.echo(json.dumps(asyncio.run(_quote_pool(config, route.removeprefix("pool:"), balance))))
             return
+        if route.startswith("openrouter:") and endpoint is not None:
+            route = "openrouter/" + route.removeprefix("openrouter:")
         provider, delimiter, model = route.partition("/")
         if not provider or not delimiter or not model:
             raise ValueError("Use PROVIDER/MODEL")
-        balance = ledger.status(budget_id)
-        card = get_model_card_registry().get(provider, model)
-        tariff = SpendQuote.from_card(provider, model, card, balance["output_token_limit"])
+        if endpoint is None:
+            card = get_model_card_registry().get(provider, model)
+            tariff = SpendQuote.from_card(provider, model, card, balance["output_token_limit"])
+        else:
+            if provider != "openrouter":
+                raise ValueError("Use --endpoint with an exact OpenRouter model")
+            tariff = asyncio.run(_quote_openrouter(model, endpoint, balance["output_token_limit"]))
         typer.echo(
             json.dumps(
                 {
                     "budget_id": budget_id,
                     "unit": balance["unit"],
+                    **({"quote_source": "openrouter_public_catalog"} if endpoint is not None else {}),
                     "quote": {key: value for key, value in asdict(tariff).items() if value is not None},
                     "ceiling": tariff.ceiling_nusd,
                     "available": balance["available"],
@@ -89,6 +101,21 @@ def quote(ctx: typer.Context, budget_id: str, route: str) -> None:
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+async def _quote_openrouter(model, endpoint, output_limit):
+    from llmcore.exceptions import ProviderError
+
+    try:
+        from llmcore.providers.openrouter_endpoint_prices import read_endpoint_prices
+        from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+    except ImportError:
+        raise ValueError("This llmcore build lacks OpenRouter endpoint quotes") from None
+    try:
+        catalog = await read_endpoint_prices(model)
+    except ProviderError:
+        raise ValueError("Could not verify the public OpenRouter endpoint catalog") from None
+    return OpenRouterTextQuote.from_catalog(catalog, model, endpoint, output_limit)
 
 
 async def _quote_pool(config, name, balance):

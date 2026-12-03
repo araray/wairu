@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sqlite3
 import uuid
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -433,6 +434,12 @@ class BudgetLedger:
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
             raise ValueError("Invalid USD reservation")
         fields = asdict(quote)
+        if "charge_basis" in fields:
+            from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+            if (not isinstance(quote, OpenRouterTextQuote) or not quote.configured_instance
+                    or quote.provider != "openrouter" or not quote.endpoint or not quote.serving_provider):
+                raise ValueError("A managed OpenRouter attempt requires a quote with a configured instance")
         if fields.get("configured_instance") is None:
             fields.pop("configured_instance", None)
         encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"))
@@ -478,25 +485,63 @@ class BudgetLedger:
             if updated.rowcount != 1:
                 raise ValueError("Only an unstarted reservation can be dispatched or released")
 
-    def finish(self, budget, owner, attempt, usage, model):
+    def _dispatched_attempt(self, db, budget, owner, attempt):
+        self._budget(db, budget)
+        row = db.execute(
+            "SELECT * FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+            (budget, attempt, owner),
+        ).fetchone()
+        if not row or row["state"] in {"reserved", "released"}:
+            raise ValueError("No dispatched attempt for this owner")
+        return row
+
+    def bind_openrouter_generation(self, budget, owner, attempt, generation_id):
+        """Persist the exact completion generation before reading its account charge."""
+        from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, generation_fingerprint
+
+        generation = generation_fingerprint(generation_id)
         with self.journal.transaction(write=True) as db:
-            self._budget(db, budget)
-            row = db.execute(
-                "SELECT * FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
-                (budget, attempt, owner),
-            ).fetchone()
-            if not row or row["state"] in {"reserved", "released"}:
-                raise ValueError("No dispatched attempt for this owner")
-            receipt = json.dumps(
-                {"usage": usage, "model": model}, sort_keys=True, separators=(",", ":")
-            )
-            if receipt == row["receipt"]:
-                return
-            if row["state"] in {"settled", "overrun"}:
-                raise ValueError("Conflicting settlement receipt")
+            row = self._dispatched_attempt(db, budget, owner, attempt)
+            quote = json.loads(row["quote"])
+            if quote.get("charge_basis") != OPENROUTER_MANAGED_BILLING:
+                raise ValueError("This attempt has no OpenRouter managed charge quote")
+            saved = json.loads(row["receipt"] or "{}")
+            known = saved.get("openrouter_generation_sha256")
+            if known == generation:
+                return generation
+            if known or row["state"] in {"settled", "overrun"}:
+                raise ValueError("The attempt has a different recorded generation")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS spend_openrouter_generations
+                ON spend_attempts(json_extract(receipt, '$.openrouter_generation_sha256'))
+                WHERE json_extract(receipt, '$.openrouter_generation_sha256') IS NOT NULL""")
+            record = {"usage": None, "model": None, "charge_basis": OPENROUTER_MANAGED_BILLING,
+                      "openrouter_generation_sha256": generation}
+            try:
+                db.execute("UPDATE spend_attempts SET state='unknown', receipt=? WHERE budget=? AND attempt=?",
+                           (json.dumps(record, sort_keys=True, separators=(",", ":")), budget, attempt))
+            except sqlite3.IntegrityError:
+                raise ValueError("The OpenRouter generation belongs to another spending attempt") from None
+        return generation
+
+    def finish(self, budget, owner, attempt, usage, model, *, charge=None):
+        with self.journal.transaction(write=True) as db:
+            row = self._dispatched_attempt(db, budget, owner, attempt)
             q = json.loads(row["quote"])
-            state, amount = "unknown", None
-            if usage is not None:
+            record, amount = {"usage": usage, "model": model}, None
+            if "charge_basis" in q or charge is not None:
+                from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, managed_charge_receipt
+
+                if q.get("charge_basis") != OPENROUTER_MANAGED_BILLING or usage is not None or model is not None:
+                    raise ValueError("A managed OpenRouter attempt requires its verified charge")
+                saved = json.loads(row["receipt"] or "{}")
+                generation = saved.get("openrouter_generation_sha256")
+                if charge is not None:
+                    if not generation:
+                        raise ValueError("No OpenRouter generation is bound to this attempt")
+                    record, amount = managed_charge_receipt(q, generation, charge)
+                elif generation:
+                    record.update(charge_basis=OPENROUTER_MANAGED_BILLING, openrouter_generation_sha256=generation)
+            elif usage is not None:
                 if (
                     model != q["model"]
                     or set(usage) != {"prompt_tokens", "completion_tokens"}
@@ -507,25 +552,28 @@ class BudgetLedger:
                     usage["prompt_tokens"] * q["input_nusd"]
                     + usage["completion_tokens"] * q["output_nusd"]
                 )
-                state = (
-                    "overrun"
-                    if amount > row["ceiling"]
-                    or usage["prompt_tokens"] > q["input_limit"]
-                    or usage["completion_tokens"] > q["output_limit"]
-                    else "settled"
-                )
+            receipt = json.dumps(record, sort_keys=True, separators=(",", ":"))
+            if receipt == row["receipt"]:
+                return
+            if row["state"] in {"settled", "overrun"}:
+                raise ValueError("Conflicting settlement receipt")
+            state = "unknown"
+            if amount is not None:
+                usage = record["usage"]
+                state = ("overrun" if amount > row["ceiling"] or usage["prompt_tokens"] > q["input_limit"]
+                         or usage["completion_tokens"] > q["output_limit"] else "settled")
             db.execute(
                 "UPDATE spend_attempts SET state=?, receipt=?, amount=? WHERE budget=? AND attempt=?",
                 (state, receipt, str(amount) if amount is not None else None, budget, attempt),
             )
 
 
-    def require_settled(self, budget, owner, attempt, model, usage, *, quote=None):
+    def require_settled(self, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None):
         """Verify a saved reply against its scoped, within-quote ledger receipt."""
         with self.journal.transaction() as db:
-            self.check_settled(db, budget, owner, attempt, model, usage, quote=quote)
+            self.check_settled(db, budget, owner, attempt, model, usage, quote=quote, generation_sha256=generation_sha256)
 
-    def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None):
+    def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None):
         """Verify within the caller's transaction, including approval writes."""
         if any(type(count) is not int or count < 0 for count in usage.values()):
             raise ValueError("Invalid saved provider usage")
@@ -534,13 +582,18 @@ class BudgetLedger:
             "SELECT state, receipt, quote FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
             (budget, attempt, owner),
         ).fetchone()
-        if (
-            not row or row["state"] != "settled"
-            or json.loads(row["receipt"] or "null") != {"model": model, "usage": usage}
-        ):
+        if not row or row["state"] != "settled":
+            raise ValueError("The saved provider reply has no matching within-budget settlement")
+        actual = json.loads(row["quote"])
+        record = json.loads(row["receipt"] or "null")
+        if "charge_basis" in actual:
+            if (quote is None or not generation_sha256 or not record or record.get("charge_basis") != actual["charge_basis"]
+                    or record.get("openrouter_generation_sha256") != generation_sha256
+                    or record.get("model") != model or record.get("usage") != usage or "reported_fee_usd" not in record):
+                raise ValueError("The saved provider reply has no matching managed generation settlement")
+        elif generation_sha256 is not None or record != {"model": model, "usage": usage}:
             raise ValueError("The saved provider reply has no matching within-budget settlement")
         if quote is not None:
-            actual = json.loads(row["quote"])
             limit = actual.pop("output_limit", None)
             expected = {key: value for key, value in quote.items() if key != "output_limit"}
             if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:
@@ -585,11 +638,15 @@ class BudgetGuard:
         if cancelled:
             raise asyncio.CancelledError
 
-    async def finish(self, attempt, *, usage, model):
-        await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model)
+    async def bind_openrouter_generation(self, attempt, generation_id):
+        return await asyncio.to_thread(self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id)
 
-    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None):
+    async def finish(self, attempt, *, usage, model, charge=None):
+        options = {"charge": charge} if charge is not None else {}
+        await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options)
+
+    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None, generation_sha256=None):
         await asyncio.to_thread(
             self.ledger.require_settled, self.budget, self.owner, attempt, model,
-            {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}, quote=quote,
+            {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}, quote=quote, generation_sha256=generation_sha256,
         )

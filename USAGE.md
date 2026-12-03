@@ -3284,6 +3284,18 @@ completions with local function tools. Choose a route that your account supports
 When a model lacks a USD token tariff, add a verified model card under
 `~/.config/llmcore/model_cards/PROVIDER/` and start a fresh process.
 
+For an OpenRouter catalog preview, choose one published endpoint tag.
+
+```sh
+wairu budget quote BUDGET_ID openrouter:z-ai/glm-5.3-flash --endpoint relace/fp4
+```
+
+This compares a full-window text reservation and the budget's output cap
+against the current balance. Each token rate rounds up to a billionth of a
+dollar before multiplication. The report identifies the public catalog as
+its source and records no spending attempt. The guarded OpenRouter send
+path requires separate qualification.
+
 Enter `/swarm on --budget BUDGET_ID` in the lite REPL. Add `--fork` to allow
 parent-history forks. The budget covers child model requests, including tool
 feedback and resumed members. The interactive parent conversation is billed
