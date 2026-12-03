@@ -66,6 +66,10 @@ def pressure_rows(pressure):
             f"Pressure {pressure['before_tokens']:,} tokens · watermark {pressure['watermark_tokens']:,}"
             f" · smallest message budget {pressure['budget']['prompt_tokens_available']:,}"
         )
+    if "before_bytes" in pressure:
+        before = f"{pressure['before_bytes']:,}"
+        size = f"{before} → {pressure['after_bytes']:,}" if "after_bytes" in pressure else before
+        rows.append(f"History replay {size} estimated bytes · watermark {pressure['watermark_bytes']:,}")
     if "after_tokens" in pressure:
         label = "Literal fallback estimate" if outcome == "model_draft_required" else "Projected literal handoff"
         rows.append(

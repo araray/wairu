@@ -19,7 +19,8 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
 
 
-def test_installed_avui_reopens_an_oversized_conversation_handoff(tmp_path, monkeypatch):
+@pytest.mark.parametrize("byte_trigger", [False, True], ids=["token-trigger", "byte-trigger"])
+def test_installed_avui_reopens_an_oversized_conversation_handoff(tmp_path, monkeypatch, byte_trigger):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
     from llmcore.models import Message
 
@@ -42,14 +43,17 @@ def test_installed_avui_reopens_an_oversized_conversation_handoff(tmp_path, monk
     verifier = "python3 -B verify.py"
     transcript = conversation_fixture.conversation()
     marker = "Old exact body marker."
+    timestamp = transcript.messages[-2].timestamp
     for index in range(164):
         call_id = f"earlier-{index}"
+        large_output = ("." * 520 + marker + "." * 550 if byte_trigger
+                        else "é\t\\" * 450 + marker + " Archived data." * 55)
         transcript.messages[-2:-2] = [
-            Message(id=f"call-{index}", role="assistant", content="", tool_calls=[{
+            Message(id=f"call-{index}", role="assistant", content="", timestamp=timestamp, tool_calls=[{
                 "id": call_id, "type": "function", "function": {"name": "read_file", "arguments": "{}"},
             }]),
-            Message(id=f"result-{index}", role="tool", tool_call_id=call_id,
-                    content=f"Archive {index}. " + "é\t\\" * 450 + marker + " Archived data." * 55),
+            Message(id=f"result-{index}", role="tool", tool_call_id=call_id, timestamp=timestamp,
+                    content=f"Archive {index}. {large_output}"),
         ]
 
     class Script(fixture.CodingScript):
@@ -67,6 +71,8 @@ def test_installed_avui_reopens_an_oversized_conversation_handoff(tmp_path, monk
                 self.checks.append(step)
                 if step == 0:
                     assert messages[-1]["role"] == "user" and messages[-1]["content"].endswith(prompt)
+                    if byte_trigger:
+                        assert len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()) < 128000
                     return "exact-check", "run_command", {"command": verifier}
                 assert step == 1 and fixture.VERIFIED in fixture.native_feedback(messages, "exact-check")[-1][1]
                 return fixture.FINAL
@@ -94,7 +100,8 @@ next_main()
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = Path(flags[1])
-        profile.write_text(profile.read_text() + '\n[wairu.compaction]\nauto="literal"\nthreshold=0.01\nkeep_recent=2\n')
+        pressure_limit = 'threshold=0.95\ninteractive_threshold_bytes=128000\n' if byte_trigger else 'threshold=0.01\n'
+        profile.write_text(profile.read_text() + '\n[wairu.compaction]\nauto="literal"\nkeep_recent=2\n' + pressure_limit)
         store = tmp_path / "sessions"
         store.mkdir()
         (store / "owner.json").write_text(transcript.model_dump_json())
@@ -124,6 +131,8 @@ next_main()
         assert handoff["source_turn"] == previous.id and handoff["recovery_footer"]["output"]
 
         turn_id = handoff["automatic"]["turn"]
+        if byte_trigger:
+            profile.write_text(profile.read_text().replace("interactive_threshold_bytes=128000\n", ""))
         with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 50, tmp_path / "resumed.log") as peer:
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
@@ -135,9 +144,16 @@ next_main()
         turn = CodingReceipts(journal, str(workspace), turn_id, parent="owner")
         turn.load()
         pressure = turn.context_pressure
-        assert pressure["outcome"] == "compacted" and pressure["before_tokens"] > pressure["after_tokens"]
+        assert pressure["outcome"] == "compacted"
         assert pressure["handoff"]["sequence"] == sealed["seq"]
-        assert turn.opened["compaction"]["threshold"] == 0.01
+        if byte_trigger:
+            assert pressure["before_tokens"] < pressure["watermark_tokens"]
+            assert pressure["before_bytes"] > pressure["watermark_bytes"] == 128000 > pressure["after_bytes"]
+            assert turn.opened["compaction"]["opening_threshold_bytes"] == 128000
+            assert handoff["automatic"]["pressure"]["after_bytes"] == pressure["after_bytes"]
+        else:
+            assert pressure["before_tokens"] > pressure["after_tokens"]
+            assert turn.opened["compaction"]["threshold"] == 0.01
         assert script.checks == [0, 1] and not script.failures
         assert counter.read_text() == "verified\n" and turn.closed["required_check"]["status"] == "passed"
 

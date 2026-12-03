@@ -23,6 +23,7 @@ from wairu.sessions.coding_handoff import (
 )
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, history_receipt
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE
+from wairu.sessions.headless_compaction import _reduces_pressure, _replay_bytes
 from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
@@ -31,7 +32,7 @@ from wairu.sessions.journal import (
 )
 
 
-def compaction_policy(settings, *, admit_feedback_retry=False):
+def compaction_policy(settings, *, admit_feedback_retry=False, interactive=False):
     mode = settings.get("auto")
     reactive = settings.get("reactive", False)
     offload = settings.get("offload_images", False)
@@ -63,6 +64,13 @@ def compaction_policy(settings, *, admit_feedback_retry=False):
     if type(keep) is not int or keep < 1:
         raise ValueError("wairu.compaction.keep_recent must be a positive message count")
     policy = {"auto": mode, "threshold": float(threshold), "keep_recent": keep, **image_bounds}
+    byte_key = ("interactive_threshold_bytes" if interactive and "interactive_threshold_bytes" in settings
+                else "opening_threshold_bytes")
+    if byte_key in settings:
+        bound = settings[byte_key]
+        if type(bound) is not int or not 0 < bound < 2**53:
+            raise ValueError(f"wairu.compaction.{byte_key} must be a positive byte count")
+        policy["opening_threshold_bytes"] = bound
     if reactive:
         policy["reactive"] = True
         if admit_feedback_retry or feedback_retry == 1:
@@ -133,7 +141,7 @@ def _media_tokens(messages):
 
 async def _measure(
     client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments,
-    target=None, windows=None,
+    target=None, windows=None, byte_watermark=None,
 ):
     from llmcore.context.budgeting import build_context_budget, estimate_tool_schema_tokens
     from llmcore.context.history_handoff import resolve_history_handoff
@@ -158,10 +166,14 @@ async def _measure(
     query = Message(role=Role.USER, content=f"{guidance}\n\n{prompt}" if guidance else prompt)
     inputs = [*messages, *(attachments or ()), query]
     media = _media_tokens(inputs)
-    return {
+    measure = {
         "method": "local", "routes": windows, "budget": budget.to_dict(), "media_tokens": media,
         "before_tokens": await LocalMessageCounter().count_message_tokens(inputs) + media,
     }
+    if byte_watermark is not None:
+        measure["before_bytes"] = await asyncio.to_thread(_replay_bytes, inputs)
+        measure["watermark_bytes"] = byte_watermark
+    return measure
 
 
 def _previous_state(journal, workspace, parent, source, *, worker=False):
@@ -188,6 +200,8 @@ def _above_watermark(policy, measure, *, continuation=False):
     ceiling = measure["budget"]["prompt_tokens_available"]
     threshold = policy["threshold"]
     measure["watermark_tokens"] = int(threshold * ceiling)
+    if "watermark_bytes" in measure and measure["before_bytes"] >= measure["watermark_bytes"]:
+        return True
     watermark = policy.get("continuation_threshold_tokens") if continuation else None
     if watermark is not None and watermark <= measure["watermark_tokens"]:
         measure["watermark_tokens"] = watermark
@@ -202,15 +216,49 @@ async def _replacement_pressure(measure, session, previous, covered, body):
     from llmcore.tokens import LocalMessageCounter
 
     replaced = body["estimate"]["source_tokens"]
+    removed = covered
     if previous is not None:
         old = resolve_history_handoff(session, _handoff(previous))
         additional = covered[len(previous["source_ids"]):]
-        replaced = await LocalMessageCounter().count_message_tokens([old.message, *additional]) + _media_tokens(additional)
-    return {**measure, "after_tokens": measure["before_tokens"] - replaced + body["estimate"]["handoff_tokens"]}
+        removed = [old.message, *additional]
+        replaced = await LocalMessageCounter().count_message_tokens(removed) + _media_tokens(additional)
+    result = {**measure, "after_tokens": measure["before_tokens"] - replaced + body["estimate"]["handoff_tokens"]}
+    if "watermark_bytes" in measure:
+        replacement = resolve_history_handoff(session, _handoff(body)).message
+        # Both slices contain at least one message, so their array punctuation cancels.
+        before = await asyncio.to_thread(_replay_bytes, removed)
+        result["after_bytes"] = measure["before_bytes"] - before + _replay_bytes([replacement])
+    return result
+
+
+def opening_pressure_reduced(measure):
+    if "watermark_bytes" not in measure:
+        return measure["after_tokens"] < measure["before_tokens"]
+    units = ("tokens", "bytes")
+    return _reduces_pressure(
+        {unit: measure[f"before_{unit}"] for unit in units},
+        {unit: measure[f"after_{unit}"] for unit in units},
+        {unit: measure[f"watermark_{unit}"] for unit in units},
+    )
+
+
+def valid_opening_pressure_bytes(policy, measure):
+    fields = {"before_bytes", "after_bytes", "watermark_bytes"} & measure.keys()
+    bound = policy.get("opening_threshold_bytes")
+    if bound is None or "before_tokens" not in measure:
+        return not fields
+    expected = {"before_bytes", "watermark_bytes"}
+    if "after_tokens" in measure:
+        expected.add("after_bytes")
+    return (
+        fields == expected and measure["watermark_bytes"] == bound
+        and all(type(measure[key]) is int and 0 < measure[key] < 2**53 for key in fields)
+        and type(measure.get("watermark_tokens")) is int and measure["watermark_tokens"] >= 0
+    )
 
 
 def _replacement_outcome(measure):
-    if measure["after_tokens"] >= measure["before_tokens"]:
+    if not opening_pressure_reduced(measure):
         return "no_reduction"
     if measure["after_tokens"] > measure["budget"]["prompt_tokens_available"]:
         return "still_over_budget"
@@ -252,7 +300,8 @@ async def preview_context_pressure(
             route_options["target"] = Target(instance, model or adapter.default_model, instance=instance).spec()
         measure = await _measure(
             client, session, handoff, provider=provider, model=model, tools=tools, prompt=prompt,
-            guidance=guidance, attachments=attachments, **route_options,
+            guidance=guidance, attachments=attachments, byte_watermark=policy.get("opening_threshold_bytes"),
+            **route_options,
         )
     except (ValueError, LLMCoreError):
         return {"outcome": "budget_unavailable"}
@@ -423,6 +472,7 @@ async def record_context_pressure(
             measure = await _measure(
                 client, session, before_handoff, provider=provider, model=model, tools=tools,
                 prompt=prompt, guidance=guidance, attachments=attachments,
+                byte_watermark=policy.get("opening_threshold_bytes"),
                 **route_options,
             )
         except (ValueError, LLMCoreError):

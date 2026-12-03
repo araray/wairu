@@ -982,6 +982,9 @@ class CodingReceipts(JournalWriter):
                     not isinstance(policy, dict) or compaction_policy(policy) != policy
                     or bool(policy.get("reactive")) != (version in _REACTIVE_VERSIONS)
                     or bool(policy.get("retry_target")) != (version == ROUTED_CONTEXT_RECEIPT_VERSION)
+                    or ("opening_threshold_bytes" in policy
+                        and (body.get("interactive_compaction") or {}).get("threshold_bytes")
+                        != policy["opening_threshold_bytes"])
                 ):
                     raise ValueError("Invalid recorded compaction policy")
             elif "compaction" in body:
@@ -1494,17 +1497,21 @@ class CodingReceipts(JournalWriter):
             if step in self.compact_feedback:
                 self.last_preflight["compacted_feedback"] = True
         elif kind == "context.pressure":
+            from wairu.sessions.automatic_compaction import opening_pressure_reduced, valid_opening_pressure_bytes
+
             pin = body.get("handoff")
             initial = self.opened.get("history_handoff")
             if (
                 not self.opened.get("compaction") or self.context_pressure is not None
                 or self.steps or self.inflight is not None or self.rejections
                 or not isinstance(body.get("outcome"), str)
+                or not valid_opening_pressure_bytes(self.opened["compaction"], body)
                 or (body["outcome"] == "compacted") != (pin is not None)
                 or (pin is not None and (
                     not _valid_handoff_pin(pin) or pin["sequence"] != (initial["sequence"] + 1 if initial else 1)
                     or type(body.get("before_tokens")) is not int or type(body.get("after_tokens")) is not int
-                    or not 0 <= body["after_tokens"] < body["before_tokens"]
+                    or not 0 <= body["after_tokens"] or body["before_tokens"] <= 0
+                    or not opening_pressure_reduced(body)
                 ))
             ):
                 raise ValueError("Invalid recorded automatic compaction decision")

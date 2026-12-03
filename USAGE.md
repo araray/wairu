@@ -843,6 +843,11 @@ keep_recent = 8
 ```
 
 Use `interactive_threshold_tokens` for an additional local token watermark.
+With `auto = "literal"` or `auto = "model"`, the byte watermark also applies
+to the opening request. Wairu measures replay of completed-turn history
+before sending the new prompt. A cut can trigger on bytes while the
+token estimate is below `threshold`. `/context DRAFT` shows the opening
+estimate and the projected cut.
 Wairu keeps the original task, the separately published conversation handoff,
 workspace guidance, delivered steering, recent history and the current tool
 result. It records the cut or the reason it could find no smaller projection.

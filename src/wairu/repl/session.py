@@ -1838,7 +1838,7 @@ class REPLSession:
                     questions += (BACKGROUND_QUESTION_TOOL,)
             if self._swarm is not None and not planning:
                 swarm_scope = self._swarm.recorded_scope()
-            compaction = compaction_policy(self._wairu_config_section("compaction"))
+            compaction = compaction_policy(self._wairu_config_section("compaction"), interactive=True)
             if compaction and routes:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
             if not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol")):
@@ -1974,7 +1974,7 @@ class REPLSession:
                 bind_recall(*memory_recall, prompt=prompt, system_prompt=system_prompt) if memory_recall else None
             )
             settings = self._wairu_config_section("compaction")
-            compaction = compaction_policy(settings, admit_feedback_retry=True)
+            compaction = compaction_policy(settings, admit_feedback_retry=True, interactive=True)
             rolling = interactive_compaction_policy(settings)
             if rolling and not self._tool_dispatcher.supports_interactive_compaction():
                 raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")

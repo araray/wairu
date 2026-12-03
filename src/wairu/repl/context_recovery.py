@@ -114,6 +114,9 @@ def _turn_rows(turn):
         ceiling = _counts(pressure.get("budget", {}), ("prompt_tokens_available", "usable"))
         if counts or ceiling:
             yield "Local token estimates · " + " · ".join(part for part in (counts, ceiling) if part)
+        if counts := _counts(pressure, ("before_bytes", "before"), ("after_bytes", "candidate"),
+                            ("watermark_bytes", "watermark")):
+            yield f"Local byte estimates · {counts}"
     if turn.opened.get("interactive_compaction"):
         from wairu.sessions.headless_compaction import describe_rolling_compaction
 
