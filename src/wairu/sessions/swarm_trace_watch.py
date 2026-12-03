@@ -2,6 +2,7 @@
 
 import json
 
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP
 from wairu.sessions.trace_catalog import recorded_worker_captures
 from wairu.sessions.trace_follow import TraceMetadataFollower, is_watch_activity
 
@@ -20,17 +21,20 @@ class _WorkerFeed:
         self.finished = False
 
     def _verified_requests(self, journal):
-        sequences = {at for frame in self.frames if (at := frame.get("attempt_at", 0)) > self.worker["after"]}
+        sequences = {frame["attempt_at"] for frame in self.frames if "attempt_at" in frame}
         if not sequences:
             return {}
         with journal.transaction() as db:
             rows = db.execute("""
-                SELECT seq, json_extract(body,'$.step') AS step FROM events
-                WHERE stream=? AND kind='attempt.started' AND json_extract(body,'$.worker_generation')=?
+                SELECT seq, json_extract(body,'$.step') AS step,
+                    json_extract(body,'$.worker_generation') AS generation,
+                    json_type(body,'$.completion.spend')='true' AS managed
+                FROM events
+                WHERE stream=? AND kind='attempt.started' AND json_extract(body,'$.worker_generation')<=?
                   AND json_type(body,'$.worker_generation')='integer' AND json_type(body,'$.step')='integer'
                   AND seq IN (SELECT value FROM json_each(?))
             """, (self.base["turn_id"], self.worker["generation"], json.dumps(sorted(sequences))))
-            return {row["seq"]: row["step"] for row in rows}
+            return {row["seq"]: (row["step"], row["generation"], row["managed"]) for row in rows}
 
     def poll(self, journal, emit, *, drain):
         if self.finished:
@@ -53,7 +57,13 @@ class _WorkerFeed:
                           "state": frame["state"], "through_trace_seq": frame["through_trace_seq"]})
                     continue
                 sequence, step = frame.get("attempt_at"), frame.get("step")
-                linked = sequence in observed and observed[sequence] == step
+                request_step, generation, managed = observed.get(sequence, (None, None, False))
+                if frame["type"] == ACCOUNTING_LOOKUP and frame["source"] == "recovery":
+                    linked = bool(managed and request_step == step)
+                else:
+                    linked = (request_step == step and generation == self.worker["generation"]
+                              and sequence > self.worker["after"]
+                              and (frame["type"] != ACCOUNTING_LOOKUP or managed))
                 emit({**self.base, "link": "verified" if linked else "unavailable",
                       **({"attempt_at": sequence, "step": step} if linked else {}),
                       "trace": {key: value for key, value in frame.items() if key not in ("attempt_at", "turn_id")}})

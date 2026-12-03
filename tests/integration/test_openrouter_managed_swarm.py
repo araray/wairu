@@ -92,6 +92,7 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
         pytest.skip("Requires delayed native OpenRouter recovery")
     invoke, _, budget, source, wire, accounting, _ = coding
     journal, workspace = default_journal(), str(Path.cwd())
+    trace_dir = source.with_name("worker-accounting")
     context = multiprocessing.get_context("fork")
     ready = context.Event()
     stalled = context.Event()
@@ -119,7 +120,8 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
         stalled.wait()
 
     router_script.update(respond=respond, on_accounting=cut_after_stage)
-    command = ("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}", "--task", "Inspect fixture.py.")
+    command = ("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+               "--task", "Inspect fixture.py.", "--trace-dir", str(trace_dir))
     worker = context.Process(target=invoke, args=command)
     worker.start()
     try:
@@ -138,7 +140,8 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
     [original_read] = read_receipts(journal, workspace, batch)
     assert not original_read["confirmation"]
 
-    resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "1", "--retry-unknown")
+    resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "1", "--retry-unknown",
+                     "--trace-dir", str(trace_dir))
     assert resumed.exit_code == 0, resumed.output
     [member] = read_swarm(journal, workspace, batch)["members"]
     assert member["state"] == "completed" and member["result"]["summary"] == "Source verified."
@@ -149,6 +152,19 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
     report = json.loads(invoke("budget", "show", budget, "--attempts").output)
     assert report["held"] == 0 and report["settled"] == 714
     assert all("/generation/1/" in attempt["owner"] for attempt in report["attempts"])
+    timeline = invoke("swarm", "timeline", batch, "--member", "1")
+    assert timeline.exit_code == 0, timeline.output
+    rows = json.loads(timeline.stdout)["worker_events"]
+    [origin] = [row for row in rows if any(
+        observation.get("accounting", {}).get("source") == "recovery" for observation in row.get("observed_in", ())
+    )]
+    assert origin["kind"] == "attempt.started" and origin["step"] == 1 and origin["generation"] == 1
+    watched = invoke("swarm", "watch", batch, "--once", "--recorded-captures", "--json")
+    assert watched.exit_code == 0, watched.output
+    [lookup] = [row for row in map(json.loads, watched.stdout.splitlines())
+                if row.get("trace", {}).get("type") == "accounting.lookup" and row["generation"] == 2]
+    assert lookup["link"] == "verified" and lookup["attempt_at"] == origin["sequence"]
+    assert lookup["trace"]["status_code"] == 200 and lookup["trace"]["source"] == "recovery"
 
 
 def test_managed_openrouter_worker_stop_during_quote_refresh_prevents_dispatch(coding, router_script):

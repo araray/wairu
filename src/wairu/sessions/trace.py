@@ -26,6 +26,7 @@ from pathlib import Path
 from types import MethodType
 from typing import BinaryIO
 
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, AccountingProjection, format_accounting, lookup_fields
 from wairu.sessions.trace_ancestry import (
     format_ancestry,
     inspect_ancestry,
@@ -776,6 +777,13 @@ class TraceRecorder:
         if self._turn and kind in _RECEIPT_KINDS:
             self._event(kind, journal_seq=journal_seq)
 
+    def accounting_lookup(self, observation, *, step: int, journal_seq: int, source: str) -> None:
+        if self._turn:
+            self._event(ACCOUNTING_LOOKUP, step=step, journal_seq=journal_seq, **lookup_fields({
+                "source": source, "outcome": observation.outcome, "lookup_ns": observation.elapsed_ns,
+                "status_code": observation.status_code,
+            }))
+
     def council_event(
         self,
         kind: str,
@@ -854,6 +862,7 @@ class TraceProjection:
         self.participants: dict[tuple[int, int, int], dict] = {}
         self.provider_projection = ProviderProjection(include_context=include_context)
         self.transport_projection = HttpProjection(include_context=include_context)
+        self.accounting = AccountingProjection()
         self.context_comparison = False
         self.draft_context_tracked = False
         self.retention = None
@@ -952,7 +961,7 @@ class TraceProjection:
                 if type(row.get("attempt")) is not int or row["attempt"] != 1:
                     raise ValueError("A workflow model capture has one logical request")
         else:
-            allowed_kinds = _KINDS | _RECEIPT_KINDS if self.turn_id else _KINDS
+            allowed_kinds = _KINDS | _RECEIPT_KINDS | {ACCOUNTING_LOOKUP} if self.turn_id else _KINDS
         if self.schema in _ATTEMPT_SCHEMAS:
             allowed_kinds = allowed_kinds | _PROVIDER_KINDS
         if self.schema == _HTTP_SCHEMA:
@@ -1061,6 +1070,8 @@ class TraceProjection:
             if WIRE_TOOL_CATALOG in row and not (self.context_comparison and not self.council_id):
                 raise ValueError("HTTP tool catalog evidence requires an opted-in coding context trace")
             self.transport_projection.accept(row, validate_scope(row))
+        elif kind == ACCOUNTING_LOOKUP:
+            self.accounting.accept(row)
         if self.council_id and kind in {
             "seat.started",
             "seat.returned",
@@ -1162,6 +1173,7 @@ class TraceProjection:
             "counts": dict(self.kinds),
             **({"effect_links": list(self.effect_links.values())} if self.effect_links else {}),
             **({"tool_calls": [item.snapshot() for item in self.tool_calls.values()]} if self.tool_calls else {}),
+            **({"accounting": self.accounting.snapshot()} if self.kinds[ACCOUNTING_LOOKUP] else {}),
             **attempt_report,
             **({"http_bodies": self.retention} if self.retention else {}),
             **({"unlinked_http_attempts": orphans} if orphans else {}),
@@ -1255,6 +1267,8 @@ def format_trace(summary: dict) -> str:
             lines.append("Turn suspended. Inspect the recorded turn for details.")
     if timeline := summary.get("darwin_timeline"):
         lines.append(format_darwin_timeline(timeline))
+    if accounting := summary.get("accounting"):
+        lines.append(format_accounting(accounting))
     instructions = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("instruction_bindings", ())}
     pressure = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("pressure_bindings", ())}
     retries = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("context_retry_bindings", ())}

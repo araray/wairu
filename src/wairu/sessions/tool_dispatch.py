@@ -168,7 +168,9 @@ from wairu.sessions.process_jobs import (
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
-from wairu.sessions.spending import BudgetGuard, check_coding_throttle_hold, coding_charge_options, require_guarded_chat
+from wairu.sessions.spending import (
+    BudgetGuard, check_coding_throttle_hold, coding_charge_options, observe_openrouter_accounting, require_guarded_chat,
+)
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn, SteeringError, WorkerInbox
 from wairu.sessions.swarm_job_notices import notice_tip, review_notice_guidance, select_review_notices
@@ -4603,7 +4605,8 @@ class ToolDispatcher:
                         self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
                         if capacity is not None else nullcontext()
                     )
-                    with tracked_capacity, throttle.tracking() if throttle else nullcontext():
+                    accounting = self._accounting_trace(completion, step, receipts.tail, source="dispatch")
+                    with tracked_capacity, throttle.tracking() if throttle else nullcontext(), accounting:
                         async with live, record_provider_outcomes(receipts, step, receipts.tail):
                             answer = await self._chat(
                                 attempt_text, system_prompt,
@@ -4800,7 +4803,7 @@ class ToolDispatcher:
         binding = attempt["completion"]
         saved = await read_bound_saved_completion(self._llmcore, binding, self._session_id)
         if saved is None and binding.get("spend") and receipts.managed_budget_route is not None:
-            saved = await self._recover_openrouter_native_reply(receipts, binding)
+            saved = await self._recover_openrouter_native_reply(receipts, attempt)
         if saved is not None:
             if binding.get("spend"):
                 self._recorded_spending(saved, binding["key"], receipts)
@@ -4817,7 +4820,14 @@ class ToolDispatcher:
         self._system_message_sent = True
         return saved.assistant.content
 
-    async def _recover_openrouter_native_reply(self, receipts, binding):
+    def _accounting_trace(self, binding, step, at, *, source):
+        if self._recorder is None or not binding or not binding.get("spend"):
+            return nullcontext()
+        return observe_openrouter_accounting(
+            binding["key"], partial(self._recorder.accounting_lookup, step=step, journal_seq=at, source=source),
+        )
+
+    async def _recover_openrouter_native_reply(self, receipts, attempt):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged
         from llmcore.providers.openrouter_spending import OpenRouterAccountingPending, OpenRouterTextQuote
         from llmcore.routing.reservations import SpendUnconfirmed
@@ -4827,17 +4837,19 @@ class ToolDispatcher:
         recover = getattr(self._llmcore, "recover_openrouter_native_completion", None)
         if not callable(recover) or self._spend_guard is None:
             return None
+        binding = attempt["completion"]
         route = receipts.managed_budget_route
         guard = self._spend_guard
         if isinstance(receipts, RecordedWorkerTurn):
             # Selective recovery keeps the original request's generation and charge.
             guard = guard.ledger.bind(guard.budget, receipts.spend_owner(binding["key"]))
         try:
-            return await recover(
-                SessionInputPin(**binding["session"]), binding["key"], spend_guard=guard,
-                quote=OpenRouterTextQuote.from_record(route.openrouter_quote),
-                destination_revision=route.destination_revision,
-            )
+            with self._accounting_trace(binding, attempt["step"], attempt["sequence"], source="recovery"):
+                return await recover(
+                    SessionInputPin(**binding["session"]), binding["key"], spend_guard=guard,
+                    quote=OpenRouterTextQuote.from_record(route.openrouter_quote),
+                    destination_revision=route.destination_revision,
+                )
         except SessionInputChanged as exc:
             raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
         except OpenRouterAccountingPending as exc:

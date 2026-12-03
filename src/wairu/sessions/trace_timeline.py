@@ -50,6 +50,7 @@ from wairu.sessions.tool_outcomes import (
     tool_outcome_ok,
     valid_tool_proposal_issue,
 )
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, format_accounting_lookup, lookup_fields
 from wairu.sessions.trace_catalog import recorded_council_captures, recorded_turn_captures
 from wairu.sessions.trace_context import PUBLIC_TOOLS, context_pressure_fields
 from wairu.sessions.trace_council_timeline import (
@@ -129,6 +130,7 @@ _CODING_LABELS = {
 _LABELS = {**_CODING_LABELS, **COUNCIL_LABELS}
 _OBSERVATIONS = {
     **_LABELS,
+    ACCOUNTING_LOOKUP: "OpenRouter accounting lookup",
     "effect.started": "Invocation start observed",
     "effect.succeeded": "Tool completed",
     "effect.failed": "Tool failed",
@@ -147,6 +149,9 @@ def read_timeline_capture(path, *, binding=None):
         if "journal_seq" not in row:
             return
         link = council_mark(row) or model_start_link(row, turn_bound=True) or effect_link(row, turn_bound=True)
+        if row["kind"] == ACCOUNTING_LOOKUP:
+            link = {"kind": ACCOUNTING_LOOKUP, "journal_seq": row["journal_seq"], "step": row["step"],
+                    **lookup_fields(row)}
         if link is None and row["kind"] in _RECEIPT_TARGETS:
             link = {"kind": row["kind"], "journal_seq": row["journal_seq"]}
         if link is not None:
@@ -489,7 +494,8 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
         kind, sequence = mark["kind"], mark["journal_seq"]
         observation = {"capture": number, "kind": kind, "trace_sequence": mark["trace_sequence"]}
         try:
-            if worker and sequence <= worker["after"]:
+            accounting_recovery = kind == ACCOUNTING_LOOKUP and mark["source"] == "recovery"
+            if worker and sequence <= worker["after"] and not accounting_recovery:
                 raise ValueError("Receipt predates this worker capture")
             if council:
                 entry = entries.get(sequence)
@@ -543,6 +549,17 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                         observation["input_basis"] = basis
                         for route in observation["routes"]:
                             route["prepared_inputs"] = worker_route_inputs(attempts[route["number"] - 1], basis)
+            elif kind == ACCOUNTING_LOOKUP:
+                if (not _same_model_start(entries, sequence, mark["step"])
+                        or (event(sequence)[1].get("completion") or {}).get("spend") is not True):
+                    raise ValueError("Accounting lookup link differs from the admitted request")
+                if worker:
+                    started_generation = entries[sequence]["generation"]
+                    if started_generation > worker["generation"] or (
+                        not accounting_recovery and started_generation != worker["generation"]
+                    ):
+                        raise ValueError("Accounting lookup link differs from the worker generation")
+                observation["accounting"] = lookup_fields(mark)
             elif kind in _RECEIPT_TARGETS:
                 actual, _ = event(sequence)
                 if actual != _RECEIPT_TARGETS[kind] or (
@@ -932,6 +949,8 @@ def format_timeline_entry(entry):
     for observation in entry.get("observed_in", ()):
         label = _OBSERVATIONS[observation["kind"]]
         line = f"  Capture {observation['capture']} · {label}"
+        if accounting := observation.get("accounting"):
+            line += f" · {format_accounting_lookup(accounting)}"
         disposition = observation.get("disposition")
         if disposition and disposition not in (label, "Succeeded", "Failed"):
             line += f" · {disposition}"

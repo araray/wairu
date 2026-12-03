@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, lookup_fields
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_links import model_start_link
@@ -210,6 +211,8 @@ def _follow_record(row, projection):
     elif kind == "attempt.usage":
         if (source := row.get("usage_source")) in ("provider", "estimate", "unclassified", "ledger"):
             frame["usage_source"] = source
+    elif kind == ACCOUNTING_LOOKUP:
+        frame.update(lookup_fields(row))
     elif kind == "provider.observation":
         frame.update({key: row[key] for key in (
             "provider_request", "provider_attempt", "provider", "configured_instance", "model", "reported_model",
@@ -240,7 +243,7 @@ def is_watch_activity(frame):
     kind = frame["type"]
     return (
         kind.startswith("provider.")
-        or kind in ("attempt.started", "attempt.reconciled", "effect.reconciled", "round.rejected", "trace.state")
+        or kind in (ACCOUNTING_LOOKUP, "attempt.started", "attempt.reconciled", "effect.reconciled", "round.rejected", "trace.state")
         or (kind in TOOL_CALL_LABELS and frame.get("call", 0) > 0)
     )
 
@@ -261,6 +264,8 @@ class TraceMetadataFollower(TraceFollower):
         if self.expected_turn is not None and (projection.turn_id != self.expected_turn or projection.worker != expected_worker):
             raise TraceSourceChanged("Trace capture belongs to a different recorded coding stream")
         frame = _follow_record(row, projection)
+        if row["kind"] == ACCOUNTING_LOOKUP:
+            frame.update(attempt_at=row["journal_seq"], turn_id=projection.turn_id)
         if link := model_start_link(row, turn_bound=projection.turn_id is not None):
             self.model_starts[link["attempt"]] = (link["journal_seq"], link["step"])
         if ((row["kind"].startswith(("attempt.", "provider.")) or row["kind"] == "round.rejected"

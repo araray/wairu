@@ -7,6 +7,8 @@ import inspect
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Callable
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
 
 _MAX = 2**63 - 1
 _HOLD_STATES = ("reserved", "started", "unknown")
+_ACCOUNTING_OBSERVER: ContextVar[tuple[str, Callable] | None] = ContextVar("wairu_openrouter_accounting", default=None)
 SPEND_WORKLOAD_LABELS = {
     "coding": "Coding turns",
     "swarm": "Swarm workers",
@@ -33,6 +36,16 @@ SPEND_WORKLOAD_LABELS = {
     "tower-draft": "Tower drafts",
     "other": "Other attempts",
 }
+
+
+@contextmanager
+def observe_openrouter_accounting(attempt, observer):
+    """Expose one trace sink to the SDK call owning this reservation."""
+    token = _ACCOUNTING_OBSERVER.set((attempt, observer))
+    try:
+        yield
+    finally:
+        _ACCOUNTING_OBSERVER.reset(token)
 
 
 @dataclass
@@ -925,6 +938,10 @@ class BudgetGuard:
 
     async def bind_openrouter_generation(self, attempt, generation_id):
         return await asyncio.to_thread(self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id)
+
+    def openrouter_lookup_observer(self, attempt):
+        active = _ACCOUNTING_OBSERVER.get()
+        return active[1] if active and active[0] == attempt else None
 
     async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision):
         result, cancelled = await _finish_spend_write(asyncio.to_thread(

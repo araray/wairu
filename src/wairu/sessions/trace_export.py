@@ -29,6 +29,7 @@ from wairu.sessions.trace import (
     format_trace,
     inspect_trace,
 )
+from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, LOOKUP_FIELDS, AccountingProjection, format_accounting
 from wairu.sessions.trace_http import END_STATES, HTTP_KIND, MAX_EXCHANGES, PHASES
 from wairu.sessions.trace_darwin import (
     DARWIN_STOP, DARWIN_UPDATE, STOP_FIELDS, UPDATE_FIELDS, DarwinTimeline, format_darwin_timeline,
@@ -74,6 +75,8 @@ def _event_keys(kind):
         return ("host",)
     if kind == HTTP_KIND:
         return ("provider_attempt", "exchange", "http_phase", "status_code", "outcome")
+    if kind == ACCOUNTING_LOOKUP:
+        return ("accounting_attempt", *LOOKUP_FIELDS)
     if kind in _COUNCIL_KINDS:
         return (*_COUNCIL_FIELDS, "status")
     if kind.startswith(("call.", "approval.", "effect.")) and kind in _KINDS:
@@ -124,6 +127,7 @@ def _directions(phases, outcome, status, streaming):
 
 def _project(source):
     events, attempt_ids = [], {}
+    accounting_ids = {}
     transport = []
 
     def on_record(row):
@@ -140,6 +144,9 @@ def _project(source):
         elif kind == HTTP_KIND:
             transport.append((event, row["provider_attempt"]))
             event.update({key: row[key] for key in _event_keys(kind) if key in row and key != "provider_attempt"})
+        elif kind == ACCOUNTING_LOOKUP:
+            event["accounting_attempt"] = accounting_ids.setdefault(row["journal_seq"], len(accounting_ids) + 1)
+            event.update({key: row[key] for key in LOOKUP_FIELDS if key in row})
         else:
             event.update({key: row[key] for key in _event_keys(kind) if key in row})
         events.append(event)
@@ -198,7 +205,7 @@ def _validate_attempt(item, number, phases, kind):
     _valid(item["directions"] == _directions(phases, item["outcome"], status, item["streaming"]))
 
 
-def _validate_payload(payload):
+def _validate_payload(payload, *, accounting=None):
     _exact(payload, ("source_schema", "kind", "closed", "capture", "attempts", "events"))
     source, kind = payload["source_schema"], payload["kind"]
     _valid(_member(source, (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, *_ATTEMPT_SCHEMAS)))
@@ -211,7 +218,7 @@ def _validate_payload(payload):
     observed_provider = source in _ATTEMPT_SCHEMAS
     allowed = (_COUNCIL_KINDS | {"run.started", "run.closed"}) if kind == "council" else _KINDS
     if source == _TURN_SCHEMA or (observed_provider and kind == "lite"):
-        allowed |= _RECEIPT_KINDS
+        allowed |= _RECEIPT_KINDS | {ACCOUNTING_LOOKUP}
     if observed_provider:
         allowed |= _PROVIDER_KINDS
         _valid(all(_number(capture[key]) for key in ("missing_provider_observations", "provider_unavailable_calls")))
@@ -227,6 +234,8 @@ def _validate_payload(payload):
         darwin = DarwinTimeline()
     seq, unavailable = 0, 0
     phases = {}
+    if accounting is None:
+        accounting = AccountingProjection()
     for index, event in enumerate(events):
         _valid(isinstance(event, dict))
         name, number = event.get("kind"), event.get("sequence")
@@ -252,6 +261,8 @@ def _validate_payload(payload):
             unavailable += 1
         elif name == HTTP_KIND:
             _validate_transport_marker(event, len(attempts))
+        elif name == ACCOUNTING_LOOKUP:
+            accounting.accept(event, portable=True)
         elif name not in (DARWIN_UPDATE, DARWIN_STOP):
             for key in event.keys() - {"kind", "sequence", "status"}:
                 _valid(_number(event[key], 0 if key == "attempt" and kind != "council" else 1))
@@ -339,9 +350,13 @@ def _read_shareable(stream, extent=None):
     if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("Shareable trace checksum mismatch")
     payload = _load(data)
-    darwin = _validate_payload(payload)
+    accounting = AccountingProjection()
+    darwin = _validate_payload(payload, accounting=accounting)
     _valid((header["schema"] == SHAREABLE_HTTP_SCHEMA) == (payload["source_schema"] == _HTTP_SCHEMA))
-    return {**header, **payload, **({"darwin_timeline": darwin} if darwin is not None else {})}
+    return {
+        **header, **payload, **({"darwin_timeline": darwin} if darwin is not None else {}),
+        **({"accounting": lookups} if (lookups := accounting.snapshot()) else {}),
+    }
 
 
 def read_trace_report(
@@ -365,6 +380,8 @@ def format_trace_report(report: dict) -> str:
     lines = [f"Shareable trace · {report['kind']} · {state} · {capture['missing_file_events']} missing file events"]
     if timeline := report.get("darwin_timeline"):
         lines.append(format_darwin_timeline(timeline))
+    if accounting := report.get("accounting"):
+        lines.append(format_accounting(accounting))
     provider_loss = capture["missing_provider_observations"]
     if provider_loss is None:
         lines.append("Provider observation unavailable in source trace")

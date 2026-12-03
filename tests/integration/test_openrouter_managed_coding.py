@@ -70,7 +70,7 @@ def coding(tmp_path, monkeypatch, router_script):
             if on_accounting := router_script.get("on_accounting"):
                 on_accounting(generation)
             if router_script.get("unavailable_accounting") == generation:
-                return 404, {"error": {"message": "Accounting is still pending"}}
+                return router_script.get("accounting_status", 404), {"error": {"message": "Accounting unavailable"}}
             return 200, {"data": {"id": generation, "model": MODEL, "provider_name": UPSTREAM, "cancelled": False,
                                   "native_tokens_prompt": 500, "native_tokens_completion": 32, **billing}}
         assert (request.method, path) == ("POST", "/api/v1/chat/completions")
@@ -207,7 +207,8 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
     invoke, start, budget, source, wire, accounting, _ = coding
     unavailable = router_script["unavailable_accounting"] = f"gen-tool-fixture-{missing}"
-    stopped = invoke(*start)
+    dispatch_trace = source.with_name("accounting-dispatch.jsonl")
+    stopped = invoke(*start, "--trace-file", str(dispatch_trace), "--trace-http")
     assert stopped.exit_code == 1 and "budget_unconfirmed" in stopped.output
     assert len(wire) == missing and accounting[-1] == unavailable
     expected = "answer = 0\n" if missing == 1 else "answer = 1\n"
@@ -217,7 +218,14 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     [turn] = journal.streams(workspace, "coding")
     receipt = CodingReceipts(journal, workspace, turn["id"])
     receipt.load()
-    key = receipt.recoverable_provider_attempt["completion"]["key"]
+    original_attempt = receipt.recoverable_provider_attempt
+    key = original_attempt["completion"]["key"]
+    original_at = original_attempt["sequence"]
+    capture = json.loads(invoke("trace", "show", str(dispatch_trace)).stdout)
+    blocked_lookup = next(row for row in capture["accounting"] if row["journal_seq"] == original_at)
+    assert blocked_lookup["http_status"] == {"404": 2}
+    assert blocked_lookup["sources"] == {"dispatch": 1, "recovery": 1}
+    assert len(capture["provider_attempts"]) == len(wire)
     held = json.loads(invoke("budget", "show", budget, "--attempts").output)
     [pending_charge] = [attempt for attempt in held["attempts"] if attempt["id"] == key]
     assert pending_charge["state"] == "unknown" and pending_charge["completion_saved"] is True
@@ -241,9 +249,21 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
 
     resume = ("--engine", "lite", "--model", f"router-fixture:{MODEL}", "--resume-turn", turn["id"],
               "--output-format", "json", "--allowed-tools", "edit_file")
-    blocked = invoke(*resume)
+    blocked_trace = source.with_name("accounting-blocked.jsonl")
+    blocked = invoke(*resume, "--trace-file", str(blocked_trace), "--trace-http")
     assert blocked.exit_code == 1 and "budget_unconfirmed" in blocked.output
     assert len(wire) == missing and source.read_text() == expected
+    blocked_capture = json.loads(invoke("trace", "show", str(blocked_trace)).stdout)
+    assert not blocked_capture["provider_attempts"]
+    [lookup] = blocked_capture["accounting"]
+    assert lookup["journal_seq"] == original_at and lookup["http_status"] == {"404": 1}
+    portable = source.with_name("accounting-shareable.jsonl")
+    assert invoke("trace", "export", str(blocked_trace), "--output", str(portable)).exit_code == 0
+    anonymous = json.loads(invoke("trace", "show", str(portable)).stdout)
+    [public_lookup] = anonymous["accounting"]
+    assert public_lookup["accounting_attempt"] == 1 and "journal_seq" not in public_lookup
+    assert public_lookup["recent"][0]["status_code"] == 404
+    assert all(sensitive not in portable.read_text() for sensitive in (unavailable, key, turn["id"], "lookup_id"))
     del router_script["unavailable_accounting"]
     if missing == 2:
         reconciled = invoke("budget", "reconcile", budget, key)
@@ -251,12 +271,18 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
         text = invoke("turn", "recovery", turn["id"]).output
         assert "Saved OpenRouter reply ready to recover" in text
         lookups = len(accounting)
-    resumed = invoke(*resume)
+    recovered_trace = source.with_name("accounting-recovered.jsonl")
+    resumed = invoke(*resume, "--trace-file", str(recovered_trace), "--trace-http")
     assert resumed.exit_code == 0, resumed.output
     assert json.loads(resumed.output)["response"] == "Updated the file."
     assert source.read_text() == "answer = 1\n" and len(wire) == 2
     if missing == 2:
         assert len(accounting) == lookups
+        assert "accounting" not in json.loads(invoke("trace", "show", str(recovered_trace)).stdout)
+    else:
+        recovery_capture = json.loads(invoke("trace", "show", str(recovered_trace)).stdout)
+        recovered_lookup = next(row for row in recovery_capture["accounting"] if row["journal_seq"] == original_at)
+        assert recovered_lookup["sources"] == {"recovery": 1} and recovered_lookup["http_status"] == {"200": 1}
     ledger = json.loads(invoke("budget", "show", budget, "--attempts").output)
     assert ledger["settled"] == 714 and ledger["held"] == 0
     assert all("completion_saved" not in attempt for attempt in ledger["attempts"])
@@ -265,8 +291,23 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     events = journal.events(workspace, "coding", turn["id"])
     assert sum(row["kind"] == "attempt.reconciled" for row in events) == 1
     assert sum(row["kind"] == "effect.started" for row in events) == 1
-    replay = invoke(*resume)
+    replay_trace = source.with_name("accounting-replayed.jsonl")
+    replay = invoke(*resume, "--trace-file", str(replay_trace), "--trace-http")
     assert replay.exit_code == 0 and len(wire) == 2
+    assert "accounting" not in json.loads(invoke("trace", "show", str(replay_trace)).stdout)
+
+
+def test_accounting_trace_exposes_authentication_refusal_without_retry(coding, router_script):
+    invoke, start, _, source, wire, accounting, _ = coding
+    router_script.update(unavailable_accounting="gen-tool-fixture-1", accounting_status=401)
+    trace = source.with_name("accounting-refused.jsonl")
+    stopped = invoke(*start, "--trace-file", str(trace), "--trace-http")
+    assert stopped.exit_code == 1 and "budget_unconfirmed" in stopped.output
+    assert len(wire) == len(accounting) == 1 and source.read_text() == "answer = 0\n"
+    capture = json.loads(invoke("trace", "show", str(trace)).stdout)
+    [row] = capture["accounting"]
+    assert row["http_status"] == {"401": 1} and row["sources"] == {"dispatch": 1}
+    assert row["recent"][0]["outcome"] == "refused"
 
 
 def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, router_script, monkeypatch):

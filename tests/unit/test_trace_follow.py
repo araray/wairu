@@ -3,6 +3,9 @@
 import errno
 import json
 import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -208,3 +211,26 @@ def test_model_trace_binding_refuses_changed_step_on_the_same_file(tmp_path):
     path.write_bytes(path.read_bytes().replace(b'"evaluate:1"', b'"evaluate:2"'))
     with pytest.raises(TraceSourceChanged, match="header"):
         TraceMetadataFollower(path, pytest.fail, binding=binding).poll_metadata()
+def test_real_avui_opens_an_accounting_only_recovery_capture(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    path = tmp_path / "recovery.jsonl"
+    recorder = TraceRecorder(path, turn_id="a" * 32, provider_attempts=True)
+    for outcome, status_code in (("refused", 404), ("received", 200)):
+        recorder.accounting_lookup(SimpleNamespace(outcome=outcome, status_code=status_code, elapsed_ns=1_000_000),
+                                   source="recovery", step=0, journal_seq=3)
+    recorder.close(0)
+    script = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+    env = {**os.environ, "HOME": str(tmp_path), "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+           "XDG_DATA_HOME": str(tmp_path / "data"), "XDG_CONFIG_HOME": str(tmp_path / "config")}
+    run_terminal_case([sys.executable, "-B", "-c", script], env, [
+        (b"Enter sends", b"/trace browse recovery.jsonl\r"),
+        ((b"OpenRouter accounting", b"original journal request #3", b"HTTP 404", b"HTTP 200"), b"\x1b"),
+        (b"Enter sends", b"/quit\r"),
+    ], cwd=tmp_path, dimensions=(28, 112), line_input=False)

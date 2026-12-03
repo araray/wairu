@@ -17,6 +17,7 @@ from avui.widgets import (
 from wairu.host.job_access import plain_output
 from wairu.sessions.journal import default_journal
 from wairu.sessions.trace import TracePrefix
+from wairu.sessions.trace_accounting import format_accounting
 from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, context_progression, format_context_diff, format_context_progression
 from wairu.sessions.trace_council_inputs import (
@@ -254,6 +255,8 @@ class TraceBrowser(Stack):
         self.effects = {f"effect:{link['journal_seq']}": link for link in report.get("effect_links", ())}
         self.tool_calls = {} if self.portable else {f"call:{item['call']}": item for item in report.get("tool_calls", ())}
         overview = ["darwin"] if "darwin_timeline" in report else []
+        if report.get("accounting"):
+            overview.append("accounting")
         self.row_keys = [*overview, *self.attempt_indices, *self.effects, *self.tool_calls]
         self.row_positions = {key: index for index, key in enumerate(self.row_keys)}
 
@@ -264,6 +267,9 @@ class TraceBrowser(Stack):
         elif self.attempts:
             self.detail_attempt = (next(iter(self.attempt_indices)), None)
             self._show_attempt()
+        elif self.report.get("accounting"):
+            self.detail_overview = "accounting"
+            self._show_overview()
         elif self.effects:
             self._set_detail("Select a tool effect or approval decision to look up its local receipt.")
         elif self.tool_calls:
@@ -445,6 +451,8 @@ class TraceBrowser(Stack):
         for key in self.row_keys[self.page_start:end]:
             if key == "darwin":
                 label = "Darwin iterations"
+            elif key == "accounting":
+                label = f"OpenRouter accounting · {sum(row['lookups'] for row in self.report['accounting'])} lookups"
             elif key in self.attempt_indices:
                 index = self.attempt_indices[key]
                 label = f"{self._route(index)} · {self.attempts[index]['outcome']}"
@@ -547,6 +555,8 @@ class TraceBrowser(Stack):
     def _show_overview(self, *, reset_scroll=True):
         if self.detail_overview == "darwin":
             text = format_darwin_timeline(self.report["darwin_timeline"])
+        elif self.detail_overview == "accounting":
+            text = format_accounting(self.report["accounting"])
         elif self.detail_overview == "context":
             context = context_progression(self.report, last=_CONTEXT_WINDOW)
             context["attempts"].reverse()
@@ -635,8 +645,8 @@ class TraceBrowser(Stack):
         elif key in ("next", "previous"):
             self.page_start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate(reset=True)
-        elif key == "darwin":
-            self.detail_overview = "darwin"
+        elif key in {"darwin", "accounting"}:
+            self.detail_overview = key
             self.detail_tool = self.detail_attempt = None
             self._show_overview()
         elif key in self.attempt_indices:
