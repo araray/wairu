@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.process_jobs import JobError, ProcessJobs
+from wairu.sessions.process_jobs import RETAIN_BYTES, JobError, ProcessJobs
 from wairu.sessions.required_check import write_workspace_check
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 
@@ -296,6 +297,101 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
     _, feedback = fixture.native_feedback(model.requests[-1]["body"]["messages"], "shell-progress")
     assert not any(name in feedback[1] for name in ("resource_usage", "waited_children", "process_sample"))
     assert not any(text in capture.read_text() for text in ("private-out", "private-error", "final-output"))
+
+
+def test_headless_resumes_a_supervised_output_artifact_without_the_jobs_plugin(tmp_path):
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    needle = "first failing assertion"
+    prefix = "x" * (RETAIN_BYTES + 128) + "\n"
+    expected = prefix + needle + "\nlast visible line\n"
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "with Path('invocations').open('a') as record: record.write('once\\n')\n"
+        f"print('x' * {RETAIN_BYTES + 128})\nprint({needle!r})\nprint('last visible line')\n"
+    )
+    command = shlex.join([sys.executable, "-B", "verify.py"])
+
+    class Model:
+        def __init__(self):
+            self.lock, self.requests, self.failures = Lock(), [], []
+            self.artifact = None
+
+        def answer(self, body):
+            if page := fixture.native_feedback(body["messages"], "log-page"):
+                data = json.loads(page[-1][1])
+                assert data["source_offset"] == len(expected) - RETAIN_BYTES
+                assert data["match_start"] + data["source_offset"] == len(prefix)
+                assert data["data"] == needle
+                return "Recovered the hidden assertion."
+            if shell := fixture.native_feedback(body["messages"], "supervised-shell"):
+                feedback = shell[-1][1]
+                assert "last visible line" in feedback and needle not in feedback
+                assert all(tool["function"]["name"] != "read_job" for tool in body["tools"])
+                self.artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32}) for stdout", feedback)[1]
+                return "log-page", "read_tool_output", {"artifact_id": self.artifact, "find": needle, "limit": len(needle)}
+            return "supervised-shell", "run_command", {"command": command, "output_tail_lines": 1}
+
+    model = Model()
+    cut = """
+import asyncio
+import json
+from pathlib import Path
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def pause(self, kind, key, **kwargs):
+    if kind == 'tool.result' and (artifact := kwargs['result'].get('output_artifacts', {}).get('stdout')):
+        Path('snapshot-ready').write_text(json.dumps(artifact))
+        await asyncio.Event().wait()
+    await original(self, kind, key, **kwargs)
+
+CodingReceipts.add = pause
+next_main()
+"""
+
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        with Path(flags[1]).open("a") as profile:
+            profile.write("\n[wairu.plugins.shell]\nmanaged_foreground=true\n")
+        tool_allow = "run_command,read_tool_output"
+        flags[flags.index("--allowed-tools") + 1] = tool_allow
+        with subprocess.Popen([sys.executable, "-B", "-c", cut, *flags], cwd=workspace, env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+            try:
+                marker = workspace / "snapshot-ready"
+                until(lambda: marker.is_file() or process.poll() is not None)
+                assert process.poll() is None and len(model.requests) == 1, model.failures
+                first_snapshot = json.loads(marker.read_text())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [row] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), row["id"])
+        turn.load()
+        assert not turn.results
+        artifact_path = turn.output_directory / f"{first_snapshot['artifact_id']}.bin"
+        published = artifact_path.stat()
+        code, expired, stdout, stderr = fixture.invoke(
+            entry, [*flags[:2], "--resume-turn", turn.id, "--output-format", "json", "--allowed-tools", tool_allow],
+            env, workspace, 30,
+        )
+    assert code == 0 and not expired and not model.failures, (stdout, stderr, model.failures)
+    assert json.loads(stdout)["response"] == "Recovered the hidden assertion." and len(model.requests) == 3
+    assert (workspace / "invocations").read_text() == "once\n"
+    turn.load()
+    shell = turn.results[turn.call_key(0, "supervised-shell")]["result"]
+    assert shell["output_artifacts"]["stdout"] == first_snapshot
+    assert shell["result"]["job_id"] != model.artifact == first_snapshot["artifact_id"]
+    assert artifact_path.stat().st_ino == published.st_ino
+    assert artifact_path.read_bytes() == expected.encode()[-RETAIN_BYTES:]
 
 
 def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path):
@@ -584,7 +680,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
             if action in return_after_recovery:
                 assert f"Job ID: {job}" in reply and "Exit code: 6" in reply and "after release" in reply
                 if action == "recover_tail":
-                    assert "before detach" not in reply and "Use read_job for retained output" in reply
+                    assert "before detach" not in reply and "Use read_tool_output with artifact" in reply
                     assert (await asyncio.to_thread(jobs.read, job, "stdout", 0, 4096))[1] == b"before detach\nafter release\n"
             else:
                 assert json.loads(reply)["job_id"] == job and json.loads(reply)["returncode"] is None
@@ -607,6 +703,9 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
         assert check["status"] == ("passed" if action == "pass" else "failed")
         assert check["exit_code"] == exit_code and check["result_sequence"] == saved["sequence"]
         assert check.get("output_tail_lines") == preview
+        if action == "recover_tail":
+            [artifact] = [record["artifact_id"] for record in receipts.output_records()]
+            assert receipts.read_output(artifact, 0, 4096)[1] == b"before detach\nafter release\n"
         if action == "recover_hooks":
             assert (workspace / "before-tool").read_text() == "guard\n"
             assert not (workspace / "after-tool").exists()

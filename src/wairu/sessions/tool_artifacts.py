@@ -370,6 +370,16 @@ class ArtifactExpired(ValueError):
     """The original retention interval has ended."""
 
 
+def shell_snapshot_record(artifact_id: str, data: bytes | bytearray, observed: int, source_offset: int, expires: int):
+    return {
+        "artifact_id": artifact_id, "observed_bytes": observed, "retained_bytes": len(data),
+        "head": data[:_PREVIEW_BYTES].decode("utf-8", errors="replace"),
+        "tail": data[-_PREVIEW_BYTES:].decode("utf-8", errors="replace"),
+        "sha256": hashlib.sha256(data).hexdigest(), "expires_at": expires,
+        **({"source_offset": source_offset, "gap": "supervisor_retention"} if source_offset else {}),
+    }
+
+
 def publish_snapshot(
     directory: Path, record: dict, payload: bytes | bytearray, quota: WorkspaceOutputQuota,
 ) -> None:

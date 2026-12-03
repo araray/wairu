@@ -208,6 +208,7 @@ from wairu.sessions.tool_outcomes import (
     EMPTY_SYNTHESIS_NOTICE,
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
     FLAT_TOOL_REPAIR_POLICIES,
+    FOREGROUND_OUTPUT_ARTIFACT_POLICY,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     NAMED_EDIT_FIELDS_POLICIES,
@@ -215,7 +216,7 @@ from wairu.sessions.tool_outcomes import (
     ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
     SHELL_TEST_FEEDBACK_POLICIES,
-    SHELL_TEST_RETRY_POLICY,
+    SHELL_TEST_RETRY_POLICIES,
     SHELL_WORKSPACE_FEEDBACK_POLICIES,
     SHELL_WORKSPACE_PATH_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
@@ -1798,9 +1799,16 @@ def _append_output_references(content, artifacts):
         if artifact_id := record.get("artifact_id"):
             content += (
                 f"\n[Use read_tool_output with artifact {artifact_id} for {name}. "
-                f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
+                f"{_retained_output_label(record)}]"
             )
     return content
+
+
+def _retained_output_label(record):
+    label = f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes."
+    if offset := record.get("source_offset"):
+        label += f" Artifact offset 0 starts at stream byte {offset}."
+    return label
 
 
 def _format_result_value(tool_name: str, result: Any) -> str:
@@ -5193,7 +5201,7 @@ class ToolDispatcher:
             command[name] = (
                 f"{record['head']}\n…\n{record['tail']}\n"
                 f"[{continuation} artifact {record['artifact_id']}. "
-                f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
+                f"{_retained_output_label(record)}]"
             )
             del remaining[name]
         content = format_tool_result_content({**saved, "result": command})
@@ -5830,7 +5838,8 @@ class ToolDispatcher:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
                 payload = self._settled_shell_feedback(receipts, shell, call["arguments"], payload)
-                result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
+                result = {"tool_name": call["name"], "call_id": call_id,
+                          **self._with_shell_outputs({"success": True, "result": payload})}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
             elif offer := proof.get("editor_handoff"):
@@ -6996,7 +7005,7 @@ class ToolDispatcher:
 
     @staticmethod
     def _foreground_binding(definition, receipts, step, call, *, recover=False):
-        from wairu.sessions.foreground_jobs import ForegroundCommand
+        from wairu.sessions.foreground_jobs import ForegroundCommand, capture_foreground_output
         from wairu.sessions.local_process import valid_output_tail_lines
         from wairu.sessions.process_jobs import ProcessJobs, recorded_job_id
 
@@ -7013,10 +7022,15 @@ class ToolDispatcher:
         if not recover and not shell.managed_foreground:
             return None
         jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
+        capture = (
+            partial(capture_foreground_output, receipts)
+            if receipts.opened.get("host_tool_validation") == FOREGROUND_OUTPUT_ARTIFACT_POLICY else None
+        )
         return ForegroundCommand(
             jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output,
             detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(), pipefail=shell.pipefail,
-            tail_lines=tail_lines,
+            tail_lines=tail_lines, capture_output=capture,
+            spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
         )
 
     @staticmethod
@@ -7025,7 +7039,7 @@ class ToolDispatcher:
         if policy in SHELL_TEST_FEEDBACK_POLICIES:
             from wairu.sessions.test_output import annotate_shell_test_result
 
-            payload = annotate_shell_test_result(payload, arguments=arguments if policy == SHELL_TEST_RETRY_POLICY else None)
+            payload = annotate_shell_test_result(payload, arguments=arguments if policy in SHELL_TEST_RETRY_POLICIES else None)
         if workspace_matches and policy in SHELL_WORKSPACE_FEEDBACK_POLICIES:
             payload = shell_workspace_feedback(arguments["command"], payload, Path(receipts.workspace), shell.allowed_dirs)
         return payload
@@ -7041,7 +7055,7 @@ class ToolDispatcher:
         if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
             result = await self._collect_foreground(foreground, step, call_id, effect_at)
             result = self._settled_shell_feedback(receipts, tool.handler.__self__, arguments, result)
-            return {"success": True, "result": result}
+            return self._with_shell_outputs({"success": True, "result": result})
         return admission
 
     async def _collect_foreground(self, foreground, step, call_id, effect_at):

@@ -4082,8 +4082,11 @@ For compact build or test feedback, call the command directly with
 `output_tail_lines`. For example, `run_command` accepts
 `{"command":"python -m pytest -q","output_tail_lines":20}`. Wairu returns the
 command's exit code and up to 20 final lines from each output stream. The
-current output cap still applies. In a recorded turn, use `read_tool_output`
-for retained direct-shell output or `read_job` for a supervised job.
+current output cap still applies. A recorded shell result can give the model
+a `read_tool_output` artifact ID for direct or settled supervised output.
+When the supervisor evicted the beginning of a stream, `source_offset`
+gives the original byte position of artifact offset zero. Use `read_job`
+to follow a detached job when the jobs tools are enabled.
 For a test you name in a task, ask Wairu to send the command exactly as
 written and take the exit code from the structured tool result. This keeps
 exit reporting in Wairu and lets the command focus on running the tests.

@@ -3,25 +3,56 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 import time
 from contextlib import suppress
 from contextvars import ContextVar
+from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.local_process import last_output_lines, shell_command_argv
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError
+from wairu.sessions.tool_artifacts import (
+    RETENTION_SECONDS, WorkspaceOutputQuota, publish_snapshot, recover_snapshot, shell_snapshot_record,
+)
 
 FOREGROUND_EXIT_STATES = frozenset({"exited", "timed_out"})
 
 
+def foreground_output_id(job_id, stream):
+    return uuid5(NAMESPACE_URL, f"wairu:foreground-output:{job_id}:{stream}").hex
+
+
+def valid_foreground_outputs(job_id, records):
+    if not isinstance(records, dict) or not records or not records.keys() <= STREAMS.keys():
+        return False
+    for stream, record in records.items():
+        if not isinstance(record, dict) or record.get("artifact_id") != foreground_output_id(job_id, stream):
+            return False
+        retained, observed = record.get("retained_bytes"), record.get("observed_bytes")
+        offset = record.get("source_offset", 0)
+        if (type(retained) is not int or not 1 <= retained <= RETAIN_BYTES or type(observed) is not int
+                or type(offset) is not int or offset < 0 or observed != offset + retained
+                or offset != max(0, observed - RETAIN_BYTES)
+                or record.get("gap") != ("supervisor_retention" if offset else None)
+                or type(record.get("expires_at")) is not int or record["expires_at"] <= 0
+                or not isinstance(digest := record.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or not all(isinstance(record.get(key), str) and len(record[key]) <= 256 for key in ("head", "tail"))):
+            return False
+    return True
+
+
 class ForegroundCommand:
-    def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0):
+    def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
+                 capture_output=None, spill_minimum=None):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
         self.env = env
         self.pipefail = pipefail
         self.tail_lines = tail_lines
+        self.capture_output = capture_output
+        self.spill_minimum = spill_minimum
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
@@ -84,27 +115,60 @@ class ForegroundCommand:
 
     def _terminal_result(self, state):
         status = state["state"]
-        outputs = {stream: self._tail(stream, state[f"{stream}_bytes"]) for stream in ("stdout", "stderr")}
+        outputs, retain = {}, []
+        for stream in ("stdout", "stderr"):
+            total = state[f"{stream}_bytes"]
+            outputs[stream], clipped = self._tail(stream, total)
+            if clipped or self.spill_minimum is not None and total >= self.spill_minimum:
+                retain.append(stream)
         if status != "exited" and state["detail"]:
             outputs["stderr"] = "\n".join(filter(None, (outputs["stderr"], state["detail"])))
+        artifacts = self.capture_output(self.jobs, self.job_id, state, retain) if self.capture_output and retain else {}
         return {
             "status": status, "job_id": self.job_id, **outputs, "timed_out": status == "timed_out",
             "returncode": state["returncode"] if status == "exited" else -1,
+            **({"output_artifacts": artifacts} if artifacts else {}),
         }
 
     def _tail(self, stream, total):
         if not total:
-            return ""
+            return "", False
+        guidance = "" if self.capture_output else " Use read_job for retained output."
         if not self.limit:
-            return f"[{total} retained-output bytes. Use read_job to inspect them.]"
+            text = (f"[{total} bytes omitted from the preview.]" if self.capture_output
+                    else f"[{total} retained-output bytes. Use read_job to inspect them.]")
+            return text, True
         offset = max(0, total - self.limit)
         page, data = self.jobs.read(self.job_id, stream, offset, self.limit)
         selected = last_output_lines(data, self.tail_lines, b"\n")
         body = selected.decode("utf-8", errors="replace")
         start = page["offset"] + len(data) - len(selected)
         if start:
-            return f"[Showing bytes {start} to {page['next_offset']} of {total}. Use read_job for retained output.]\n{body}"
-        return body
+            return f"[Showing bytes {start} to {page['next_offset']} of {total}.{guidance}]\n{body}", True
+        return body, False
+
+
+def capture_foreground_output(turn, jobs, job_id, state, streams):
+    """Publish the supervisor's retained suffix under the recorded shell effect."""
+    if state.get("finished") is None:
+        return {}
+    try:
+        captured = jobs.retained_foreground_streams(job_id, turn.id, streams)
+    except (OSError, ValueError, sqlite3.Error):
+        return {}
+    records = {}
+    expires = int(state["finished"]) + RETENTION_SECONDS
+    quota = WorkspaceOutputQuota(turn.journal, turn.workspace)
+    for stream, (start, total, data) in captured.items():
+        artifact_id = foreground_output_id(job_id, stream)
+        record = shell_snapshot_record(artifact_id, data, total, start, expires)
+        try:
+            if not recover_snapshot(turn.output_directory, record):
+                publish_snapshot(turn.output_directory, record, data, quota)
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+        records[stream] = record
+    return records
 
 
 foreground_command: ContextVar[ForegroundCommand | None] = ContextVar("foreground_command", default=None)

@@ -149,6 +149,7 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
+    FOREGROUND_OUTPUT_ARTIFACT_POLICY,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
@@ -2236,6 +2237,13 @@ class CodingReceipts(JournalWriter):
                     )
                 if not valid:
                     raise ValueError("Recorded foreground result differs from its job binding")
+                if "output_artifacts" in result:
+                    from wairu.sessions.foreground_jobs import valid_foreground_outputs
+
+                    if (self.opened.get("host_tool_validation") != FOREGROUND_OUTPUT_ARTIFACT_POLICY
+                            or status not in {"exited", "cancelled", "failed", "timed_out"}
+                            or not valid_foreground_outputs(foreground_job, result["output_artifacts"])):
+                        raise ValueError("Recorded foreground artifacts differ from their job binding")
             if effect := (self.effects.get(key, {}).get("proof") or {}).get("program"):
                 payload = result.get("result")
                 if (
@@ -4056,6 +4064,7 @@ class RecordedOutputReader:
             "encoding": encoding, "data": content,
             "next_offset": end if data and end < record["retained_bytes"] else None,
             "retained_bytes": record["retained_bytes"], "observed_bytes": record["observed_bytes"],
+            **({"source_offset": record["source_offset"]} if "source_offset" in record else {}),
             **match_fields,
             **({"gap": record["gap"]} if "gap" in record else {}),
             **({"source_turn": record["source_turn"], "source_sequence": record["source_sequence"]}

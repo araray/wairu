@@ -640,6 +640,31 @@ class ProcessJobs:
             raise JobError("The foreground command does not belong to this turn")
         return row
 
+    def retained_foreground_streams(self, job_id, turn, streams):
+        """Read contiguous retained bytes from one settled, still-attached shell job."""
+        if not self.owner:
+            raise JobError("A foreground output snapshot requires the conversation owner")
+        snapshots = {}
+        with self._db() as db:
+            db.execute("BEGIN")
+            row = self._row(db, job_id)
+            if row["foreground_turn"] != turn or row["detached_at"] is not None or row["finished"] is None:
+                raise JobError("The local job is not a settled foreground command of this turn")
+            for stream in streams:
+                total = row[f"{stream}_bytes"]
+                start = max(0, total - RETAIN_BYTES)
+                chunks = db.execute("SELECT offset,data FROM local_job_bytes WHERE job=? AND fd=? ORDER BY offset",
+                                    (job_id, STREAMS[stream]))
+                cursor, data = start, bytearray()
+                for offset, segment in chunks:
+                    if offset != cursor or len(segment) > total - cursor:
+                        raise JobError("The retained job output has an unexpected byte range")
+                    data.extend(segment)
+                    cursor += len(segment)
+                if data and cursor == total:
+                    snapshots[stream] = (start, total, data)
+        return snapshots
+
     def observe_foreground(self, job_id, turn):
         """Read one scoped supervisor checkpoint without acquiring a job lease."""
         if not self.owner:
