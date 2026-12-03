@@ -7481,7 +7481,7 @@ class ToolDispatcher:
                 kwargs["observe_tool_results"] = self._observe_result_ids
             chat = self._llmcore.chat
             keyed = "completion_key" in kwargs
-            stream_args = {**kwargs, **self._provider_trace_options(chat), "stream": True}
+            stream_args = {**kwargs, **self._provider_trace_options(chat, kwargs), "stream": True}
             if _accepts_arguments(chat, stream_args):
                 try:
                     response = await chat(**stream_args)
@@ -7594,7 +7594,7 @@ class ToolDispatcher:
                 raise ValueError("Required context returned no completion receipt")
             raise ValueError("The model call returned no usage result envelope")
         chat = self._llmcore.chat
-        response = await chat(**kwargs, **self._provider_trace_options(chat))
+        response = await chat(**kwargs, **self._provider_trace_options(chat, kwargs))
         await self._record_usage_from_context_info(defer=bool(kwargs.get("completion_key")))
         return response
 
@@ -7602,16 +7602,16 @@ class ToolDispatcher:
         if self._observe_result_ids:
             kwargs = {**kwargs, "observe_tool_results": self._observe_result_ids}
         chat = self._llmcore.chat_with_usage
-        result = await chat(**kwargs, **self._provider_trace_options(chat))
+        result = await chat(**kwargs, **self._provider_trace_options(chat, kwargs))
         if self._observe_result_ids and isinstance(result, tuple) and len(result) == 2:
             self._observed_results = getattr(result[1], "tool_results", ())
         return result
 
-    def _provider_trace_options(self, method):
+    def _provider_trace_options(self, method, request):
         from wairu.sessions.recorded_provider import recorded_provider_options
         from wairu.sessions.recorded_throttle import throttle_observation_options
 
-        options = self._recorder.provider_options(method) if self._recorder else {}
+        options = self._recorder.provider_options(method, tool_catalog=request.get("tools") or ()) if self._recorder else {}
         options = throttle_observation_options(method, options)
         options = recorded_provider_options(method, options)
         if self._provider_attempts is not None:

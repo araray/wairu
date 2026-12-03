@@ -661,7 +661,7 @@ def context_progression(report, *, last=None):
                 **{key: http[key] for key in ("status", "missing_observations", "exchange_limit")},
                 "requests": [
                     {"exchange": row["exchange"], **{key: row["request"][key] for key in (
-                        "state", "endpoint", "byte_count",
+                        "state", "endpoint", "byte_count", "wire_tool_catalog",
                     ) if key in row["request"]},
                      **({"response_status": row["response"]["status_code"]} if "status_code" in row["response"] else {}),
                      **({"native_input": row["native_input"]} if "native_input" in row else {})}

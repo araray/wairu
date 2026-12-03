@@ -78,6 +78,7 @@ from wairu.sessions.trace_tool_calls import (
     tool_call_timings,
     validate_hook_observation,
 )
+from wairu.sessions.trace_tool_catalog import WIRE_TOOL_CATALOG, make_tool_catalog_probe
 from wairu.sessions.trace_feedback import adapter_feedback_matches, validate_feedback_basis
 from wairu.sessions.trace_darwin import (
     DARWIN_STOP, DARWIN_UPDATE, HOST_STOP_MESSAGES, DarwinTimeline, format_darwin_timeline, update_fields,
@@ -509,7 +510,7 @@ class TraceRecorder:
     def captures_council_inputs(self) -> bool:
         return self.council_id is not None and self._context_key is not None
 
-    def provider_options(self, method, *, council_inputs=None, **scope):
+    def provider_options(self, method, *, council_inputs=None, tool_catalog=None, **scope):
         if self._schema not in _ATTEMPT_SCHEMAS:
             return {}
         context = validate_scope(scope or {"attempt": self._attempt})
@@ -526,10 +527,13 @@ class TraceRecorder:
         if "attempt_observer" not in parameters:
             self._event("provider.unavailable", **context)
             return {}
-        return self._observation_options(context, council_inputs, context_supported="attempt_context" in parameters)
+        return self._observation_options(
+            context, council_inputs, context_supported="attempt_context" in parameters, tool_catalog=tool_catalog,
+        )
 
-    def _observation_options(self, context, council_inputs, *, context_supported):
+    def _observation_options(self, context, council_inputs, *, context_supported, tool_catalog=None):
         wire_probe = None
+        catalog_probe = None
         finding_count = None
         ballot_count = None
         wire_requests = {}
@@ -548,16 +552,17 @@ class TraceRecorder:
             if (observation.direction == "request" and observation.offset == 0
                     and isinstance(data := observation.data, bytes) and 0 < len(data) <= MAX_WIRE_REQUEST):
                 endpoint = getattr(observation, "endpoint", None)
-                wire_requests[observation.attempt_id, observation.exchange] = (
-                    len(data), endpoint, wire_probe(data, endpoint=endpoint),
-                )
+                fields = wire_probe(data, endpoint=endpoint) if wire_probe is not None else {}
+                if catalog_probe is not None:
+                    fields[WIRE_TOOL_CATALOG] = catalog_probe(data, endpoint=endpoint)
+                wire_requests[observation.attempt_id, observation.exchange] = len(data), endpoint, fields
 
         def observe_http(observation):
             try:
                 fields = http_fields(observation)
             except ValueError:
                 return False
-            if wire_probe is not None and fields["http_phase"] == "request":
+            if (wire_probe is not None or catalog_probe is not None) and fields["http_phase"] == "request":
                 candidate = wire_requests.pop((fields["provider_attempt"], fields["exchange"]), None)
                 endpoint = fields.get("endpoint")
                 if candidate is None or candidate[0] != fields.get("byte_count"):
@@ -568,9 +573,12 @@ class TraceRecorder:
                 else:
                     unavailable = "unsupported_request"
                 if unavailable:
-                    fields.update(unavailable_evidence(
-                        unavailable, finding_count=finding_count, ballot_count=ballot_count,
-                    ))
+                    if wire_probe is not None:
+                        fields.update(unavailable_evidence(
+                            unavailable, finding_count=finding_count, ballot_count=ballot_count,
+                        ))
+                    if catalog_probe is not None:
+                        fields[WIRE_TOOL_CATALOG] = {"state": unavailable}
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = None
@@ -609,6 +617,12 @@ class TraceRecorder:
                             wire_probe = make_wire_probe(
                                 brief_probe, finding_count=finding_count, ballot_count=ballot_count,
                             )
+                        if tool_catalog is not None and self._context_key is not None and self.council_id is None:
+                            try:
+                                catalog_probe = make_tool_catalog_probe(self._context_key, tool_catalog)
+                            except (AttributeError, TypeError, ValueError, RecursionError):
+                                pass
+                        if wire_probe is not None or catalog_probe is not None:
                             options["http_body_observer"] = observe_body
                         elif self._http_bodies is not None:
                             options["http_body_observer"] = self._http_bodies.submit
@@ -1044,6 +1058,8 @@ class TraceProjection:
                 raise ValueError("Invalid HTTP observation host")
             if WIRE_FIELDS & row.keys() and not (self.context_comparison and self.council_id):
                 raise ValueError("Council HTTP evidence requires an opted-in council context trace")
+            if WIRE_TOOL_CATALOG in row and not (self.context_comparison and not self.council_id):
+                raise ValueError("HTTP tool catalog evidence requires an opted-in coding context trace")
             self.transport_projection.accept(row, validate_scope(row))
         if self.council_id and kind in {
             "seat.started",

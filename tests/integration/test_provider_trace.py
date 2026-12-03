@@ -441,41 +441,98 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
 async def test_native_tool_history_matches_the_catalogs_sent_to_the_sdk(routes, monkeypatch):
     from llmcore.memory.manager import MemoryManager
     from llmcore.models import Tool
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+    from openai.resources.chat.completions import AsyncCompletions
 
+    from benchmarks.chess_observations import _request_evidence
     from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.sessions.tool_dispatch import ToolDispatcher
     from wairu.sessions.trace import TraceRecorder
 
     require_context_capture()
+    if "http_body_observer" not in AttemptContextPolicy.__dataclass_fields__:
+        pytest.skip("Requires bounded native request observation")
     config, sends = routes
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
     backend = await _create_llmcore(config, None, None)
     capture = config.parent / "catalog.jsonl"
-    recorder = TraceRecorder(capture, provider_attempts=True, trace_context=True)
+    recorder = TraceRecorder(capture, provider_attempts=True, trace_context=True, trace_http=True)
     known = Tool(name="read_file", description="Read a bounded file", parameters={"type": "object"})
     private = Tool(name="mcp_internal__inventory", description="A private extension", parameters={"type": "object"})
     revised = known.model_copy(update={"description": "Read a bounded text file"})
     added = Tool(name="grep", description="Find a bounded match", parameters={"type": "object"})
+    create_request = AsyncCompletions.create
+
+    async def change_sdk_catalog(self, **options):
+        tools = options.get("tools")
+        if isinstance(tools, list) and any(row["function"]["name"] == "grep" for row in tools):
+            [first, _] = tools
+            options["tools"] = [
+                {"type": "function", "function": {"name": "injected_gateway_function", "parameters": {}}},
+                {**first, "function": {**first["function"], "parameters": {
+                    "type": "object", "required": ["private_serialized_parameter"],
+                }}},
+            ]
+        return await create_request(self, **options)
+
+    monkeypatch.setattr(AsyncCompletions, "create", change_sdk_catalog)
     try:
         dispatcher = ToolDispatcher(backend, "tool-catalog", recorder=recorder, continuation_instruction="")
         await dispatcher._chat_once(message="Review the first catalog", system_message=None,
                                     tools=[known, private], save_session=False)
         await dispatcher._chat_once(message="Review the revised catalog", system_message=None,
                                     tools=[revised, added], save_session=False)
+        await dispatcher._chat_once(message="Summarize without tools", system_message=None, tools=None, save_session=False)
     finally:
         recorder.close(0)
         await backend.close()
-    declarations = [[item["function"] for item in body["tools"]] for _, body in sends]
+    declarations = [[item["function"] for item in body.get("tools", [])] for _, body in sends]
     assert [[item["name"] for item in catalog] for catalog in declarations] == [
-        ["read_file", "mcp_internal__inventory"], ["read_file", "grep"],
+        ["read_file", "mcp_internal__inventory"], ["injected_gateway_function", "read_file"], [],
     ]
-    assert declarations[0][0]["description"] != declarations[1][0]["description"]
+    assert declarations[0][0]["description"] != declarations[1][1]["description"]
     audit = cli(["trace", "tools", str(capture)])
-    first, second = audit["attempts"]
+    first, second, _ = audit["attempts"]
     assert (first["attempt"], second["attempt"]) == (1, 2)
     assert [(row["after"] or row["before"])["label"] for row in second["changes"]] == ["read_file", None, "grep"]
     assert [row["change"] for row in second["changes"]] == ["declaration_changed", "removed", "added"]
-    assert "mcp_internal__inventory" not in capture.read_text() and "A private extension" not in json.dumps(audit)
+    assert audit["attempts"][-1]["catalog"]["total"] == 0
+    http = [cli(["trace", "http", str(capture), str(attempt)])["exchanges"][0]["request"]
+            for attempt in (1, 2, 3)]
+    assert [request["wire_tool_catalog"] for request in http] == [
+        {
+            "state": "observed", "host_count": 2, "wire_count": 2, "tool_choice": "default",
+            "checks": [{"tool": "read_file", "status": "matched", "position": 1}, {"status": "matched", "position": 2}],
+            "additional_count": 0, "additional_positions": [],
+        },
+        {
+            "state": "observed", "host_count": 2, "wire_count": 2, "tool_choice": "default",
+            "checks": [{"tool": "read_file", "status": "parameters_changed", "position": 2},
+                       {"tool": "grep", "status": "absent"}],
+            "additional_count": 1, "additional_positions": [1],
+        },
+        {
+            "state": "observed", "host_count": 0, "wire_count": 0, "tool_choice": "default",
+            "checks": [], "additional_count": 0, "additional_positions": [],
+        },
+    ]
+    progression = cli(["trace", "context", str(capture)])
+    summary = _request_evidence("coding", [
+        {"receipt": {"request_sequence": index, "step": index - 1, "state": "settled"},
+         "provider_attempts": [{**attempt, "capture": "coding"}]}
+        for index, attempt in enumerate(progression["attempts"], 1)
+    ])
+    catalogs = summary["wire_tool_catalogs"]
+    assert catalogs["states"] == {"observed": 3}
+    assert [(row["step"], row["exchange"], row["wire_count"]) for row in catalogs["exchanges"]] == [
+        (0, 1, 2), (1, 1, 2), (2, 1, 0),
+    ]
+    portable = config.parent / "shareable-catalog.jsonl"
+    cli(["trace", "export", str(capture), "--output", str(portable)])
+    assert "wire_tool_catalog" not in portable.read_text()
+    for value in ("mcp_internal__inventory", "A private extension", "private_serialized_parameter",
+                  "injected_gateway_function", "Summarize without tools"):
+        assert all(value not in text for text in (capture.read_text(), json.dumps(audit), portable.read_text()))
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)

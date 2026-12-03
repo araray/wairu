@@ -17,6 +17,7 @@ from wairu.sessions.trace_council_wire import (
     validate_wire_grant_scope,
     validate_wire_passages,
 )
+from wairu.sessions.trace_tool_catalog import WIRE_TOOL_CATALOG, format_tool_catalog, validate_tool_catalog
 
 HTTP_KIND = "provider.transport"
 PHASES = ("request", "headers", "progress", "end", "exchange_limit")
@@ -141,6 +142,13 @@ class HttpProjection:
         if phase == "request" and "headers" in exchange:
             raise ValueError("HTTP request observation followed response headers")
         fields = {key: event[key] for key in _OPTIONAL[phase] if key in event}
+        if WIRE_TOOL_CATALOG in row:
+            if phase != "request":
+                raise ValueError("HTTP tool catalog evidence requires a request")
+            catalog = validate_tool_catalog(row[WIRE_TOOL_CATALOG])
+            if catalog["state"] == "observed" and not 0 < event.get("byte_count", 0) <= MAX_WIRE_REQUEST:
+                raise ValueError("Tool catalog matches require a buffered HTTP request")
+            fields[WIRE_TOOL_CATALOG] = catalog
         evidence = None
         if WIRE_PASSAGES in row:
             evidence = validate_wire_passages(row[WIRE_PASSAGES])
@@ -247,6 +255,8 @@ def format_http(report):
             part = row[direction]
             size = f" · {part['byte_count']} bytes" if "byte_count" in part else ""
             lines.append(f"  {direction.capitalize()} · {part['state']}{size}")
+        if catalog := row["request"].get(WIRE_TOOL_CATALOG):
+            lines.extend(format_tool_catalog(catalog))
         if native := format_native_input(row.get("native_input")):
             lines.append(f"  Prepared Chat Completions input · {native}")
     if report["missing_observations"]:

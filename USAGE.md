@@ -4820,6 +4820,14 @@ fingerprints, and a fixed response content coding category when observed. A new
 run uses a new key, so fingerprint comparisons are confined to that recording.
 Shareable reports keep anonymous exchange phases and outcomes.
 
+Add `--trace-context` alongside `--trace-http` to compare the tools Wairu
+gave llmcore with the tools in each observed coding request. The HTTP view
+shows the offered and sent counts, function parameter changes, missing or
+duplicated functions, and positions of additional declarations. A
+tools-disabled summary can be checked for zero sent declarations. The trace
+keeps built-in names and positions, with custom names hidden. This comparison
+works without retaining the request body.
+
 <a id="retain-private-deepseek-http-bodies"></a>
 
 ### Retain private HTTP bodies

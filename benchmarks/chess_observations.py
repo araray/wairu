@@ -527,6 +527,7 @@ def _request_evidence(trial, requests):
     native_attempts = paired_exchanges = 0
     largest_measured = None
     drafts = []
+    catalogs = []
     visible = {"journal_dispatch": [], "trace_host_attempt": []}
     retention_states, retention_gaps = Counter(), Counter()
     coverage = Counter(linked_requests=0, linked_attempts=0, prepared_attempts=0,
@@ -562,6 +563,8 @@ def _request_evidence(trial, requests):
                                      "messages": context["messages"]["total"], "tools": context["tools"]["total"]})
             candidates = {row["exchange"]: row for row in attempt.get("request_text_candidates", ())}
             for exchange in attempt.get("http", {}).get("requests", ()):
+                if catalog := exchange.get("wire_tool_catalog"):
+                    catalogs.append({**selector, "exchange": exchange["exchange"], **catalog})
                 if exchange["state"] != "buffered" or "byte_count" not in exchange:
                     continue
                 number = exchange["exchange"]
@@ -620,6 +623,8 @@ def _request_evidence(trial, requests):
         **({"largest_measured_wire_request": largest_measured} if largest_measured else {}),
         **({"draft_comparisons": {"states": dict(Counter(row["status"] for row in drafts)), "attempts": drafts}}
            if drafts else {}),
+        **({"wire_tool_catalogs": {"states": dict(Counter(row["state"] for row in catalogs)), "exchanges": catalogs}}
+           if catalogs else {}),
     }
 
 
