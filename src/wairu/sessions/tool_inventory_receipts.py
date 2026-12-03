@@ -416,8 +416,10 @@ def tool_execution_lines(execution):
             details.extend(f"{name.replace('_', ' ')} #{seq}" for name, seq in call["receipts"].items())
             yield f"  {call['ordinal']}. {call['tool']} · " + " · ".join(details)
             if page := call.get("saved_text_page"):
+                origin = (f"cut #{page['context_cut_sequence']}" if "context_cut_sequence" in page
+                          else f"offload #{page['feedback_offload_sequence']}")
                 yield (f"     Historical bytes {page['start']:,}–{page['end']:,} · "
-                       f"source #{page['source_result_sequence']} · cut #{page['context_cut_sequence']}")
+                       f"source #{page['source_result_sequence']} · {origin}")
             timing = ((label, call[key]) for key, label in (
                 ("approval_wait_us", "approval wait"), ("effect_to_result_us", "effect to result"),
             ) if key in call)
@@ -470,11 +472,14 @@ def valid_tool_execution(view, *, proposal, through):
 
 def _valid_saved_text_page(row, proposal):
     page = row["saved_text_page"]
-    fields = {"context_cut_sequence", "source_result_sequence", "result_sequence", "start", "end", "available_bytes"}
+    if not isinstance(page, dict):
+        return False
+    origin = "context_cut_sequence" if "context_cut_sequence" in page else "feedback_offload_sequence"
+    fields = {origin, "source_result_sequence", "result_sequence", "start", "end", "available_bytes"}
     return (row["tool"] == SAVED_TEXT_READ_TOOL and row["state"] == "succeeded" and row.get("executed") is True
-            and isinstance(page, dict) and page.keys() == fields and all(type(value) is int for value in page.values())
+            and page.keys() == fields and all(type(value) is int for value in page.values())
             and page["result_sequence"] == row["receipts"].get("result")
-            and 0 < page["source_result_sequence"] < page["context_cut_sequence"] < proposal
+            and 0 < page["source_result_sequence"] < page[origin] < proposal
             and 0 <= page["start"] <= page["end"] <= page["available_bytes"] < 2**63
             and page["end"] - page["start"] <= MODEL_RANGE_LIMIT)
 

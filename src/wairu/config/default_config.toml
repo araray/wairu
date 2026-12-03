@@ -259,6 +259,10 @@ tool_loop = "coding"
 # additional tools through find_tools.
 # tool_schema_budget = 2304
 
+# Keep excerpts of large recorded whole-file reads in the model context.
+# Use read_saved_text to reopen the original result from the turn journal.
+# offload_file_feedback = true
+
 # Stream recorded interactive coding turns on supported direct native routes.
 stream_tools = true
 

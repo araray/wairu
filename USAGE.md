@@ -4323,6 +4323,22 @@ The proposed shell call has no execution receipt. Repeating the command
 uses ordinary approval. Required verifiers, unsupported shell syntax, and
 the final ordinary round also use normal shell handling.
 
+#### Keep large file reads out of later requests
+
+Enable whole-file feedback offload for new recorded Lite turns.
+
+```toml
+[wairu.protocol]
+offload_file_feedback = true
+```
+
+When the current catalog offers `read_saved_text`, Wairu can send head and
+tail excerpts of a local `read_file` result of at least 4 KiB. The saved
+selector opens ranges of the exact original feedback. A fresh file check
+uses the live reader. Recorded turns keep their admitted setting on resume.
+`wairu turn usage TURN_ID` and `/usage turn TURN_ID` report the bytes saved
+and any historical ranges read.
+
 #### Run a shell command from chat
 
 Type `!git status --short` or `/shell git status --short` in local Wairu.

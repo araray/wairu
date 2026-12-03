@@ -1569,9 +1569,10 @@ def _recorded_activity_rows(report) -> Rows:
         pages, sources = saved["pages"], saved["source_results"]
         rows.append(("Historical text recovered", f"{pages:,} {'page' if pages == 1 else 'pages'} · {saved['bytes']:,} bytes · "
                      f"{sources:,} {'source result' if sources == 1 else 'source results'}"))
-    if feedback := report.get("shell_feedback_offload"):
-        rows.append(("Shell feedback offload", f"{feedback['original_bytes']:,} → {feedback['projected_bytes']:,} bytes"
-                     f" · {feedback['results']:,} results"))
+    for key, label in (("shell_feedback_offload", "Shell feedback offload"), ("file_feedback_offload", "File feedback offload")):
+        if feedback := report.get(key):
+            rows.append((label, f"{feedback['original_bytes']:,} → {feedback['projected_bytes']:,} bytes"
+                         f" · {feedback['results']:,} results"))
     for label, timing in (
         ("Request to receipt", report["model_request_timing"]),
         ("Approval wait", tools["timings"]["approval_wait_us"]),

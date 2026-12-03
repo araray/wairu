@@ -86,6 +86,7 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
 )
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
+from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.headless_prompt import (
     BASE_SPELL,
     CHECK_SPELL,
@@ -404,6 +405,7 @@ def print_command(
     try:
         offload_policy = offload_shell_feedback_from_config(protocol_section)
         offload_shell_feedback = record_turn and offload_policy
+        offload_file_feedback = record_turn and resume_turn is None and offload_file_feedback_from_config(protocol_section)
         tool_schema_budget = tool_schema_budget_from_config(
             protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
         )
@@ -655,6 +657,7 @@ def print_command(
                 pin_task = receipts.opened.get("pin_task") is True
                 allow_steering = receipts.opened.get("headless_steering") is True
                 offload_shell_feedback = receipts.opened.get("offload_shell_feedback")
+                offload_file_feedback = receipts.opened.get("offload_file_feedback")
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
                 if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
@@ -778,6 +781,7 @@ def print_command(
                     **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                     **({"headless_questions": True} if allow_questions else {}),
                     **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
+                    **({"offload_file_feedback": True} if offload_file_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
@@ -857,6 +861,7 @@ def print_command(
                         **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
                            if allow_questions else {}),
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
+                        **({"offload_file_feedback": True} if offload_file_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}
@@ -923,6 +928,7 @@ def print_command(
                     "required_check": require_check, "budget_id": budget, "pool_name": pool,
                     "pin_task": pin_task,
                     "offload_shell_feedback": offload_shell_feedback,
+                    "offload_file_feedback": offload_file_feedback,
                     "recall": recall_enabled,
                 }} if preview_context else {}),
                 **({"direct_route": True, "effort": effort, "saved_route": saved_route,

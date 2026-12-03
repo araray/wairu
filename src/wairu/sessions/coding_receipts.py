@@ -40,7 +40,8 @@ from wairu.sessions.headless_compaction import (
     worker_rolling_policy,
 )
 from wairu.sessions.saved_text_reads import (
-    observe_saved_text_page, saved_numbered_reads_enabled, saved_text_reads_enabled,
+    MAX_SAVED_TEXT_READS, observe_saved_text_page, offloaded_file_feedback, retains_whole_file_source,
+    saved_numbered_reads_enabled, saved_text_reads_enabled,
     valid_saved_text_roster, valid_saved_text_source,
 )
 from wairu.sessions.saved_commands import saved_commands_enabled, valid_saved_command_roster
@@ -980,6 +981,11 @@ class CodingReceipts(JournalWriter):
                     or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
                 ):
                     raise ValueError("Invalid recorded shell feedback policy")
+            if "offload_file_feedback" in body and (
+                body["offload_file_feedback"] is not True or self.stream_category != "coding" or version == 1
+                or "plan_policy" in body
+            ):
+                raise ValueError("Invalid recorded file feedback policy")
             if "local_skills" in body and (
                 (body["local_skills"] is not True and (
                     type(body["local_skills"]) is not int or body["local_skills"] != GRIMOIRE_SKILLDOC_PROFILE
@@ -1640,23 +1646,47 @@ class CodingReceipts(JournalWriter):
             step, projected = body.get("step"), body.get("feedback")
             original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
             owner = body.get("reader") == "owner"
+            files = body.get("saved_text_calls", [])
             if (
-                not self.opened.get("offload_shell_feedback") or self.inflight is not None or self.closed
+                self.inflight is not None or self.closed
                 or self.cancelled or self.archived or self.archive_request
-                or not self._has_compact_feedback_sources(step, projected) or step in self.offloaded_feedback
+                or not self._has_compact_feedback_sources(step, projected, file_offload=bool(files))
+                or step in self.offloaded_feedback
                 or (self.provider_attempt or {}).get("step") == step
                 or type(original_bytes) is not int or type(projected_bytes) is not int
                 or not 0 < projected_bytes < original_bytes
+                or "file_original_bytes" in body
                 or sum(len(content.encode()) for content in projected.values()) != projected_bytes
-                or not all(self._has_complete_shell_output(step - 1, call_id, all_streams=owner) for call_id in projected)
                 or ("reader" in body and (
                     not owner or not self.final_shell_offload_allowed(step)
                     or not all(successful_shell_feedback(self.results[self.call_key(step - 1, call_id)]["result"])
                                for call_id in projected)
                 ))
             ):
+                raise ValueError("Invalid recorded feedback offload")
+            if "saved_text_calls" in body and (
+                not self.opened.get("offload_file_feedback") or owner or not isinstance(files, list)
+                or not 1 <= len(files) <= MAX_SAVED_TEXT_READS
+                or any(not isinstance(call_id, str) for call_id in files) or len(set(files)) != len(files)
+                or not set(files) <= projected.keys()
+            ):
+                raise ValueError("Invalid recorded file feedback offload")
+            file_original_bytes = 0
+            for call_id in files:
+                candidate = offloaded_file_feedback(self, step, call_id)
+                if candidate is None or candidate[1] != projected[call_id]:
+                    raise ValueError("Invalid recorded file feedback offload")
+                file_original_bytes += len(candidate[0].encode())
+            shell_calls = projected.keys() - set(files)
+            if shell_calls and (not self.opened.get("offload_shell_feedback") or not all(
+                self._has_complete_shell_output(step - 1, call_id, all_streams=owner) for call_id in shell_calls
+            )):
                 raise ValueError("Invalid recorded shell feedback offload")
-            self.offloaded_feedback[step] = {**body, "sequence": sequence}
+            shell_original_bytes = original_bytes - file_original_bytes
+            if files and (shell_original_bytes < 0 or bool(shell_original_bytes) != bool(shell_calls)):
+                raise ValueError("Invalid original file feedback byte count")
+            self.offloaded_feedback[step] = {**body, "sequence": sequence,
+                                            **({"file_original_bytes": file_original_bytes} if files else {})}
         elif kind == "feedback.compacted":
             step = body.get("step")
             projected = body.get("feedback")
@@ -2102,7 +2132,7 @@ class CodingReceipts(JournalWriter):
             if "local_text_source" in result:
                 source = result["local_text_source"]
                 policy = self.coding_rolling_policy
-                if not saved_text_reads_enabled(policy) or not valid_saved_text_source(source):
+                if not retains_whole_file_source(self) or not valid_saved_text_source(source):
                     raise ValueError("Invalid saved text read source")
                 if result.get("local_text_read") is not True:
                     page = result.get("result")
@@ -2330,7 +2360,7 @@ class CodingReceipts(JournalWriter):
                 }
             self.results[key] = {**body, "sequence": sequence} if "shell_completion" in body else body
             self.result_sequences[key] = sequence
-            if self.rolling_cut and (page := observe_saved_text_page(self, body, sequence)):
+            if (self.rolling_cut or self.offloaded_feedback) and (page := observe_saved_text_page(self, body, sequence)):
                 self.saved_text_pages[key] = page
         elif kind == "instructions.activated" and self.tracks_file_instructions:
             key = self.call_key(body["step"], body["call_id"])
@@ -3358,7 +3388,7 @@ class CodingReceipts(JournalWriter):
     def feedback_context_retry(self) -> bool:
         return self.headless_context or self.opened.get("compaction", {}).get("feedback_retry") == 1
 
-    def _has_compact_feedback_sources(self, step, projection):
+    def _has_compact_feedback_sources(self, step, projection, *, file_offload=False):
         if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:
             return False
         for call_id, content in projection.items():
@@ -3366,6 +3396,7 @@ class CodingReceipts(JournalWriter):
             result = saved.get("result", {})
             if not isinstance(content, str) or not saved.get("executed") or not (
                 result.get("output_artifacts") or result.get("file_page") is True
+                or (file_offload and result.get("local_text_read") is True)
                 or content == compact_mcp_feedback(result)
                 or content == compact_search_feedback(result)
             ):
@@ -3944,6 +3975,7 @@ class CodingReceipts(JournalWriter):
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"pin_task": True} if self.opened.get("pin_task") is True else {}),
             **({"offload_shell_feedback": True} if self.opened.get("offload_shell_feedback") else {}),
+            **({"offload_file_feedback": True} if self.opened.get("offload_file_feedback") else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),

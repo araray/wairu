@@ -15,7 +15,20 @@ SAVED_TEXT_READ_TOOL = "read_saved_text"
 SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
 MAX_SAVED_TEXT_READS = 32
+FILE_FEEDBACK_MIN_BYTES = 4096
+FILE_FEEDBACK_EXCERPT_CHARS = 300
 _DIGEST = re.compile(r"[a-f0-9]{64}")
+
+
+def offload_file_feedback_from_config(section):
+    enabled = section.get("offload_file_feedback", False) if isinstance(section, dict) else False
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.offload_file_feedback must be a boolean")
+    return enabled
+
+
+def retains_whole_file_source(turn):
+    return turn.opened.get("offload_file_feedback") is True or saved_text_reads_enabled(turn.coding_rolling_policy)
 
 
 def saved_text_reads_enabled(policy):
@@ -94,14 +107,64 @@ def match_saved_text_reads(turn, covered):
     for message, assistant, step, call in covered_tool_results(turn, covered, "read_file", "read_file_lines"):
         call_id = call["id"]
         execution = _verified_result(turn, step, call_id)
-        if execution and message.content == _saved_feedback(execution):
-            sequence = turn.result_sequences[turn.call_key(step, call_id)]
-            matched[message.id] = {
-                "ref": _selector(turn, message.id, sequence), "source": message.id,
-                "assistant": assistant, "step": step, "call_id": call_id, "receipt": sequence,
-                "sha256": sha256(message.content.encode()).hexdigest(),
-            }
+        if execution is None:
+            continue
+        full = _saved_feedback(execution)
+        if message.content != full:
+            projection = turn.offloaded_feedback.get(step + 1, {})
+            if (call_id not in projection.get("saved_text_calls", ())
+                    or message.content != projection["feedback"].get(call_id)):
+                continue
+        sequence = turn.result_sequences[turn.call_key(step, call_id)]
+        matched[message.id] = {
+            "ref": _selector(turn, message.id, sequence), "source": message.id,
+            "assistant": assistant, "step": step, "call_id": call_id, "receipt": sequence,
+            "sha256": sha256(full.encode()).hexdigest(),
+        }
     return matched
+
+
+def offloaded_file_feedback(turn, step, call_id):
+    """Produce the exact excerpt and selector from an admitted local read receipt."""
+    execution = _verified_result(turn, step - 1, call_id)
+    if not execution or execution["tool_name"] != "read_file":
+        return None
+    feedback = _saved_feedback(execution)
+    full = feedback.encode("utf-8")
+    if len(full) < FILE_FEEDBACK_MIN_BYTES:
+        return None
+    sequence = turn.result_sequences[turn.call_key(step - 1, call_id)]
+    ref = _selector(turn, "file_feedback", sequence)
+    projected = json.dumps({
+        "path": execution["local_text_source"], "saved_text": ref, "available_bytes": len(full),
+        "head": feedback[:FILE_FEEDBACK_EXCERPT_CHARS], "tail": feedback[-FILE_FEEDBACK_EXCERPT_CHARS:],
+        "instruction": "Use read_saved_text with the saved_text selector to read the original feedback.",
+    }, ensure_ascii=False, separators=(",", ":"))
+    if len(projected.encode()) >= len(full):
+        return None
+    return feedback, projected
+
+
+def _saved_text_source(turn, ref):
+    attempt = turn.provider_attempt or {}
+    cut = turn.rolling_cut or {}
+    if _projected_cut(attempt) == cut.get("sequence"):
+        for entry in cut.get("saved_text_reads", ()):
+            if entry["ref"] == ref and (source := _verified_result(turn, entry["step"], entry["call_id"])):
+                return entry, source, {"context_cut_sequence": cut["sequence"]}
+    if not turn.opened.get("offload_file_feedback"):
+        return None
+    for step, projection in turn.offloaded_feedback.items():
+        if step > attempt.get("step", -1):
+            continue
+        for call_id in projection.get("saved_text_calls", ()):
+            receipt = turn.result_sequences[turn.call_key(step - 1, call_id)]
+            if _selector(turn, "file_feedback", receipt) == ref:
+                source = _verified_result(turn, step - 1, call_id)
+                if source:
+                    return ({"ref": ref, "receipt": receipt, "sha256": sha256(_saved_feedback(source).encode()).hexdigest()},
+                            source, {"feedback_offload_sequence": projection["sequence"]})
+    return None
 
 
 def valid_saved_text_roster(turn, cut):
@@ -168,23 +231,22 @@ def observe_saved_text_page(turn, body, sequence):
             or body.get("executed") is not True or body.get("pending") is not None):
         return None
     step, call_id = body.get("step"), execution.get("call_id")
-    cut = turn.rolling_cut or {}
     attempt = turn.provider_attempt or {}
-    if "sequence" not in cut or _projected_cut(attempt) != cut["sequence"] or attempt.get("step") != step:
+    if attempt.get("step") != step:
         return None
     arguments = next((call["arguments"] for call in turn.steps.get(step, {}).get("calls", ())
                       if call["name"] == SAVED_TEXT_READ_TOOL and call["id"] == call_id), {})
-    entry = next((item for item in cut.get("saved_text_reads", ()) if item["ref"] == arguments.get("ref")), None)
-    source = _verified_result(turn, entry["step"], entry["call_id"]) if entry else None
-    if source is None:
+    found = _saved_text_source(turn, arguments.get("ref"))
+    if found is None:
         return None
+    entry, source, origin = found
     try:
         page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024))
     except ValueError:
         return None
     if execution.get("result") != page:
         return None
-    return {"context_cut_sequence": cut["sequence"], "source_result_sequence": entry["receipt"],
+    return {**origin, "source_result_sequence": entry["receipt"],
             "result_sequence": sequence, "start": page["start"], "end": page["end"],
             "available_bytes": page["available_bytes"]}
 
@@ -193,37 +255,43 @@ def _projected_cut(attempt):
     return attempt.get("rolling_cut_sequence", attempt.get("pressure_sequence"))
 
 
+def saved_text_tool_definition(handler, *, numbered=False, file_feedback=False):
+    source = "read_file or read_file_lines" if numbered else "read_file"
+    selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"
+    return ToolDefinition(
+        name=SAVED_TEXT_READ_TOOL,
+        description=f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}.",
+        parameters={"type": "object", "properties": {
+            "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
+        }, "required": ["ref"], "additionalProperties": False},
+        handler=handler, idempotent=True,
+    )
+
+
 class SavedTextReader:
     def __init__(self, turn, allowed):
         self.turn = turn
         self.allowed = allowed
 
     def definition(self):
-        source = "read_file or read_file_lines" if saved_numbered_reads_enabled(self.turn.coding_rolling_policy) else "read_file"
-        return ToolDefinition(
-            name=SAVED_TEXT_READ_TOOL,
-            description=f"Reopen bytes of historical {source} feedback using a saved_text selector from this turn's handoff.",
-            parameters={"type": "object", "properties": {
-                "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
-                "offset": {"type": "integer", "minimum": 0, "default": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
-            }, "required": ["ref"], "additionalProperties": False},
-            handler=self.read, idempotent=True,
+        return saved_text_tool_definition(
+            self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
+            file_feedback=self.turn.opened.get("offload_file_feedback") is True,
         )
 
     async def read(self, ref: str, offset: int = 0, limit: int = 1024):
-        cut = self.turn.rolling_cut or {}
-        entry = next((item for item in cut.get("saved_text_reads", ()) if item["ref"] == ref), None)
-        execution = _verified_result(self.turn, entry["step"], entry["call_id"]) if entry else None
-        if execution is None or not self.allowed(execution["tool_name"], None):
+        found = _saved_text_source(self.turn, ref)
+        if found is None:
             raise ValueError("Saved text selector is unavailable")
-        # The cut is projected on the wire only after the next request starts.
-        if _projected_cut(self.turn.provider_attempt or {}) != cut["sequence"]:
+        entry, execution, origin = found
+        if not self.allowed(execution["tool_name"], None):
             raise ValueError("Saved text selector is unavailable")
         name, source = execution["tool_name"], execution["local_text_source"]
         if not await asyncio.to_thread(self.allowed, name, source):
             raise ValueError("Saved text access was withdrawn")
         page = _text_page(execution, entry, offset, limit)
-        if not await asyncio.to_thread(self.allowed, name, source) or self.turn.rolling_cut is not cut:
+        if not await asyncio.to_thread(self.allowed, name, source) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
             raise ValueError("Saved text access was withdrawn")
         return page

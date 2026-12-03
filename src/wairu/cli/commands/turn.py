@@ -270,8 +270,7 @@ def turn_usage(
         if check := report.get("required_check"):
             payload["required_check"] = check
         payload.update({key: report[key] for key in ("check_checkpoint", "checkpoints", "check_finish") if key in report})
-        if feedback := report.get("shell_feedback_offload"):
-            payload["shell_feedback_offload"] = feedback
+        payload.update({key: report[key] for key in ("shell_feedback_offload", "file_feedback_offload") if key in report})
         if task_list := report.get("task_list"):
             payload["task_list"] = task_list
         payload.update({key: report[key] for key in ("native_input", "interactive_compaction") if key in report})

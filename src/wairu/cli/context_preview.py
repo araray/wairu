@@ -89,6 +89,7 @@ async def capture_opening_draft(
             pool=enrollment.get("coding_pool"), guarded_input_limit=input_limit, fresh=True, draft_context=draft,
             durable_tasks=durable_tasks,
             host_validation_policy=receipts.opened.get("host_tool_validation"),
+            offload_file_feedback=receipts.opened.get("offload_file_feedback", False),
         )
     except Exception as exc:
         logger.debug("Opening draft preparation unavailable (%s)", type(exc).__name__)
@@ -134,6 +135,8 @@ async def show_opening_context(
         report["pin_task"] = True
     if options["offload_shell_feedback"]:
         report["offload_shell_feedback"] = True
+    if options.get("offload_file_feedback"):
+        report["offload_file_feedback"] = True
     if balance is not None:
         report["budget"] = {"id": options["budget_id"], "available_nusd": balance["available"],
                             "held_nusd": balance["held"], "output_token_limit": balance["output_token_limit"],
@@ -144,6 +147,7 @@ async def show_opening_context(
             prompt, system_prompt, workspace=workspace, recorded=options["recorded"], planning=None, questions=(),
             swarm_scope=options["swarm_scope"], provider=provider, model=model, attachments=attachments,
             handoff=None, guidance=guidance, omissions=omissions, pool=pool, fresh=True,
+            offload_file_feedback=options.get("offload_file_feedback", False),
         )
     except RequiredContextOverflow as exc:
         report.update(status="context_overflow", required_input_tokens=exc.required_input,

@@ -362,7 +362,9 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
     workspace.mkdir()
     (workspace / "WAIRU.md").write_text("Workspace guidance for the preview fixture.")
     evidence = "Unique evidence from the native tool response."
-    (workspace / "evidence.txt").write_text(evidence + "\n")
+    offload_file = not schema_budget
+    reader = "read_file" if offload_file else "read_file_lines"
+    (workspace / "evidence.txt").write_text(evidence + "\n" + ("omitted middle\n" * 600 if offload_file else ""))
     first, draft = "Read the fixture file.", "Follow up using that file."
     settled, continued = "The first read is settled.", "The follow-up is settled."
     server = Path(__file__).resolve().parents[1] / "fixtures" / "mcp_catalog_server.py"
@@ -381,6 +383,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             names = {tool["function"]["name"] for tool in request["tools"]}
             assert {"read_file_lines", "find_tools"} <= names and "demo__record_message" not in names
             assert ("web_search" in names) == (schema_budget == 0)
+            assert ("read_saved_text" in names) is offload_file
             assert "Use the tools declared on the current request" in messages[0]["content"]
             assert "`read_file_lines` to read a numbered range or the end of a file" in messages[0]["content"]
             assert "Available Tools" not in messages[0]["content"] and "web_search" not in messages[0]["content"]
@@ -390,10 +393,15 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
                 assert settled in history and evidence in feedback[-1][1]
                 return continued
             if feedback:
-                assert feedback[0] == ("call", "read_file_lines") and evidence in feedback[-1][1]
+                assert feedback[0] == ("call", reader) and evidence in feedback[-1][1]
+                if offload_file:
+                    assert "saved_text" in json.loads(feedback[-1][1]) and len(feedback[-1][1].encode()) < 1000
                 return settled
             assert first in messages[-1]["content"]
-            return "context-read", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 1}
+            args = {"path": "evidence.txt"}
+            if not offload_file:
+                args.update(offset=1, limit=1)
+            return "context-read", reader, args
 
     script = Script()
     with fixture.serve(script) as endpoint:
@@ -403,6 +411,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
         with profile.open("a") as config:
             if schema_budget:
                 config.write("tool_schema_budget=10\n")
+            if offload_file:
+                config.write("offload_file_feedback=true\n")
             config.write('\n[wairu.compaction]\nauto="literal"\n')
             config.write('\n[wairu.project]\nscoped_instructions = true\n[wairu.mcp.servers.demo]\ndeferred = true\n')
             config.write(f'command = {json.dumps(sys.executable)}\n')
@@ -456,7 +466,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.send(f"/context --route preview-local:team/draft --route preview-local/team/draft {draft}\r".encode())
             peer.terminal(b"Duplicate context route preview-local:team/draft")
             peer.send(f"/context --text {draft}\r".encode())
-            peer.terminal(evidence.encode())
+            peer.terminal(("Unique evidence" if offload_file else evidence).encode())
             peer.terminal(draft.encode())
             assert len(script.requests) == count and session.read_bytes() == before
 
@@ -486,6 +496,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             assert db.execute("SELECT count(*) FROM events WHERE kind='turn.closed'").fetchone() == (2,)
             openings = db.execute("SELECT body FROM events WHERE kind='turn.opened'").fetchall()
             assert [json.loads(body).get("tool_schema_budget", 0) for (body,) in openings] == [schema_budget] * 2
+            assert [json.loads(body).get("offload_file_feedback", False) for (body,) in openings] == [offload_file] * 2
+            assert db.execute("SELECT count(*) FROM events WHERE kind='feedback.offloaded'").fetchone() == (int(offload_file),)
         assert not (journal.parent / "traces").exists()
         assert not calls.exists() and not script.failures
 

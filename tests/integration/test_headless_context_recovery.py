@@ -428,6 +428,7 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
     turn = SimpleNamespace(
         id="f" * 32, steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call),
         coding_rolling_policy={"rolling_read_evidence": SAVED_NUMBERED_READ_POLICY},
+        offloaded_feedback={},
     )
     covered = []
     for step, content in enumerate(("old evidence", "new evidence")):
@@ -454,8 +455,122 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
     assert {entry["assistant"] for entry in matched.values()} == {covered[0].id, covered[2].id}
     assert len({entry["ref"] for entry in matched.values()}) == 2
     assert match_saved_text_reads(turn, [covered[0], covered[3], covered[2], covered[1]]) == {}
+    if reader == "read_file":
+        excerpt = '{"saved_text":"earlier-selector"}'
+        turn.offloaded_feedback[1] = {"saved_text_calls": ["read-again"], "feedback": {"read-again": excerpt}}
+        projected = covered[1].model_copy(update={"content": excerpt})
+        assert match_saved_text_reads(turn, [covered[0], projected, *covered[2:]]) == matched
+        mismatched = projected.model_copy(update={"content": excerpt + " "})
+        assert match_saved_text_reads(turn, [covered[0], mismatched, *covered[2:]]) == {covered[3].id: matched[covered[3].id]}
     turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_TEXT_READ_POLICY
     assert match_saved_text_reads(turn, covered) == (matched if reader == "read_file" else {})
+
+
+def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory, valid_tool_execution
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "source.txt"
+    original = "FILE_START\n" + "a" * 4100 + "ORIGINAL-MIDDLE" + "b" * 4100 + "\nFILE_END"
+    source.write_text(original)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if len(self.requests) == 1:
+                return "source", "read_file", {"path": "source.txt"}
+            _, reply = fixture.native_feedback(messages, "source")
+            assert "ORIGINAL-MIDDLE" not in reply[1] and len(reply[1].encode()) < 1000
+            projection = json.loads(reply[1])
+            assert projection["path"] == "source.txt" and projection["available_bytes"] > 8000
+            assert "FILE_START" in projection["head"] and "FILE_END" in projection["tail"]
+            if len(self.requests) == 2:
+                return "reopen", "read_saved_text", {"ref": projection["saved_text"], "offset": 4000, "limit": 256}
+            _, evidence = fixture.native_feedback(messages, "reopen")
+            page = json.loads(evidence[1])
+            assert "ORIGINAL-MIDDLE" in page["data"] and "CHANGED" not in page["data"]
+            return "Recovered original source evidence."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def save_and_cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'feedback.offloaded':
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = save_and_cut
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        base = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"').replace(
+            '[providers.deepseek]', '[providers.openrouter]',
+        )
+        profile.write_text(base + "offload_file_feedback=true\n")
+        args = [*flags[:2], "--output-format", "jsonl", "--model", f"openrouter:{fixture.MODEL}"]
+        code, expired, output, error = fixture.invoke(
+            entry, [*args, "--record-turn", "--preview-context", "-p", "Recover original source evidence."],
+            env, workspace, 40,
+        )
+        assert code == 0 and not expired and not script.requests, (output, error)
+        preview = json.loads(output.splitlines()[-1])["result"]
+        assert preview["offload_file_feedback"] and "read_saved_text" in preview["tools"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", cut, *args, "--record-turn", "-p", "Recover original source evidence."],
+            env, workspace, 40,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (output, error, script.failures)
+        [offload] = [row for row in map(json.loads, output.splitlines()) if row["type"] == "context.feedback_offloaded"]
+        assert offload["file_results"] == 1 and offload["projected_bytes"] < 1000
+        profile.write_text(base)
+        source.write_text("CHANGED after process loss\n")
+        code, expired, output, error = fixture.invoke(
+            entry, [*args, "--resume-turn", offload["turn_id"]], env, workspace, 40,
+        )
+        assert code == 0 and not expired and len(script.requests) == 3 and not script.failures, (output, error, script.failures)
+        frames = list(map(json.loads, output.splitlines()))
+        [replayed] = [row for row in frames if row["type"] == "context.feedback_offloaded"]
+        assert replayed["replayed"] and replayed["at"] == offload["at"]
+        assert frames[-1]["result"]["response"] == "Recovered original source evidence."
+        assert source.read_text() == "CHANGED after process loss\n"
+
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        turn = CodingReceipts(journal, str(workspace), offload["turn_id"])
+        turn.load()
+        assert list(row["result"]["tool_name"] for row in turn.results.values()) == ["read_file", "read_saved_text"]
+        [page] = turn.saved_text_pages.values()
+        assert page["feedback_offload_sequence"] == offload["at"]
+        inventory = read_tool_inventory(journal, str(workspace), turn.id)
+        attempt, = [row["sequence"] for row in inventory["attempts"] if row["step"] == 1]
+        view = read_tool_inventory(journal, str(workspace), turn.id, attempt)
+        execution = view["tool_execution"]
+        assert execution["calls"][0]["saved_text_page"] == page
+        assert valid_tool_execution(execution, proposal=view["outcome_sequence"], through=view["through_seq"])
+        code, expired, output, error = fixture.invoke(
+            entry, [*flags[:2], "turn", "usage", turn.id, "--json"], env, workspace, 20,
+        )
+        assert code == 0 and not expired, (output, error)
+        usage = json.loads(output)
+        assert usage["file_feedback_offload"]["saved_bytes"] == offload["original_bytes"] - offload["projected_bytes"]
+        assert "shell_feedback_offload" not in usage
 
 
 @pytest.mark.parametrize(("reopen", "reader"), [

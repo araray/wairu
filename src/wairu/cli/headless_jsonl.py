@@ -458,6 +458,7 @@ class CodingFrames:
         elif kind == "feedback.offloaded":
             self.emit("context.feedback_offloaded", step=body["step"], projected_results=len(body["feedback"]),
                       original_bytes=body["original_bytes"], projected_bytes=body["projected_bytes"], **origin,
+                      **({"file_results": len(body["saved_text_calls"])} if body.get("saved_text_calls") else {}),
                       **({"reader": "owner"} if body.get("reader") == "owner" else {}))
         elif kind == "attempt.throttled_retry":
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,

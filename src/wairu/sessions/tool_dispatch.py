@@ -104,7 +104,8 @@ from wairu.sessions.saved_commands import (
     SAVED_COMMAND_TOOL, SavedCommandReader, saved_commands_enabled, shell_evidence_allowed, shell_receipt_allowed,
 )
 from wairu.sessions.saved_text_reads import (
-    SAVED_TEXT_READ_TOOL, SavedTextReader, saved_numbered_reads_enabled, saved_text_reads_enabled,
+    MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SavedTextReader, offloaded_file_feedback,
+    retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled, saved_text_tool_definition,
 )
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
 from wairu.sessions.editor_line_reader import (
@@ -2607,16 +2608,21 @@ class ToolDispatcher:
         allowed = self._output_reader_guard(entries)
         return RecordedOutputReader(receipts, allowed) if allowed else None
 
+    def _can_bind_saved_text_reader(self, entries):
+        return (self._retains_tool_requests() and self._supports_required_feedback()
+                and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+                and all(tool.name != SAVED_TEXT_READ_TOOL for tool, _ in entries))
+
     def _saved_text_reader(self, receipts, entries):
         policy = receipts.coding_rolling_policy if receipts else None
-        if not saved_text_reads_enabled(policy):
+        if not receipts or not retains_whole_file_source(receipts):
             return None
         from wairu.plugins.workspace import resolve_workspace_path
 
-        if (not self._retains_tool_requests() or not self._supports_required_feedback()
-                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
-                or any(tool.name == SAVED_TEXT_READ_TOOL for tool, _ in entries)):
-            raise UnsettledTurn("saved_text_reader_unavailable", "Saved text requires the direct native file reader without hooks")
+        if not self._can_bind_saved_text_reader(entries):
+            if saved_text_reads_enabled(policy):
+                raise UnsettledTurn("saved_text_reader_unavailable", "Saved text requires the direct native file reader without hooks")
+            return None
         reader_types = {"read_file": _is_builtin_whole_file_reader}
         if saved_numbered_reads_enabled(policy):
             reader_types["read_file_lines"] = _is_builtin_file_reader
@@ -2645,7 +2651,9 @@ class ToolDispatcher:
                 return False
 
         if not any(allowed(name, None) for name in readers):
-            raise UnsettledTurn("saved_text_reader_unavailable", "The saved and live file readers require the active persona grant")
+            if saved_text_reads_enabled(policy):
+                raise UnsettledTurn("saved_text_reader_unavailable", "The saved and live file readers require the active persona grant")
+            return None
         return SavedTextReader(receipts, allowed)
 
     def _saved_command_reader(self, receipts, entries):
@@ -2830,7 +2838,7 @@ class ToolDispatcher:
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
         fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None, durable_tasks=True,
-        host_validation_policy=HOST_TOOL_VALIDATION_POLICY,
+        host_validation_policy=HOST_TOOL_VALIDATION_POLICY, offload_file_feedback=False,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2872,6 +2880,11 @@ class ToolDispatcher:
                 entries.append((RecordedMCPOutputReader.tool_definition(RecordedMCPOutputReader.read), None))
             if self._program_config is not None:
                 omissions.append("The program tool requires sandbox admission at send time")
+            if offload_file_feedback and self._can_bind_saved_text_reader(entries):
+                reader, source = self._resolve_tool("read_file", entries)
+                if (reader is not None and source is None and _is_builtin_whole_file_reader(reader)
+                        and self._is_tool_allowed("read_file") and self._is_tool_allowed(SAVED_TEXT_READ_TOOL)):
+                    entries.append((saved_text_tool_definition(SavedTextReader.read, file_feedback=True), None))
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))
         if registered_tools:
@@ -3791,6 +3804,7 @@ class ToolDispatcher:
                                 tool.name == "read_file_lines" and "max_chars" in tool.parameters.get("properties", {})
                                 for tool in llmcore_tools or []
                             ),
+                            **({"text_reader": saved_reader} if saved_reader else {}),
                             mcp_reader=mcp_reader if any(tool.name == READ_MCP_OUTPUT for tool in llmcore_tools or ()) else None,
                         )
                         if measure_context:
@@ -4459,7 +4473,7 @@ class ToolDispatcher:
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
-        tool_inventory: list[dict] | None = None, review_jobs=None, mcp_reader=None, output_redraft=False,
+        tool_inventory: list[dict] | None = None, review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False,
     ) -> Any:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
@@ -4490,21 +4504,29 @@ class ToolDispatcher:
         offloaded = receipts.offloaded_feedback.get(step)
         model_reader = output_reader and any(tool.name == OUTPUT_READER_TOOL for tool in options.get("tools") or ())
         owner_excerpt = not options.get("tools") and receipts.final_shell_offload_allowed(step)
+        shell_offload = receipts.opened.get("offload_shell_feedback") and (model_reader or owner_excerpt)
+        file_offload = receipts.opened.get("offload_file_feedback") and text_reader and any(
+            tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()
+        )
         if (
-            not offloaded and receipts.opened.get("offload_shell_feedback")
-            and (model_reader or owner_excerpt)
+            not offloaded and (shell_offload or file_offload)
             and options.get("required_tool_result_ids") and (receipts.provider_attempt or {}).get("step") != step
         ):
-            feedback = await asyncio.to_thread(
+            feedback = (await asyncio.to_thread(
                 self._compact_recorded_feedback, receipts, step, options,
                 output_reader=model_reader, file_reader=False, complete_shell_only=True, shell_success_only=owner_excerpt,
-            )
+            )) if shell_offload else {}
+            files = {}
+            if file_offload:
+                files = await asyncio.to_thread(self._offload_file_results, receipts, step, options, text_reader)
+                feedback.update(files)
             if feedback:
                 original_bytes = sum(len(message.content.encode()) for message in options["extra_messages"][1:]
                                      if message.tool_call_id in feedback)
                 await receipts.add("feedback.offloaded", str(step), step=step, feedback=feedback,
                                    original_bytes=original_bytes,
                                    projected_bytes=sum(len(content.encode()) for content in feedback.values()),
+                                   **({"saved_text_calls": list(files)} if files else {}),
                                    **({"reader": "owner"} if owner_excerpt else {}))
                 offloaded = receipts.offloaded_feedback[step]
         if offloaded:
@@ -5220,6 +5242,20 @@ class ToolDispatcher:
                if isinstance(receipts, RecordedWorkerTurn) and receipts.rolling_cut else {}),
             "context_retry": (receipts.context_retry or {}).get("sequence"),
         })
+
+    @staticmethod
+    def _offload_file_results(receipts, step, options, reader):
+        projections = {}
+        for message in options["extra_messages"][1:]:
+            call_id = message.tool_call_id
+            saved = receipts.results[receipts.call_key(step - 1, call_id)]["result"]
+            if (path := saved.get("local_text_source")) and reader.allowed("read_file", path):
+                candidate = offloaded_file_feedback(receipts, step, call_id)
+                if candidate is not None and candidate[0] == message.content:
+                    projections[call_id] = candidate[1]
+                    if len(projections) == MAX_SAVED_TEXT_READS:
+                        break
+        return projections
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
@@ -6991,7 +7027,7 @@ class ToolDispatcher:
                     with observe_mcp_progress(observer) if publish or self._on_tool_activity else nullcontext():
                         exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif (tool_source is None and receipts and call["name"] == "read_file"
-                  and saved_text_reads_enabled(receipts.coding_rolling_policy) and _is_builtin_whole_file_reader(tool_def)):
+                  and retains_whole_file_source(receipts) and _is_builtin_whole_file_reader(tool_def)):
                 from wairu.plugins.builtin.shell import observe_text_read_source
 
                 token = observe_text_read_source.set(True)
@@ -7048,7 +7084,7 @@ class ToolDispatcher:
                 and valid_local_text_result(exec_result["result"])
             ):
                 exec_result["local_text_read"] = True
-                if saved_text_reads_enabled(receipts.coding_rolling_policy):
+                if retains_whole_file_source(receipts):
                     from wairu.plugins.builtin.shell import LocalTextRead
 
                     result = exec_result["result"]

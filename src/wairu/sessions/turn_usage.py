@@ -409,12 +409,23 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
     tools = tool_usage_observations(turn.results.values())
     check = snapshot.get("required_check")
     closing = turn.closed or {}
-    shell_feedback = None
-    if projections := turn.offloaded_feedback.values():
-        original = sum(row["original_bytes"] for row in projections)
-        projected = sum(row["projected_bytes"] for row in projections)
-        shell_feedback = {"steps": len(projections), "results": sum(len(row["feedback"]) for row in projections),
-                          "original_bytes": original, "projected_bytes": projected, "saved_bytes": original - projected}
+    offloads = {}
+    for projection in turn.offloaded_feedback.values():
+        files = projection.get("saved_text_calls", ())
+        file_original = projection.get("file_original_bytes", 0)
+        file_projected = sum(len(projection["feedback"][call_id].encode()) for call_id in files)
+        for name, count, original, projected in (
+            ("file_feedback_offload", len(files), file_original, file_projected),
+            ("shell_feedback_offload", len(projection["feedback"]) - len(files),
+             projection["original_bytes"] - file_original, projection["projected_bytes"] - file_projected),
+        ):
+            if count:
+                total = offloads.setdefault(name, dict(steps=0, results=0, original_bytes=0, projected_bytes=0, saved_bytes=0))
+                total["steps"] += 1
+                total["results"] += count
+                total["original_bytes"] += original
+                total["projected_bytes"] += projected
+                total["saved_bytes"] += original - projected
     return {
         "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
         "closed": turn.closed is not None, "tool_stop": closing.get("tool_stop"),
@@ -429,7 +440,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         "first_stream_text_timing": _first_text_stats(request_records, first_text),
         **detail,
         "tool_activity": tool_activity,
-        **({"shell_feedback_offload": shell_feedback} if shell_feedback else {}),
+        **offloads,
         **({"required_check": check} if check else {}),
         **{key: snapshot[key] for key in ("check_checkpoint", "checkpoints", "check_finish") if key in snapshot},
         **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),

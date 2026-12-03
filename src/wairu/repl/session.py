@@ -67,6 +67,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
+from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
@@ -1580,6 +1581,7 @@ class REPLSession:
         max_output_tokens: int | None = None,
         tool_limit_synthesis: int | None = None,
         offload_shell_feedback: bool | int | None = None,
+        offload_file_feedback: bool = False,
         legacy_shell_feedback_config: bool = False,
     ) -> str:
         if project_context is None:
@@ -1593,7 +1595,7 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds", "max_output_tokens", *RESERVED_CHECK_FIELDS}
+            frozen_keys = {"max_tool_rounds", "max_output_tokens", "offload_file_feedback", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -1644,6 +1646,7 @@ class REPLSession:
             **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
             **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
+            **({"offload_file_feedback": True} if offload_file_feedback else {}),
             "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
@@ -1886,6 +1889,7 @@ class REPLSession:
             guidance=guidance, omissions=omissions, automatic_handoff=bool(compaction),
             provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
             draft_context=tracked,
+            offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
         )
         if tracked is not None:
             current = await saved_history(self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True)
@@ -2028,6 +2032,9 @@ class REPLSession:
             offload = not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol"))
             if offload:
                 context_options["offload_shell_feedback"] = offload
+            file_offload = not planning and offload_file_feedback_from_config(self._wairu_config_section("protocol"))
+            if file_offload:
+                context_options["offload_file_feedback"] = True
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
 
@@ -2084,7 +2091,8 @@ class REPLSession:
                 **tool_limits,
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
-                    frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload, **tool_limits,
+                    frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
+                    offload_file_feedback=file_offload, **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **steering,
@@ -2103,7 +2111,8 @@ class REPLSession:
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
-                    frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload, **tool_limits,
+                    frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
+                    offload_file_feedback=file_offload, **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
@@ -2403,7 +2412,8 @@ class REPLSession:
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
-                           "offload_shell_feedback": opened.get("offload_shell_feedback")}
+                           "offload_shell_feedback": opened.get("offload_shell_feedback"),
+                           "offload_file_feedback": opened.get("offload_file_feedback", False)}
         # Receipt format identifies which project context contributed to the
         # binding. Launcher defaults can change between admission and resume.
         if "workspace_instructions" in opened:
