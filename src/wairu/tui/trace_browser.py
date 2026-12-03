@@ -255,9 +255,8 @@ class TraceBrowser(Stack):
         self.effects = {f"effect:{link['journal_seq']}": link for link in report.get("effect_links", ())}
         self.tool_calls = {} if self.portable else {f"call:{item['call']}": item for item in report.get("tool_calls", ())}
         overview = ["darwin"] if "darwin_timeline" in report else []
-        if report.get("accounting"):
-            overview.append("accounting")
-        self.row_keys = [*overview, *self.attempt_indices, *self.effects, *self.tool_calls]
+        accounting = ["accounting"] if report.get("accounting") else []
+        self.row_keys = [*overview, *self.attempt_indices, *accounting, *self.effects, *self.tool_calls]
         self.row_positions = {key: index for index, key in enumerate(self.row_keys)}
 
     def _initial_detail(self):
