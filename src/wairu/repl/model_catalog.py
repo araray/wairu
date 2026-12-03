@@ -280,13 +280,17 @@ def restore_catalogs(session) -> None:
 
 
 def _advertised_efforts(metadata) -> tuple[str, ...] | None:
-    reasoning = metadata.get("reasoning")
-    if reasoning in (None, {}):
-        return () if "reasoning" in metadata else None
-    levels = reasoning.get("supported_efforts") if isinstance(reasoning, Mapping) else None
-    if isinstance(levels, (list, tuple)):
-        return tuple(effort for effort in EFFORTS if effort in levels)
-    return None
+    if "reasoning" not in metadata:
+        return None
+    reasoning = metadata["reasoning"]
+    if not isinstance(reasoning, Mapping) or "supported_efforts" not in reasoning:
+        return ()
+    levels = reasoning["supported_efforts"]
+    mandatory = reasoning.get("mandatory", False)
+    if type(mandatory) is not bool or (levels is not None and not isinstance(levels, (list, tuple))):
+        return ()
+    return tuple(effort for effort in EFFORTS
+                 if (levels is None or effort in levels) and (effort != "none" or not mandatory))
 
 
 def _text_models(details, namespaces, *, native_openrouter):

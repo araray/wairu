@@ -1202,7 +1202,8 @@ async def test_council_pins_live_openrouter_effort_and_refuses_a_changed_listing
             listings.append(self.path)
             self.send(200, "application/json", json.dumps({"data": [
                 {"id": model, "context_length": 65536, "reasoning": {"supported_efforts": levels}},
-                {"id": other, "context_length": 65536},
+                {"id": other, "context_length": 65536,
+                 "reasoning": {"supported_efforts": None, "mandatory": True}},
             ]}))
             return False
 
@@ -1227,6 +1228,9 @@ async def test_council_pins_live_openrouter_effort_and_refuses_a_changed_listing
             picker.assign(provider, False, None, model)
             labels = [picker.list.model.at(i)["label"] for i in range(len(picker.list.actions))]
             assert "high" in labels and "low" in labels and "max" not in labels
+            picker.assign(provider, False, None, other)
+            labels = [picker.list.model.at(i)["label"] for i in range(len(picker.list.actions))]
+            assert set(labels) - {"Back", "Return to chat"} == {"default", "minimal", "low", "medium", "high", "xhigh", "max"}
             scope = provider_config_scope(session._llmcore, provider)
             saved = StartupRoute(RouteChoice(provider, model, "high"), scope, listed_effort=True)
             await picker._select_saved_route(saved, False, None, lambda: None)
