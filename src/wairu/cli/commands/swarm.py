@@ -960,12 +960,24 @@ def lineage(
     worker: str = typer.Argument(..., help="Original stable agent ID from swarm status."),
     capture: list[Path] | None = typer.Option(None, "--capture", help="Attach a private worker capture. Repeat for more."),
     tree: bool = typer.Option(False, "--tree", help="Show the continuation timeline as text."),
+    socket_path: Path | None = typer.Option(None, "--socket", help="Read the lineage from a shared local host."),
 ) -> None:
     """Follow one stable worker across its admitted continuation batches."""
     from wairu.sessions.swarm_lineage import format_swarm_lineage, inspect_local_swarm_lineage
 
     try:
-        report = inspect_local_swarm_lineage(worker, captures=capture or ())
+        if socket_path is None:
+            report = inspect_local_swarm_lineage(worker, captures=capture or ())
+        else:
+            if capture:
+                raise ValueError("Choose a local lineage to attach private captures")
+            from wairu.host.client import attach_host
+
+            async def read_lineage():
+                async with attach_host(socket_path, workspace=Path.cwd()) as client:
+                    return await client.read_swarm_lineage(worker)
+
+            report = asyncio.run(read_lineage())
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(format_swarm_lineage(report) if tree else json.dumps(report, indent=2))

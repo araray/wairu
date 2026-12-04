@@ -57,6 +57,8 @@ class SwarmConnection:
                     return await self._client.read_swarm_diff(**params)
                 if method == "swarm.timeline":
                     return await self._client.read_swarm_timeline(**params)
+                if method == "swarm.lineage":
+                    return await self._client.read_swarm_lineage(**params)
                 if method == "swarm.timeline.inbox":
                     return await self._client.read_swarm_timeline_inbox(**params)
                 if method == "swarm.receipt":

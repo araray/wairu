@@ -95,6 +95,7 @@ _WAKE_HISTORY = "swarm.wake.history"
 _WORKER_MESSAGES = ("swarm.address", "swarm.steer", "swarm.wake")
 _TREE = "swarm.tree"
 _TIMELINE = "swarm.timeline"
+_LINEAGE = "swarm.lineage"
 _TIMELINE_INBOX = "swarm.timeline.inbox"
 _TOOL_RECEIPT = "swarm.receipt"
 _USAGE = "swarm.usage"
@@ -317,7 +318,7 @@ class SwarmInspector(AgentTaskActionService):
             command for method, command in (
                 ("swarm.retry", retry), ("swarm.stop.members", "/stop GEN MEMBER … or all"),
                 (_TIMELINE, "/timeline [MEMBER]"), ("swarm.broadcast", "/broadcast GEN TEXT"),
-                (_TREE, "/tree"), ("swarm.address", "/address WORKER"),
+                (_LINEAGE, "/lineage WORKER"), (_TREE, "/tree"), ("swarm.address", "/address WORKER"),
             ) if self._permits(method)
         )
         if self._permits("swarm.broadcast.status") and not self._permits("swarm.broadcast"):
@@ -346,20 +347,31 @@ class SwarmInspector(AgentTaskActionService):
         if parts and parts[0] in _PEER_COMMANDS:
             self._queue_peer_review(draft.split(), done)
             return
-        if parts == ["/tree"] or parts[:1] == ["/timeline"]:
-            method = _TREE if parts[0] == "/tree" else _TIMELINE
-            ordinal = parts[1] if len(parts) > 1 else None
-            if ordinal is not None and (
-                len(parts) != 2 or not ordinal.isascii() or not ordinal.isdecimal()
-                or len(ordinal) > 3 or not 1 <= int(ordinal) <= 128
+        if parts[:1] == ["/tree"] or parts[:1] in (["/timeline"], ["/lineage"]):
+            method = _TREE if parts[0] == "/tree" else (_TIMELINE if parts[0] == "/timeline" else _LINEAGE)
+            worker = parts[1] if len(parts) > 1 else None
+            if method == _LINEAGE:
+                if len(parts) != 2:
+                    self._reject(done, "Enter /lineage WORKER")
+                    return
+                try:
+                    member_ref(worker)
+                except ValueError as exc:
+                    self._reject(done, str(exc))
+                    return
+            elif worker is not None and (
+                len(parts) != 2 or not worker.isascii() or not worker.isdecimal()
+                or len(worker) > 3 or not 1 <= int(worker) <= 128
             ):
                 self._reject(done, "Enter /timeline [MEMBER]")
-            elif not self._permits(method):
+                return
+            if not self._permits(method):
                 self._reject(done, "This view is unavailable on the host")
-            elif self.tree_view is not None or _TREE in self.pending or _TIMELINE in self.pending:
+            elif self.tree_view is not None or self.diff_view is not None or self.comparison_view is not None \
+                    or self.pending.keys() & {_TREE, _TIMELINE, _LINEAGE}:
                 self._reject(done, "Close the current swarm inspection first")
             else:
-                member = int(ordinal) if ordinal is not None else None
+                member = int(worker) if method != _LINEAGE and worker is not None else worker
                 self.pending[method] = asyncio.create_task(self._open_inspection(method, done, member))
             return
         if parts[:1] == ["/usage"]:
@@ -611,7 +623,7 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_TREE, _TIMELINE, _TIMELINE_INBOX, _TOOL_RECEIPT, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+            message = "Shared host disconnected" if method in (_TREE, _TIMELINE, _LINEAGE, _TIMELINE_INBOX, _TOOL_RECEIPT, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
                                                                _READ_PAGE, _READ_EVIDENCE, SWARM_LIVE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
@@ -647,6 +659,13 @@ class SwarmInspector(AgentTaskActionService):
         try:
             if method == _TREE:
                 report = await self._read_tree(self.batch)
+            elif method == _LINEAGE:
+                from wairu.sessions.swarm_lineage import inspect_swarm_lineage
+
+                if self.connection is not None:
+                    report = await self._action(_LINEAGE, {"worker_id": member})
+                else:
+                    report = await asyncio.to_thread(inspect_swarm_lineage, self.journal, self.workspace, member)
             elif self.connection is not None:
                 report = await self._action(_TIMELINE, {"batch_id": self.batch, "member": member})
             else:
@@ -666,7 +685,7 @@ class SwarmInspector(AgentTaskActionService):
                 tree_loader=self._read_tree if method == _TREE else None,
                 inbox_reader=self._read_timeline_inbox if self._permits(_TIMELINE_INBOX) else None,
                 tool_reader=self._read_tool_receipt if self.connection is not None and self._permits(_TOOL_RECEIPT) else None,
-                capture_scope=(self.journal, self.workspace) if self.connection is None else None,
+                capture_scope=(self.journal, self.workspace) if self.connection is None and method != _LINEAGE else None,
             )
             tree.mount(self.surface, view)
             previous = result if result is not None else self.root

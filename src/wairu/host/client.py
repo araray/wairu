@@ -1128,6 +1128,53 @@ class HostClient:
             raise HostConnectionError("The host returned a different swarm timeline")
         return report
 
+    async def read_swarm_lineage(self, worker_id: str) -> dict[str, Any]:
+        """Read one stable worker's admitted continuation chain across bounded frames."""
+        from wairu.sessions.swarm_continuations import member_ref
+
+        batch, ordinal = member_ref(worker_id)
+        report = await self._read_view("swarm.lineage", "swarm.lineage.page", worker_id=worker_id)
+        positions = report.get("positions")
+        previous = None
+        if (
+            report.get("schema") != "wairu.swarm.lineage.v1" or report.get("worker_id") != worker_id
+            or report.get("captures") != [] or not isinstance(positions, list) or not positions
+        ):
+            raise HostConnectionError("The host returned a different swarm lineage")
+        for number, position in enumerate(positions, 1):
+            if (
+                not isinstance(position, dict) or type(position.get("number")) is not int or position["number"] != number
+                or not isinstance(position.get("batch_id"), str) or type(position.get("member")) is not int
+                or not isinstance(position.get("batch_events"), list) or not isinstance(position.get("worker_events"), list)
+                or type(position.get("journal_tail")) is not int or position["journal_tail"] <= 0
+                or "continued_from" not in position
+                or (position["continued_from"] is not None) != (number > 1)
+            ):
+                raise HostConnectionError("The host returned a different swarm lineage")
+            source = position["continued_from"]
+            try:
+                member_ref(f"{position['batch_id']}/{position['member']}")
+                if source is not None and (
+                    not isinstance(source, dict)
+                    or type(source["through_seq"]) is not int or type(source["result_sequence"]) is not int
+                    or type(source["generation"]) is not int or source["generation"] <= 0 or type(source["member"]) is not int
+                    or not isinstance(source["batch_id"], str)
+                    or source["batch_id"] != previous["batch_id"] or source["member"] != previous["member"]
+                    or not 1 <= source["result_sequence"] <= source["through_seq"]
+                    or not 1 <= source["through_seq"] <= previous["journal_tail"]
+                ):
+                    raise ValueError("Invalid source link")
+            except (KeyError, TypeError, ValueError):
+                raise HostConnectionError("The host returned a different swarm lineage")
+            previous = position
+        if (
+            positions[0].get("batch_id") != batch or positions[0].get("member") != ordinal
+            or not isinstance(report.get("head"), str)
+            or f"{positions[-1]['batch_id']}/{positions[-1]['member']}" != report["head"]
+        ):
+            raise HostConnectionError("The host returned a different swarm lineage")
+        return report
+
     async def read_swarm_tool_receipt(self, batch_id: str, turn_id: str, sequence: int, *, output=False, offset=0,
                                       limit=None, expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Read one tool result in an admitted worker stream of this batch."""

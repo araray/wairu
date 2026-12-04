@@ -81,6 +81,7 @@ from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_retry import read_retry, request_retry
+from wairu.sessions.swarm_lineage import inspect_swarm_lineage
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline, read_timeline_inbox
 from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_usage import read_swarm_usage
@@ -127,6 +128,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.timeline", "swarm.timeline.page", "swarm.timeline.inbox", "swarm.receipt",
+         "swarm.lineage", "swarm.lineage.page",
          "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
          "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", WORKER_MESSAGE_HISTORY,
@@ -718,6 +720,19 @@ class HostService:
                 require_fields(params, ("snapshot_id", "offset"))
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
                 return self._view_page("swarm timeline", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "swarm.lineage":
+                from wairu.sessions.swarm_continuations import member_ref
+
+                require_fields(params, ("worker_id",))
+                worker = params["worker_id"]
+                batch, _ = member_ref(worker)
+                self._scope("swarm", batch)
+                return self._open_view("swarm lineage",
+                                       inspect_swarm_lineage(self.journal, self.workspace, worker))
+            case "swarm.lineage.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
+                return self._view_page("swarm lineage", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "swarm.receipt":
                 from wairu.sessions.swarm_timeline import read_swarm_tool_receipt
                 from wairu.sessions.tool_inventory_receipts import ToolReceiptNotFound
