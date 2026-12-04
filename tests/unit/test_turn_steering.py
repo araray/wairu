@@ -182,7 +182,7 @@ async def test_malformed_legacy_rows_stay_private_and_never_block_closing(tmp_pa
     # Simulate a legacy row written before the insert-validation trigger existed.
     with journal.transaction(write=True) as db:
         db.execute("DROP TRIGGER reject_invalid_turn_steering_command")
-        db.execute("INSERT INTO coding_turn_steering (workspace, turn_id, command_id, position, at, text)",
+        db.execute("INSERT INTO coding_turn_steering (workspace, turn_id, command_id, position, at, text) VALUES (?, ?, ?, ?, ?, ?)",
                    (workspace, turn.id, "legacy" + "x" * 27, 1, turn.tail, "Old malformed row."))
     assert queued_steering(turn) == []
     rejected = [receipt for receipt in steering_receipts(journal, workspace, turn.id)
