@@ -1499,7 +1499,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     return provider
 
 
-def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
+def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, output_format="json"):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
@@ -1581,7 +1581,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
             "--allowed-tools",
             allowed,
             "--output-format",
-            "json",
+            output_format,
             *flags,
         ],
     )
@@ -1605,11 +1605,12 @@ def workspace(tmp_path):
     return tmp_path
 
 
-def run_host(workspace, flags, *, crash=None, legacy_feedback=False):
+def run_host(workspace, flags, *, crash=None, legacy_feedback=False, output_format=None):
     context = multiprocessing.get_context("spawn")
     reached, result = context.Event(), context.Queue()
     child = context.Process(
-        target=invoke_host, args=(workspace, flags, crash, reached, result, legacy_feedback)
+        target=invoke_host, args=(workspace, flags, crash, reached, result, legacy_feedback),
+        kwargs={"output_format": output_format} if output_format else {},
     )
     child.start()
     try:
@@ -1625,6 +1626,8 @@ def run_host(workspace, flags, *, crash=None, legacy_feedback=False):
                     pytest.fail(str(result.get(timeout=2)))
             pytest.fail(f"Host did not reach {crash}")
         code, stdout, stderr, error = result.get(timeout=60)
+        if output_format is not None:
+            return code, stdout, stderr
         assert stdout.strip(), (code, stderr, error)
         return code, json.loads(stdout), stderr
     finally:
@@ -1638,7 +1641,9 @@ def run_host(workspace, flags, *, crash=None, legacy_feedback=False):
 def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
     run_host(workspace, ["--record-turn", "-p", PROMPT, *launch_options], crash=name, legacy_feedback=legacy_feedback)
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
-    (stream,) = journal.streams(str(workspace), "coding")
+    streams = journal.streams(str(workspace), "coding")
+    assert len(streams) == 1, streams
+    (stream, *_) = streams
     turn = CodingReceipts(journal, str(workspace), stream["id"])
     turn.load()
     assert turn.closed is None
@@ -2514,6 +2519,10 @@ def test_owner_can_retry_an_interrupted_tool_correction_without_repeating_the_ed
     expected = {"reason": "rejected", "repair": True}
     if getattr(LLMCore, "supports_tool_proposal_issues", False):
         expected["issue"] = {"code": "argument_schema", "call": 1}
+        if getattr(LLMCore, "supports_tool_proposal_schema_fields", False):
+            expected["issue"].update(
+                tool="run_command", violations=[{"path": ["command"], "rule": "type", "expected": "string"}],
+            )
     assert turn.steps[2]["tool_rejection"] == expected
     assert turn.status()["provider_retry_eligible"] is True
     assert (workspace / "answer.py").read_text() == "value = 2\n"
@@ -5588,12 +5597,11 @@ def test_authorized_feedback_resend_fences_a_concurrent_session_change(workspace
     resume = ["--resume-turn", turn.id]
     code, stopped, _ = run_host(workspace, resume)
     assert code == 1 and stopped["state"] == "history_changed"
-    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
     assert not (workspace / "checks").exists()
     turn.load()
     assert turn.input_refusals == {2: 1} and turn.pending_provider_retry
-    code, stopped, _ = run_host(workspace, resume)
-    assert code == 1 and stopped["state"] == "history_changed"
+    code, replayed, _ = run_host(workspace, resume)
+    assert code == 1 and replayed["state"] == "history_changed"
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
     session_file.write_bytes(original)
     code, settled, _ = run_host(workspace, resume)
@@ -5601,3 +5609,58 @@ def test_authorized_feedback_resend_fences_a_concurrent_session_change(workspace
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+def test_provider_recovery_offer_on_unsettled_headless_boundary(workspace):
+    """provider_outcome_unknown offers the native resend cursor in every format."""
+    turn = interrupted(workspace, "model")
+    assert turn.provider_retry_eligible
+
+    code, payload, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert (code, payload["state"], payload["turn_id"]) == (1, "provider_outcome_unknown", turn.id)
+    assert payload["detail"]
+    turn.load()
+    cursor = turn.tail
+    assert payload["recovery"] == {"action": "retry_provider", "through_seq": cursor}
+
+    code, stdout, stderr = run_host(workspace, ["--resume-turn", turn.id], output_format="text")
+    assert code == 1
+    turn.load()
+    cursor = turn.tail
+    assert f"wairu --resume-turn {turn.id} --retry-provider-at {cursor}" in stderr
+    assert "same profile" in stderr and "second provider charge" in stderr
+
+    code, stdout, stderr = run_host(workspace, ["--resume-turn", turn.id], output_format="jsonl")
+    assert code == 1
+    frames = [json.loads(line) for line in stdout.splitlines()]
+    results = [frame for frame in frames if frame["type"] == "result"]
+    assert len(results) == 1
+    result = results[0]
+    assert (result["turn_id"], result["status"], result["state"], result["exit_code"]) == (
+        turn.id, "unsettled", "provider_outcome_unknown", 1,
+    )
+    assert result["detail"]
+    turn.load()
+    cursor = turn.tail
+    assert result["recovery"] == {"action": "retry_provider", "through_seq": cursor}
+    assert f"wairu --resume-turn {turn.id} --retry-provider-at {cursor}" in stderr
+    assert "second provider charge" in stderr
+    # No raw snapshot data leaks into the terminal result.
+    assert "spending" not in result and "recorded_work" not in result
+
+
+@pytest.mark.parametrize("case", ["pending-effect", "rejected-contract"])
+def test_provider_recovery_offer_absent_at_ineligible_boundaries(workspace, case):
+    """No offer for a pending tool effect or a rejected resume contract."""
+    if case == "pending-effect":
+        turn = interrupted(workspace, "patch_file")
+        (workspace / "answer.py").write_text("operator edit\n")
+        code, payload, _ = run_host(workspace, ["--resume-turn", turn.id])
+        assert (code, payload["state"]) == (1, "outcome_unknown")
+        assert "recovery" not in payload
+    else:
+        turn = interrupted(workspace, "model")
+        code, payload, _ = run_host(
+            workspace, ["--resume-turn", turn.id, "--permission-mode", "deny-all"]
+        )
+        assert code == 1 and "recovery" not in payload
