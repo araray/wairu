@@ -159,7 +159,7 @@ def _review_state(db, turn, *, admission=None):
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
-                     required_check=None):
+                     required_check=None, alias_repeated_user_text=False):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -168,16 +168,20 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         lines.append(WORKER_EVIDENCE)
     if worktree_read_pages:
         lines.append(WORKTREE_PAGE_NOTICE)
+    alias_user_text = alias_repeated_user_text or coalesce_worktree_history
     covered_by, user_text_sources = {}, {}
+    if alias_user_text:
+        for message in prior_sources:
+            if message.role == "user":
+                user_text_sources.setdefault(message.content, message.id)
     if coalesce_worktree_history:
         from wairu.sessions.worktree_read_context import coalesce_worktree_read_pages
 
         worktree_read_pages, covered_by = coalesce_worktree_read_pages(worktree_read_pages or {})
-        for message in prior_sources:
-            if message.role == "user":
-                user_text_sources.setdefault(message.content, message.id)
         lines.append("same_text_as quotes the exact user text of the named occurrence. "
                      "numbered_read_from points to the full page containing the returned rows.")
+    elif alias_repeated_user_text:
+        lines.append("same_text_as quotes the exact user text of the named occurrence.")
     if saved_text_refs:
         lines.append("Use read_saved_text with a saved_text selector to reopen historical feedback from this turn.")
     if saved_command_refs:
@@ -197,7 +201,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         content = message.content
         quote = {"source": message.id, "role": message.role}
         original = message.id
-        if coalesce_worktree_history and message.role == "user":
+        if alias_user_text and message.role == "user":
             original = user_text_sources.setdefault(content, message.id)
         read_page = None
         if native_calls:

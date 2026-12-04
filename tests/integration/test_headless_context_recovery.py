@@ -994,6 +994,71 @@ async def test_byte_watermark_tries_shorter_excerpts_before_sending_an_oversized
     assert task not in cut["text"] and latest.id not in cut["source_ids"]
 
 
+async def test_byte_watermark_fallback_aliases_repeated_user_text_to_stay_under_the_cap():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import _handoff
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    quote = "Repeat the operator continuation verbatim. " * 20
+    distinct = "A unique instruction that must keep its own full text."
+    messages = [Message(role="user", content=task)]
+    for number in range(60):
+        call = _call(f"read-{number}", "run_command", {"command": "echo saved"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Settled output. " * 20, tool_call_id=f"read-{number}"),
+        ))
+        if number == 30:
+            messages.append(Message(role="user", content=distinct))
+    call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["outcome"] == "compacted"
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    quotes = cut["text"].splitlines()
+    rows = [json.loads(line) for line in quotes if line.startswith("{")]
+    assert "same_text_as quotes the exact user text of the named occurrence." in "\n".join(quotes)
+    # The exact original retained history stays in occurrence order.
+    assert cut["source_ids"] == [message.id for message in messages[1:-2]]
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    # Only exact earlier user text is reused: one full quote, later occurrences alias
+    # an earlier occurrence, and distinct content is preserved verbatim.
+    user_rows = [row for row in rows if row["role"] == "user"]
+    full = [row for row in user_rows if "text" in row]
+    assert [row["text"] for row in full] == [quote, distinct]
+    full_user_ids = [row["source"] for row in full]
+    earlier = {}
+    for row in user_rows:
+        assert row["source"] not in earlier
+        if "same_text_as" in row:
+            reference = row["same_text_as"]
+            assert reference in earlier and earlier[reference] == quote and reference != row["source"]
+            assert row["source"] not in full_user_ids or row["source"] == full_user_ids[0]
+        else:
+            earlier[row["source"]] = row["text"]
+    assert len([row for row in user_rows if row.get("same_text_as")]) == 59
+    assert all(row.get("same_text_as") == full_user_ids[0] for row in user_rows if row.get("same_text_as"))
+    # Native tool groups keep their original pair order.
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in rows if "result_for" in row]
+    assert call_ids == [f"read-{number}" for number in range(len(call_ids))] and len(call_ids) >= 58
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert index + 1 < len(rows) and rows[index + 1].get("result_for") == row["calls"][0]["id"]
+
+
 def _invoke(config, args, *, expected=0):
     from wairu.cli.main import app
 

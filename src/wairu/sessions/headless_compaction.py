@@ -359,7 +359,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     prefix = base.text + "\n\n" if base else ""
     sources = covered[len(base.source_message_ids):] if base else covered
     coalesce = policy.get("coalesce_worktree_history", False)
-    prior_sources = covered[:len(base.source_message_ids)] if coalesce and base else ()
+    prior_sources = covered[:len(base.source_message_ids)] if base else ()
     exact_pages = None
     if checkout is not None:
         from wairu.sessions.worktree_read_context import active_worktree_read_pages
@@ -385,50 +385,61 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     line_formats = (True, False) if "rolling_read_evidence" in policy else (False,)
     byte_policy = "bytes" in watermarks
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
-    declined = "compaction_unavailable"
-    first_reduction = None
-    for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
-        text_roster = [matched_reads[msg.id] for msg in sources
-                       if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
-        try:
-            text, excerpts = await asyncio.to_thread(
-                _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
-                head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
-                worktree_read_pages=exact_pages,
-                coalesce_worktree_history=coalesce, prior_sources=prior_sources,
-                saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
-                saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
-                required_check=check_annotation,
-            )
-            cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
-            if worker:
-                cut["retain_assignment"] = retain_assignment
-            if exact_pages is not None:
-                cut["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
-            if text_policy:
-                cut["saved_text_reads"] = text_roster
-            if commands is not None:
-                cut["saved_commands"] = commands
-            if interactive:
-                cut["task_id"] = messages[task_index].id
-                _, candidate = resolve_history_handoffs(session, prior, _handoff(cut))
-            else:
-                candidate = resolve_history_handoff(session, _handoff(cut))
-        except (ValueError, ContextError):
-            continue
-        after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
-        reduced = after["tokens"] < before["tokens"] if reactive_step is not None else _reduces_pressure(before, after, watermarks)
-        if reduced:
-            decision = {**cut, "outcome": "compacted", **observation,
-                        **{f"after_{unit}": count for unit, count in after.items()}}
-            if not byte_policy or all(after[unit] < bound for unit, bound in watermarks.items()):
-                return decision
-            # Keep the richer reduction if shorter excerpts cannot reach the watermarks.
-            if first_reduction is None:
-                first_reduction = decision
-        declined = "no_reduction"
-    if first_reduction is not None:
-        return first_reduction
+    alias_repeats = not worker and byte_policy
+
+    async def attempt(alias_repeated_user_text):
+        declined = "compaction_unavailable"
+        first_reduction = None
+        for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
+            text_roster = [matched_reads[msg.id] for msg in sources
+                           if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
+            try:
+                text, excerpts = await asyncio.to_thread(
+                    _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
+                    head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
+                    worktree_read_pages=exact_pages,
+                    coalesce_worktree_history=coalesce, prior_sources=prior_sources,
+                    alias_repeated_user_text=alias_repeated_user_text,
+                    saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
+                    saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
+                    required_check=check_annotation,
+                )
+                cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
+                if worker:
+                    cut["retain_assignment"] = retain_assignment
+                if exact_pages is not None:
+                    cut["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
+                if text_policy:
+                    cut["saved_text_reads"] = text_roster
+                if commands is not None:
+                    cut["saved_commands"] = commands
+                if interactive:
+                    cut["task_id"] = messages[task_index].id
+                    _, candidate = resolve_history_handoffs(session, prior, _handoff(cut))
+                else:
+                    candidate = resolve_history_handoff(session, _handoff(cut))
+            except (ValueError, ContextError):
+                continue
+            after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
+            reduced = after["tokens"] < before["tokens"] if reactive_step is not None else _reduces_pressure(before, after, watermarks)
+            if reduced:
+                decision = {**cut, "outcome": "compacted", **observation,
+                            **{f"after_{unit}": count for unit, count in after.items()}}
+                if not byte_policy or all(after[unit] < bound for unit, bound in watermarks.items()):
+                    return decision, declined
+                # Keep the richer reduction if shorter excerpts cannot reach the watermarks.
+                if first_reduction is None:
+                    first_reduction = decision
+            declined = "no_reduction"
+        return first_reduction, declined
+
+    decision, declined = await attempt(False)
+    if decision is None and alias_repeats:
+        # Repeated exact user text can keep the literal handoff over the hard cap.
+        # Retry by aliasing later occurrences to an earlier one with the same text.
+        decision, declined = await attempt(True)
+    if decision is not None:
+        return decision
     return {"outcome": declined, **observation} if diagnose_skip else None
 
 
