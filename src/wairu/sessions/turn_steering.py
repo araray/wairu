@@ -37,29 +37,55 @@ def has_steering_inbox(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_turn_steering'").fetchone()
 
 
+def valid_steering_command_id(command):
+    """A steering command ID is exactly 32 lowercase ASCII hex characters."""
+    return isinstance(command, str) and len(command) == 32 and all(c in "0123456789abcdef" for c in command)
+
+
+def _eligible_command_id(column="command_id"):
+    """SQLite mirror of valid_steering_command_id for legacy queue rows."""
+    return (
+        f"typeof({column})='text' AND length({column})=32 "
+        f"AND length(CAST({column} AS BLOB))=32 AND {column} NOT GLOB '*[^0-9a-f]*'"
+    )
+
+
+_QUEUED_GUARD = "protect_queued_turn_steering_v2"
+
+
 def _install_inbox(db):
-    if has_steering_inbox(db):
+    if not has_steering_inbox(db):
+        db.execute("""
+            CREATE TABLE coding_turn_steering (
+                workspace TEXT NOT NULL, turn_id TEXT NOT NULL, command_id TEXT NOT NULL,
+                position INTEGER NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL,
+                step INTEGER, attempt_seq INTEGER,
+                PRIMARY KEY (workspace,turn_id,command_id),
+                UNIQUE (workspace,turn_id,position)
+            ) WITHOUT ROWID
+        """)
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?", (_QUEUED_GUARD,)).fetchone():
         return
-    db.execute("""
-        CREATE TABLE coding_turn_steering (
-            workspace TEXT NOT NULL, turn_id TEXT NOT NULL, command_id TEXT NOT NULL,
-            position INTEGER NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL,
-            step INTEGER, attempt_seq INTEGER,
-            PRIMARY KEY (workspace,turn_id,command_id),
-            UNIQUE (workspace,turn_id,position)
-        ) WITHOUT ROWID
-    """)
     # An earlier writer cannot dispatch for this profile or close with input queued.
-    db.execute("""
-        CREATE TRIGGER protect_queued_turn_steering BEFORE INSERT ON events
+    # The migrated guard ignores malformed legacy rows that can never be admitted.
+    db.execute("DROP TRIGGER IF EXISTS protect_queued_turn_steering")
+    db.execute(f"""
+        CREATE TRIGGER {_QUEUED_GUARD} BEFORE INSERT ON events
         WHEN (NEW.kind='attempt.started' AND json_type(NEW.body,'$.steering') IS NULL AND EXISTS (
              SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.seq=1
              AND json_type(e.body,'$.attached_steering')='true'
          )) OR (NEW.kind='turn.closed' AND EXISTS (
              SELECT 1 FROM coding_turn_steering m JOIN streams s ON s.id=NEW.stream
              WHERE s.workspace=m.workspace AND m.turn_id=NEW.stream AND m.attempt_seq IS NULL
+               AND {_eligible_command_id('m.command_id')}
          ))
         BEGIN SELECT RAISE(ABORT,'Recorded turn steering requires a compatible owner'); END
+    """)
+    # An older writer cannot queue a command ID the reducer would reject.
+    db.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS reject_invalid_turn_steering_command BEFORE INSERT ON coding_turn_steering
+        WHEN NOT ({_eligible_command_id('NEW.command_id')})
+        BEGIN SELECT RAISE(ABORT,'Recorded steering requires a 32 character lowercase hex command ID'); END
     """)
 
 
@@ -102,6 +128,11 @@ def _row(db, workspace, turn, command):
 
 def _receipt(db, row):
     step, attempt = row["step"], row["attempt_seq"]
+    if attempt is None and not valid_steering_command_id(row["command_id"]):
+        # A malformed legacy row is kept private and can never be admitted.
+        return {field: row[field] for field in ("turn_id", "at", "position", "step", "attempt_seq")} | {
+            "command_id": None, "state": "rejected", "reason": "invalid_command_id",
+        }
     if attempt is not None and db.execute(
         "SELECT 1 FROM events WHERE stream=? AND seq>? AND kind IN ('attempt.settled','attempt.reconciled') "
         "AND json_extract(body,'$.step')=? LIMIT 1", (row["turn_id"], attempt, step),
@@ -118,6 +149,8 @@ def _receipt(db, row):
 
 def queue_steering(journal, workspace, turn, command, at, text, *, headless=False):
     validate_steer_text(text)
+    if not valid_steering_command_id(command):
+        raise ValueError("Invalid steering command ID. Expected 32 lowercase hexadecimal characters.")
     owner = at is None
     with journal.transaction(write=True) as db:
         install_steering_inbox(db)
@@ -150,7 +183,11 @@ def queue_steering(journal, workspace, turn, command, at, text, *, headless=Fals
             "SELECT coalesce(max(position),0)+1 FROM coding_turn_steering WHERE workspace=? AND turn_id=?",
             (workspace, turn),
         ).fetchone()[0]
-        if position > MAX_STEERS_PER_TURN:
+        admitted = db.execute(
+            f"SELECT count(*) FROM coding_turn_steering WHERE workspace=? AND turn_id=? AND {_eligible_command_id()}",
+            (workspace, turn),
+        ).fetchone()[0]
+        if admitted >= MAX_STEERS_PER_TURN:
             raise CoordinatorBusy("The turn reached its steering limit")
         db.execute("INSERT INTO coding_turn_steering VALUES (?,?,?,?,?,?,NULL,NULL)",
                    (workspace, turn, command, position, at, text))
@@ -186,6 +223,7 @@ def describe_steering(receipt):
         "delivered": "Steering delivered",
         "unconfirmed": "Steering delivery unconfirmed",
         "undelivered": "Turn ended before steering was delivered",
+        "rejected": "Rejected steering carries an invalid command ID",
     }[receipt["state"]]
 
 
@@ -209,8 +247,8 @@ def delivered_steering(db, workspace, turns):
 def _queued(db, workspace, turn):
     if has_steering_inbox(db):
         return [dict(row) for row in db.execute(
-            "SELECT command_id,text FROM coding_turn_steering "
-            "WHERE workspace=? AND turn_id=? AND attempt_seq IS NULL ORDER BY position",
+            f"SELECT command_id,text FROM coding_turn_steering "
+            f"WHERE workspace=? AND turn_id=? AND attempt_seq IS NULL AND {_eligible_command_id()} ORDER BY position",
             (workspace, turn),
         )]
     return []
@@ -225,12 +263,14 @@ def queued_steering(receipts):
 def has_queued_steering(receipts):
     with receipts.journal.transaction() as db:
         return db.execute(
-            "SELECT 1 FROM coding_turn_steering WHERE workspace=? AND turn_id=? AND attempt_seq IS NULL LIMIT 1",
+            f"SELECT 1 FROM coding_turn_steering WHERE workspace=? AND turn_id=? AND attempt_seq IS NULL "
+            f"AND {_eligible_command_id()} LIMIT 1",
             (receipts.workspace, receipts.id),
         ).fetchone() is not None
 
 
 def bind_steering(db, receipts, step, selected):
+    install_steering_inbox(db)
     if selected != _queued(db, receipts.workspace, receipts.id):
         raise SteeringAdvanced("Operator steering advanced before dispatch")
     if selected:
@@ -242,6 +282,7 @@ def bind_steering(db, receipts, step, selected):
 
 
 def require_steering_drained(db, receipts):
+    install_steering_inbox(db)
     if _queued(db, receipts.workspace, receipts.id):
         raise SteeringAdvanced("Operator steering arrived before turn closure")
 

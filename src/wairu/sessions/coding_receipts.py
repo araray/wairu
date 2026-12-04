@@ -1361,13 +1361,13 @@ class CodingReceipts(JournalWriter):
                 if packet != expected:
                     raise ValueError("A replay changed the bound reviewer notices")
             if self.steering_enabled:
-                from wairu.sessions.turn_steering import MAX_STEERS_PER_TURN, validate_steer_text
+                from wairu.sessions.turn_steering import (MAX_STEERS_PER_TURN, valid_steering_command_id, validate_steer_text)
 
                 step, steering = body["step"], body.get("steering")
                 if (
                     not isinstance(steering, list) or len(steering) > MAX_STEERS_PER_TURN
                     or any(not isinstance(item, dict) or set(item) != {"command_id", "text"}
-                           or not _valid_identifier(item["command_id"]) for item in steering)
+                           or not valid_steering_command_id(item["command_id"]) for item in steering)
                     or len({item["command_id"] for item in steering}) != len(steering)
                     or (step in self.steering_steps and self.steering_steps[step] != steering)
                 ):

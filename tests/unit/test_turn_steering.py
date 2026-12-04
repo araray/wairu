@@ -159,3 +159,45 @@ async def test_headless_steering_requires_opt_in_and_a_current_workspace_cursor(
     with pytest.raises(JournalConflict, match="Refresh before steering"):
         queue_steering(journal, workspace, enabled.id, uuid4().hex, 1, "Stale view.", headless=True)
     assert queue_steering(journal, workspace, enabled.id, uuid4().hex, 2, "Current view.", headless=True)["state"] == "queued"
+
+
+async def test_bad_steering_ids_are_refused_before_touching_a_fresh_journal(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    command, text = "short-and-not-hex", "Valid correction text."
+    with pytest.raises(ValueError, match="steering command ID"):
+        queue_steering(journal, workspace, "no-such-turn", command, 1, text)
+    with pytest.raises(ValueError) as raised:
+        queue_steering(journal, workspace, "no-such-turn", command, 1, text)
+    assert command not in str(raised.value) and command not in repr(raised.value)
+    assert not journal.path.exists()
+
+
+async def test_malformed_legacy_rows_stay_private_and_never_block_closing(tmp_path):
+    from wairu.sessions.turn_steering import steering_receipts
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner", display_prompt="Start", attached_steering=True)
+
+    # Simulate a legacy row written before the insert-validation trigger existed.
+    with journal.transaction(write=True) as db:
+        db.execute("DROP TRIGGER reject_invalid_turn_steering_command")
+        db.execute("INSERT INTO coding_turn_steering (workspace, turn_id, command_id, position, at, text)",
+                   (workspace, turn.id, "legacy" + "x" * 27, 1, turn.tail, "Old malformed row."))
+    assert queued_steering(turn) == []
+    rejected = [receipt for receipt in steering_receipts(journal, workspace, turn.id)
+                if receipt["state"] == "rejected"]
+    assert len(rejected) == 1 and rejected[0]["command_id"] is None
+    assert "legacy" not in str(rejected[0]) and "text" not in rejected[0]
+
+    await turn.add(
+        "attempt.started", "0", step=0, steering=[],
+        before_insert=lambda db: bind_steering(db, turn, 0, []),
+    )
+    await turn.add("attempt.settled", "0", step=0, calls=[], text="Reply", history="proof")
+    await turn.add(
+        "turn.closed", "", response="Drained",
+        before_insert=lambda db: require_steering_drained(db, turn),
+    )
+    turn.load()
+    assert turn.status()["closed"] is True

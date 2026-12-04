@@ -337,8 +337,14 @@ def format_watch_record(record):
 
         return plain_output(format_trace_watch(record))
     if record["type"] == "watch.steering":
-        return "\n".join(f"Steering {item['position']} · {item['state']} · "
-                         f"{item['command_id']}" for item in record["commands"])
+        lines = []
+        for item in record["commands"]:
+            if item["state"] == "rejected":
+                lines.append(f"Steering {item['position']} · {item['state']} · invalid command ID")
+            else:
+                lines.append(f"Steering {item['position']} · {item['state']} · "
+                             f"{item['command_id']}")
+        return "\n".join(lines)
     if record["type"] == "watch.cancel":
         cursor = record["stop_seq"] or record["at"]
         return f"Cancellation {record['state']} · journal #{cursor}"
