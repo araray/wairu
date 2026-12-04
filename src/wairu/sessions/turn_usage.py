@@ -434,6 +434,48 @@ def _read_turn_usage(journal, workspace, parent, turn_id, *, include_headless=Fa
         return None
 
 
+def _first_tool_proposal_timing(turn, request_records, stamps):
+    """Time the first accepted tool proposal group from verified turn steps.
+
+    A group is accepted once at the verified turn step whose recorded
+    settlement carries nonempty calls with no tool rejection or truncation.
+    Each group binds to the exact request whose boundary_sequence is that
+    step's recorded sequence, so the elapsed value is the existing journal UTC
+    receipt interval. Reconciled groups keep their coordinates with unknown
+    timing: downtime cannot supply the original observation. No tool name,
+    argument or reply text enters these metrics.
+    """
+    settled = {row["boundary_sequence"]: row for row in request_records
+               if row.get("state") == "settled"}
+    groups = []
+    for step, sequence in sorted(turn.step_sequences.items(), key=lambda pair: pair[1]):
+        verified = turn.steps.get(step)
+        if (not verified or not verified.get("calls") or "tool_rejection" in verified
+                or verified.get("truncated_tool_stream")):
+            continue
+        request = settled.get(sequence)
+        if request is None or request["step"] != step:
+            continue
+        recovered = request["boundary"] == "attempt.reconciled"
+        groups.append(dict(request_sequence=request["request_sequence"], proposal_sequence=sequence,
+                           step=step, recovered=recovered, call_count=len(verified["calls"]),
+                           request_elapsed_us=None if recovered else request.get("receipt_elapsed_us")))
+    samples = sorted(row["request_elapsed_us"] for row in groups if row["request_elapsed_us"] is not None)
+    first = None
+    if groups:
+        lead = groups[0]
+        first = {**lead, "opening_elapsed_us": None if lead["recovered"]
+                 else journal_elapsed_us(stamps.get(1), stamps.get(lead["proposal_sequence"]))}
+    summary = {
+        "clock": "journal_utc", "requests": len(request_records), "proposal_groups": len(groups),
+        "reconciled_groups": sum(row["recovered"] for row in groups), "measured": len(samples),
+        "p50_us": samples[ceil(len(samples) * .5) - 1] if samples else None,
+        "p95_us": samples[ceil(len(samples) * .95) - 1] if samples else None,
+        "first": first,
+    }
+    return summary, {row["request_sequence"]: row for row in groups}
+
+
 def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=False, include_provider_latency=False,
                   include_headless=False):
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -512,6 +554,11 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         tool_starts=(start for windows in tool_windows.values() for start, _ in windows),
         tool_results=turn.result_sequences.values(),
     )
+    first_tool_summary, tool_proposals = _first_tool_proposal_timing(turn, request_records, stamps)
+    if include_requests:
+        for request in request_records:
+            if proposal := tool_proposals.get(request["request_sequence"]):
+                request["tool_proposal"] = proposal
     tools = tool_usage_observations(turn.results.values())
     check = snapshot.get("required_check")
     closing = turn.closed or {}
@@ -546,6 +593,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         "model_request_timing": model_timing, "journal_span_us": journal_span,
         "wall_timing": wall_timing, "request_transitions": transitions,
         "first_stream_text_timing": _first_text_stats(request_records, first_text),
+        "first_tool_proposal_timing": first_tool_summary,
         **detail,
         "tool_activity": tool_activity,
         **offloads,

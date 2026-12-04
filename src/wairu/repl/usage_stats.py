@@ -1550,6 +1550,8 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         counts["unconfirmed"] -= 1
         counts["reply saved"] += 1
     rows.extend(_model_request_rows(counts))
+    if timing := report.get("first_tool_proposal_timing"):
+        rows.append(("First accepted tool proposal", _first_tool_proposal_row(timing)))
     if count := report.get("automatic_idle_retries"):
         rows.append(("Automatic idle retries",
                      f"{count} · stream idle · additional charge possible"))
@@ -1584,6 +1586,25 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
     if finish := report.get("check_finish"):
         rows.append(_check_finish_row(finish))
     return rows
+
+
+def _first_tool_proposal_row(timing):
+    from wairu.sessions.journal import format_elapsed_us
+
+    measured, groups = timing["measured"], timing["proposal_groups"]
+    if not groups:
+        return "No accepted tool proposal observed yet"
+    summary = f"{measured}/{groups} measured"
+    if reconciled := timing["reconciled_groups"]:
+        summary += f" · {reconciled} reconciled with unknown timing"
+    for name, key in (("p50", "p50_us"), ("p95", "p95_us")):
+        if (elapsed := timing[key]) is not None:
+            summary += f" · {name} {format_elapsed_us(elapsed)}"
+    if (first := timing["first"]) is not None:
+        summary += f" · first at step {first['step'] + 1} · receipt #{first['proposal_sequence']}"
+        if (opening := first.get("opening_elapsed_us")) is not None:
+            summary += f" · {format_elapsed_us(opening)} from turn opening"
+    return summary
 
 
 def _check_finish_row(finish):

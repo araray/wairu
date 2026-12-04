@@ -918,6 +918,15 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
             snapshot = turn_recovery_in(db, turn, live=turn.claimed(), include_spending=False)
             records = model_request_records(db, turn, snapshot, include_timing=include_timing)
             if include_usage:
+                from wairu.sessions.turn_usage import _first_tool_proposal_timing
+
+                # Bind accepted proposals before slicing so an off-screen first
+                # group still anchors the turn's first-tool timing summary.
+                _, tool_proposals = _first_tool_proposal_timing(turn, records, {})
+                for row in records:
+                    if proposal := tool_proposals.get(row["request_sequence"]):
+                        row["tool_proposal"] = proposal
+            if include_usage:
                 from wairu.sessions.turn_usage import idle_retry_links
 
                 # Link before slicing so a pending or off-screen counterpart
@@ -1001,6 +1010,15 @@ def turn_attempt_rows(report):
         if "receipt_elapsed_us" in request:
             state += f" · {format_elapsed_us(request['receipt_elapsed_us'])} to receipt"
         rows.append((label, state))
+        if proposal := request.get("tool_proposal"):
+            detail = f"step {proposal['step'] + 1} · {proposal['call_count']} calls · receipt #{proposal['proposal_sequence']}"
+            if proposal["recovered"]:
+                detail += " · reconciled after downtime · request timing unavailable"
+            elif (elapsed := proposal["request_elapsed_us"]) is None:
+                detail += " · request timing unavailable"
+            else:
+                detail += f" · {format_elapsed_us(elapsed)} to proposal"
+            rows.append(("Accepted tool proposal", detail))
         if link := request.get("idle_retry"):
             detail = (f"authorized at #{link['authorization_sequence']} · stream idle · "
                       f"original request #{link['original_attempt_sequence']} · additional charge possible")
