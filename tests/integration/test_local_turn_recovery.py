@@ -131,6 +131,8 @@ def test_terminal_recovers_the_recorded_provider_and_keeps_the_draft(tmp_path, m
                 peer.terminal(f"1. Set key for {required_provider}".encode())
                 peer.terminal(b"Choose an action")
                 peer.send(b"1\r")
+            peer.terminal(f"API key for {required_provider}".encode())
+            peer.send(b"\r")
             peer.terminal(f"Enter session-only key for {required_provider}".encode())
             peer.send(new_key + b"\r")
             peer.terminal(f"Key available for {required_provider}".encode())
