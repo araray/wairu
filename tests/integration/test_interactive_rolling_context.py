@@ -182,6 +182,7 @@ def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monk
     (workspace / "history.txt").write_text(historical)
     correction = "Keep the existing per-item arithmetic rule."
     verifier = "python3 -B verify.py"
+    watermark = 6 * 1024
     crash = """
 import os
 from wairu.cli.main import next_main
@@ -263,7 +264,7 @@ next_main()
         profile = Path(flags[1])
         settings = ('\n[wairu.project]\nscoped_instructions=true\n'
                     '\n[wairu.plugins.files]\nallowed_dirs=["."]\n'
-                    '\n[wairu.compaction]\ninteractive_threshold_bytes=4900\nkeep_recent=1\n'
+                    f'\n[wairu.compaction]\ninteractive_threshold_bytes={watermark}\nkeep_recent=1\n'
                     'interactive_reopen_text_reads=true\n')
         profile.write_text(profile.read_text() + settings)
         traces = tmp_path / "trace"
@@ -304,15 +305,16 @@ next_main()
         receipts.load()
         script.cut = receipts.rolling_cut
         assert script.cut["step"] == 2
-        assert script.cut["after_bytes"] < script.cut["watermark_bytes"] == 4900 < script.cut["before_bytes"]
+        assert script.cut["after_bytes"] < script.cut["watermark_bytes"] == watermark < script.cut["before_bytes"]
         assert receipts.rolling_skip["outcome"] == "no_eligible_cut" and receipts.rolling_skip["step"] == 1
         assert len(script.requests) == 2 and not counter.exists()
         assert receipts.provider_attempt["pressure_sequence"] == receipts.rolling_skip["sequence"]
         assert workspace.joinpath("quote.py").read_text() == fixture.EXPECTED
 
         # The restarted executable must use the admitted policy and exact command.
-        profile.write_text(profile.read_text().replace("interactive_threshold_bytes=4900", "interactive_threshold_bytes=90000")
-                           .replace("keep_recent=1", "keep_recent=12"))
+        profile.write_text(profile.read_text().replace(
+            f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=90000",
+        ).replace("keep_recent=1", "keep_recent=12"))
         (workspace / "history.txt").write_text("Current working copy.\n")
         with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 55, tmp_path / "resumed.log") as peer:
             peer.terminal(b"/allow 1")
