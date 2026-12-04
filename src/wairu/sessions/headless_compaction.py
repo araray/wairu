@@ -389,7 +389,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
 
     async def attempt(alias_repeated_user_text, omit_tool_roles=False):
         declined = "compaction_unavailable"
-        first_reduction = None
+        fallback = None
         for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
             text_roster = [matched_reads[msg.id] for msg in sources
                            if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
@@ -428,11 +428,12 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                             **{f"after_{unit}": count for unit, count in after.items()}}
                 if not byte_policy or all(after[unit] < bound for unit, bound in watermarks.items()):
                     return decision, declined
-                # Keep the richer reduction if shorter excerpts cannot reach the watermarks.
-                if first_reduction is None:
-                    first_reduction = decision
+                # Watermarks are unreachable: take the first acceptable reduction,
+                # then (outside reactive mode) keep only strictly smaller byte cuts.
+                if fallback is None or (reactive_step is None and decision["after_bytes"] < fallback["after_bytes"]):
+                    fallback = decision
             declined = "no_reduction"
-        return first_reduction, declined
+        return fallback, declined
 
     decision, declined = await attempt(False)
     if decision is None and alias_repeats:

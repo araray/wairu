@@ -958,8 +958,8 @@ async def test_byte_watermark_can_fit_a_long_cut_with_shorter_excerpts():
 
 
 @pytest.mark.parametrize(("watermark", "head_size", "fits"), [
-    (7500, 96, True), (6200, 32, True), (5300, 8, True), (1000, 96, False),
-], ids=["rich", "shorter", "minimal", "unreachable"])
+    (7500, 96, True), (6200, 32, True), (5300, 8, True), (1000, 0, False),
+], ids=["rich", "shorter", "minimal", "unreachable-compactest"])
 async def test_byte_watermark_tries_shorter_excerpts_before_sending_an_oversized_cut(watermark, head_size, fits):
     from llmcore.models import ChatSession, Message
 
@@ -987,8 +987,12 @@ async def test_byte_watermark_tries_shorter_excerpts_before_sending_an_oversized
 
     assert cut["before_bytes"] > watermark
     assert (cut["after_bytes"] < watermark) is fits
+    # Every reduction that still counts as pressure relief was measured before choosing.
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert cut["outcome"] == "compacted"
     excerpts = [json.loads(line) for line in cut["text"].splitlines() if line.startswith("{")]
-    assert [len(row["head"]) for row in excerpts if row["role"] == "tool"] == [head_size] * 7
+    # Zero-length excerpts may omit the head key entirely.
+    assert [len(row.get("head", "")) for row in excerpts if row["role"] == "tool"] == [head_size] * 7
     assert [row["text"] for row in excerpts if row["role"] == "user"] == [instruction] * 8
     assert [row["result_for"] for row in excerpts if row["role"] == "tool"] == [f"past-{n}" for n in range(7)]
     assert task not in cut["text"] and latest.id not in cut["source_ids"]
