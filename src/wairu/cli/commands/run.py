@@ -587,6 +587,7 @@ async def _run_interactive(
     # cleared when the alternate screen takes over.
     display_after_initialize = (
         startup_route is not None or restore_session_route or launch_effort is not None or provider_default_model
+        or (not pool and effective_provider != "default" and effective_model == "default")
     )
     if not display_after_initialize and not (launch_textual or launch_avui):
         display_welcome(
@@ -645,7 +646,7 @@ async def _run_interactive(
             if not (launch_textual or launch_avui):
                 info = repl_session.get_session_info()
                 display_welcome(
-                    version=__version__, provider=info["provider"], model=info["model"], session_id=session_id,
+                    version=__version__, provider=escape(info["provider"]), model=escape(info["model"]), session_id=session_id,
                 )
         notices = [startup_notice] if startup_notice else []
         if record_turns and session_id is None and fresh is None and not launch_textual:

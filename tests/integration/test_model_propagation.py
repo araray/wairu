@@ -196,7 +196,7 @@ class TestModelCommand:
         mock_session.reasoning_effort = None
         mock_session._llmcore = SimpleNamespace(
             get_available_providers=lambda: ["ollama"],
-            get_provider=lambda name: SimpleNamespace(default_model="qwen3:1.7b"),
+            get_provider=lambda name: SimpleNamespace(default_model="qwen3:1.7b", get_name=lambda: name),
             get_chat_model_card=lambda provider, model: None,
         )
         mock_session.get_session_info.return_value = {

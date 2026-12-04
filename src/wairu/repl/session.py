@@ -4357,26 +4357,29 @@ class REPLSession:
 
     def get_session_info(self) -> dict:
         """Get session information for status display."""
-        # self.model and self.provider are set from effective values
-        # (config-resolved or CLI-overridden) during initialization.
-        # They may be updated at runtime via /model or /provider commands.
         effective_provider = self.provider
         effective_model = self.model
 
-        # Fallback to raw config if attributes are somehow unset
-        if not effective_provider or not effective_model:
-            if self._config:
-                wairu_config = self._config.get("wairu", {})
-                llmcore_config = self._config.get("llmcore", {})
+        if not (effective_provider and effective_model) and self._config:
+            wairu_config = self._config.get("wairu", {})
+            llmcore_config = self._config.get("llmcore", {})
+            effective_provider = (
+                effective_provider or wairu_config.get("default_provider") or llmcore_config.get("default_provider")
+            )
+            effective_model = (
+                effective_model or wairu_config.get("default_model") or llmcore_config.get("default_model")
+            )
 
-                if not effective_provider:
-                    effective_provider = wairu_config.get("default_provider") or llmcore_config.get(
-                        "default_provider"
-                    )
-                if not effective_model:
-                    effective_model = wairu_config.get("default_model") or llmcore_config.get(
-                        "default_model"
-                    )
+        # A provider can supply its model without a top-level default_model.
+        # Read the initialized adapter so status agrees with normal dispatch.
+        if not self.recorded_pool_name and not effective_model and effective_provider:
+            if callable(get_provider := getattr(self._llmcore, "get_provider", None)):
+                from llmcore.exceptions import ConfigError
+
+                with suppress(ConfigError, KeyError):
+                    default_model = getattr(get_provider(effective_provider), "default_model", None)
+                    if isinstance(default_model, str) and default_model.strip():
+                        effective_model = default_model
 
         return {
             "session_id": self.session_id,

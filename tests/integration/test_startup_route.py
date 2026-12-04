@@ -18,6 +18,56 @@ from wairu.repl.route_picker import RouteChoice
 from wairu.sessions.journal import SessionJournal
 
 
+@pytest.mark.parametrize("backend", ["classic", "avui"])
+def test_installed_startup_shows_implicit_provider_model_before_dispatch(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    fixture = Script()
+    model = "team/chat-default"
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text()
+                           .replace('default_provider="deepseek"', 'default_provider="lab"')
+                           .replace("[providers.deepseek]", '[providers.lab]\ntype="deepseek"')
+                           .replace(f'default_model="{replacement.MODEL}"', f'default_model="{model}"'))
+        launch = [str(entry), "--config", str(profile), "run", "--max-tool-rounds", "0"]
+        launch += ["--no-tui"] if backend == "classic" else ["--tui-backend", "avui"]
+        with Peer(launch, env, tmp_path, 50, tmp_path / f"{backend}.log") as peer:
+            if backend == "classic":
+                peer.terminal(f"Provider: lab | Model: {model}".encode())
+                peer.terminal(b"wairu [")
+            else:
+                peer.terminal(b"Enter sends")
+            peer.send(b"/model show\r")
+            peer.terminal(b"Current route")
+            peer.terminal(f"lab:{model}".encode())
+            if backend == "classic":
+                peer.terminal(b"wairu [")
+            peer.send(b"/status\r")
+            peer.terminal(b"Model route")
+            peer.terminal(f"lab:{model}".encode())
+            if backend == "classic":
+                peer.terminal(b"wairu [")
+            assert not fixture.requests
+            peer.send(b"Check the configured model.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [" if backend == "classic" else b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    [request] = fixture.requests
+    assert request["body"]["model"] == model and not fixture.failures
+
+
 @pytest.mark.parametrize("entry_name,provider,pick_with_draft", [
     ("wairu-next", "deepseek", False), ("wairu", "deepseek", False),
     ("wairu-next", "openai", False), ("wairu-next", "openai", True),
