@@ -191,7 +191,8 @@ def run_command(
             raise ConfigurationError("--key-from-dotenv requires a direct Lite session.")
         engine = "lite"
     resume_route_override = False
-    if continue_session or resume_session is not None:
+    conversation_selector = continue_session or resume_session is not None
+    if conversation_selector:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_history import UnknownRecordedSession, browse_sessions, select_session
 
@@ -226,7 +227,8 @@ def run_command(
         session, resume_turn = selection.session_id, selection.turn_id
         engine, record_turns = "lite", True
 
-    use_saved_key_route = key_from_dotenv is not None and resume_turn is not None and not resume_route_override
+    use_saved_key_route = (key_from_dotenv is not None and not resume_route_override
+                           and (resume_turn is not None or conversation_selector))
     if use_saved_key_route and any(value is not None for value in (provider, model, effort, route)):
         raise ConfigurationError("Omit route options when using --key-from-dotenv with --resume-turn. The turn uses its saved route.")
     if record_turns is False and resume_turn is not None:
@@ -338,7 +340,7 @@ def run_command(
                 **({"scoped_instructions_default": True} if next_profile else {}),
                 **({"batch_reads_default": True} if next_profile else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
-                **({"conversation_resume": True} if continue_session or resume_session is not None else {}),
+                **({"conversation_resume": True} if conversation_selector else {}),
                 **({"resume_route_override": True} if resume_route_override else {}),
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
@@ -587,25 +589,53 @@ async def _run_interactive(
         provider, model = named_launch_route.choice.provider, named_launch_route.choice.model
         provider_source = model_source = "named launch route"
     launch_key_provider = None
-    saved_key_route = None
     if key_from_dotenv is not None:
         from types import SimpleNamespace
 
-        if receipts is not None and not resume_route_override:
-            saved_key_route = receipts.opened.get("interactive_key_route")
-            if saved_key_route is None:
-                raise ConfigurationError(
-                    "This turn has no recorded credential destination. Reopen with its original route and use /auth session."
-                )
-        launch_key_provider = saved_key_route["provider"] if saved_key_route is not None else provider
-        scope = saved_key_route["scope"] if saved_key_route is not None else (
-            named_launch_route.scope if named_launch_route is not None else None
-        )
+        saved_key_route = receipts.opened.get("interactive_key_route") if receipts is not None else None
+        destination = None
+        scope = startup_route.scope if startup_route is not None else None
+        if not resume_route_override and (conversation_resume or receipts is not None):
+            if budget is not None or (receipts is not None and receipts.budget_id is not None):
+                raise ConfigurationError("--key-from-dotenv requires a direct, unbudgeted Lite session.")
+            if conversation_resume and (receipts is None or receipts.closed is not None):
+                from wairu.repl.startup_route import read_session_route
+
+                try:
+                    saved = await asyncio.to_thread(
+                        read_session_route, config, str(Path.cwd().resolve()), session_id,
+                    )
+                except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+                    raise ConfigurationError(
+                        "Could not read the saved conversation route. Choose --model INSTANCE:MODEL."
+                    ) from None
+                if saved is not None:
+                    if saved.selected is None:
+                        raise ConfigurationError("Choose a direct route with --model INSTANCE:MODEL to supply a key file.")
+                    startup_route = saved.selected
+                    provider, model = startup_route.choice.provider, startup_route.choice.model
+                    provider_source = model_source = "saved conversation route"
+                    scope, destination = startup_route.scope, saved.credential_destination
+                    if (destination is None and saved_key_route is not None
+                            and (provider, scope) == (saved_key_route["provider"], saved_key_route["scope"])):
+                        destination = saved_key_route["destination"]
+                    if destination is None:
+                        raise ConfigurationError(
+                            "The saved conversation route has no credential destination. Use --model INSTANCE:MODEL."
+                        )
+            if startup_route is None:
+                if receipts is None:
+                    raise ConfigurationError("No saved direct route for this conversation. Choose --model INSTANCE:MODEL.")
+                if saved_key_route is None:
+                    raise ConfigurationError(
+                        "This turn has no recorded credential destination. Reopen with its original route and use /auth session."
+                    )
+                scope, destination = saved_key_route["scope"], saved_key_route["destination"]
+        launch_key_provider = provider
         try:
             provider_keys = await asyncio.to_thread(
                 load_launch_provider_key, SimpleNamespace(config_path=config), launch_key_provider, key_from_dotenv,
-                scope=scope, expected_destination=saved_key_route["destination"] if saved_key_route is not None else None,
-                session_keys=provider_keys,
+                scope=scope, expected_destination=destination, session_keys=provider_keys,
             )
         except CredentialError as exc:
             raise ConfigurationError(str(exc)) from None
@@ -623,7 +653,7 @@ async def _run_interactive(
         route_sources["effort"] = route_source
     restore_session_route = bool(
         session_id is not None and fresh is None and not explicit_launch_route and budget is None and not pool
-        and saved_key_route is None
+        and key_from_dotenv is None
         and (receipts is None or (conversation_resume and receipts.closed is not None and receipts.budget_id is None))
     )
 
@@ -662,7 +692,7 @@ async def _run_interactive(
         **({"launch_provider_default": True} if provider_default_model and launch_effort is None else {}),
         **({"restore_session_route": True} if restore_session_route else {}),
         **({"startup_route": startup_route} if startup_route else {}),
-        **({"startup_route_is_explicit": True} if named_launch_route is not None else {}),
+        **({"startup_route_is_explicit": True} if startup_route and (named_launch_route or launch_key_provider) else {}),
         **({"record_turns": True} if record_turns else {}),
         **({"scoped_instructions_default": True} if scoped_instructions_default else {}),
         **({"batch_reads_default": True} if batch_reads_default else {}),

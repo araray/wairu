@@ -59,6 +59,7 @@ class StartupRoute:
 class SessionRoute:
     selected: StartupRoute | None = None
     automatic: bool | None = None
+    credential_destination: str | None = None
 
 
 class SavedProviderConfigurationChanged(ValueError):
@@ -186,8 +187,12 @@ def _decode_session_route(encoded) -> SessionRoute:
     if set(body) == {"automatic"} and type(body["automatic"]) is bool:
         return SessionRoute(automatic=body["automatic"])
     if set(body) == {"selected", "listed_effort"} and isinstance(body["selected"], dict):
-        route = _exact_route({**body["selected"], "listed_effort": body["listed_effort"]})
-        return SessionRoute(selected=route)
+        selected = body["selected"]
+        route = _exact_route({**selected, "listed_effort": body["listed_effort"]})
+        destination = selected.get("credential_destination")
+        if destination is not None and (not isinstance(destination, str) or not re.fullmatch(r"[0-9a-f]{64}", destination)):
+            raise ValueError("Invalid saved credential destination")
+        return SessionRoute(selected=route, credential_destination=destination)
     raise ValueError("Invalid saved conversation route")
 
 
@@ -234,6 +239,8 @@ def write_session_route(config_path, workspace, parent, selection: SessionRoute,
 
     route = selection.selected
     body = {"automatic": selection.automatic} if route is None else selected_fields(route)
+    if route is not None and selection.credential_destination is not None:
+        body["selected"]["credential_destination"] = selection.credential_destination
     _write_route(
         default_journal(), _session_stream(config_path, workspace, parent), workspace, parent, _SESSION_CATEGORY, body,
         initial=selected_fields(previous) if previous is not None else None,

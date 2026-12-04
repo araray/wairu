@@ -10282,13 +10282,17 @@ Select a configured instance with `--provider`, an exact
 as a session key for that provider and keeps it in memory. An existing
 environment or profile key for the provider takes precedence and must be
 cleared before launch. Both the classic terminal and AVUI support the
-flag. Use it with an explicit route and `--resume SESSION_ID` when
-reopening a settled conversation.
+flag. For a settled conversation, `run --continue` or
+`run --resume SESSION_ID` uses the latest saved direct provider, model,
+and effort. Supply the key for that provider. An explicit route can
+override the saved selection when the conversation has no pending turn.
 
 For a recorded direct Lite turn, `run --resume-turn TURN_ID` and the
 same key-file flag reopen the turn on its saved provider. Use the
 original profile. The launcher checks the saved destination before
-reading the file. Older turns can supply the key through `/auth session`.
+reading the file. The conversation selectors also use the original turn
+route whenever work is pending. For an older turn without a destination
+receipt, reopen the terminal and use `/auth session`.
 
 ### Use a named dotenv key for one headless launch
 

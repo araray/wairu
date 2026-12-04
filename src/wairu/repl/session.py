@@ -4451,7 +4451,8 @@ class REPLSession:
 
             reason = await apply_startup_route(self, self._startup_route)
             if reason is None:
-                source = "named launch route" if self._startup_route_is_explicit else "saved startup route"
+                source = (self.route_sources.get("provider", "named launch route") if self._startup_route_is_explicit
+                          else "saved startup route")
                 self.route_sources.update(dict.fromkeys(("provider", "model", "effort"), source))
                 return
             self._unavailable_saved_route = self._startup_route
@@ -4531,6 +4532,7 @@ class REPLSession:
 
     async def remember_route(self, choice=None, *, automatic: bool | None = None, previous=None) -> None:
         """Keep an operator's route choice with this conversation and configuration profile."""
+        from wairu.credentials import CredentialError, launch_key_destination
         from wairu.repl.model_catalog import provider_config_scope
         from wairu.repl.startup_route import SessionRoute, StartupRoute, write_session_route
 
@@ -4540,7 +4542,11 @@ class REPLSession:
             scope = provider_config_scope(self._llmcore, choice.provider)
             if scope is None:
                 return
-            selection = SessionRoute(StartupRoute(choice, scope, self.listed_effort_required))
+            destination = None
+            with suppress(CredentialError):
+                destination = launch_key_destination(self._llmcore.config, choice.provider)
+            selection = SessionRoute(StartupRoute(choice, scope, self.listed_effort_required),
+                                     credential_destination=destination)
         try:
             await asyncio.to_thread(
                 write_session_route, self.config_path, str(Path.cwd().resolve()), self.session_id, selection,

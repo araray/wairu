@@ -659,12 +659,16 @@ def test_session_route_is_scoped_and_saves_automatic_preference(tmp_path, monkey
     assert startup_route.read_recent_session_routes(*args, excluding=exact.choice) == []
     assert startup_route.read_recent_session_routes(profile, workspace, "another-session") == []
     assert startup_route.read_startup_route(profile) is None
+    bound = startup_route.SessionRoute(exact, credential_destination="b" * 64)
+    startup_route.write_session_route(*args, bound)
+    assert startup_route.read_session_route(*args) == bound
+    assert startup_route.read_recent_session_routes(*args) == [exact]
     for enabled in (True, False):
         preference = startup_route.SessionRoute(automatic=enabled)
         startup_route.write_session_route(*args, preference)
         assert startup_route.read_session_route(*args) == preference
     [stream] = journal.streams(workspace, "session-route")
-    assert stream["tail"] == 3
+    assert stream["tail"] == 4
 
 
 async def test_pending_turn_takes_precedence_over_the_conversation_route(tmp_path, monkeypatch):
@@ -1050,3 +1054,98 @@ def test_installed_next_reopens_a_settled_conversation_on_a_new_provider(tmp_pat
     assert key.encode() not in log and unused.encode() not in log
     history = [message["content"] for message in second["body"]["messages"] if message["role"] in {"user", "assistant"}]
     assert history == [opening, "The revision was recorded.", followup]
+
+
+@pytest.mark.parametrize("selector,adapter,model,effort,terminal", [
+    (("--continue",), "openai", "gpt-5.2", "high", ("--no-tui",)),
+    (("--resume", "owner"), "deepseek", "deepseek-v4-flash", "max", ("--tui-backend", "avui")),
+])
+def test_named_dotenv_reopens_the_selected_route_after_a_settled_turn(
+    tmp_path, monkeypatch, selector, adapter, model, effort, terminal,
+):
+    fullscreen = "avui" in terminal
+    if fullscreen:
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    selected = "fixture-current-conversation-key"
+    opening = "Keep this revision in the conversation."
+    received = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                received.append((self.path, self.headers.get("Authorization")))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    script = Script()
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", SESSION_TEST_KEY=selected)
+        profile = tmp_path / "wairu.toml"
+        original = profile.read_text().replace(replacement.MODEL, "deepseek-chat") + (
+            f'\n[providers.reviewed]\ntype="{adapter}"\nbase_url="{base}/selected/v1"\n'
+            f'default_model="{model}"\napi_key_env_var="SESSION_TEST_KEY"\n'
+        )
+        if adapter == "deepseek":
+            original += f'beta_base_url="{base}/beta"\n'
+            changed = original.replace("/beta", "/moved-beta")
+            diagnostic = b"saved provider destination changed"
+        else:
+            original += 'responses_api="never"\n'
+            changed = original.replace("/selected/v1", "/moved/v1")
+            diagnostic = b"different provider configuration"
+        profile.write_text(original)
+        run = ["--config", str(profile), "run"]
+        with Peer([str(entry), *run, "--no-tui", "--session", "owner", "--model", "deepseek:deepseek-chat"],
+                  env, tmp_path, 50, tmp_path / "initial.log") as peer:
+            peer.terminal(b"wairu [owner]")
+            peer.send(opening.encode() + b"\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [owner]")
+            peer.send(f"/model reviewed:{model} --effort {effort}\r".encode())
+            peer.terminal(b"Route selected")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        del env["SESSION_TEST_KEY"]
+        keyfile = tmp_path / "private keys.env"
+        keyfile.write_text(f"SELECTED={selected}\n")
+        reopen = [*run, *terminal, *selector, "--key-from-dotenv"]
+        checkpoint = list(received)
+        profile.write_text(changed)
+        code, expired, stdout, stderr = replacement.invoke(
+            entry, [*reopen, str(tmp_path / "missing.env"), "SELECTED"], env, tmp_path, 20,
+        )
+        assert code and not expired and diagnostic in stdout + stderr
+        assert received == checkpoint
+        profile.write_text(original)
+
+        with Peer([str(entry), *reopen, str(keyfile), "SELECTED"], env, tmp_path, 50,
+                  tmp_path / "reopened.log") as peer:
+            peer.terminal(b"Wairu route verified.")
+            if not fullscreen:
+                peer.terminal(b"wairu [owner]")
+            assert received == checkpoint and len(script.requests) == 1
+            peer.send(b"Use the previous revision on this route.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"turn 2" if fullscreen else b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    first, second = script.requests
+    assert (first["path"], f"Bearer {replacement.KEY}") in checkpoint
+    new_requests = received[len(checkpoint):]
+    assert all(auth == f"Bearer {selected}" and path.startswith("/selected/v1/") for path, auth in new_requests)
+    assert [path for path, _ in new_requests if not path.endswith("/models")] == [second["path"]]
+    assert second["path"] == "/selected/v1/chat/completions"
+    assert second["body"]["model"] == model and second["body"]["reasoning_effort"] == effort
+    assert opening in [message["content"] for message in second["body"]["messages"]]
+    assert not script.failures and selected.encode() not in (tmp_path / "reopened.log").read_bytes()
