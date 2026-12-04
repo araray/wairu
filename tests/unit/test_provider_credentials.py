@@ -3,7 +3,7 @@
 import json
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from typer.testing import CliRunner
@@ -869,3 +869,51 @@ async def test_status_distinguishes_keys_clients_and_cards_without_fetching_secr
     assert report["Configured default"] == "gateway:team/team-chat"
     assert "credentials: saved" in report["gateway"] and "client not loaded" in report["gateway"]
     assert "openai" not in report and not vault.reads
+
+
+@pytest.mark.parametrize("destination", ["session", "vault"])
+async def test_recovery_set_key_from_file_aborts_on_a_stale_review(tmp_path, monkeypatch, vault, session, destination):
+    from wairu.repl.recovery import RecoveryReview, TurnRecovery
+
+    instance = "kimi"
+    settings = {instance: {"type": "kimi"}}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _session, **_kwargs: settings)
+    monkeypatch.setattr(credentials, "sys", SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True)))
+    source = tmp_path / "keys.env"
+    source.write_text("KIMI_API_KEY=fixture-dotenv-secret\n")
+    session._session_provider_keys = credentials.SessionProviderKeys()
+    vault.unavailable = destination == "session"
+    binding = credentials._binding(instance, "kimi", settings[instance])
+    session._ui.prompt_provider_key_storage = AsyncMock(
+        return_value="file-session" if destination == "session" else "file-vault",
+    )
+    read_dotenv = Mock()
+    monkeypatch.setattr(credentials, "_read_dotenv_key", read_dotenv)
+
+    snapshot = {"turn_id": "turn", "coordinator_active": False, "credential_required": {"provider": instance}}
+    review = RecoveryReview(str(tmp_path), "turn", 3)
+    stale = RecoveryReview(str(tmp_path), "turn", 4)
+    view = {"latest": snapshot, "cursor": review}
+
+    async def inspect():
+        return view["latest"], view["cursor"]
+
+    async def hidden(prompt):
+        if prompt.startswith("Dotenv file path"):
+            return str(source)
+        view.update(latest={**snapshot}, cursor=stale)  # version moves as the variable prompt completes
+        return "KIMI_API_KEY"
+
+    recovery = TurnRecovery(session)
+    recovery.inspect = inspect
+    session._ui.prompt_provider_secret = hidden
+
+    message = await recovery.configure_provider(review)
+    assert "Turn changed" in message and "fixture-dotenv-secret" not in message
+    read_dotenv.assert_not_called()
+    assert not vault.keys and not vault.reads
+    assert not session._session_provider_keys.has(binding)
+    session._ui.prompt_provider_key_storage.assert_awaited_once_with(
+        instance, **({} if destination == "vault" else {"vault_available": False}),
+    )
+    session._ensure_provider_ready.assert_not_awaited()
