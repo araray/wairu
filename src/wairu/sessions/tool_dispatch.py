@@ -875,6 +875,15 @@ def _catalog_before_anchored_ranges(definitions: list[Any]) -> list[Any]:
             for td in definitions]
 
 
+def _catalog_before_symbol_ranges(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import ANCHORED_RANGE_DESCRIPTION, file_range_parameters
+
+    return [replace(td, description=ANCHORED_RANGE_DESCRIPTION, parameters=file_range_parameters())
+            if _is_builtin_range_reader(td)
+            and "symbol" in td.parameters.get("ranges", {}).get("items", {}).get("properties", {}) else td
+            for td in definitions]
+
+
 def _catalog_before_shell_output_tail(definitions: list[Any]) -> list[Any]:
     from wairu.plugins.builtin.shell import PRE_OUTPUT_TAIL_SHELL_DESCRIPTION
 
@@ -895,15 +904,19 @@ def _historical_local_tool_catalogs(definitions: list[Any]) -> Iterable[list[Any
 
 
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
-    prior_ranges = _catalog_before_anchored_ranges(definitions)
-    variants = [definitions]
-    if any(current is not old for current, old in zip(definitions, prior_ranges, strict=True)):
-        variants.append(prior_ranges)
-        yield prior_ranges
-    for variant in variants:
-        old_edits = _catalog_before_atomic_edits(variant)
-        yield from _historical_search_and_read_catalogs(variant)
-        if any(current is not old for current, old in zip(variant, old_edits, strict=True)):
+    shapes = [definitions]
+    anchored = _catalog_before_symbol_ranges(definitions)
+    if any(current is not old for current, old in zip(definitions, anchored, strict=True)):
+        yield anchored
+        shapes.append(anchored)
+    numbered = _catalog_before_anchored_ranges(shapes[-1])
+    if any(current is not old for current, old in zip(shapes[-1], numbered, strict=True)):
+        yield numbered
+        shapes.append(numbered)
+    for shape in shapes:
+        old_edits = _catalog_before_atomic_edits(shape)
+        yield from _historical_search_and_read_catalogs(shape)
+        if any(current is not old for current, old in zip(shape, old_edits, strict=True)):
             yield old_edits
             yield from _historical_search_and_read_catalogs(old_edits)
 

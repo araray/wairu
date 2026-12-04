@@ -32,6 +32,7 @@ Security
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
 import math
 import os
@@ -132,6 +133,16 @@ PRE_ANCHORED_RANGE_DESCRIPTION = (
     "Read up to four independent source ranges in one call. Each range uses read_file_lines "
     "arguments with a 4096-character cap. Results stay in input order. Reuse next_read to continue."
 )
+ANCHORED_RANGE_DESCRIPTION = (
+    "Read up to four bounded source ranges in request order. Use a unique literal `anchor` "
+    "with `before` and `after` for context when the line number is unknown. A numbered range "
+    "uses read_file_lines arguments. Reuse next_read to continue the pinned revision."
+)
+SYMBOL_RANGE_DESCRIPTION = ANCHORED_RANGE_DESCRIPTION + (
+    " A `symbol` reads one exact Python declaration by its case-sensitive short or qualified"
+    " name, e.g. \"ToolDispatcher._execute_tool_round\"."
+)
+_SYMBOL_PARSE_BYTES = 512 * 1024
 
 
 class _FileRange(BaseModel):
@@ -156,8 +167,46 @@ class _AnchoredFileRange(_FileRange):
     after: int = Field(default=0, ge=0, le=GREP_CONTEXT_LIMIT)
 
 
-def file_range_parameters(*, anchored=True):
-    model = _AnchoredFileRange if anchored else _FileRange
+class _SymbolFileRange(_AnchoredFileRange):
+    symbol: str = Field(default="", max_length=256)
+
+
+def _reader_lines_for_ast_span(source: str, start_line: int, end_line: int) -> tuple[int, int]:
+    """Map ast physical lines (CRLF/CR/LF) onto numbered-read lines.
+
+    Numbered reads also split the Unicode and control separators that the ast
+    parser treats as ordinary whitespace, so map both span ends by source
+    offset instead of trusting the raw ast line numbers.
+    """
+    physical = reader_row = 1
+    start = 1 if start_line == 1 else None
+    end = 1
+    for ending in LINE_BREAK_RE.finditer(source):
+        if physical == end_line:
+            end = reader_row
+        if ending.group()[0] in "\r\n":
+            physical += 1
+            reader_row += 1
+            if physical == start_line:
+                start = reader_row
+        else:
+            reader_row += 1
+    if start is None or physical <= end_line:
+        if start is None:
+            raise ValueError("line beyond end of source")
+        end = reader_row
+    return start, end
+
+
+def _python_structure_available() -> bool:
+    try:
+        return importlib.util.find_spec("semantiscan") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def file_range_parameters(*, anchored=True, symbol=False):
+    model = _SymbolFileRange if symbol else (_AnchoredFileRange if anchored else _FileRange)
     return {"ranges": {
         "type": "array", "items": model.model_json_schema(),
         "minItems": 1, "maxItems": _RANGE_COUNT_LIMIT, "required": True,
@@ -201,7 +250,11 @@ class FilesPlugin(WairuPlugin):
         if not self.config.get("batch_reads", False):
             return [definition for definition in definitions if definition.name != READ_FILE_RANGES]
         batch = next(definition for definition in definitions if definition.name == READ_FILE_RANGES)
-        batch.parameters = file_range_parameters()
+        if _python_structure_available():
+            batch.parameters = file_range_parameters(symbol=True)
+            batch.description = SYMBOL_RANGE_DESCRIPTION
+        else:
+            batch.parameters = file_range_parameters()
         return definitions
 
     # ------------------------------------------------------------------
@@ -598,9 +651,7 @@ class FilesPlugin(WairuPlugin):
         return page
 
     @tool(
-        description="Read up to four bounded source ranges in request order. Use a unique literal `anchor` "
-                    "with `before` and `after` for context when the line number is unknown. A numbered range "
-                    "uses read_file_lines arguments. Reuse next_read to continue the pinned revision.",
+        description=ANCHORED_RANGE_DESCRIPTION,
         risk_level="low",
         idempotent=True,
     )
@@ -611,15 +662,23 @@ class FilesPlugin(WairuPlugin):
         requests = []
         for index, item in enumerate(ranges, 1):
             try:
-                request = _AnchoredFileRange.model_validate(item)
+                request = _SymbolFileRange.model_validate(item)
             except ValidationError:
                 return {"error": f"Invalid read arguments at range {index}.", "code": "invalid_args"}
             if "\0" in request.path:
                 return {"error": f"Invalid path at range {index}.", "code": "invalid_args"}
+            if request.anchor and request.symbol:
+                return {"error": f"Use either a symbol or an anchor at range {index}.", "code": "invalid_args"}
             if request.anchor:
                 if (not request.anchor.strip() or "\0" in request.anchor or LINE_BREAK_RE.search(request.anchor)
                         or (request.offset, request.limit, request.column_offset, request.tail_lines) != (1, 500, 0, 0)):
                     return {"error": f"Use a single-line anchor with before and after at range {index}.",
+                            "code": "invalid_args"}
+            elif request.symbol:
+                if (not request.symbol.strip() or request.symbol.strip() != request.symbol
+                        or "\0" in request.symbol or LINE_BREAK_RE.search(request.symbol)
+                        or (request.offset, request.limit, request.column_offset, request.tail_lines) != (1, 500, 0, 0)):
+                    return {"error": f"Use an exact Python symbol name with before and after at range {index}.",
                             "code": "invalid_args"}
             elif request.before or request.after:
                 return {"error": f"Context requires an anchor at range {index}.", "code": "invalid_args"}
@@ -634,9 +693,27 @@ class FilesPlugin(WairuPlugin):
             pages = [group.create_task(self._read_file_range(request)) for request in requests]
         return {"results": [page.result() for page in pages]}
 
-    async def _read_file_range(self, request: _AnchoredFileRange) -> dict[str, Any]:
+    async def _read_file_range(self, request: _SymbolFileRange) -> dict[str, Any]:
+        if request.symbol:
+            position = await self._run_search(
+                self._locate_file_symbol, request.path, request.symbol, request.expected_revision,
+            )
+            if "error" in position:
+                return position
+            offset = max(1, position["start_line"] - request.before)
+            end = position["end_line"] + request.after
+            page = await self.read_file_lines(
+                request.path, offset=offset, limit=end - offset + 1,
+                expected_revision=position["revision"], max_chars=request.max_chars,
+            )
+            if "error" in page:
+                return page
+            return {**page, "symbol": {"qualified_name": position["qualified_name"],
+                                       "start_line": position["start_line"], "end_line": position["end_line"]}}
         if not request.anchor:
-            return await self.read_file_lines(**request.model_dump(exclude={"anchor", "before", "after"}))
+            return await self.read_file_lines(
+                **request.model_dump(exclude={"anchor", "before", "after", "symbol"}),
+            )
         position = await self._run_search(self._locate_file_anchor, request.path, request.anchor, request.expected_revision)
         if "error" in position:
             return position
@@ -647,6 +724,62 @@ class FilesPlugin(WairuPlugin):
             expected_revision=position["revision"], max_chars=request.max_chars,
         )
         return page if "error" in page else {**page, "anchor_line": line}
+
+    def _locate_file_symbol(self, path: str, symbol: str, expected_revision: str, budget: SearchBudget) -> dict[str, Any]:
+        try:
+            resolved = self._resolve(path)
+            payload = snapshot_text(resolved, _SYMBOL_PARSE_BYTES, budget.stop)
+        except SearchSkip as exc:
+            return {"error": f"The source is unavailable for symbol lookup ({exc}).", "code": "symbol_source_unavailable"}
+        except OSError as exc:
+            return {"error": str(exc), "code": "symbol_source_unavailable"}
+        revision = byte_revision(payload)
+        pinned = getattr(getattr(self, "worker_checkout", None), "read_revision", None)
+        if any(expected and expected != revision for expected in (expected_revision, pinned)):
+            return {"error": "File revision changed. Start a new read to inspect the current file."}
+        if resolved.suffix not in (".py", ".pyi"):
+            return {"error": f"Symbol lookup reads Python declarations only (.py or .pyi), not: {path}",
+                    "code": "symbol_language_unsupported"}
+        try:
+            source = payload.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return {"error": "The file is not valid UTF-8, so symbol lookup refused it.", "code": "symbol_source_unavailable"}
+        try:
+            from semantiscan.analysis.structure import extract_python_structure
+        except (ImportError, OSError):
+            return {"error": "Python symbol lookup requires the semantiscan package.",
+                    "code": "symbol_parser_unavailable"}
+        try:
+            structure = extract_python_structure(source, str(resolved))
+        except (SyntaxError, RecursionError, MemoryError, ValueError):
+            return {"error": "The Python source could not be parsed for symbol lookup.",
+                    "code": "symbol_parse_failed"}
+        if structure.import_sites is None:
+            return {"error": "The Python source could not be parsed for symbol lookup.", "code": "symbol_parse_failed"}
+        budget.check()
+        matches = [entry for entry in structure.symbols if symbol in (entry.name, entry.qualified_name)]
+        if not matches:
+            return {"error": f"The Python symbol {symbol!r} was not found.", "code": "symbol_not_found"}
+        if len(matches) > 1:
+            spans = []
+            for entry in matches[:4]:
+                try:
+                    start, end = _reader_lines_for_ast_span(source, entry.start_line, entry.end_line)
+                except ValueError:
+                    start = end = None
+                spans.append({"qualified_name": entry.qualified_name, "start_line": start,
+                              "end_line": end})
+            return {"error": f"The Python symbol {symbol!r} matches more than one declaration. Use a qualified name.",
+                    "code": "symbol_ambiguous", "matches": spans}
+        found = matches[0]
+        try:
+            start, end = _reader_lines_for_ast_span(source, found.start_line, found.end_line)
+        except ValueError:
+            return {"error": "The symbol span could not be mapped onto numbered lines. "
+                             "Use a lexical or numbered read instead.",
+                    "code": "symbol_span_unmapped"}
+        return {"qualified_name": found.qualified_name, "start_line": start, "end_line": end,
+                "revision": revision}
 
     def _locate_file_anchor(self, path: str, anchor: str, expected_revision: str, budget: SearchBudget) -> dict[str, Any]:
         try:
