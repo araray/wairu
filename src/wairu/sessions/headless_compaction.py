@@ -197,7 +197,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
 
     from wairu.sessions.coding_archive import storage_binding
     from wairu.sessions.coding_handoff import _handoff
-    from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
+    from wairu.sessions.coding_receipts import RejectedRollingCut, UnsettledTurn, history_receipt
 
     if not step:
         return options
@@ -230,9 +230,34 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         if decision and decision["outcome"] == "compacted":
             kind = (INTERACTIVE_COMPACTION_EVENT if interactive else
                     WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT)
-            await receipts.add(kind, str(step), step=step, store=store,
-                               **({"history": history} if interactive else {}), **decision)
-            current = receipts.rolling_cut
+            if interactive or worker:
+                await receipts.add(kind, str(step), step=step, store=store,
+                                   **({"history": history} if interactive else {}), **decision)
+                current = receipts.rolling_cut
+            else:
+                # Durability guard for ordinary headless rolling compaction: the
+                # pre-append validation in receipts.add re-runs the same
+                # structural and roster checks that replay applies, including
+                # bindings the local shape check cannot see (for example a
+                # saved shell command roster mismatch). On a typed rejection,
+                # keep the prior accepted projection and record the
+                # content-free unavailable skip when this step has none and a
+                # byte-watermark skip is representable; otherwise continue
+                # with the current complete native feedback. Other errors from
+                # the journal keep their established behavior.
+                try:
+                    await receipts.add(kind, str(step), step=step, store=store, **decision)
+                except RejectedRollingCut:
+                    decision = ({"outcome": "compaction_unavailable",
+                                 **{key: value for key, value in decision.items()
+                                    if key.startswith(("before_", "watermark_"))}}
+                                if "threshold_bytes" in policy
+                                and (receipts.rolling_skip or {}).get("step") != step else None)
+                    if decision is not None:
+                        await receipts.add(HEADLESS_COMPACTION_SKIPPED, str(step), step=step, **decision)
+                    decision = None
+                else:
+                    current = receipts.rolling_cut
         elif decision:
             origin = INTERACTIVE_COMPACTION_SKIPPED if interactive else HEADLESS_COMPACTION_SKIPPED
             await receipts.add(origin, str(step), step=step, **decision)

@@ -30,6 +30,7 @@ from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.headless_compaction import (
+    HEADLESS_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_SKIPPED,
     ROLLING_COMPACTION_EVENTS,
@@ -271,6 +272,10 @@ def _valid_index_review(value: object) -> bool:
         and isinstance(args["collection"], str) and 1 <= len(args["collection"]) <= 63
         and type(args["timeout_seconds"]) is int and 1 <= args["timeout_seconds"] <= 86400
     )
+
+
+class RejectedRollingCut(ValueError):
+    """A proposed ordinary headless rolling cut failed structural validation."""
 
 
 class UnsettledTurn(ValueError):
@@ -1653,35 +1658,16 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded automatic compaction decision")
             self.context_pressure = {**body, "sequence": sequence}
         elif kind in (*ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
+            if error := self._rolling_event_error(kind, body):
+                raise ValueError(error)
+            skipped = kind in ROLLING_SKIP_EVENTS
             worker = kind == WORKER_COMPACTION_EVENT
             interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
-            skipped = kind in ROLLING_SKIP_EVENTS
             policy = (worker_rolling_policy(self.opened) if worker else
                       self.opened.get("interactive_compaction" if interactive else "headless_compaction"))
-            step = body.get("step")
-            prior = self.steps.get(step - 1) if type(step) is int else None
-            retry = self.context_retry
-            if (
-                worker != (self.stream_category == "swarm-turn") or (worker and self.context_pressure is None)
-                or not policy or not prior or self.inflight is not None or self.closed or self.cancelled
-                or (retry and (not interactive or retry["step"] >= step))
-                or (self.provider_attempt or {}).get("step", -1) >= step
-                or (self.rolling_cut or {}).get("step", -1) >= step
-                or ((interactive or skipped) and (self.rolling_skip or {}).get("step", -1) >= step)
-                or not prior["calls"] or any(self.call_key(step - 1, call["id"]) not in self.results for call in prior["calls"])
-            ):
-                raise ValueError("Invalid rolling context compaction receipt")
             if skipped:
-                if not valid_rolling_skip(body, policy, interactive=interactive):
-                    raise ValueError("Invalid rolling context skip receipt")
                 self.rolling_skip = {**body, "sequence": sequence}
             else:
-                if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
-                        or (interactive and (not prior.get("history") or body["history"] != prior["history"]
-                                             or body["task_id"] in body["source_ids"]))
-                        or (not worker and saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))
-                        or (not worker and saved_commands_enabled(policy) and not valid_saved_command_roster(self, body))):
-                    raise ValueError("Invalid rolling context compaction receipt")
                 self.rolling_cut = {**body, "sequence": sequence}
                 if not worker and saved_commands_enabled(policy):
                     # Derived continuity bindings: selectors issued by earlier validated
@@ -2828,8 +2814,48 @@ class CodingReceipts(JournalWriter):
             verify_background_followup(db, self.workspace, self.opened["parent_session"], self.id,
                                        self.opened["display_prompt"], provenance)
 
+    def _rolling_event_error(self, kind: str, body: dict[str, Any]) -> str | None:
+        """Pure structural validation shared by append-time checks and replay."""
+        worker = kind == WORKER_COMPACTION_EVENT
+        interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
+        skipped = kind in ROLLING_SKIP_EVENTS
+        policy = (worker_rolling_policy(self.opened) if worker else
+                  self.opened.get("interactive_compaction" if interactive else "headless_compaction"))
+        step = body.get("step")
+        prior = self.steps.get(step - 1) if type(step) is int else None
+        retry = self.context_retry
+        if (
+            worker != (self.stream_category == "swarm-turn") or (worker and self.context_pressure is None)
+            or not policy or not prior or self.inflight is not None or self.closed or self.cancelled
+            or (retry and (not interactive or retry["step"] >= step))
+            or (self.provider_attempt or {}).get("step", -1) >= step
+            or (self.rolling_cut or {}).get("step", -1) >= step
+            or ((interactive or skipped) and (self.rolling_skip or {}).get("step", -1) >= step)
+            or not prior["calls"] or any(self.call_key(step - 1, call["id"]) not in self.results for call in prior["calls"])
+        ):
+            return "Invalid rolling context compaction receipt"
+        if skipped:
+            if not valid_rolling_skip(body, policy, interactive=interactive):
+                return "Invalid rolling context skip receipt"
+            return None
+        if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
+                or (interactive and (not prior.get("history") or body["history"] != prior["history"]
+                                     or body["task_id"] in body["source_ids"]))
+                or (not worker and saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))
+                or (not worker and saved_commands_enabled(policy) and not valid_saved_command_roster(self, body))):
+            return "Invalid rolling context compaction receipt"
+        return None
+
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
+
+        if kind == HEADLESS_COMPACTION_EVENT and self._rolling_event_error(kind, body) is not None:
+            # Durability guard for ordinary headless rolling compaction: the
+            # candidate cut fails the same structural validation replay
+            # applies, so refuse it before the journal records a sequence the
+            # projection could never accept. Real journal or cancellation
+            # failures below keep their established behavior.
+            raise RejectedRollingCut("Invalid rolling context compaction receipt")
 
         if kind == "turn.closed" and self.response_schema is not None:
             self._check_structured_result(body)

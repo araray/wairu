@@ -1713,3 +1713,125 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert len(spending["attempts"]) == len(json.loads(rejected_path.read_text())) + 2
     again = _invoke(config, resume)
     assert again[-1]["result"] == frames[-1]["result"] and len(calls) == 2
+
+
+def test_rolling_archive_guard_journals_a_skip_instead_of_a_rejected_cut(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "first.txt").write_text("current evidence 1\n")
+    (workspace / "second.txt").write_text("current evidence 2\n")
+    task = "Verify both evidence files and report the results."
+    old_output = "large old feedback " * 900
+    (workspace / "previous.txt").write_text(old_output)
+    guarded = """
+import os
+import wairu.sessions.headless_compaction as compaction
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_SKIPPED
+
+original_cut = compaction._prepare_cut
+prepared = []
+
+async def tamper_once(session, policy, current, task, request, options, **kwargs):
+    decision = await original_cut(session, policy, current, task, request, options, **kwargs)
+    if (decision and decision.get("outcome") == "compacted" and not prepared
+            and decision.get("saved_commands")):
+        # The cut still passes the local shape check, but the changed ref fails
+        # the saved-command binding validation that receipts.add re-runs.
+        prepared.append(True)
+        decision["saved_commands"][0]["ref"] = "0" * 32
+    return decision
+
+compaction._prepare_cut = tamper_once
+original_add = CodingReceipts.add
+
+async def stop_after_published_skip(self, kind, *args, **kwargs):
+    await original_add(self, kind, *args, **kwargs)
+    if kind == HEADLESS_COMPACTION_SKIPPED and kwargs.get("outcome") == "compaction_unavailable":
+        os._exit(75)
+
+CodingReceipts.add = stop_after_published_skip
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            assert sum(message["content"] == task for message in messages if message["role"] == "user") == 1
+            if feedback := fixture.native_feedback(messages, "second-read"):
+                assert "current evidence 2" in feedback[-1][1]
+                return "Verified both evidence files."
+            if feedback := fixture.native_feedback(messages, "first-read"):
+                assert "current evidence 1" in feedback[-1][1]
+                assert not fixture.native_feedback(messages, "old-shell")
+                return "second-read", "read_file_lines", {"path": "second.txt"}
+            if feedback := fixture.native_feedback(messages, "old-shell"):
+                assert old_output[:8000] in feedback[-1][1]
+                return "first-read", "read_file_lines", {"path": "first.txt"}
+            return "old-shell", "run_command", {
+                "command": shlex.join([sys.executable, "-c", "print('large old feedback ' * 900)"]),
+            }
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write("\n[wairu.compaction]\nheadless_threshold_bytes=10000\nkeep_recent=2\n"
+                         "headless_reopen_shell_commands=true\n")
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl",
+                  "--allowed-tools", "run_command,read_saved_command"]
+
+        def run(command, expected=0):
+            result = subprocess.run(command, cwd=workspace, env=env, text=True, capture_output=True, timeout=40)
+            assert result.returncode == expected, (result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        opened = run([sys.executable, "-B", "-c", guarded, *common, "--record-turn", "-p", task], 75)
+        # The invalid archive candidate never reached the journal as a cut.
+        assert not [row for row in opened if row["type"] == HEADLESS_COMPACTION_EVENT]
+        [skip] = [row for row in opened if row["type"] == HEADLESS_COMPACTION_SKIPPED
+                  and row.get("outcome") == "compaction_unavailable"]
+        # Step 1 had no eligible cut; the eligible cut with the old shell
+        # receipt is prepared at step 2, after two provider requests.
+        assert skip["step"] == 2 and skip["outcome"] == "compaction_unavailable"
+        assert not {"text", "source_ids", "source_digest", "store"} & skip.keys()
+        assert len(script.requests) == 2
+
+        # The prior context stays usable: the resumed turn replays the skip,
+        # keeps the complete native feedback and finishes the task.
+        resumed = run([str(entry), *common, "--resume-turn", skip["turn_id"]])
+        assert resumed[-1]["result"]["response"] == "Verified both evidence files."
+        assert len(script.requests) == 4 and not script.failures
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        rows = list(journal.replay(str(workspace), "coding", skip["turn_id"]))
+        rolling = [row for row in rows if row["kind"] in (HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED)]
+        # The prefix before process exit holds only the guard skip; the
+        # resumed turn's valid step-2 cut and the guard skip must stay
+        # distinguishable from the rejected candidate, which never journaled.
+        assert [row["kind"] for row in rolling].count(HEADLESS_COMPACTION_EVENT) == 1
+        [guarded_skip] = [row for row in rolling
+                          if row["kind"] == HEADLESS_COMPACTION_SKIPPED
+                          and row["body"].get("outcome") == "compaction_unavailable"]
+        assert guarded_skip["body"]["step"] == 2
+        assert not {"text", "source_ids", "source_digest", "store"} & guarded_skip["body"].keys()
+        [cut] = [row for row in rolling if row["kind"] == HEADLESS_COMPACTION_EVENT]
+        assert cut["body"]["step"] == 2 and cut["body"].get("outcome") == "compacted"
+        # No cut may appear in the journal prefix before the process exit.
+        guard_index = next(index for index, row in enumerate(rows)
+                           if row["kind"] == HEADLESS_COMPACTION_SKIPPED
+                           and row["body"].get("outcome") == "compaction_unavailable")
+        assert not any(row["kind"] == HEADLESS_COMPACTION_EVENT for row in rows[:guard_index])
