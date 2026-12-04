@@ -76,6 +76,26 @@ def test_shell_repeat_signature_requires_complete_output_and_keeps_legacy_policy
     assert failed_tool_round(calls, [spilled]) is None
 
 
+def test_pytest_collection_signature_preserves_diagnostics_and_historical_bytes():
+    from wairu.sessions.tool_outcomes import CYCLE_TOOL_FAILURE_POLICY, failed_tool_round
+
+    calls = [{"name": "run_command", "id": "check", "arguments": {"command": "pytest"}}]
+
+    def signature(duration, *, module="fastapi", exit_code=2, collection=True, policy=None):
+        output = f"E   ModuleNotFoundError: No module named '{module}'\n"
+        if collection:
+            output += "!!!!! Interrupted: 1 error during collection !!!!!\n"
+        output += f"1 error in {duration}s\n"
+        result = {"call_id": "check", "success": True, "result": {"returncode": exit_code, "stdout": output}}
+        return failed_tool_round(calls, [result], **({"policy": policy} if policy is not None else {}))
+
+    assert signature("0.17") == signature("0.19")
+    assert signature("0.17") != signature("0.19", module="starlette")
+    assert signature("0.17", exit_code=1) != signature("0.19", exit_code=1)
+    assert signature("0.17", collection=False) != signature("0.19", collection=False)
+    assert signature("0.17", policy=CYCLE_TOOL_FAILURE_POLICY) != signature("0.19", policy=CYCLE_TOOL_FAILURE_POLICY)
+
+
 def test_mixed_stall_requires_the_same_proven_reads_failures_and_inputs(tmp_path):
     from wairu.sessions.tool_outcomes import (
         ORDER_INDEPENDENT_READ_POLICY, MIXED_TOOL_FAILURE_POLICY, TOOL_MIXED_STALLED,

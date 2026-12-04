@@ -676,7 +676,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert all("value = 1" in row.content for row in feedback)
             return {"message": {"role": "assistant", "content": "I found the setting in answer.py."}}
         if noisy_case is not None:
-            assert all("Exit code: 7" in row.content for row in feedback), "Expected two nonzero verifier outcomes"
+            collection = noisy_case == "pytest-collection"
+            exit_code = 2 if collection else 7
+            assert all(f"Exit code: {exit_code}" in row.content for row in feedback), "Expected two nonzero verifier outcomes"
+            if collection and feedback:
+                assert "Python could not import missing_dependency." in context[-1].content
+                assert "Make an authorized correction before rerunning" in context[-1].content
             if len(feedback) < 2:
                 assert any(tool.name == "run_command" for tool in tools)
                 return {"message": {"role": "assistant", "content": "", "tool_calls": [{
@@ -687,7 +692,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     },
                 }]}}
             assert [row.tool_call_id for row in feedback] == ["noisy-0", "noisy-1"], "Missing verifier feedback"
-            stalled = noisy_case == "same"
+            stalled = noisy_case in {"same", "pytest-collection"}
             assert bool(tools) is not stalled, "Wrong tool catalog after the second verifier"
             assert context[-1].content.startswith("The last two tool rounds failed in the same way.") is stalled, (
                 "Wrong continuation instruction after the second verifier"
@@ -2508,6 +2513,35 @@ def test_noisy_shell_failures_compare_the_complete_saved_output(workspace, chang
     assert first["head"] == second["head"] and first["tail"] == second["tail"]
     assert (workspace / "verifier-runs").read_text() == "ran\n" * 2
     assert (workspace / "requests").read_text().splitlines() == ["request"] * (3 if changed else 2)
+
+
+def test_required_pytest_collection_failure_stops_after_two_attempts_across_restart(workspace):
+    (workspace / "repeat-shell-output").write_text("pytest-collection")
+    (workspace / "repeat_verify.py").write_text(
+        "from pathlib import Path\n"
+        "runs = Path('verifier-runs')\n"
+        "elapsed = '0.19s' if runs.exists() else '0.17s'\n"
+        "with runs.open('a') as log: log.write('ran\\n')\n"
+        "print(\"E   ModuleNotFoundError: No module named 'missing_dependency'\")\n"
+        "print('ERROR tests/test_all.py')\n"
+        "print('!!!!! Interrupted: 1 error during collection !!!!!')\n"
+        "print(f'1 error in {elapsed}')\n"
+        "raise SystemExit(2)\n"
+    )
+    command = shlex.join((sys.executable, "repeat_verify.py"))
+    flags = ("--require-check", command, "--reserve-check-round", "--max-tool-rounds", "7")
+    turn = interrupted(workspace, "before-tool-stall", launch_options=flags)
+    checks = [row["result"]["result"]["stdout"] for row in turn.results.values()]
+    assert len(checks) == 2 and "0.17s" in checks[0] and "0.19s" in checks[1]
+    assert turn.tool_stall is None and turn.tool_stall_evidence(1)
+
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 6, (result, stderr)
+    assert result["required_check"]["status"] == "failed" and result["required_check"]["exit_code"] == 2
+    assert result["tool_stop"] == "repeated_tool_failure"
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert (workspace / "verifier-runs").read_text() == "ran\n" * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
 
 
 @pytest.mark.parametrize("cut", [None, "response-saved/1"])

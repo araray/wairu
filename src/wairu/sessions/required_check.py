@@ -439,6 +439,33 @@ def check_conflict_detail(report: dict) -> str:
     return f"{' and '.join(labels)} reported failures with shell exit 0"
 
 
+def check_collection_guidance(turn, report: dict) -> str | None:
+    """Explain a missing import in the executed verifier's retained output."""
+    if report["status"] != "failed" or report.get("exit_code") != 2:
+        return None
+    from wairu.sessions.pytest_output import pytest_missing_collection_imports
+
+    step, sequence = report["step"], report["result_sequence"]
+    for call in turn.steps[step]["calls"]:
+        key = turn.call_key(step, call["id"])
+        if turn.result_sequences.get(key) != sequence:
+            continue
+        output = turn.results[key]["result"]["result"]
+        modules = {
+            name for stream in ("stdout", "stderr")
+            if isinstance(text := output.get(stream), str)
+            for name in pytest_missing_collection_imports(text)
+        }
+        if modules:
+            names = ", ".join(sorted(modules)[:4])
+            return (
+                f"The required check stopped during pytest collection. Python could not import {names}. "
+                "Check the verifier's interpreter, project dependencies and import path. "
+                "Make an authorized correction before rerunning the exact check, or report the blocker."
+            )
+        break
+    return None
+
 def _later_effect(turn, sequence: int) -> bool:
     allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
     allow_text_reads = base_check_evidence_policy(turn.opened) in (

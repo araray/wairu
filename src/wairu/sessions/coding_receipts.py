@@ -162,7 +162,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
-    CONTEXTUAL_READ_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
+    CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
@@ -1932,7 +1932,7 @@ class CodingReceipts(JournalWriter):
                 )
                 if loop_policy in CONTEXTUAL_READ_CYCLE_POLICIES:
                     read_context += (body.get("tool_route"), body.get("runtime"))
-                if loop_policy == REPEATED_TOOL_FAILURE_POLICY:
+                if loop_policy in FAILURE_CYCLE_POLICIES:
                     read_context += (body.get("review_notice_cursor"),)
                 self._read_cycle_context[body["step"]] = read_context
             self.inflight = None
@@ -2610,9 +2610,9 @@ class CodingReceipts(JournalWriter):
             if mixed:
                 read_proofs.append(settled.get("executed") is True
                                    and self.effects.get(key, {}).get("proof") == {"local_read": True})
-        if mixed:
-            return mixed_failed_tool_round(calls, results, read_proofs)
         policy = self.opened.get("repeated_tool_failure", REPEATED_TOOL_FAILURE_POLICY)
+        if mixed:
+            return mixed_failed_tool_round(calls, results, read_proofs, policy=policy)
         return failed_tool_round(calls, results, policy=policy)
 
     def _unchanged_read_round(self, step: int, *, order_independent=False) -> str | None:
@@ -2635,7 +2635,7 @@ class CodingReceipts(JournalWriter):
             return {"step": step, "sha256": failure}
         if policy in CONTEXTUAL_READ_CYCLE_POLICIES and self.repeatable_file_reads:
             context = self._read_cycle_context.get(step)
-            legacy_notice_boundary = policy != REPEATED_TOOL_FAILURE_POLICY
+            legacy_notice_boundary = policy not in FAILURE_CYCLE_POLICIES
             if (policy in MIXED_TOOL_FAILURE_POLICIES and context is not None
                     and self._read_cycle_context.get(step - 1) == context
                     and (not legacy_notice_boundary or "review_notice_cursor" not in self.steps[step])
@@ -2653,7 +2653,7 @@ class CodingReceipts(JournalWriter):
                     break
             if stop := repeated_local_reads(step, rounds[::-1]):
                 return stop
-            if policy == REPEATED_TOOL_FAILURE_POLICY and context is not None and step >= 3:
+            if policy in FAILURE_CYCLE_POLICIES and context is not None and step >= 3:
                 return self._failure_cycle_evidence(step, context)
             return None
         if (policy < UNCHANGED_READ_TOOL_FAILURE_POLICY or self.stream_category != "coding"

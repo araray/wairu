@@ -17,8 +17,11 @@ UNCHANGED_READ_TOOL_FAILURE_POLICY = 3
 ORDERED_READ_CYCLE_POLICY = 4
 ORDER_INDEPENDENT_READ_POLICY = 5
 MIXED_TOOL_FAILURE_POLICY = 6
-REPEATED_TOOL_FAILURE_POLICY = 7
-MIXED_TOOL_FAILURE_POLICIES = (MIXED_TOOL_FAILURE_POLICY, REPEATED_TOOL_FAILURE_POLICY)
+CYCLE_TOOL_FAILURE_POLICY = 7
+PYTEST_COLLECTION_FAILURE_POLICY = 8
+REPEATED_TOOL_FAILURE_POLICY = PYTEST_COLLECTION_FAILURE_POLICY
+FAILURE_CYCLE_POLICIES = (CYCLE_TOOL_FAILURE_POLICY, PYTEST_COLLECTION_FAILURE_POLICY)
+MIXED_TOOL_FAILURE_POLICIES = (MIXED_TOOL_FAILURE_POLICY, *FAILURE_CYCLE_POLICIES)
 CONTEXTUAL_READ_CYCLE_POLICIES = (ORDER_INDEPENDENT_READ_POLICY, *MIXED_TOOL_FAILURE_POLICIES)
 REPEATED_TOOL_FAILURE_POLICIES = (
     LEGACY_REPEATED_TOOL_FAILURE_POLICY, ARTIFACT_TOOL_FAILURE_POLICY, UNCHANGED_READ_TOOL_FAILURE_POLICY,
@@ -485,6 +488,14 @@ def failed_tool_round(
         if name == "run_command" and isinstance(payload, dict):
             ignored = {"job_id", "duration_ms"} | set(streams or ())
             payload = {key: value for key, value in payload.items() if key not in ignored}
+            if (policy >= PYTEST_COLLECTION_FAILURE_POLICY
+                    and shell_exit_details(name, result) == {"exit_code": 2, "timed_out": False}):
+                from wairu.sessions.pytest_output import stable_pytest_collection_output
+
+                for stream in ("stdout", "stderr"):
+                    if isinstance(output := payload.get(stream), str):
+                        if stable := stable_pytest_collection_output(output):
+                            payload[stream] = stable
         entry = {"name": name, "arguments": call["arguments"], "error": result.get("error"), "result": payload}
         if streams:
             entry["shell_output"] = streams
@@ -492,7 +503,7 @@ def failed_tool_round(
     return contract_digest({"failures": entries})
 
 
-def mixed_failed_tool_round(calls, results, local_reads) -> str | None:
+def mixed_failed_tool_round(calls, results, local_reads, *, policy=REPEATED_TOOL_FAILURE_POLICY) -> str | None:
     """Fingerprints failures and unchanged, execution-verified local reads together."""
     if len(calls) != len(results) or len(calls) != len(local_reads):
         return None
@@ -513,7 +524,7 @@ def mixed_failed_tool_round(calls, results, local_reads) -> str | None:
     if not (read_calls and failed_calls):
         return None
     reads = local_read_round(read_calls, read_results)
-    failures = failed_tool_round(failed_calls, failed_results)
+    failures = failed_tool_round(failed_calls, failed_results, policy=policy)
     if reads and failures:
         return contract_digest({
             "read_positions": positions, "reads": reads, "failures": failures,

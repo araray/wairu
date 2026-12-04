@@ -222,6 +222,7 @@ from wairu.sessions.tool_outcomes import (
     NAMED_EDIT_FIELDS_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
+    PYTEST_COLLECTION_FAILURE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES,
     SHELL_TEST_FEEDBACK_POLICIES,
     SHELL_TEST_RETRY_POLICIES,
@@ -3201,6 +3202,7 @@ class ToolDispatcher:
             REJECTED_PROPOSAL_CHECK_GUIDANCE,
             SMOKE_CHECK_FEEDBACK,
             STALL_CHECK_GUIDANCE,
+            check_collection_guidance,
             check_conflict_detail,
             check_follows_rejected_proposal,
             check_follows_tool_stall,
@@ -4612,10 +4614,13 @@ class ToolDispatcher:
             if (
                 check_reminder_enabled
                 and (check := required_check_report(receipts, pending=True))
-                and check["status"] == "inconsistent"
-                and check["step"] == _round
+                and check.get("step") == _round
             ):
-                continuation += f"\n\n{check_conflict_detail(check)}. The required check is incomplete."
+                if check["status"] == "inconsistent":
+                    continuation += f"\n\n{check_conflict_detail(check)}. The required check is incomplete."
+                elif (receipts.opened.get("repeated_tool_failure") == PYTEST_COLLECTION_FAILURE_POLICY
+                      and (check_hint := check_collection_guidance(receipts, check))):
+                    continuation += f"\n\n{check_hint}"
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
             results_text = format_tool_results_as_message(
