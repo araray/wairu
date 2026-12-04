@@ -2915,7 +2915,7 @@ class CodingReceipts(JournalWriter):
     @contextmanager
     def coordinate(self) -> Iterator[None]:
         """Keep a durable diagnostic for an unsettled turn before releasing its lease."""
-        with self.claim():
+        with self.claim(wait_seconds=0.5):
             try:
                 yield
             except UnsettledTurn as exc:
