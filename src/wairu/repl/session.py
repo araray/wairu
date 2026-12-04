@@ -1584,7 +1584,7 @@ class REPLSession:
         max_output_tokens: int | None = None,
         tool_limit_synthesis: int | None = None,
         offload_shell_feedback: bool | int | None = None,
-        offload_file_feedback: bool = False,
+        offload_file_feedback: bool | int = False,
         legacy_shell_feedback_config: bool = False,
     ) -> str:
         if project_context is None:
@@ -1649,7 +1649,7 @@ class REPLSession:
             **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
             **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
-            **({"offload_file_feedback": True} if offload_file_feedback else {}),
+            **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
             "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
@@ -2037,7 +2037,7 @@ class REPLSession:
                 context_options["offload_shell_feedback"] = offload
             file_offload = not planning and offload_file_feedback_from_config(self._wairu_config_section("protocol"))
             if file_offload:
-                context_options["offload_file_feedback"] = True
+                context_options["offload_file_feedback"] = file_offload
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
 

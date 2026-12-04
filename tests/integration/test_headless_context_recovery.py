@@ -466,7 +466,25 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
     assert match_saved_text_reads(turn, covered) == (matched if reader == "read_file" else {})
 
 
-def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path):
+def test_saved_file_seek_uses_utf8_offsets_and_returns_terminal_misses():
+    from wairu.sessions.saved_text_reads import _saved_text_match_page
+
+    text = "é hélice | hélice".encode()
+    first = _saved_text_match_page(text, 0, 7, "hélice")
+    assert (first["match_start"], first["match_end"], first["data"]) == (3, 10, "hélice")
+    second = _saved_text_match_page(text, first["match_end"], 7, "hélice")
+    assert (second["match_start"], second["match_end"], second["next_offset"]) == (13, 20, None)
+    miss = _saved_text_match_page(text, 0, 7, "Hélice")
+    assert miss == {
+        "start": 20, "end": 20, "available_bytes": 20, "next_offset": None,
+        "encoding": "utf-8", "data": "", "match_start": None, "match_end": None,
+    }
+    with pytest.raises(ValueError, match="exceeds the requested page size"):
+        _saved_text_match_page(text, 0, 6, "hélice")
+
+
+@pytest.mark.parametrize("searchable", [False, True], ids=["legacy-offset", "literal-seek"])
+def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, searchable):
     from benchmarks import replacement as fixture
     from wairu.cli.turn_watch import format_watch_record, watch_turn
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -490,6 +508,9 @@ def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill
 
         def answer(self, body):
             messages = body["messages"]
+            catalog = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body.get("tools", ())}
+            if len(self.requests) < 3:
+                assert ("match" in catalog["read_saved_text"]["properties"]) is searchable
             if len(self.requests) == 1:
                 return "source", "read_file", {"path": "source.txt"}
             _, reply = fixture.native_feedback(messages, "source")
@@ -498,10 +519,14 @@ def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill
             assert projection["path"] == "source.txt" and projection["available_bytes"] > 8000
             assert "FILE_START" in projection["head"] and "FILE_END" in projection["tail"]
             if len(self.requests) == 2:
-                return "reopen", "read_saved_text", {"ref": projection["saved_text"], "offset": 4000, "limit": 256}
+                selector = {"match": "ORIGINAL-MIDDLE"} if searchable else {"offset": 4000}
+                return "reopen", "read_saved_text", {"ref": projection["saved_text"], **selector, "limit": 256}
             _, evidence = fixture.native_feedback(messages, "reopen")
             page = json.loads(evidence[1])
             assert "ORIGINAL-MIDDLE" in page["data"] and "CHANGED" not in page["data"]
+            if searchable:
+                assert page["match_start"] == page["start"]
+                assert page["match_end"] - page["match_start"] == len("ORIGINAL-MIDDLE")
             return "Recovered original source evidence."
 
     cut = """
@@ -519,6 +544,12 @@ async def save_and_cut(self, kind, key, **body):
 CodingReceipts.add = save_and_cut
 next_main()
 """
+    if not searchable:
+        cut = (
+            "from wairu.cli.commands import print_cmd\n"
+            "print_cmd.offload_file_feedback_from_config = lambda section: bool(section.get('offload_file_feedback'))\n"
+            + cut
+        )
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -560,6 +591,10 @@ next_main()
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         turn = CodingReceipts(journal, str(workspace), offload["turn_id"])
         turn.load()
+        if searchable:
+            assert type(turn.opened["offload_file_feedback"]) is int and turn.opened["offload_file_feedback"] == 2
+        else:
+            assert turn.opened["offload_file_feedback"] is True
         assert list(row["result"]["tool_name"] for row in turn.results.values()) == ["read_file", "read_saved_text"]
         [page] = turn.saved_text_pages.values()
         assert page["feedback_offload_sequence"] == offload["at"]

@@ -14,7 +14,10 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 SAVED_TEXT_READ_TOOL = "read_saved_text"
 SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
+SEARCHABLE_FILE_FEEDBACK_POLICY = 2
 MAX_SAVED_TEXT_READS = 32
+MAX_SAVED_TEXT_MATCH_CHARS = 128
+MAX_SAVED_TEXT_MATCH_BYTES = 4 * MAX_SAVED_TEXT_MATCH_CHARS
 FILE_FEEDBACK_MIN_BYTES = 4096
 FILE_FEEDBACK_EXCERPT_CHARS = 300
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -24,11 +27,19 @@ def offload_file_feedback_from_config(section):
     enabled = section.get("offload_file_feedback", False) if isinstance(section, dict) else False
     if type(enabled) is not bool:
         raise ValueError("wairu.protocol.offload_file_feedback must be a boolean")
-    return enabled
+    return SEARCHABLE_FILE_FEEDBACK_POLICY if enabled else False
+
+
+def file_feedback_policy(opened):
+    """Read the file feedback policy admitted by a recorded turn."""
+    policy = opened.get("offload_file_feedback")
+    if policy is True or (type(policy) is int and policy == SEARCHABLE_FILE_FEEDBACK_POLICY):
+        return policy
+    return None
 
 
 def retains_whole_file_source(turn):
-    return turn.opened.get("offload_file_feedback") is True or saved_text_reads_enabled(turn.coding_rolling_policy)
+    return file_feedback_policy(turn.opened) is not None or saved_text_reads_enabled(turn.coding_rolling_policy)
 
 
 def saved_text_reads_enabled(policy):
@@ -129,6 +140,12 @@ def offloaded_file_feedback(turn, step, call_id):
     execution = _verified_result(turn, step - 1, call_id)
     if not execution or execution["tool_name"] != "read_file":
         return None
+    searchable = file_feedback_policy(turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY
+    instruction = (
+        "Use read_saved_text with the saved_text selector: pass match for a name or fragment, "
+        "or use offset for exact ranges."
+        if searchable else "Use read_saved_text with the saved_text selector to read the original feedback."
+    )
     feedback = _saved_feedback(execution)
     full = feedback.encode("utf-8")
     if len(full) < FILE_FEEDBACK_MIN_BYTES:
@@ -138,7 +155,7 @@ def offloaded_file_feedback(turn, step, call_id):
     projected = json.dumps({
         "path": execution["local_text_source"], "saved_text": ref, "available_bytes": len(full),
         "head": feedback[:FILE_FEEDBACK_EXCERPT_CHARS], "tail": feedback[-FILE_FEEDBACK_EXCERPT_CHARS:],
-        "instruction": "Use read_saved_text with the saved_text selector to read the original feedback.",
+        "instruction": instruction,
     }, ensure_ascii=False, separators=(",", ":"))
     if len(projected.encode()) >= len(full):
         return None
@@ -216,10 +233,45 @@ def saved_text_page(text, offset, limit):
             "available_bytes": len(text)}
 
 
-def _text_page(execution, entry, offset, limit):
+def _valid_saved_text_match(match):
+    if not isinstance(match, str) or not 0 < len(match) <= MAX_SAVED_TEXT_MATCH_CHARS:
+        return False
+    if any(ord(character) < 0x20 for character in match):
+        return False
+    try:
+        return len(match.encode("utf-8")) <= MAX_SAVED_TEXT_MATCH_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
+def _saved_text_match_page(text, offset, limit, match):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
+        raise ValueError("Invalid saved text page offset or size")
+    if offset > len(text):
+        raise ValueError("Saved text page offset exceeds the available range")
+    needle = match.encode("utf-8")
+    if len(needle) > limit:
+        raise ValueError("Saved text match exceeds the requested page size")
+    start = text.find(needle, offset)
+    if start < 0:
+        return {"encoding": "utf-8", "data": "", "start": len(text), "end": len(text),
+                "next_offset": None, "available_bytes": len(text),
+                "match_start": None, "match_end": None}
+    return {**saved_text_page(text, start, limit),
+            "match_start": start, "match_end": start + len(needle)}
+
+
+def _text_page(execution, entry, offset, limit, match=None, searchable=False):
     text = _saved_feedback(execution).encode()
     if sha256(text).hexdigest() != entry["sha256"]:
         raise ValueError("Saved text differs from its recorded feedback")
+    if match is not None:
+        if not searchable:
+            raise ValueError("Saved text match is not admitted")
+        if not _valid_saved_text_match(match):
+            raise ValueError("Invalid saved text match")
+        return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback",
+                **_saved_text_match_page(text, offset, limit, match)}
     return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback",
             **saved_text_page(text, offset, limit)}
 
@@ -241,7 +293,9 @@ def observe_saved_text_page(turn, body, sequence):
         return None
     entry, source, origin = found
     try:
-        page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024))
+        page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024),
+                          match=arguments.get("match"),
+                          searchable=file_feedback_policy(turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY)
     except ValueError:
         return None
     if execution.get("result") != page:
@@ -274,17 +328,27 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
     return {page["result_sequence"]: page for page in turn.saved_text_pages.values()}
 
 
-def saved_text_tool_definition(handler, *, numbered=False, file_feedback=False):
+def saved_text_tool_definition(handler, *, numbered=False, file_feedback=False, searchable=False):
     source = "read_file or read_file_lines" if numbered else "read_file"
     selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"
+    description = f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}."
+    if searchable:
+        description += " Pass match to seek the first literal occurrence in the saved feedback."
+    properties = {
+        "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
+    }
+    if searchable:
+        properties["match"] = {
+            "type": "string", "minLength": 1, "maxLength": MAX_SAVED_TEXT_MATCH_CHARS,
+            "pattern": "^[^\\u0000-\\u001f]*$",
+        }
     return ToolDefinition(
         name=SAVED_TEXT_READ_TOOL,
-        description=f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}.",
-        parameters={"type": "object", "properties": {
-            "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
-            "offset": {"type": "integer", "minimum": 0, "default": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
-        }, "required": ["ref"], "additionalProperties": False},
+        description=description,
+        parameters={"type": "object", "properties": properties,
+                    "required": ["ref"], "additionalProperties": False},
         handler=handler, idempotent=True,
     )
 
@@ -297,10 +361,11 @@ class SavedTextReader:
     def definition(self):
         return saved_text_tool_definition(
             self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
-            file_feedback=self.turn.opened.get("offload_file_feedback") is True,
+            file_feedback=file_feedback_policy(self.turn.opened) is not None,
+            searchable=file_feedback_policy(self.turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY,
         )
 
-    async def read(self, ref: str, offset: int = 0, limit: int = 1024):
+    async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None):
         found = _saved_text_source(self.turn, ref)
         if found is None:
             raise ValueError("Saved text selector is unavailable")
@@ -310,7 +375,8 @@ class SavedTextReader:
         name, source = execution["tool_name"], execution["local_text_source"]
         if not await asyncio.to_thread(self.allowed, name, source):
             raise ValueError("Saved text access was withdrawn")
-        page = _text_page(execution, entry, offset, limit)
+        page = _text_page(execution, entry, offset, limit, match=match,
+                          searchable=file_feedback_policy(self.turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY)
         if not await asyncio.to_thread(self.allowed, name, source) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
             raise ValueError("Saved text access was withdrawn")
         return page

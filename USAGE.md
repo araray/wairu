@@ -4354,8 +4354,13 @@ offload_file_feedback = true
 
 When the current catalog offers `read_saved_text`, Wairu can send head and
 tail excerpts of a local `read_file` result of at least 4 KiB. The saved
-selector opens ranges of the exact original feedback. A fresh file check
-uses the live reader. Recorded turns keep their admitted setting on resume.
+selector opens ranges of the exact original feedback. On a new turn, pass
+`match` with a case-sensitive name or fragment to start the page at its
+first occurrence at or after `offset`. The result reports the match's
+byte span, or an empty page at the end of the saved feedback if the text
+is absent. Leave `match` out to read from a byte offset. Use the live
+reader to check the working file's current contents. Recorded turns keep
+their admitted reader and excerpts on resume.
 `wairu turn usage TURN_ID` and `/usage turn TURN_ID` report the bytes saved
 and any historical ranges read.
 

@@ -42,8 +42,8 @@ from wairu.sessions.headless_compaction import (
     worker_rolling_policy,
 )
 from wairu.sessions.saved_text_reads import (
-    MAX_SAVED_TEXT_READS, observe_saved_text_page, offloaded_file_feedback, retains_whole_file_source,
-    saved_numbered_reads_enabled, saved_text_reads_enabled,
+    MAX_SAVED_TEXT_READS, file_feedback_policy, observe_saved_text_page, offloaded_file_feedback,
+    retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled,
     valid_saved_text_roster, valid_saved_text_source,
 )
 from wairu.sessions.saved_commands import saved_commands_enabled, valid_saved_command_roster
@@ -1020,7 +1020,8 @@ class CodingReceipts(JournalWriter):
                 ):
                     raise ValueError("Invalid recorded shell feedback policy")
             if "offload_file_feedback" in body and (
-                body["offload_file_feedback"] is not True or self.stream_category != "coding" or version == 1
+                file_feedback_policy(body) is None
+                or self.stream_category != "coding" or version == 1
                 or "plan_policy" in body
             ):
                 raise ValueError("Invalid recorded file feedback policy")

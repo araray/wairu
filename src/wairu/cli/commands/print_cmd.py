@@ -860,7 +860,7 @@ def print_command(
                     **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                     **({"headless_questions": True} if allow_questions else {}),
                     **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
-                    **({"offload_file_feedback": True} if offload_file_feedback else {}),
+                    **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
@@ -941,7 +941,7 @@ def print_command(
                         **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
                            if allow_questions else {}),
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
-                        **({"offload_file_feedback": True} if offload_file_feedback else {}),
+                        **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
                         **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
