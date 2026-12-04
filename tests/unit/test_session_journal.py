@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from wairu.sessions import journal as journal_module
 from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, default_journal
 
 
@@ -184,6 +185,49 @@ def test_durable_append_waits_out_a_bounded_write_lock_holder(tmp_path):
             holder.join()
     assert done.wait(5)
     assert [row["seq"] for row in journal.events("repo", "swarm", "batch")] == [1, 2]
+
+
+def test_reader_admission_retries_until_a_short_lock_holder_releases(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    append(journal)
+    opens = []
+
+    class TrackedReader(sqlite3.Connection):
+        """A reader connection whose first user_version read fails busy."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            opens.append(self)
+            self.exhausted = False
+            self.closed = False
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("PRAGMA user_version") and len(opens) == 1:
+                self.exhausted = True
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                error.sqlite_errorname = "SQLITE_BUSY"
+                raise error
+            return super().execute(sql, *args, **kwargs)
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    real_connect = sqlite3.connect
+    uris = []
+
+    def connect(target, *args, **kwargs):
+        uris.append(target)
+        return real_connect(target, *args, **kwargs, factory=TrackedReader)
+
+    monkeypatch.setattr(journal_module.sqlite3, "connect", connect)
+    with journal.transaction(timeout=0.9) as db:
+        assert [(row["seq"], row["kind"]) for row in journal.replay_in(db, "repo", "swarm", "batch")] == [(1, "opened")]
+    assert len(opens) == 2
+    assert all("mode=ro" in uri for uri in uris)
+    assert opens[0].exhausted and opens[0].closed
+    assert not opens[1].exhausted and opens[1].closed
 
 
 def test_explicit_short_timeout_fails_promptly_during_a_lock(tmp_path):

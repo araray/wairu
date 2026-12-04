@@ -126,16 +126,75 @@ class SessionJournal:
             return
         if not self.path.is_file():
             raise FileNotFoundError("No local session journal")
-        uri = self.path.absolute().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, _VERSION):
-                raise ValueError("Unsupported Wairu journal version")
-            if version == 0:
-                raise UninitializedJournal("Uninitialized Wairu journal")
+        # Read setup and schema validation finish inside the guarded
+        # pre-yield attempt; nothing after the yield is retried or re-run.
+        db = self._acquire_read_transaction(timeout, default_caller=default_caller)
+        try:
             yield db
+        finally:
+            db.close()
+
+    def _acquire_read_transaction(
+        self, timeout: float, *, default_caller: bool = False
+    ) -> sqlite3.Connection:
+        """Open a read-only connection with bounded contention recovery.
+
+        A transient busy or locked error while acquiring the read snapshot
+        is retried only here, before the caller sees the connection; the
+        yielded context and any replay are never re-run.
+
+        One monotonic deadline covers the whole acquisition budget: default
+        callers get the same 7.5-second scope as the writer, while an
+        explicit timeout is exactly that much total time. Zero makes a
+        single nonblocking attempt. On failure the original SQLite error is
+        raised unchanged; unrelated exceptions are never retried or masked.
+
+        Read setup and the schema version are finished and validated here,
+        inside the guarded attempt, with the remaining budget applied to
+        SQLite before the user_version read.
+        """
+        uri = self.path.absolute().as_uri() + "?mode=ro"
+        deadline = time.monotonic() + (timeout * 1.5 if default_caller else timeout)
+        delay = 0.05
+        last_contention: sqlite3.OperationalError | None = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and last_contention is not None:
+                raise last_contention
+            db = None
+            try:
+                # Reconnecting each attempt lets a competing exclusive
+                # writer release its lock.
+                db = sqlite3.connect(
+                    uri, uri=True, isolation_level=None,
+                    timeout=max(0.0, min(timeout, remaining)),
+                )
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                # Give the schema read the remaining acquisition budget.
+                db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, _VERSION):
+                    raise ValueError("Unsupported Wairu journal version")
+                if version == 0:
+                    raise UninitializedJournal("Uninitialized Wairu journal")
+            except sqlite3.OperationalError as exc:
+                if db is not None:
+                    db.close()
+                if not _is_contention(exc):
+                    raise
+                last_contention = exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.25) * (0.5 + random.random())
+            except BaseException:
+                if db is not None:
+                    db.close()
+                raise
+            else:
+                return db
 
     def _acquire_write_transaction(
         self, timeout: float, *, default_caller: bool = False
