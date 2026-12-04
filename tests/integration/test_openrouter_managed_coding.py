@@ -744,6 +744,35 @@ def test_budget_accounting_wait_defaults_and_reads_original_rows(coding):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("published_after", "expected"), [(4.5, [1, 3, 5]), (6.5, [1, 3, 5, 7])])
+async def test_accounting_probes_the_early_publication_gap(monkeypatch, published_after, expected):
+    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+    from wairu.sessions.managed_accounting import recover_with_accounting_wait
+
+    elapsed = 0.0
+    lookups, notices = [], []
+
+    async def wait(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    async def lookup():
+        lookups.append(elapsed)
+        if elapsed < published_after:
+            raise OpenRouterAccountingPending("Still awaiting publication")
+        return "saved reply"
+
+    with monkeypatch.context() as clock:
+        clock.setattr(asyncio.get_running_loop(), "time", lambda: elapsed)
+        clock.setattr(asyncio, "sleep", wait)
+        assert await recover_with_accounting_wait(lookup, after_dispatch=True, wait_seconds=45,
+                                                  on_wait=notices.append) == "saved reply"
+
+    assert lookups == expected
+    assert len(notices) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "operator-stop"])
 async def test_accounting_wait_stops_without_a_later_lookup(monkeypatch, cancel):
     from llmcore.providers.openrouter_spending import OpenRouterAccountingPending

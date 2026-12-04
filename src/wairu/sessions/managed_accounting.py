@@ -6,7 +6,9 @@ from itertools import chain, repeat
 DEFAULT_ACCOUNTING_WAIT_SECONDS = 180
 MAX_ACCOUNTING_WAIT_SECONDS = 900
 LEGACY_ACCOUNTING_WAIT_SECONDS = 95
-_RECOVERY_DELAYS = (1.0, 2.0, 4.0, 7.0, 11.0, 15.0, 20.0, 25.0)
+# Probe the publication window between the third and seventh seconds,
+# then keep the original long-wait backoff.
+_RECOVERY_DELAYS = (1.0, 2.0, 2.0, 2.0, 7.0, 11.0, 15.0, 20.0, 25.0)
 
 
 def format_openrouter_reply_state(state: str) -> str:
