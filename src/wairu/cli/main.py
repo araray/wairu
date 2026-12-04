@@ -360,6 +360,10 @@ def main_callback(
     check_tail_lines: int | None = typer.Option(
         None, "--check-tail-lines", min=1, max=MAX_OUTPUT_TAIL_LINES, help="Keep this many final lines per verifier output stream.",
     ),
+    check_timeout: int | None = typer.Option(
+        None, "--check-timeout", metavar="SECONDS",
+        help="Pin the required check's run_command timeout in whole seconds for a new recorded Lite turn.",
+    ),
     allowed_tools: Optional[str] = typer.Option(
         None,
         "--allowed-tools",
@@ -461,6 +465,8 @@ def main_callback(
         raise typer.BadParameter("Use --reserve-check-round with --require-check for new Lite turns.")
     if check_tail_lines is not None and (require_check is None or resume_turn is not None):
         raise typer.BadParameter("Use --check-tail-lines with --require-check for new Lite turns.")
+    if check_timeout is not None and (require_check is None or resume_turn is not None or print_prompt is None):
+        raise typer.BadParameter("Use --check-timeout with --require-check for new Lite turns.")
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
@@ -547,6 +553,7 @@ def main_callback(
                 **({"require_check": require_check} if require_check is not None else {}),
                 **({"reserve_check_round": True} if reserve_check_round else {}),
                 **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
+                **({"check_timeout": check_timeout} if check_timeout is not None else {}),
                 allowed_tools=allowed_tools,
                 permission_mode=permission_mode,
                 image=image,

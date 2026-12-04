@@ -122,6 +122,7 @@ from wairu.sessions.required_check import (
     required_check_evidence_version,
     valid_check_command,
     valid_check_tail_lines,
+    valid_check_timeout,
     verifier_prompt_command,
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
@@ -232,6 +233,7 @@ def print_command(
     require_check: str | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
+    check_timeout: int | None = None,
     scoped_instructions_default: bool = False,
     swarm: bool = False,
     swarm_retry: str | None = None,
@@ -297,6 +299,11 @@ def print_command(
         require_check is None or resume_turn is not None or not valid_check_tail_lines(check_tail_lines)
     ):
         print("Error: --check-tail-lines requires a new --require-check and a preview of 1 to 2000 lines.", file=sys.stderr)
+        return EXIT_FATAL
+    if check_timeout is not None and (
+        require_check is None or resume_turn is not None or not valid_check_timeout(check_timeout)
+    ):
+        print("Error: --check-timeout requires a new --require-check and a positive whole-second timeout.", file=sys.stderr)
         return EXIT_FATAL
 
     if engine is not None and engine not in ENGINES:
@@ -415,6 +422,8 @@ def print_command(
             check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
         if check_tail_lines is not None:
             check_fields["required_check_tail_lines"] = check_tail_lines
+        if check_timeout is not None:
+            check_fields["required_check_timeout"] = check_timeout
         output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1068,7 +1077,11 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
             version = REQUIRED_CHECK_TURN_VERSION
         opening.update(
             required_check_profile_version=opening["version"],
-            required_check_evidence=required_check_evidence_version(version, opening.get("checkpoints", ())),
+            required_check_evidence=required_check_evidence_version(
+                version, opening.get("checkpoints", ()),
+                **({"timeout": "required_check_timeout" in opening}
+                   if "required_check_timeout" in opening else {}),
+            ),
             version=version,
         )
     before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None
@@ -1294,6 +1307,7 @@ async def _run_headless(
         check_opening = receipts.opened if receipts else opening_preview or {}
         command = check_opening.get("required_check")
         check_tail_lines = check_opening.get("required_check_tail_lines")
+        check_timeout = check_opening.get("required_check_timeout")
         saved_prompt = receipts.headless_prompt if receipts else None
         prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None
         native_tools = native_tool_feedback_supported(llmcore, tool_role)
@@ -1313,7 +1327,7 @@ async def _run_headless(
             saved_prompt = capture_headless_prompt(
                 runtime, tools_text, command, response_schema, recall=recall,
                 checkpoint=("check_after_rounds" in receipts.opened and "check_checkpoint_command" not in receipts.opened),
-                check_tail_lines=check_tail_lines,
+                check_tail_lines=check_tail_lines, check_timeout=check_timeout,
             )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
@@ -1406,7 +1420,7 @@ async def _run_headless(
                              _build_system_prompt(runtime, tools_for_prompt, native=native_tools))
             if saved_prompt is None and command is not None:
                 system_prompt += "\n\n" + runtime.render(
-                    CHECK_SPELL, command=verifier_prompt_command(command, check_tail_lines),
+                    CHECK_SPELL, command=verifier_prompt_command(command, check_tail_lines, check_timeout),
                 )
             response_options = {}
             if response_schema:

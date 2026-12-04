@@ -34,11 +34,18 @@ REQUIRED_CHECK_EVIDENCE_VERSIONS = (
     REQUIRED_CHECK_EVIDENCE_VERSION, REQUIRED_CHECK_TAIL_EVIDENCE_VERSION, REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION,
     *DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
 )
+# A distinct encoding of each underlying verifier policy. Older hosts decode
+# only the unshifted and test-summary ranges, so they reject a timeout-aware
+# receipt before replaying a different verdict.
+REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET = 32
 # Preserve the checkpoint and staleness rules of each historical policy. Older
 # hosts reject the extended IDs before they can replay a different verdict.
 _TEST_SUMMARIES_POLICY_OFFSET = 16
 _TEST_SUMMARIES_EVIDENCE_VERSIONS = frozenset(version + _TEST_SUMMARIES_POLICY_OFFSET
                                              for version in REQUIRED_CHECK_EVIDENCE_VERSIONS)
+_REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS = frozenset(
+    policy + REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET for policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS
+)
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -110,7 +117,7 @@ _SINGLE_CHECKPOINT_FIELDS = {"check_after_rounds", "check_checkpoint_command"}
 CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files"})
 READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
-                         "required_check_tail_lines")
+                         "required_check_tail_lines", "required_check_timeout")
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +138,12 @@ def valid_check_tail_lines(value: object) -> bool:
     return type(value) is int and 1 <= value <= MAX_OUTPUT_TAIL_LINES
 
 
-def required_check_evidence_version(turn_version: int, checkpoints=()) -> int:
+def valid_check_timeout(value: object) -> bool:
+    """Accept a pinned verifier timeout in whole seconds."""
+    return type(value) is int and 1 <= value <= 86400
+
+
+def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeout: bool = False) -> int:
     if turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("independent") for row in checkpoints):
         policy = INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION
     elif turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("require_ready") for row in checkpoints):
@@ -142,17 +154,25 @@ def required_check_evidence_version(turn_version: int, checkpoints=()) -> int:
         policy = REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
     else:
         policy = REQUIRED_CHECK_EVIDENCE_VERSION
-    return policy + _TEST_SUMMARIES_POLICY_OFFSET
+    policy += _TEST_SUMMARIES_POLICY_OFFSET
+    if timeout:
+        policy += REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET
+    return policy
 
 
 def base_check_evidence_policy(opening: dict) -> int | None:
     policy = opening.get("required_check_evidence")
     if type(policy) is not int:
         return None
+    if policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS:
+        policy -= REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET
     return policy - _TEST_SUMMARIES_POLICY_OFFSET if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS else policy
 
 
 def valid_required_check_evidence(opening: dict) -> bool:
+    raw = opening.get("required_check_evidence")
+    if type(raw) is not int or (raw in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS) != ("required_check_timeout" in opening):
+        return False
     policy = base_check_evidence_policy(opening)
     if policy is None:
         return False
@@ -398,13 +418,16 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     tail_lines = turn.opened.get("required_check_tail_lines")
     if tail_lines is not None:
         report["output_tail_lines"] = tail_lines
+    timeout = turn.opened.get("required_check_timeout")
+    if timeout is not None:
+        report["timeout_seconds"] = timeout
     if turn.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS:
         report["ordinary_round_limit"] = turn.ordinary_tool_round_limit
     matches = (
         (step, turn.call_key(step, call["id"]))
         for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])
         if call["name"] == "run_command" and call["arguments"].get("command") == command
-        and (tail_lines is None or matches_verifier_call(call, command, opening=turn.opened))
+        and ((tail_lines is None and timeout is None) or matches_verifier_call(call, command, opening=turn.opened))
     )
     latest = next((
         (step, key) for step, key in matches
@@ -503,7 +526,7 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
         policy = turn.opened.get("required_check_evidence")
-        if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS:
+        if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS or policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS:
             evidence = observed_test_output("run_command", saved["result"])
             if conflicts := conflicting_test_summaries(evidence):
                 return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
@@ -519,7 +542,7 @@ def _shell_check_result(turn, step, key, *, detect_stale):
 def readiness_result_sequence(turn, step: int, command: str) -> int | None:
     """Find a current passing readiness receipt in the preceding ordinary round."""
     calls = turn.steps.get(step, {}).get("calls", ())
-    if step in turn.checkpoints or len(calls) != 1 or not matches_verifier_call(calls[0], command):
+    if step in turn.checkpoints or len(calls) != 1 or not matches_verifier_call(calls[0], command, opening=turn.opened):
         return None
     result = _shell_check_result(turn, step, turn.call_key(step, calls[0]["id"]), detect_stale=True)
     return result["result_sequence"] if result["status"] == "passed" else None
@@ -591,15 +614,23 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
 
 def verifier_arguments(opening: dict, command: str) -> dict:
     arguments = {"command": command}
-    if command == opening.get("required_check") and "required_check_tail_lines" in opening:
-        arguments["output_tail_lines"] = opening["required_check_tail_lines"]
+    if command == opening.get("required_check"):
+        if "required_check_tail_lines" in opening:
+            arguments["output_tail_lines"] = opening["required_check_tail_lines"]
+        if "required_check_timeout" in opening:
+            arguments["timeout"] = opening["required_check_timeout"]
     return arguments
 
 
-def verifier_prompt_command(command: str, output_tail_lines: int | None) -> str:
+def verifier_prompt_command(command: str, output_tail_lines: int | None, timeout: int | None = None) -> str:
     value = json.dumps(command)
     if output_tail_lines is not None:
         value += f"\n\nFor this verifier, pass output_tail_lines={output_tail_lines} in run_command."
+    if timeout is not None:
+        value += (
+            f"\n\nFor this verifier, pass timeout={timeout} in run_command. Include that timeout argument in "
+            "the early verifier call too, or the call is not this turn's required check."
+        )
     return value
 
 
@@ -608,4 +639,4 @@ def matches_verifier_call(call, command: str | None, *, opening: dict | None = N
         return False
     expected = verifier_arguments(opening or {}, command)
     actual = call["arguments"]
-    return actual == expected and ("output_tail_lines" not in expected or type(actual["output_tail_lines"]) is int)
+    return actual == expected and all(type(actual[name]) is int for name in expected if name != "command")

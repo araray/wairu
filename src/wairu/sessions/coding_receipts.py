@@ -99,6 +99,7 @@ from wairu.sessions.required_check import (
     valid_check_after_rounds,
     valid_check_command,
     valid_check_tail_lines,
+    valid_check_timeout,
     verified_completion_evidence,
     valid_checkpoints,
     valid_ready_file_evidence,
@@ -681,11 +682,19 @@ class CodingReceipts(JournalWriter):
                 version not in CHECK_REMINDER_VERSIONS or not valid_check_tail_lines(body["required_check_tail_lines"])
             ):
                 raise ValueError("Invalid recorded required-check output preview")
-            if {"required_check_evidence", "required_check_tail_lines"} & body.keys() and (
+            if "required_check_timeout" in body and (
+                version not in HEADLESS_CHECK_TURN_VERSIONS or not valid_check_timeout(body["required_check_timeout"])
+            ):
+                raise ValueError("Invalid recorded required-check timeout")
+            if {"required_check_evidence", "required_check_tail_lines", "required_check_timeout"} & body.keys() and (
                 version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
                 or not valid_required_check_evidence(body)
             ):
-                raise ValueError("Unsupported recorded required check evidence policy")
+                raise ValueError(
+                    f"Unsupported recorded required check evidence policy "
+                    f"(version={version!r} evidence={body.get('required_check_evidence')!r} "
+                    f"timeout={body.get('required_check_timeout')!r} tail={body.get('required_check_tail_lines')!r})"
+                )
             limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
             if version in RESERVED_CHECK_TURN_VERSIONS:
                 if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
