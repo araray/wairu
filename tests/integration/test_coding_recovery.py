@@ -498,6 +498,35 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if (workspace / "verify-before-completion").is_file():
+            names = {tool.name for tool in tools or ()}
+            verifier = {"command": f"{shlex.quote(sys.executable)} verify.py"}
+            calls = [message.tool_call_id for message in feedback]
+            if not calls and not any(message.role == "assistant" for message in context):
+                assert {"patch_file", "run_command"} <= names
+                return {"message": {"role": "assistant", "content": "The task is ready."}}
+            if not calls:
+                assert names == {"run_command"}
+                name, wire_id, args = "run_command", "first-check", verifier
+            elif calls == ["first-check"]:
+                assert "Exit code: 7" in feedback[-1].content
+                assert {"patch_file", "run_command"} <= names
+                assert "repair" in context[-1].content.lower()
+                name, wire_id, args = "patch_file", "repair", {
+                    "path": "answer.py", "old_string": "value = 1", "new_string": "value = 2",
+                }
+            elif calls == ["first-check", "repair"]:
+                if names != {"run_command"}:
+                    return {"message": {"role": "assistant", "content": "The repair is ready."}}
+                name, wire_id, args = "run_command", "final-check", verifier
+            else:
+                assert calls == ["first-check", "repair", "final-check"]
+                assert not names and "Exit code: 0" in feedback[-1].content
+                return {"message": {"role": "assistant", "content": "Verified the repair."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": wire_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }]}}
         if (workspace / "denied-stall-check").is_file():
             step = len(feedback)
             python = shlex.quote(sys.executable)
@@ -1525,22 +1554,22 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     if (workspace / "legacy-check-read-evidence").exists():
         from wairu.cli.commands import print_cmd
 
-        print_cmd.required_check_evidence_version = lambda *_: 1
+        print_cmd.required_check_evidence_version = lambda *args, **kwargs: 1
     if (workspace / "legacy-test-summaries").exists():
         from wairu.cli.commands import print_cmd
         from wairu.sessions.required_check import FILE_READINESS_CHECK_EVIDENCE_VERSION
 
-        print_cmd.required_check_evidence_version = lambda *_: FILE_READINESS_CHECK_EVIDENCE_VERSION
+        print_cmd.required_check_evidence_version = lambda *args, **kwargs: FILE_READINESS_CHECK_EVIDENCE_VERSION
     if (workspace / "pre-stall-check-evidence").exists():
         from wairu.cli.commands import print_cmd
         from wairu.sessions.required_check import POST_REJECTION_CHECK_EVIDENCE_VERSION
 
-        print_cmd.required_check_evidence_version = lambda *_: POST_REJECTION_CHECK_EVIDENCE_VERSION
+        print_cmd.required_check_evidence_version = lambda *args, **kwargs: POST_REJECTION_CHECK_EVIDENCE_VERSION
     early_check = workspace / "early-check"
     if early_check.exists() and early_check.read_text() == "deferred-legacy":
         from wairu.cli.commands import print_cmd
 
-        print_cmd.required_check_evidence_version = lambda *_: 3
+        print_cmd.required_check_evidence_version = lambda *args, **kwargs: 3
     if (workspace / "legacy-checkpoint").exists():
         from wairu.cli.commands import print_cmd
 
@@ -3486,6 +3515,37 @@ def test_finish_after_check_preserves_the_current_verifier_result(workspace, cas
     assert boundary["result_sequence"] < boundary["sequence"] < boundary["request_sequences"][0]
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["continuous", "restart-after-failed-check"])
+def test_early_completion_check_allows_repair_and_final_check(workspace, cut):
+    (workspace / "verify-before-completion").touch()
+    profile = workspace / "fixture.toml"
+    with profile.open("a") as config:
+        config.write("\n[wairu.protocol]\nfinish_after_check=true\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("checks").open("a") as output: output.write("called\\n")\n'
+        'raise SystemExit(0 if Path("answer.py").read_text() == "value = 2\\n" else 7)\n'
+    )
+    command = shlex.join((sys.executable, "verify.py"))
+    flags = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "7"]
+    if cut:
+        turn = interrupted(workspace, "check-result", launch_options=flags)
+        assert turn.status()["required_check"]["status"] == "failed"
+        assert (workspace / "checks").read_text() == "called\n"
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    else:
+        code, result, stderr = run_host(workspace, [*flags, "-p", PROMPT])
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+    assert code == 0 and result["response"] == "Verified the repair.", (result, stderr)
+    turn.load()
+    assert turn.before_completion == 1 and turn.check_reminder_step == 4
+    assert result["required_check"]["status"] == "passed"
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert (workspace / "checks").read_text() == "called\ncalled\n"
 
 
 @pytest.mark.parametrize("case", ["current", "warning-only", "legacy"])
