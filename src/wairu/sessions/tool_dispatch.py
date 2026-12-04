@@ -946,6 +946,9 @@ def _match_coding_runtime(runtime, expected, *, budgeted):
     if "literal_edit_feedback" in runtime:
         versions += [{key: value for key, value in version.items() if key != "literal_edit_feedback"}
                      for version in versions]
+    if "verifier_preflight" in runtime:
+        versions += [{key: value for key, value in version.items() if key != "verifier_preflight"}
+                     for version in versions]
     for candidate in versions:
         digest = contract_digest(candidate)
         if expected == digest or (not budgeted and "retain_tool_requests" in candidate and expected == contract_digest({
@@ -3460,6 +3463,7 @@ class ToolDispatcher:
         runtime_digest = ""
         native_read_advice_version = None
         literal_edit_feedback = False
+        verifier_preflight = False
         repair_tools = (
             self.coding_loop and self._context_window is None and self._retains_tool_requests()
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
@@ -3507,6 +3511,11 @@ class ToolDispatcher:
                 td.name in {"edit_file", "patch_file"} and source is None and local_edit(td) for td, source in tool_entries
             ):
                 runtime["literal_edit_feedback"] = 1
+            if self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding" and (
+                "required_check" in receipts.opened
+                and ("required_check_timeout" in receipts.opened or "required_check_tail_lines" in receipts.opened)
+            ):
+                runtime["verifier_preflight"] = 1
             if route_options:
                 runtime["manual_route"] = route_options
             if deferred:
@@ -3589,6 +3598,7 @@ class ToolDispatcher:
                     )
             native_read_advice_version = runtime.get("native_read_advice")
             literal_edit_feedback = runtime.get("literal_edit_feedback") == 1
+            verifier_preflight = runtime.get("verifier_preflight") == 1
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
@@ -4274,7 +4284,8 @@ class ToolDispatcher:
                 round_results = await self._run_tool_step(
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,
-                    question_prompt=question_prompt, native_read_advice_version=native_read_advice_version, **round_options,
+                    question_prompt=question_prompt, native_read_advice_version=native_read_advice_version,
+                    verifier_preflight=verifier_preflight, **round_options,
                 )
             if legacy_searches:
                 # Retain the saved schema's model-facing follow-up affordances.
@@ -5663,6 +5674,7 @@ class ToolDispatcher:
     async def _run_tool_step(
         self, calls, entries, *, receipts, step, moderation_reason, swarm_retry, question_prompt,
         advertised_names, tools_executed, pending_approvals, native_read_advice_version=None,
+        verifier_preflight=False,
     ):
         async def invoke(group, executed, pending):
             options = {"advertised_names": advertised_names, "tools_executed": executed, "pending_approvals": pending}
@@ -5671,7 +5683,8 @@ class ToolDispatcher:
                     await self._recorded_call(
                         receipts, step, call, entries, moderation_reason,
                         swarm_retry=swarm_retry, question_prompt=question_prompt,
-                        native_read_advice_version=native_read_advice_version, **options,
+                        native_read_advice_version=native_read_advice_version, verifier_preflight=verifier_preflight,
+                        **options,
                     )
                     for call in group
                 ]
@@ -5758,6 +5771,7 @@ class ToolDispatcher:
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
         question_prompt=None,
         native_read_advice_version=None,
+        verifier_preflight=False,
     ) -> dict[str, Any]:
         call_id = call["id"]
         key = receipts.call_key(step, call_id)
@@ -6179,6 +6193,7 @@ class ToolDispatcher:
                     observed_activity=observed_activity,
                     post_tool=post_tool,
                     native_read_advice_version=native_read_advice_version,
+                    verifier_preflight=verifier_preflight,
                 )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
@@ -6407,6 +6422,7 @@ class ToolDispatcher:
         observed_activity: list[tuple[ObservedToolArguments, str]] | None = None,
         post_tool: list | None = None,
         native_read_advice_version: int | None = None,
+        verifier_preflight: bool = False,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -6458,6 +6474,27 @@ class ToolDispatcher:
                     }
                 )
                 continue
+
+            if (verifier_preflight and tool_source is None and receipts is not None
+                    and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote"
+                    and call["arguments"].get("command") == receipts.opened.get("required_check")):
+                from wairu.sessions.required_check import matches_verifier_call, verifier_arguments
+
+                command = call["arguments"]["command"]
+                if not matches_verifier_call(call, command, opening=receipts.opened):
+                    expected = verifier_arguments(receipts.opened, command)
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"],
+                        **tool_failure(
+                            "invalid_args",
+                            "Verifier run_command requires the pinned arguments: "
+                            f"{json.dumps(expected)}",
+                        ),
+                    })
+                    continue
 
             if isinstance(tool_source, MCPToolSource):
                 try:
