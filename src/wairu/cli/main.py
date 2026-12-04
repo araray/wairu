@@ -468,12 +468,22 @@ def main_callback(
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-check after the run subcommand, or use it with --print.")
         record_turn |= print_prompt is not None
-    if reserve_check_round and (require_check is None or resume_turn is not None or preview_context):
-        raise typer.BadParameter("Use --reserve-check-round with --require-check for new Lite turns.")
-    if check_tail_lines is not None and (require_check is None or resume_turn is not None):
-        raise typer.BadParameter("Use --check-tail-lines with --require-check for new Lite turns.")
-    if check_timeout is not None and (require_check is None or resume_turn is not None or print_prompt is None):
-        raise typer.BadParameter("Use --check-timeout with --require-check for new Lite turns.")
+    # On --resume-turn these three become assertions of the exact values saved
+    # in the recorded turn opening; print_command compares them after load.
+    if reserve_check_round and (preview_context or (resume_turn is None and require_check is None)):
+        raise typer.BadParameter(
+            "Use --reserve-check-round with --require-check for new Lite turns, or with --resume-turn to assert the recorded value."
+        )
+    if check_tail_lines is not None and resume_turn is None and require_check is None:
+        raise typer.BadParameter(
+            "Use --check-tail-lines with --require-check for new Lite turns, or with --resume-turn to assert the recorded value."
+        )
+    if check_timeout is not None and (
+        resume_turn is None and (require_check is None or print_prompt is None)
+    ):
+        raise typer.BadParameter(
+            "Use --check-timeout with --require-check for new Lite turns, or with --resume-turn to assert the recorded value."
+        )
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
@@ -490,20 +500,30 @@ def main_callback(
         raise typer.BadParameter("--pin-task requires a new --print prompt.")
     if allow_steering and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-steering requires a new --print prompt.")
-    if review_tools and (print_prompt is None or resume_turn is not None):
-        raise typer.BadParameter("--review-tools requires a new --print prompt.")
+    # --review-tools/--review-only also work on --resume-turn as assertions of
+    # the recorded review profile; print_command rejects a claiming mismatch.
+    if review_tools and print_prompt is None and resume_turn is None:
+        raise typer.BadParameter(
+            "--review-tools requires a new --print prompt, or --resume-turn to assert the recorded review settings."
+        )
     if review_only is not None:
         if not review_tools:
             raise typer.BadParameter("--review-only requires --review-tools.")
-        if print_prompt is None or resume_turn is not None:
-            raise typer.BadParameter("--review-only requires a new --print prompt.")
+        if print_prompt is None and resume_turn is None:
+            raise typer.BadParameter(
+                "--review-only requires a new --print prompt, or --resume-turn to assert the recorded review scope."
+            )
         if not review_only.strip() or any(not part.strip() for part in review_only.split(",")):
             raise typer.BadParameter("--review-only requires nonblank comma-separated tool names.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-questions requires a new headless turn with -p")
     if trace_draft and (print_prompt is None or resume_turn is not None or preview_context or trace_file is None):
         raise typer.BadParameter("--trace-draft requires a new Lite --print prompt and --trace-file.")
-    record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
+    # A resume never opens a new recorded turn; review assertions only compare
+    # against the saved opening, so they must not flip record_turn on.
+    record_turn |= resume_turn is None and (
+        swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
+    )
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
     if budget is not None and (not record_turn or resume_turn is not None):

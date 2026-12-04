@@ -298,16 +298,18 @@ def print_command(
             print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
             return EXIT_FATAL
         record_turn |= resume_turn is None
-    if reserve_check_round and (require_check is None or resume_turn is not None or preview_context):
+    # On --resume-turn these three become assertions of the exact values saved
+    # in the recorded opening; no new check fields are computed from live config.
+    if reserve_check_round and resume_turn is None and (require_check is None or preview_context):
         print("Error: --reserve-check-round requires a new Lite turn with --require-check.", file=sys.stderr)
         return EXIT_FATAL
     if check_tail_lines is not None and (
-        require_check is None or resume_turn is not None or not valid_check_tail_lines(check_tail_lines)
+        resume_turn is None and (require_check is None or not valid_check_tail_lines(check_tail_lines))
     ):
         print("Error: --check-tail-lines requires a new --require-check and a preview of 1 to 2000 lines.", file=sys.stderr)
         return EXIT_FATAL
     if check_timeout is not None and (
-        require_check is None or resume_turn is not None or not valid_check_timeout(check_timeout)
+        resume_turn is None and (require_check is None or not valid_check_timeout(check_timeout))
     ):
         print("Error: --check-timeout requires a new --require-check and a positive whole-second timeout.", file=sys.stderr)
         return EXIT_FATAL
@@ -338,7 +340,11 @@ def print_command(
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
+    # A resume never opens a new recorded turn; --review-tools there only
+    # asserts the recorded review profile after the receipt is loaded.
+    record_turn |= resume_turn is None and (
+        swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
+    )
     headless_cancellation = record_turn and CODING_RECEIPT_VERSION > 1
     headless_pause = headless_cancellation
     if resume_turn is not None and (record_turn or prompt or image):
@@ -435,12 +441,12 @@ def print_command(
             protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
         )
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
-        if reserve_check_round:
+        if reserve_check_round and resume_turn is None:
             check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
             check_fields["reserved_check_guidance"] = True
-        if check_tail_lines is not None:
+        if check_tail_lines is not None and resume_turn is None:
             check_fields["required_check_tail_lines"] = check_tail_lines
-        if check_timeout is not None:
+        if check_timeout is not None and resume_turn is None:
             check_fields["required_check_timeout"] = check_timeout
         output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
         # Recorded direct streams stop being live once the model stops
@@ -476,7 +482,7 @@ def print_command(
             return EXIT_FATAL
         engine = "lite"
     effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
-    if reserve_check_round and (effective_engine != "lite" or max_tool_rounds < 2):
+    if reserve_check_round and resume_turn is None and (effective_engine != "lite" or max_tool_rounds < 2):
         print("Error: --reserve-check-round requires Lite and at least two tool rounds.", file=sys.stderr)
         return EXIT_FATAL
     if key_from_dotenv is not None and (effective_engine not in ("lite", "darwin") or budget is not None or preview_context):
@@ -500,15 +506,23 @@ def print_command(
     if tool_schema_budget_override is not None and effective_engine != "lite":
         print("Error: --tool-schema-budget requires --engine lite.", file=sys.stderr)
         return EXIT_FATAL
+    asserted_effort: str | None = None
+    asserts_effort = False
     if effort is not None:
         effort = effort.casefold()
         if effort not in ("default", *EFFORTS):
             print(f"Error: choose --effort from default, {', '.join(EFFORTS)}", file=sys.stderr)
             return EXIT_FATAL
-        if resume_turn is not None or pool is not None:
+        if resume_turn is None and pool is not None:
             print("Error: --effort requires a new direct route", file=sys.stderr)
             return EXIT_FATAL
-        if budget is not None and effort == "default":
+        if resume_turn is not None:
+            # A resume asserts the effort of the admitted exact route;
+            # "default" normalizes to the stored None. No new route is chosen.
+            asserts_effort = True
+            asserted_effort = None if effort == "default" else effort
+            effort = None
+        elif budget is not None and effort == "default":
             effort = None
     explicit_instance = provider is not None and (provider_default_model or record_turn or effective_engine != "darwin")
     direct_route = resume_turn is None and (
@@ -680,6 +694,8 @@ def print_command(
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 headless_cancellation = receipts.cancellation_enabled
                 headless_pause = receipts.opened.get("headless_pause") is True
+                if review_tools and receipts.opened.get("headless_review") is not True:
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded review settings")
                 review_tools = receipts.opened.get("headless_review") is True
                 review_only_names = parse_allowed_tools(receipts.opened.get("headless_review_only") or ())
                 if review_only_names and not review_tools:
@@ -723,6 +739,12 @@ def print_command(
                     raise ValueError("Choose a batch pending in this recorded headless turn")
                 if require_check is not None and require_check != receipts.opened.get("required_check"):
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
+                if reserve_check_round and not receipts.check_round_reserved:
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded reserve-check-round setting")
+                if check_tail_lines is not None and check_tail_lines != receipts.opened.get("required_check_tail_lines"):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded check tail lines")
+                if check_timeout is not None and check_timeout != receipts.opened.get("required_check_timeout"):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded check timeout")
                 require_check = receipts.opened.get("required_check")
                 reserve_check_round = receipts.check_round_reserved
                 check_fields = {key: receipts.opened[key] for key in RESERVED_CHECK_FIELDS if key in receipts.opened}
@@ -742,6 +764,10 @@ def print_command(
                         raise UnsettledTurn("contract_changed", "Resume with the recorded provider and model")
                     direct_route = True
                     effective_provider, effective_model = selected.provider, selected.model
+                if asserts_effort and (
+                    saved_route is None or saved_route.choice.effort != asserted_effort
+                ):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded reasoning effort")
                 if response_schema is not None and (
                     not receipts.response_schema or response_schema.digest != receipts.response_schema.digest
                 ):
