@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from wairu.sessions.journal import (
@@ -60,7 +61,10 @@ def _inspect(journal, store_fd):
 
 def _reclaim(journal, store_fd, stream, workspace, category):
     lease = JournalWriter(journal, workspace, "", category, stream)
-    with lease.claim(), journal.transaction(write=True) as db:
+    # Wait for the journal writer before taking the shared turn lease.
+    # Keep the lease until the transaction commits.
+    with ExitStack() as guards, journal.transaction(write=True) as db:
+        guards.enter_context(lease.claim(shared=True))
         now = time.time()
         with _open_capture_directory(stream, directory_fd=store_fd) as fd:
             entries = _expires(fd)

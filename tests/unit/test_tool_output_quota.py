@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import multiprocessing
+import os
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -13,7 +14,7 @@ from typer.testing import CliRunner
 
 from wairu.sessions import tool_artifacts as artifacts
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, default_journal
 
 
 def open_turn(journal, workspace):
@@ -108,6 +109,39 @@ def test_workspace_quota_counts_live_reservations_and_recovers_abandoned_bytes(t
         if writer.is_alive():
             writer.kill()
         writer.join(5)
+
+
+def test_quota_maintenance_lease_is_shared_not_exclusive(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+    monkeypatch.setattr(artifacts, "WORKSPACE_LIMIT", 12)
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = tmp_path / "workspace"
+    turn = open_turn(journal, workspace)
+    with turn.claim(), spill_for(turn) as spill:
+        spill.append(1, b"abcdefgh")
+        spill.streams[1].file.flush()
+        spill.publish((True, False))
+    for path in turn.output_directory.iterdir():
+        os.utime(path, (1, 1))
+
+    original = artifacts.WorkspaceOutputQuota._reclaim_turn
+
+    def probe(db, directory, now, **kwargs):
+        lease = JournalWriter(
+            journal, turn.workspace, "", "coding", directory.name,
+        )
+        # The maintenance holder must not look like an exclusive owner.
+        assert not lease.claimed()
+        # An exclusive claim still raises CoordinatorBusy.
+        with pytest.raises(CoordinatorBusy):
+            with lease.claim():
+                pass
+        return original(db, directory, now, **kwargs)
+
+    monkeypatch.setattr(artifacts.WorkspaceOutputQuota, "_reclaim_turn", staticmethod(probe))
+    quota = artifacts.WorkspaceOutputQuota(journal, turn.workspace).reclaim()
+    assert quota["removed_files"] == 1
 
 
 def test_cleanup_command_only_reclaims_expired_artifacts_in_current_workspace(tmp_path, monkeypatch):

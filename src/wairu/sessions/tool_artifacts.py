@@ -189,7 +189,7 @@ class WorkspaceOutputQuota:
             elif reservation or any(_reclaimable(path, info, now) for path, info in files) or not files:
                 lease = JournalWriter(self.journal, self.workspace, "", scoped["category"], directory.name)
                 try:
-                    with lease.claim():
+                    with lease.claim(shared=True):
                         total, removed, reclaimed = self._reclaim_turn(db, directory, now)
                 except CoordinatorBusy:
                     removed = reclaimed = 0
