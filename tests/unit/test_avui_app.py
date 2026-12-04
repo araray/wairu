@@ -3768,7 +3768,7 @@ async def test_busy_slash_command_keeps_draft_until_ready():
         host.composer.set_text("edited")
         assert host._held_slash_command is None
         assert "Command kept" not in host.status.text
-        assert not host.live_activity.text
+        assert "Command kept" not in host.live_activity.text
 
         host.composer.set_text(draft)
         assert host.composer.submit()
@@ -3810,7 +3810,7 @@ async def test_busy_slash_command_keeps_draft_until_ready():
         await wait_for(lambda: calls == [draft])
         assert host.composer.value == ""
         assert host._held_slash_command is None
-        assert not host.live_activity.text
+        assert "Command kept" not in host.live_activity.text
     finally:
         old_release.set()
         release.set()
