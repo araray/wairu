@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock
 
+import json
 import pytest
 
 from wairu.sessions.mutation_preview import (
@@ -206,6 +207,31 @@ class TestComputeMutationPreview:
         feedback = edit_rejection_feedback(preview, target.name)
         assert "kept long anchor" not in feedback and "hit anchor" not in feedback
         assert target.read_bytes() == content.encode()
+
+    def test_ambiguous_crlf_multiline_feedback_offers_before_read(self, tmp_path):
+        from wairu.sessions.mutation_preview import edit_rejection_feedback
+
+        target = tmp_path / "crlf.txt"
+        block = "    pad\r\nassert marker\r\n    return ok\r\n"
+        target.write_bytes(b"    opener\r\n" + block.encode() * 7)
+        preview = compute_mutation_preview("edit_file", {
+            "path": str(target), "atomic": True,
+            "edits": [{"old": "assert marker\n    return ok", "new": "assert marker\n    return done"}],
+        })
+        assert preview.rejected_batch
+        lines = [item.line for item in preview.edit_locations]
+        assert lines == [3, 6, 21]
+        feedback = edit_rejection_feedback(preview, target.name)
+        payload = json.loads(feedback[feedback.index("["):])
+        assert all(entry["basis"] == "exact_anchor" for entry in payload)
+        assert all(entry["before_read"] == {
+            "path": target.name, "offset": max(1, entry["line"] - 2), "column_offset": 0,
+            "limit": entry["line"] - max(1, entry["line"] - 2), "max_chars": 768,
+            "expected_revision": preview.revision,
+        } for entry in payload)
+        assert payload[0]["before_read"]["limit"] == 2
+        assert "assert marker" not in feedback and "return ok" not in feedback
+        assert target.read_bytes().count(b"return ok") == 7
 
     def test_target_path_expansion(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
