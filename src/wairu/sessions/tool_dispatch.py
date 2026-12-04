@@ -209,7 +209,7 @@ from wairu.sessions.tool_artifacts import (
     read_artifact,
 )
 from wairu.sessions.tool_outcomes import (
-    CAPTURED_TEST_COUNTS_POLICY,
+    CAPTURED_TEST_COUNTS_POLICIES,
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
@@ -228,6 +228,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
     TOOL_SCHEMA_FIELD_POLICIES,
+    TOOL_POLICY_BINDING_POLICY,
     TOOL_SCHEMA_POLICIES,
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
@@ -1131,13 +1132,51 @@ def _historical_coding_catalogs(advertised, system_prompt, job_waits):
             yield prior, prior_prompt
 
 
-def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
+def _tool_policy_binding(td: Any) -> dict[str, Any]:
+    """Bind the host policy and input schema of the dispatched definition."""
+
+    def _tags(value: Any) -> list[str]:
+        if not isinstance(value, (list, tuple, set)):
+            return []
+        return sorted({item for item in value if isinstance(item, str)})
+
+    policy: dict[str, Any] = {
+        "permissions": _tags(getattr(td, "permissions", None)),
+        "owasp": _tags(getattr(td, "owasp", None)),
+        "execution_target": getattr(td, "execution_target", None),
+        "idempotent": getattr(td, "idempotent", False) is True,
+        "exclusive": getattr(td, "exclusive", False) is True,
+        "rune_id": getattr(td, "rune_id", None),
+        "name": getattr(td, "name", None),
+        "parameters": getattr(td, "parameters", None),
+        "risk_level": str(getattr(td, "risk_level", None)),
+        "requires_approval": getattr(td, "requires_approval", False) is True,
+    }
+    handler = getattr(td, "handler", None)
+    module = getattr(handler, "__module__", None)
+    qualname = getattr(handler, "__qualname__", None)
+    if isinstance(module, str) and isinstance(qualname, str):
+        policy["callable"] = f"{module}.{qualname}"
+    return policy
+
+
+def _tool_policy_digest(td: Any) -> str:
+    """Versioned digest of a dispatched definition's policy binding."""
+
+    return contract_digest(
+        {"version": "tool-policy-19", "policy": _tool_policy_binding(td)},
+    )
+
+
+def _runtime_tool_contract(definitions: list[Any], *, host_validation_policy: int | None = None) -> list[tuple]:
     contracts = []
     for td in definitions:
         fields = (td.name, td.parameters, str(td.risk_level), td.requires_approval)
         mcp_contract = getattr(getattr(td, "handler", None), "mcp_contract", None)
         if isinstance(mcp_contract, str):
             fields = (*fields, mcp_contract)
+        if host_validation_policy == TOOL_POLICY_BINDING_POLICY:
+            fields = (*fields, _tool_policy_digest(td))
         contracts.append(fields)
     return sorted(contracts, key=lambda item: item[0])
 
@@ -3588,7 +3627,7 @@ class ToolDispatcher:
                 "continuation": self._continuation,
                 "round_limit": max_tool_rounds,
                 "exclusive": sorted(exclusive),
-                "tools": _runtime_tool_contract(advertised),
+                "tools": _runtime_tool_contract(advertised, host_validation_policy=host_validation_policy),
             }
             if self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding" and (
                 _shell_advises_native_reads(*self._resolve_tool("run_command", tool_entries))
@@ -3658,7 +3697,8 @@ class ToolDispatcher:
                 runtime, runtime_digest = match
             elif expected_runtime:
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_waits):
-                    prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
+                    prior_contract = {**runtime, "system": prior_prompt,
+                                      "tools": _runtime_tool_contract(prior, host_validation_policy=host_validation_policy)}
                     if any(bound_patch(td) for td in advertised) and not any(bound_patch(td) for td in prior):
                         prior_contract["exclusive"] = [name for name in runtime["exclusive"] if name != PATCH_FILES]
                     if match := _match_coding_runtime(prior_contract, expected_runtime, budgeted=False):
@@ -6670,6 +6710,7 @@ class ToolDispatcher:
                 continue
 
             approved_arguments_sha256 = None
+            policy_digest = None
             expected_post = None
             preview = None
             index_launch = None
@@ -6763,6 +6804,13 @@ class ToolDispatcher:
                 state = "editor_handoff_pending" if editor_mode == "handoff" else "editor_buffer_unavailable"
                 raise UnsettledTurn(state, "Resume the recorded patch with an ACP editor that supports file reads")
             if getattr(tool_def, "requires_approval", False):
+                # Capture the dispatched definition's policy binding before
+                # any approval await so a policy change can be detected after
+                # the operator decides and before any tool effect runs.
+                if tool_source is None and receipts is not None and (
+                    receipts.opened.get("host_tool_validation") == TOOL_POLICY_BINDING_POLICY
+                ):
+                    policy_digest = _tool_policy_digest(tool_def)
                 if batch is not None:
                     try:
                         checkout = receipts.worker.checkout if isinstance(receipts, RecordedWorkerTurn) else None
@@ -6979,6 +7027,14 @@ class ToolDispatcher:
                     **tool_failure("stale_target", "Stale file revision: re-read the file and propose a new edit for review"),
                 })
                 continue
+
+            if policy_digest is not None and _tool_policy_digest(tool_def) != policy_digest:
+                if recorder:
+                    recorder.tool_event("call.blocked", ref)
+                raise UnsettledTurn(
+                    "contract_changed",
+                    "The approved tool policy changed. Start a new turn to review the current tool.",
+                )
 
             # A configured hook can have external effects of its own.
             handler_owner = getattr(getattr(tool_def, "handler", None), "__self__", None)
@@ -7490,7 +7546,7 @@ class ToolDispatcher:
             detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(), pipefail=shell.pipefail,
             tail_lines=tail_lines, capture_output=capture,
             spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
-            capture_test_counts=policy == CAPTURED_TEST_COUNTS_POLICY,
+            capture_test_counts=policy in CAPTURED_TEST_COUNTS_POLICIES,
         )
 
     @staticmethod
@@ -7592,7 +7648,7 @@ class ToolDispatcher:
         )
         workspace_matches = eligible and str(Path.cwd().resolve()) == receipts.workspace
         captured = CapturedTestTails() if eligible and (
-            receipts.opened.get("host_tool_validation") == CAPTURED_TEST_COUNTS_POLICY
+            receipts.opened.get("host_tool_validation") in CAPTURED_TEST_COUNTS_POLICIES
         ) else None
         cwd = None
         if (workspace_matches and saved_commands_enabled(receipts.coding_rolling_policy)

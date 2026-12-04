@@ -723,6 +723,47 @@ class TestToolDispatcher:
         assert len(result.tools_executed) == 1
         assert result.pending_approvals == []
 
+    @pytest.mark.parametrize("change", [
+        {"permissions": ["network"]},
+        {"execution_target": "remote"},
+        {"requires_approval": False},
+        {"risk_level": "high"},
+        {"parameters": {"mode": {"type": "string"}}},
+    ])
+    async def test_recorded_approval_blocks_a_changed_native_policy(self, change):
+        from types import SimpleNamespace
+
+        from wairu.sessions.coding_receipts import UnsettledTurn
+        from wairu.sessions.tool_outcomes import TOOL_POLICY_BINDING_POLICY
+
+        handler = AsyncMock()
+        tool = _make_tool(handler=handler, requires_approval=True)
+
+        async def approve(definition, arguments):
+            assert definition is tool and arguments == {}
+            for name, value in change.items():
+                setattr(definition, name, value)
+            return True
+
+        receipts = SimpleNamespace(
+            opened={"host_tool_validation": TOOL_POLICY_BINDING_POLICY},
+            approval=AsyncMock(),
+            interactive=False,
+            step_scoped=False,
+            budget_id=None,
+        )
+        dispatcher = ToolDispatcher(None, "fixture", tools=[tool], approval_callback=approve)
+        with pytest.raises(UnsettledTurn) as failure:
+            await dispatcher._execute_tool_round(
+                [{"name": tool.name, "id": "approved-call", "arguments": {}}],
+                [(tool, None)],
+                receipts=receipts,
+                tools_executed=[],
+                pending_approvals=[],
+            )
+        assert failure.value.state == "contract_changed"
+        handler.assert_not_awaited()
+
     async def test_approval_denied_defer_skips_feedback(self):
         handler = AsyncMock(return_value="done")
         tool = _make_tool(name="run_command", handler=handler,

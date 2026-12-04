@@ -154,7 +154,7 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
-    CAPTURED_TEST_COUNTS_POLICY,
+    CAPTURED_TEST_COUNTS_POLICIES,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
@@ -2373,7 +2373,7 @@ class CodingReceipts(JournalWriter):
                 from wairu.sessions.test_output import valid_captured_test_counts
 
                 if (
-                    self.opened.get("host_tool_validation") != CAPTURED_TEST_COUNTS_POLICY
+                    self.opened.get("host_tool_validation") not in CAPTURED_TEST_COUNTS_POLICIES
                     or key in self.results or body.get("executed") is not True or body.get("pending") is not None
                     or result.get("tool_name") != "run_command" or result.get("success") is not True
                     or ("shell_completion" not in body and (not foreground_job or payload.get("status") != "exited"))
