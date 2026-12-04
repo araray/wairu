@@ -999,12 +999,22 @@ def print_command(
     except UnsettledTurn as exc:
         if recorder and receipts and receipts.tail:
             recorder.receipt("turn.suspended", receipts.tail)
+        offer = _provider_retry_offer(receipts) if exc.state == "provider_outcome_unknown" else None
         if stream:
             stream.state = exc.state
+            if exc.state == "provider_outcome_unknown":
+                stream.detail = str(exc)
+            if offer:
+                stream.recovery = offer
         if output_format == "json" and receipts is not None:
-            print(json.dumps({"turn_id": receipts.id, "state": exc.state, "detail": str(exc)}))
+            payload = {"turn_id": receipts.id, "state": exc.state, "detail": str(exc)}
+            if offer:
+                payload["recovery"] = offer
+            print(json.dumps(payload))
         else:
             print(f"{exc.state}: {exc}", file=sys.stderr)
+            if offer:
+                print(_provider_retry_hint(receipts.id, offer["through_seq"]), file=sys.stderr)
         return EXIT_FATAL
     except KeyboardInterrupt:
         exit_code = 130
@@ -1613,6 +1623,39 @@ async def _finish_headless_stall(receipts, output_format, stream):
         payload.update(truncated_tool_stream=True, output_truncated=True)
     await _record_headless_result(receipts, payload)
     return _emit_headless(payload, output_format, stream)
+
+
+def _provider_retry_offer(receipts) -> dict[str, str | int] | None:
+    """Offer a native provider resend for an unsettled headless turn.
+
+    Reuses the authoritative workspace snapshot and the existing
+    owner-resend predicate so every surface shares one decision.  This is
+    an offer only: nothing here retries, alters eligibility, or covers an
+    active turn, a saved reply, or an ineligible recovery state.
+    """
+    if receipts is None:
+        return None
+    try:
+        from wairu.sessions.turn_recovery import read_turn_recovery, resend_cursor
+
+        snapshot = read_turn_recovery(receipts.journal, receipts.workspace, receipts.id)
+        cursor = resend_cursor(snapshot or {})
+    except (ValueError, OSError, sqlite3.Error):
+        # UninitializedJournal is a ValueError; a missing turn raises ValueError.
+        logger.debug("Recovery offer lookup failed after the unsettled turn")
+        return None
+    if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 1:
+        return None
+    return {"action": "retry_provider", "through_seq": cursor}
+
+
+def _provider_retry_hint(turn_id, through_seq: int) -> str:
+    """Human-readable owner command for the offered provider resend."""
+    return (
+        f"To retry the provider at this boundary, run with the same profile:\n"
+        f"  wairu --resume-turn {turn_id} --retry-provider-at {through_seq}\n"
+        f"Resending may incur a second provider charge."
+    )
 
 
 async def _record_headless_result(receipts, payload):

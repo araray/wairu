@@ -144,6 +144,8 @@ class HeadlessJsonl:
         self.turn_id = None
         self.payload = None
         self.state = None
+        self.detail = None
+        self.recovery = None
         self.credential_failure = None
         self.program_approval = None
         self.cancellation = None
@@ -181,7 +183,9 @@ class HeadlessJsonl:
         }
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
         if exit_code == 1 and self.state is not None:
-            fields.update(status="unsettled", state=self.state)
+            fields.update(status="unsettled", state=self.state,
+                          **({"detail": self.detail} if self.detail else {}),
+                          **({"recovery": self.recovery} if self.recovery else {}))
         if exit_code == 3 and self.credential_failure is not None:
             fields.update(self.credential_failure)
         if self.payload is not None and (exit_code in (
