@@ -10,7 +10,7 @@ from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
-from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES
+from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES, valid_output_tail_lines
 
 EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_EVIDENCE_VERSION = 1
@@ -38,6 +38,10 @@ REQUIRED_CHECK_EVIDENCE_VERSIONS = (
 # only the unshifted and test-summary ranges, so they reject a timeout-aware
 # receipt before replaying a different verdict.
 REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET = 32
+# A further offset over the timeout encodings: a newly recorded headless turn
+# admits the bounded output_tail_lines preview on an ordinary verifier call
+# while reserved, checkpoint and reminder receipts keep strict replay matching.
+OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET = 64
 # Preserve the checkpoint and staleness rules of each historical policy. Older
 # hosts reject the extended IDs before they can replay a different verdict.
 _TEST_SUMMARIES_POLICY_OFFSET = 16
@@ -45,6 +49,9 @@ _TEST_SUMMARIES_EVIDENCE_VERSIONS = frozenset(version + _TEST_SUMMARIES_POLICY_O
                                              for version in REQUIRED_CHECK_EVIDENCE_VERSIONS)
 _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS = frozenset(
     policy + REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET for policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS
+)
+_OPTIONAL_PREVIEW_EVIDENCE_VERSIONS = frozenset(
+    policy + OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET for policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
 )
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
@@ -143,7 +150,8 @@ def valid_check_timeout(value: object) -> bool:
     return type(value) is int and 1 <= value <= 86400
 
 
-def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeout: bool = False) -> int:
+def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeout: bool = False,
+                                    optional_preview: bool = False) -> int:
     if turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("independent") for row in checkpoints):
         policy = INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION
     elif turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("require_ready") for row in checkpoints):
@@ -157,6 +165,8 @@ def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeou
     policy += _TEST_SUMMARIES_POLICY_OFFSET
     if timeout:
         policy += REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET
+        if optional_preview:
+            policy += OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
     return policy
 
 
@@ -164,6 +174,8 @@ def base_check_evidence_policy(opening: dict) -> int | None:
     policy = opening.get("required_check_evidence")
     if type(policy) is not int:
         return None
+    if policy in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
+        policy -= OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
     if policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS:
         policy -= REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET
     return policy - _TEST_SUMMARIES_POLICY_OFFSET if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS else policy
@@ -171,7 +183,15 @@ def base_check_evidence_policy(opening: dict) -> int | None:
 
 def valid_required_check_evidence(opening: dict) -> bool:
     raw = opening.get("required_check_evidence")
-    if type(raw) is not int or (raw in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS) != ("required_check_timeout" in opening):
+    if type(raw) is not int:
+        return False
+    timeout_membership = (
+        raw in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
+        or raw in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS)
+    if timeout_membership != ("required_check_timeout" in opening):
+        return False
+    if raw in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS and (
+            "required_check_tail_lines" in opening or opening.get("version") not in HEADLESS_CHECK_TURN_VERSIONS):
         return False
     policy = base_check_evidence_policy(opening)
     if policy is None:
@@ -427,7 +447,7 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
         (step, turn.call_key(step, call["id"]))
         for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])
         if call["name"] == "run_command" and call["arguments"].get("command") == command
-        and ((tail_lines is None and timeout is None) or matches_verifier_call(call, command, opening=turn.opened))
+        and ((tail_lines is None and timeout is None) or matches_turn_verifier_call(turn, step, call))
     )
     latest = next((
         (step, key) for step, key in matches
@@ -554,7 +574,8 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
         policy = turn.opened.get("required_check_evidence")
-        if policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS or policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS:
+        if (policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS or policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
+                or policy in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS):
             evidence = observed_test_output("run_command", saved["result"])
             if conflicts := conflicting_test_summaries(evidence):
                 return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
@@ -700,3 +721,24 @@ def matches_verifier_call(call, command: str | None, *, opening: dict | None = N
     expected = verifier_arguments(opening or {}, command)
     actual = call["arguments"]
     return actual == expected and all(type(actual[name]) is int for name in expected if name != "command")
+
+
+def matches_turn_verifier_call(turn, step: int, call) -> bool:
+    """Match a verifier call, allowing the bounded preview tail on ordinary steps.
+
+    The strict replay match still wins. The optional-preview fallback never
+    relaxes the pinned timeout and keeps every other argument exact; only a
+    valid output_tail_lines supplied by the model is forgiven, and only on an
+    ordinary step of a turn opened under the optional-preview policy.
+    """
+    command = turn.opened.get("required_check")
+    if matches_verifier_call(call, command, opening=turn.opened):
+        return True
+    if turn.opened.get("required_check_evidence") not in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
+        return False
+    if step == getattr(turn, "check_reminder_step", None) or step in turn.checkpoints:
+        return False
+    if not valid_output_tail_lines(call["arguments"].get("output_tail_lines")):
+        return False
+    replay = {name: value for name, value in call["arguments"].items() if name != "output_tail_lines"}
+    return matches_verifier_call({**call, "arguments": replay}, command, opening=turn.opened)

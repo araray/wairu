@@ -6565,10 +6565,10 @@ class ToolDispatcher:
             if (verifier_preflight and tool_source is None and receipts is not None
                     and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote"
                     and call["arguments"].get("command") == receipts.opened.get("required_check")):
-                from wairu.sessions.required_check import matches_verifier_call, verifier_arguments
+                from wairu.sessions.required_check import matches_turn_verifier_call, verifier_arguments
 
                 command = call["arguments"]["command"]
-                if not matches_verifier_call(call, command, opening=receipts.opened):
+                if not matches_turn_verifier_call(receipts, step, call):
                     expected = verifier_arguments(receipts.opened, command)
                     if recorder:
                         recorder.tool_event("call.blocked", ref)

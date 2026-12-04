@@ -8,8 +8,18 @@ import pytest
 from llmcore.models import Message
 
 from wairu.sessions.required_check import (
+    INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
+    OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET,
+    REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET,
+    REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION,
+    REQUIRED_CHECK_TURN_VERSION,
     VERIFIER_ARGUMENTS_NOTE,
+    base_check_evidence_policy,
+    matches_turn_verifier_call,
+    matches_verifier_call,
     required_check_annotation,
+    required_check_evidence_version,
+    valid_required_check_evidence,
     verifier_arguments,
     verifier_prompt_command,
 )
@@ -344,3 +354,97 @@ def test_roster_pins_the_exact_verifier_beyond_capacity():
     assert annotation is not None and annotation[0] == entries[0]["ref"]
     assert valid_saved_command_roster(turn, annotated_cut(turn, messages, annotation))
     assert valid_saved_command_roster(turn, cut)
+
+
+def preview_turn(opening):
+    turn, _ = recorded_commands(["make check", "make other"])
+    turn.opened = {"required_check": "make check", **opening}
+    turn.checkpoints = set()
+    turn.check_reminder_step = None
+    return turn
+
+
+def preview_call(arguments):
+    return {"name": "run_command", "id": "preview", "arguments": arguments}
+
+
+def test_optional_preview_tail_matches_only_ordinary_steps():
+    opening = {
+        "version": REQUIRED_CHECK_TURN_VERSION,
+        "required_check_timeout": 240,
+        "required_check_evidence": required_check_evidence_version(
+            REQUIRED_CHECK_TURN_VERSION, (), timeout=True, optional_preview=True),
+    }
+    turn = preview_turn(opening)
+    tail = {"command": "make check", "timeout": 240, "output_tail_lines": 60}
+    exact = {"command": "make check", "timeout": 240}
+    # The bounded preview tail is accepted on an ordinary step.
+    assert matches_turn_verifier_call(turn, 0, preview_call(tail))
+    # The strict replay match still wins for an exact call.
+    assert matches_turn_verifier_call(turn, 0, preview_call(exact))
+    # Pinned mismatches fail: a different timeout, another extra option,
+    # and a tail outside the valid range.
+    assert not matches_turn_verifier_call(turn, 0, preview_call({**tail, "timeout": 241}))
+    assert not matches_turn_verifier_call(turn, 0, preview_call({**tail, "cwd": " elsewhere"}))
+    assert not matches_turn_verifier_call(turn, 0, preview_call({"command": "make check", "timeout": 240,
+                                                                "output_tail_lines": -1}))
+    # The reserved check step (the check reminder) never gets the fallback.
+    turn.check_reminder_step = 1
+    assert not matches_turn_verifier_call(turn, 1, preview_call(tail))
+    turn.check_reminder_step = None
+    # A checkpoint step never gets the fallback either.
+    turn.checkpoints = {1}
+    assert not matches_turn_verifier_call(turn, 1, preview_call(tail))
+    turn.checkpoints = set()
+
+
+def test_optional_preview_fails_under_old_evidence_and_old_scopes_survive():
+    old_opening = {
+        "version": REQUIRED_CHECK_TURN_VERSION,
+        "required_check_timeout": 240,
+        "required_check_evidence": required_check_evidence_version(REQUIRED_CHECK_TURN_VERSION, (), timeout=True),
+    }
+    turn = preview_turn(old_opening)
+    tail = {"command": "make check", "timeout": 240, "output_tail_lines": 60}
+    # Old timeout evidence keeps strict replay matching only.
+    assert not matches_turn_verifier_call(turn, 0, preview_call(tail))
+    assert matches_verifier_call(preview_call({"command": "make check", "timeout": 240}),
+                                 "make check", opening=turn.opened)
+    # The old tail-lines scope is unchanged.
+    tail_opening = {"version": REQUIRED_CHECK_TURN_VERSION, "required_check_tail_lines": 5,
+                    "required_check_evidence": required_check_evidence_version(
+                        REQUIRED_CHECK_TURN_VERSION, (), timeout=False)}
+    tail_turn = preview_turn(tail_opening)
+    tail_turn.opened = {"required_check": "make check", "required_check_tail_lines": 5}
+    assert matches_verifier_call(preview_call({"command": "make check", "output_tail_lines": 5}),
+                                 "make check", opening=tail_turn.opened)
+    assert not matches_verifier_call(preview_call({"command": "make check", "output_tail_lines": 60}),
+                                     "make check", opening=tail_turn.opened)
+
+
+def test_optional_preview_evidence_decoding():
+    base = required_check_evidence_version(REQUIRED_CHECK_TURN_VERSION, (), timeout=True)
+    preview = required_check_evidence_version(
+        REQUIRED_CHECK_TURN_VERSION, (), timeout=True, optional_preview=True)
+    assert preview == base + OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
+    # Without timeout the optional offset is never applied.
+    assert required_check_evidence_version(
+        REQUIRED_CHECK_TURN_VERSION, (), optional_preview=True) == required_check_evidence_version(
+        REQUIRED_CHECK_TURN_VERSION, ())
+    headless = {"version": REQUIRED_CHECK_TURN_VERSION, "required_check_timeout": 240,
+                "required_check_evidence": preview}
+    assert base_check_evidence_policy(headless) == REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
+    assert valid_required_check_evidence(headless)
+    # A pinned tail-line setting rejects the optional-preview opening ID.
+    assert not valid_required_check_evidence({**headless, "required_check_tail_lines": 5})
+    # Interactive turn versions reject the optional-preview opening ID.
+    assert not valid_required_check_evidence({**headless, "version": INTERACTIVE_REQUIRED_CHECK_TURN_VERSION})
+    # The timeout-only ID still requires a timeout.
+    timeout_only = headless["required_check_evidence"] - OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
+    assert valid_required_check_evidence({**headless, "required_check_evidence": timeout_only})
+    no_timeout = {key: value for key, value in headless.items() if key != "required_check_timeout"}
+    assert not valid_required_check_evidence({**no_timeout, "required_check_evidence": timeout_only})
+    # Non-evidence and unknown IDs stay rejected.
+    assert not valid_required_check_evidence({**headless, "required_check_evidence": "preview"})
+    assert not valid_required_check_evidence({**headless, "required_check_evidence": timeout_only
+                                              + REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET})
