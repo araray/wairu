@@ -980,6 +980,16 @@ class CodingReceipts(JournalWriter):
                 body["headless_review"] is not True or body.get("headless_pause") is not True
             ):
                 raise ValueError("Invalid recorded headless tool review profile")
+            if "headless_review_only" in body and (
+                body.get("headless_review") is not True
+                or not isinstance(body["headless_review_only"], list)
+                or not body["headless_review_only"]
+                or any(type(name) is not str or not name or name != name.strip()
+                       for name in body["headless_review_only"])
+                or len(set(body["headless_review_only"])) != len(body["headless_review_only"])
+                or body["headless_review_only"] != sorted(body["headless_review_only"])
+            ):
+                raise ValueError("Invalid recorded headless review scope")
             if "headless_approval_catalog" in body and (
                 type(body["headless_approval_catalog"]) is not int
                 or body["headless_approval_catalog"] != HEADLESS_APPROVAL_CATALOG_VERSION
@@ -1970,6 +1980,8 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body["step"], body["call_id"])
             if self.opened.get("headless_review") and (key in self.requests or self._reviewed_call(body) is None):
                 raise ValueError("Unknown proposal for recorded headless approval")
+            if self.opened.get("headless_review_only") is not None and body["tool"] not in self.opened["headless_review_only"]:
+                raise ValueError("Approval request outside the recorded review scope")
             if "index_job" in body and (body["tool"] != START_CODE_INDEX or not _valid_index_review(body["index_job"])):
                 raise ValueError("Invalid review for a background code index")
             if "swarm_job" in body and (body["tool"] not in SWARM_JOB_START_TOOLS or self._swarm_job_launch(body) is None):
@@ -3993,6 +4005,7 @@ class CodingReceipts(JournalWriter):
                 {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
                 for request in self.pending_approval_requests()
             ]} if self.opened.get("headless_review") else {}),
+            **({"headless_review_only": self.opened["headless_review_only"]} if "headless_review_only" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **self.checkpoint_status_fields(),
             **({"check_finish": self.check_finish} if self.check_finish is not None else {}),

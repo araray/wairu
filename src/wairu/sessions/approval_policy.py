@@ -60,6 +60,7 @@ def parse_allowed_tools(spec: str | Iterable[str] | None) -> frozenset[str]:
 class HeadlessApprovalPolicy:
     permission_mode: str
     allowed_tools: frozenset[str]
+    review_only_tools: frozenset[str] = frozenset()
 
     def approves(self, tool_def: Any) -> bool:
         if self.permission_mode == "approve-all":
@@ -70,7 +71,8 @@ class HeadlessApprovalPolicy:
                 or str(getattr(tool_def, "risk_level", "")).lower() == "low")
 
     def can_advertise(self, tool_def: Any) -> bool:
-        return not getattr(tool_def, "requires_approval", False) or self.approves(tool_def)
+        return (not getattr(tool_def, "requires_approval", False) or self.approves(tool_def)
+                or (bool(self.review_only_tools) and getattr(tool_def, "name", "") in self.review_only_tools))
 
     async def __call__(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
         return self.approves(tool_def)
@@ -79,6 +81,7 @@ class HeadlessApprovalPolicy:
 def build_approval_callback(
     permission_mode: str = "default",
     allowed_tools: str | Iterable[str] | None = None,
+    review_only: str | Iterable[str] | None = None,
 ) -> HeadlessApprovalPolicy:
     """Build a non-interactive approval callback from a policy.
 
@@ -100,7 +103,9 @@ def build_approval_callback(
             f"Unknown permission mode {permission_mode!r} "
             f"(choose from: {', '.join(PERMISSION_MODES)})"
         )
-    return HeadlessApprovalPolicy(permission_mode, parse_allowed_tools(allowed_tools))
+    return HeadlessApprovalPolicy(
+        permission_mode, parse_allowed_tools(allowed_tools), parse_allowed_tools(review_only),
+    )
 
 
 __all__ = [

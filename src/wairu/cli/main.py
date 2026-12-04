@@ -296,6 +296,13 @@ def main_callback(
     pin_task: bool = typer.Option(False, "--pin-task", help="Keep the initial headless task in later native requests."),
     allow_steering: bool = typer.Option(False, "--allow-steering", help="Accept operator corrections during a recorded headless turn."),
     review_tools: bool = typer.Option(False, "--review-tools", help="Wait for an exact review of headless tool calls that require approval."),
+    review_only: Optional[str] = typer.Option(
+        None, "--review-only", metavar="TOOL[,TOOL...]",
+        help=(
+            "With --review-tools, limit manual review to these approval-gated tools; ungated and already"
+            " auto-approved tools stay eligible. Named tools still require review."
+        ),
+    ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose a recorded read-only reviewer swarm to a new Lite prompt."),
     swarm_retry: str | None = typer.Option(
@@ -485,6 +492,13 @@ def main_callback(
         raise typer.BadParameter("--allow-steering requires a new --print prompt.")
     if review_tools and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--review-tools requires a new --print prompt.")
+    if review_only is not None:
+        if not review_tools:
+            raise typer.BadParameter("--review-only requires --review-tools.")
+        if print_prompt is None or resume_turn is not None:
+            raise typer.BadParameter("--review-only requires a new --print prompt.")
+        if not review_only.strip() or any(not part.strip() for part in review_only.split(",")):
+            raise typer.BadParameter("--review-only requires nonblank comma-separated tool names.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-questions requires a new headless turn with -p")
     if trace_draft and (print_prompt is None or resume_turn is not None or preview_context or trace_file is None):
@@ -532,6 +546,7 @@ def main_callback(
                 **({"pin_task": True} if pin_task else {}),
                 **({"allow_steering": True} if allow_steering else {}),
                 **({"review_tools": True} if review_tools else {}),
+                **({"review_only": review_only} if review_only is not None else {}),
                 **({"allow_questions": True} if allow_questions else {}),
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),

@@ -243,6 +243,7 @@ def print_command(
     pin_task: bool = False,
     allow_steering: bool = False,
     review_tools: bool = False,
+    review_only: str | None = None,
     allow_questions: bool = False,
     key_from_dotenv: tuple[Path, str] | None = None,
     retry_provider_at: int | None = None,
@@ -314,10 +315,21 @@ def print_command(
         )
         return EXIT_FATAL
 
+    review_only_names: frozenset[str] = frozenset()
     try:
         if review_tools and permission_mode == "deny-all":
             raise ValueError("--review-tools requires a permission mode that allows explicit approval")
-        approval_callback = build_approval_callback(permission_mode, allowed_tools)
+        if review_only is not None:
+            if not review_tools:
+                raise ValueError("--review-only requires --review-tools")
+            if permission_mode in ("deny-all", "approve-all"):
+                raise ValueError("--review-only requires a permission mode that allows explicit approval")
+            if any(not part.strip() for part in review_only.split(",")):
+                raise ValueError("--review-only requires nonblank comma-separated tool names")
+            review_only_names = parse_allowed_tools(review_only)
+            if not review_only_names:
+                raise ValueError("--review-only requires at least one nonblank tool name")
+        approval_callback = build_approval_callback(permission_mode, allowed_tools, review_only_names)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
@@ -650,6 +662,13 @@ def print_command(
                 headless_cancellation = receipts.cancellation_enabled
                 headless_pause = receipts.opened.get("headless_pause") is True
                 review_tools = receipts.opened.get("headless_review") is True
+                review_only_names = parse_allowed_tools(receipts.opened.get("headless_review_only") or ())
+                if review_only_names and not review_tools:
+                    raise ValueError("Recorded review scope requires the recorded review profile")
+                if review_only is not None and parse_allowed_tools(review_only) != review_only_names:
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded --review-only scope")
+                if review_only_names:
+                    approval_callback = build_approval_callback(permission_mode, allowed_tools, review_only_names)
                 approval_catalog = receipts.opened.get("headless_approval_catalog")
                 allow_questions = receipts.opened.get("headless_questions") is True
                 cancellation = pending_cancellation(receipts) if headless_cancellation else None
@@ -790,6 +809,7 @@ def print_command(
                     **({"headless_cancellation": True} if headless_cancellation else {}),
                     **({"headless_pause": True} if headless_pause else {}),
                     **({"headless_review": True} if review_tools else {}),
+                    **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
                     **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                     **({"headless_questions": True} if allow_questions else {}),
                     **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
@@ -869,6 +889,7 @@ def print_command(
                         **({"headless_cancellation": True} if headless_cancellation else {}),
                         **({"headless_pause": True} if headless_pause else {}),
                         **({"headless_review": True} if review_tools else {}),
+                        **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
                            if allow_questions else {}),
@@ -910,7 +931,8 @@ def print_command(
                 **({"stream": stream} if stream else {}),
                 **({"response_schema": response_schema} if response_schema else {}),
                 approval_callback=approval_callback,
-                **({"tool_catalog_permission": approval_callback.can_advertise} if approval_catalog is not None else {}),
+                **({"tool_catalog_permission": approval_callback.can_advertise}
+                   if approval_catalog is not None or review_only_names else {}),
                 tool_role=tool_role,
                 coding_loop=journaled or coding_loop_from_config(protocol_section, schema_budget=tool_schema_budget),
                 **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
