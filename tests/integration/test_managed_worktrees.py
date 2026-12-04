@@ -58,21 +58,47 @@ def command(*args):
     return json.loads(result.output)
 
 
-def test_worktree_reports_missing_nul_listing_support_before_reservation(workspace, tmp_path, monkeypatch):
-    origin, journal = workspace
+def force_git_234(monkeypatch):
+    """Emulate stock Git 2.34, which rejects 'worktree list --porcelain -z'."""
     real_git = worktrees._git
 
     def old_git(cwd, *args, **kwargs):
         if args == ("worktree", "list", "--porcelain", "-z"):
-            return subprocess.CompletedProcess(args, 129, b"", b"error: unknown switch")
+            return subprocess.CompletedProcess(args, 129, b"", b"error: unknown switch `z'")
         return real_git(cwd, *args, **kwargs)
 
     monkeypatch.setattr(worktrees, "_git", old_git)
+
+
+def test_worktree_create_survives_git_without_nul_listing_support(workspace, tmp_path, monkeypatch):
+    origin, _ = workspace
+    force_git_234(monkeypatch)
     destination = tmp_path / "writer"
-    result = call("create", destination, "--target", "main")
-    assert result.exit_code == 2 and "Select a Git on PATH" in result.output
-    assert not destination.exists() and not journal.path.exists()
-    assert not git(origin, "for-each-ref", "refs/wairu", "refs/heads/wairu")
+    assignment = command("create", destination, "--target", "main")
+    assert assignment["state"] == "ready" and assignment["path"] == str(destination)
+
+
+def test_listing_falls_back_to_administrative_data_for_exact_paths(workspace, tmp_path, monkeypatch):
+    origin, _ = workspace
+    tricky = tmp_path / "tricky\nworktree"
+    git(origin, "worktree", "add", "--detach", os.fsdecode(tricky))
+    force_git_234(monkeypatch)
+    # The newline path must register exactly and still protect nesting.
+    result = call("create", tricky / "nested", "--target", "main")
+    assert result.exit_code == 2 and "outside existing worktrees" in result.output
+    assert not (tricky / "nested").exists()
+    assignment = command("create", tmp_path / "sibling", "--target", "main")
+    assert assignment["state"] == "ready"
+    git(origin, "worktree", "lock", os.fsdecode(tricky))
+    rows = [row for row in _registered_rows(origin) if "locked" in row]
+    assert [os.fsdecode(row["worktree"]) for row in rows] == [os.fsdecode(tricky)]
+
+
+def _registered_rows(origin):
+    from wairu.sessions.git_worktree_listing import registered_worktrees
+
+    common = Path(git(origin, "rev-parse", "--git-common-dir"))
+    return registered_worktrees(worktrees._git, origin, common)
 
 
 def test_two_assignments_keep_the_dirty_origin_and_each_others_files(workspace, tmp_path, monkeypatch):

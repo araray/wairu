@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 from wairu.git_environment import repository_environment
+from wairu.sessions.git_worktree_listing import registered_worktrees
 from wairu.sessions.journal import (
     JournalWriter,
     SessionJournal,
@@ -354,17 +355,22 @@ class Worktrees:
         )
 
     def _registered(self) -> list[dict[str, bytes]]:
+        # Newer Git lists worktrees NUL-separated, so no byte sequence in a
+        # registered path can forge another field or row.
         result = _git(self.origin, "worktree", "list", "--porcelain", "-z", allowed=(0, 129))
-        if result.returncode:
-            raise ValueError("Select a Git on PATH that supports 'git worktree list --porcelain -z'")
-        rows = []
-        for entry in result.stdout.removesuffix(b"\0\0").split(b"\0\0"):
-            fields = {}
-            for field in entry.split(b"\0"):
-                key, _, value = field.partition(b" ")
-                fields[key.decode("ascii")] = value
-            rows.append(fields)
-        return rows
+        if not result.returncode:
+            rows = []
+            for entry in result.stdout.removesuffix(b"\0\0").split(b"\0\0"):
+                fields = {}
+                for field in entry.split(b"\0"):
+                    key, _, value = field.partition(b" ")
+                    fields[key.decode("ascii")] = value
+                rows.append(fields)
+            return rows
+        # Older Git (e.g. 2.34) rejects -z, and its line-delimited output
+        # prints raw paths, so reconstruct the same records from Git's own
+        # administrative files instead of parsing untrusted text.
+        return registered_worktrees(_git, self.origin, self.common)
 
     def _ref(self, ref: str) -> str | None:
         rows = _git(
