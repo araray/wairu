@@ -10893,6 +10893,10 @@ Add `--check-tail-lines N` to bind 1 to 2,000 final lines per output stream
 to the exact verifier. A dedicated verifier request pins both arguments.
 The normal shell exit still governs the check, and `required_check` includes
 the bound `output_tail_lines` value. Recovery uses the original selection.
+For a failed pytest run with a terminal summary, recorded native shell
+feedback also includes the reported test names and missing collection
+imports. The saved result carries those details even with a one-line
+preview or after the original output artifact expires.
 
 To leave room for repairs within the same turn, configure an early check.
 This applies when a new recorded Lite turn has a selected verifier and a

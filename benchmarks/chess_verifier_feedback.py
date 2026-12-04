@@ -1,16 +1,8 @@
 """Project chess grader failures into the verifier's tool response."""
 
-import re
-
-from wairu.sessions.pytest_output import PYTEST_TAIL_CHARS, pytest_shell_exit_conflict, pytest_summary_counts
+from wairu.sessions.pytest_output import pytest_failure_rows, pytest_shell_exit_conflict, pytest_summary_counts
 
 _VERDICT_FIELDS = ("case", "renderer", "reason", "expected", "observed")
-_PYTEST_NODE = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py(?:::[A-Za-z0-9_]+)*\Z")
-_PYTEST_EXCEPTIONS = (
-    "AssertionError", "AttributeError", "ImportError", "KeyError", "ModuleNotFoundError",
-    "RuntimeError", "SyntaxError", "TypeError", "ValueError",
-)
-_PYTEST_ROW_LIMIT = 8
 
 
 def failed_cases(cases, *, diagnostics):
@@ -68,34 +60,10 @@ def project_test_feedback(output: str, exit_code: int | None) -> dict:
     if exit_code is None:
         return {"status": "timed_out"}
     result = {"status": "passed" if exit_code == 0 else "failed", "exit_code": exit_code}
-    failures = {}
-    summary = False
-    lines = output[-PYTEST_TAIL_CHARS:].rstrip().splitlines()
     if counts := pytest_summary_counts(output):
         result["counts"] = counts
         if pytest_shell_exit_conflict(counts, exit_code):
             result.update(status="inconsistent", shell_exit_conflict=True)
-    for line in lines:
-        if line.startswith("=") and " short test summary info " in line:
-            summary = True
-            continue
-        if summary and line.startswith("="):
-            break
-        if not summary:
-            continue
-        state, _, detail = line.partition(" ")
-        if state not in ("FAILED", "ERROR"):
-            continue
-        node, _, message = detail.partition(" - ")
-        node = node.partition("[")[0]
-        if len(node) > 200 or not _PYTEST_NODE.fullmatch(node):
-            continue
-        failure = {"test": node, "state": state.lower()}
-        reason = message.partition(":")[0]
-        if reason in _PYTEST_EXCEPTIONS:
-            failure["exception"] = reason
-        if len(failures) < _PYTEST_ROW_LIMIT:
-            failures.setdefault(node, failure)
-    if failures:
-        result["failures"] = list(failures.values())
+    if failures := pytest_failure_rows(output):
+        result["failures"] = failures
     return result

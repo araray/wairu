@@ -44,7 +44,7 @@ def valid_foreground_outputs(job_id, records):
 
 class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
-                 capture_output=None, spill_minimum=None, capture_test_counts=False):
+                 capture_output=None, spill_minimum=None, capture_test_counts=False, capture_pytest_failures=False):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -54,6 +54,7 @@ class ForegroundCommand:
         self.capture_output = capture_output
         self.spill_minimum = spill_minimum
         self.capture_test_counts = capture_test_counts
+        self.capture_pytest_failures = capture_pytest_failures
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
@@ -132,8 +133,8 @@ class ForegroundCommand:
             "returncode": state["returncode"] if status == "exited" else -1,
             **({"output_artifacts": artifacts} if artifacts else {}),
         }
-        if self.capture_test_counts and status == "exited" and clipped_streams:
-            from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_counts, test_tail_text
+        if self.capture_test_counts and status == "exited" and (clipped_streams or self.capture_pytest_failures):
+            from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_observations, test_tail_text
 
             tails = {}
             for stream in clipped_streams:
@@ -144,7 +145,7 @@ class ForegroundCommand:
                     continue
                 if page["next_offset"] == total and len(data) == total - page["offset"]:
                     tails[stream] = test_tail_text(data, page["offset"])
-            result = retain_test_counts(result, tails)
+            result = retain_test_observations(result, tails, capture_pytest_failures=self.capture_pytest_failures)
         return result
 
     def _tail(self, stream, total):

@@ -211,7 +211,7 @@ from wairu.sessions.tool_artifacts import (
 )
 from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
-    COMPILER_ERROR_LOCATIONS_POLICY,
+    COMPILER_ERROR_LOCATIONS_POLICIES,
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
@@ -222,7 +222,7 @@ from wairu.sessions.tool_outcomes import (
     NAMED_EDIT_FIELDS_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
-    PYTEST_COLLECTION_FAILURE_POLICY,
+    PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_FAILURE_DETAILS_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES,
     SHELL_TEST_FEEDBACK_POLICIES,
     SHELL_TEST_RETRY_POLICIES,
@@ -2002,6 +2002,11 @@ def _format_result_value(tool_name: str, result: Any) -> str:
                 rows = result["compiler_locations"]
                 if valid_compiler_locations(rows):
                     lines.extend(compiler_location_lines(rows))
+            if tool_name == "run_command" and (details := result.get("pytest_failure_details")):
+                from wairu.sessions.pytest_output import pytest_failure_detail_lines, valid_pytest_failure_details
+
+                if valid_pytest_failure_details(details):
+                    lines.extend(pytest_failure_detail_lines(details))
             if tool_name == "run_command" and "test_summary_conflicts" in result:
                 from wairu.sessions.test_output import shell_test_result_hint
 
@@ -7573,6 +7578,7 @@ class ToolDispatcher:
             tail_lines=tail_lines, capture_output=capture,
             spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
             capture_test_counts=policy in CAPTURED_TEST_COUNTS_POLICIES,
+            capture_pytest_failures=policy == PYTEST_FAILURE_DETAILS_POLICY,
         )
 
     @staticmethod
@@ -7584,7 +7590,7 @@ class ToolDispatcher:
             payload = annotate_shell_test_result(payload, arguments=arguments if policy in SHELL_TEST_RETRY_POLICIES else None)
         if workspace_matches and policy in SHELL_WORKSPACE_FEEDBACK_POLICIES:
             payload = shell_workspace_feedback(arguments["command"], payload, Path(receipts.workspace), shell.allowed_dirs)
-        if workspace_matches and policy == COMPILER_ERROR_LOCATIONS_POLICY:
+        if workspace_matches and policy in COMPILER_ERROR_LOCATIONS_POLICIES:
             from wairu.sessions.compiler_feedback import compiler_error_locations
 
             if (type(payload.get("returncode")) is int and payload["returncode"] > 0
@@ -7655,7 +7661,7 @@ class ToolDispatcher:
             shell_resource_usage,
         )
         from wairu.sessions.shell_recovery import local_shell_proof
-        from wairu.sessions.test_output import CapturedTestTails, retain_test_counts
+        from wairu.sessions.test_output import CapturedTestTails, retain_test_observations
 
         if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
@@ -7680,7 +7686,9 @@ class ToolDispatcher:
             if preview is not None:
                 preview.finish(resource_usage)
             if captured is not None:
-                payload = retain_test_counts(payload, captured.text())
+                payload = retain_test_observations(
+                    payload, captured.text(), capture_pytest_failures=policy == PYTEST_FAILURE_DETAILS_POLICY,
+                )
             payload = self._settled_shell_feedback(
                 receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,
             )
@@ -7700,9 +7708,8 @@ class ToolDispatcher:
             and receipts.approvals.get(key, {}).get("approved") is True
         )
         workspace_matches = eligible and str(Path.cwd().resolve()) == receipts.workspace
-        captured = CapturedTestTails() if eligible and (
-            receipts.opened.get("host_tool_validation") in CAPTURED_TEST_COUNTS_POLICIES
-        ) else None
+        policy = receipts.opened.get("host_tool_validation")
+        captured = CapturedTestTails() if eligible and policy in CAPTURED_TEST_COUNTS_POLICIES else None
         cwd = None
         if (workspace_matches and saved_commands_enabled(receipts.coding_rolling_policy)
                 and (proof := receipts.effects.get(key, {}).get("proof"))

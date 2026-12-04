@@ -8,7 +8,8 @@ from benchmarks.chess_observations import (
 )
 from benchmarks.chess_verifier_feedback import perft_checkpoint_feedback, project_test_feedback
 from wairu.cli.headless_jsonl import CodingFrames
-from wairu.sessions.pytest_output import pytest_summary_counts
+from wairu.sessions.pytest_output import PYTEST_FAILURE_DETAILS, pytest_summary_counts, valid_pytest_failure_details
+from wairu.sessions.test_output import retain_test_observations
 
 
 def test_engine_checkpoint_describes_missing_declaration_and_reproducible_failure():
@@ -46,6 +47,15 @@ FAILED /elsewhere/test_private.py::test_secret - AssertionError: private value
             {"test": "tests/test_import.py", "state": "error", "exception": "ImportError"},
         ],
     }
+    preview = {"stdout": output.splitlines()[-1], "stderr": "", "returncode": 1, "timed_out": False}
+    retained = retain_test_observations(preview, {"stdout": output}, capture_pytest_failures=True)
+    details = retained[PYTEST_FAILURE_DETAILS]
+    assert valid_pytest_failure_details(details)
+    assert details == {"failures": project_test_feedback(output, 1)["failures"], "missing_imports": []}
+    assert retained["stdout"] == preview["stdout"]
+    assert PYTEST_FAILURE_DETAILS not in retain_test_observations(preview, {"stdout": output})
+    assert not valid_pytest_failure_details({**details, "missing_imports": ["../private"]})
+    assert not valid_pytest_failure_details({**details, "failures": [{"state": "error", "test": "/home/test.py"}]})
 
 
 def test_project_test_feedback_preserves_pass_and_timeout_states():

@@ -443,7 +443,9 @@ def check_collection_guidance(turn, report: dict) -> str | None:
     """Explain a missing import in the executed verifier's retained output."""
     if report["status"] != "failed" or report.get("exit_code") != 2:
         return None
-    from wairu.sessions.pytest_output import pytest_missing_collection_imports
+    from wairu.sessions.pytest_output import (
+        PYTEST_FAILURE_DETAILS, pytest_missing_collection_imports, valid_pytest_failure_details,
+    )
 
     step, sequence = report["step"], report["result_sequence"]
     for call in turn.steps[step]["calls"]:
@@ -451,7 +453,9 @@ def check_collection_guidance(turn, report: dict) -> str | None:
         if turn.result_sequences.get(key) != sequence:
             continue
         output = turn.results[key]["result"]["result"]
-        modules = {
+        details = output.get(PYTEST_FAILURE_DETAILS)
+        modules = details["missing_imports"] if valid_pytest_failure_details(details) else ()
+        modules = modules or {
             name for stream in ("stdout", "stderr")
             if isinstance(text := output.get(stream), str)
             for name in pytest_missing_collection_imports(text)
@@ -465,6 +469,7 @@ def check_collection_guidance(turn, report: dict) -> str | None:
             )
         break
     return None
+
 
 def _later_effect(turn, sequence: int) -> bool:
     allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)

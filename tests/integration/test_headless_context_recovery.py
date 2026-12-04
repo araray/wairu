@@ -768,6 +768,99 @@ next_main()
         assert (workspace / "engine.cpp").read_text() == "int score() {\n    return 0;\n}\n"
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["failed-test", "collection-import"])
+def test_saved_pytest_failure_repairs_the_required_check_after_restart(tmp_path, managed):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    test_file = workspace / "test_repetition.py"
+    test_file.write_text(
+        "from chess_rules import REPETITIONS\n\ndef test_automatic_draw():\n    assert REPETITIONS == 5\n"
+    )
+    module = workspace / "chess_rules.py"
+    if not managed:
+        module.write_text("REPETITIONS = 4\n")
+    node = "test_repetition.py" + ("" if managed else "::test_automatic_draw")
+    command = shlex.join([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"])
+    check = {"command": command, "output_tail_lines": 1}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            if request == 1:
+                return "check", "run_command", check
+            if request == 2:
+                _, feedback = fixture.native_feedback(body["messages"], "check")
+                header, preview = feedback[1].split("--- stdout ---", 1)
+                assert node in header and node not in preview
+                if managed:
+                    assert "Missing Python imports: chess_rules" in header
+                    assert "Check the verifier's interpreter" in json.dumps(body["messages"])
+                    return "repair", "write_file", {"path": module.name, "content": "REPETITIONS = 5\n"}
+                return "repair", "edit_file", {
+                    "path": module.name, "edits": [{"old": "REPETITIONS = 4", "new": "REPETITIONS = 5"}],
+                }
+            if request == 3:
+                return "verify", "run_command", check
+            assert request == 4
+            _, feedback = fixture.native_feedback(body["messages"], "verify")
+            assert "Exit code: 0" in feedback[1] and "Pytest failures" not in feedback[1]
+            return "The repetition test passed."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and step == 0 and body.get('executed'):
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + ("\n[wairu.plugins.shell]\nmanaged_foreground=true\n" if managed else ""))
+        common = [*flags[:2], "--output-format", "jsonl", "--model", f"deepseek:{fixture.MODEL}",
+                  "--allowed-tools", "run_command,edit_file,write_file"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "--require-check", command,
+                             "--check-tail-lines", "1", "-p", "Repair the failure reported by the required check."],
+            env, workspace, 45,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (stdout, stderr, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        [record] = turn.results.values()
+        result = record["result"]
+        details = result["result"]["pytest_failure_details"]
+        [failure] = details["failures"]
+        assert failure["test"] == node and failure["state"] == ("error" if managed else "failed")
+        assert details["missing_imports"] == (["chess_rules"] if managed else [])
+        artifact = result["output_artifacts"]["stdout"]["artifact_id"]
+        (turn.output_directory / (artifact.replace("-", "") + ".bin")).rename(tmp_path / artifact)
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 65)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 4, (stdout, stderr, script.failures)
+        assert json.loads(stdout.splitlines()[-1])["result"]["required_check"]["status"] == "passed"
+        assert module.read_text() == "REPETITIONS = 5\n"
+
+
 @pytest.mark.parametrize(("reopen", "reader"), [
     (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
 ], ids=["live-only", "whole-file", "numbered-page"])

@@ -6,7 +6,10 @@ import shlex
 from posixpath import basename
 
 from wairu.sessions.local_process import valid_output_tail_lines
-from wairu.sessions.pytest_output import PYTEST_SUMMARY_OUTCOMES, pytest_output_rows, pytest_summary_counts
+from wairu.sessions.pytest_output import (
+    PYTEST_FAILURE_DETAILS, PYTEST_SUMMARY_OUTCOMES, captured_pytest_failure_details,
+    pytest_output_rows, pytest_summary_counts,
+)
 from wairu.sessions.tool_outcomes import shell_exit_details
 
 _TAIL_CHARS = 64 * 1024
@@ -99,14 +102,18 @@ def _summary_counts(payload: dict) -> dict:
     return summaries
 
 
-def retain_test_counts(payload: dict, captured: dict) -> dict:
-    """Save terminal counts only when they change the preview's interpretation."""
-    if payload.get("timed_out") or not captured:
+def retain_test_observations(payload: dict, captured: dict, *, capture_pytest_failures: bool = False) -> dict:
+    """Retain counts missing from the preview and bounded failure identities."""
+    if payload.get("timed_out"):
         return payload
-    counts = _summary_counts({**payload, **captured})
-    if counts != _summary_counts(payload):
-        return {**payload, CAPTURED_TEST_COUNTS: counts}
-    return payload
+    output = {**payload, **captured}
+    evidence = {}
+    if captured and (counts := _summary_counts(output)) != _summary_counts(payload):
+        evidence[CAPTURED_TEST_COUNTS] = counts
+    if capture_pytest_failures and payload.get("returncode") in (1, 2):
+        if details := captured_pytest_failure_details(output):
+            evidence[PYTEST_FAILURE_DETAILS] = details
+    return {**payload, **evidence} if evidence else payload
 
 
 def valid_captured_test_counts(summaries) -> bool:
