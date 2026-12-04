@@ -1442,6 +1442,13 @@ def _valid_retained_proposal(calls, *, catalog, exclusive, typed=False, schema_l
 
 _TOOL_PROPOSAL_REJECTION = "llmcore_tool_proposal_rejection"
 _TOOL_PROPOSAL_ISSUE = "llmcore_tool_proposal_issue"
+# [wairu.protocol] tools_disabled_stream_rejection: plain host diagnostic
+# published instead of any unsolicited native proposal or its prose when a
+# tools-disabled summary stream ends in a verified rejection receipt.
+_TOOLS_DISABLED_REJECTION_DIAGNOSTIC = (
+    "The recorded model proposed a native tool call after the tools were disabled. "
+    "The unsolicited proposal was rejected without approval, execution, or feedback."
+)
 _TRUNCATED_NATIVE_TOOL_STREAM = "llmcore_truncated_native_tool_stream"
 _TOOL_REPAIR_PROMPT = (
     "Your last native tool proposal was rejected before any call was executed. "
@@ -3866,6 +3873,43 @@ class ToolDispatcher:
             reply = saved or (self._stream_completion if not cached else None)
             finish_reason = cached.get("stream_finish_reason") if cached else getattr(reply, "stream_finish_reason", None)
             tool_rejection = cached.get("tool_rejection") if cached else None
+            # [wairu.protocol] tools_disabled_stream_rejection: consume a
+            # verified llmcore rejection receipt on a tools-disabled round
+            # (empty active catalog).  The step stays a rejected model step
+            # with a plain host diagnostic: no approval, tool feedback, tool
+            # effect, automatic resend, or hidden repair may result from the
+            # unsolicited call, and the required-check outcome keeps its
+            # precedence over the model output.  A tool_calls finish without
+            # a rejection receipt stays unconfirmed.
+            if (
+                not cached and reply is not None and not worker_turn
+                and not llmcore_tools
+                and finish_reason == "tool_calls"
+            ):
+                rejection_metadata = reply.assistant.metadata
+                tools_disabled_rejection = rejection_metadata.get(_TOOL_PROPOSAL_REJECTION)
+                # The same decision applies to a completion that was already
+                # saved before an interruption and is recovered by lookup:
+                # zero assistant calls plus the exact rejection marker and a
+                # valid issue reconcile to the plain diagnostic, whether the
+                # reply arrived live or was already saved.
+                if (
+                    tools_disabled_rejection == "rejected"
+                    and not reply.assistant.tool_calls
+                ):
+                    tool_rejection = {"reason": tools_disabled_rejection, "repair": False}
+                    disabled_issue = rejection_metadata.get(_TOOL_PROPOSAL_ISSUE)
+                    if valid_tool_proposal_issue(disabled_issue):
+                        tool_rejection["issue"] = disabled_issue
+                    response_text = _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+                    rejected_round = True
+                    if self._recorder:
+                        self._recorder.round_rejected(issue=tool_rejection.get("issue"))
+                elif reply.assistant.tool_calls:
+                    raise UnsettledTurn(
+                        "provider_outcome_unknown",
+                        "The recorded model stream proposed unadvertised tools",
+                    )
             if repair_tools and not cached and _round < max_tool_rounds and llmcore_tools:
                 metadata = reply.assistant.metadata if reply else {}
                 if not metadata.get(_TOOL_PROPOSAL_REJECTION) and receipts is None and self._assistant_message_id:
@@ -4426,6 +4470,10 @@ class ToolDispatcher:
         elif empty_synthesis:
             response_text, stop = EMPTY_SYNTHESIS_NOTICE, TOOL_SYNTHESIS_EMPTY
         else:
+            # The durable stop stays TOOL_REJECTED: the journal's turn.closed
+            # validator derives it from the typed final rejected step.  The
+            # required-check exit-code precedence is a CLI choice made where
+            # the command emits its result.
             stop = TOOL_REJECTED if tool_rejection else None
         return ToolTurnResult(
             response_text=response_text,
@@ -4823,6 +4871,30 @@ class ToolDispatcher:
                     ):
                         prepared_options = {**prepared_options, "route_options": {
                             **prepared_options.get("route_options", {}), "accept_truncated_tool_stream": True,
+                        }}
+                    # [wairu.protocol] tools_disabled_stream_rejection: opt the
+                    # ordinary recorded direct unguarded headless finalization
+                    # with no available tools into llmcore's verified rejection
+                    # receipt for a fully drained tool_calls finish.  A
+                    # tool-free request on the configured native tool
+                    # protocol rides the native tools transport, so the
+                    # admitted empty catalog is recognized on both text and
+                    # native tools transports.  Guarded,
+                    # worker, interactive, recovery, and replayed resends keep
+                    # the legacy boundaries; old llmcore without the keyword is
+                    # never told about it.
+                    if (
+                        transport in ("text", "tools") and completion and not worker_turn
+                        and not receipts.interactive
+                        and not prepared_options.get("tools")
+                        and self._spend_guard is None and self._member_route is None
+                        and owner_retry is None and not retired
+                        and prepared_options.get("context_recovery") is None
+                        and _accepts_kwarg(self._llmcore.chat, "accept_tools_disabled_stream_rejection")
+                    ):
+                        prepared_options = {**prepared_options, "route_options": {
+                            **prepared_options.get("route_options", {}),
+                            "accept_tools_disabled_stream_rejection": True,
                         }}
                     live = (
                         publish_live_response(receipts.journal.path, receipts.id, receipts.tail)

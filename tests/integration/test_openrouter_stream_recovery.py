@@ -482,6 +482,118 @@ def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_pa
     ]
 
 
+@pytest.mark.parametrize("fault,check_exit", [
+    ("valid", 7), ("rejected", 7), ("missing-terminal", 7), ("rejected", 0),
+])
+def test_tools_disabled_stream_rejection_keeps_the_required_check(tmp_path, monkeypatch, fault, check_exit):
+    pytest.importorskip("openrouter")
+    from inspect import signature
+
+    from llmcore import LLMCore
+    from wairu.sessions.tool_dispatch import _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+
+    if fault != "valid" and "accept_tools_disabled_stream_rejection" not in signature(LLMCore.chat).parameters:
+        pytest.skip("Requires llmcore tools-disabled stream rejection receipts")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    unsolicited = ("unsolicited-call", "edit_file", {
+        "path": "quote.py", "old_string": "ready = True", "new_string": "ready = False",
+    })
+
+    def completion(body, answer):
+        summary = not body.get("tools")
+        if summary and fault != "valid":
+            return stream_response(body, unsolicited, fault=None if fault == "rejected" else "missing-terminal",
+                                   repeat_finish=True)
+        return stream_response(body, answer, fault=None, repeat_finish=True)
+
+    monkeypatch.setattr(replacement, "completion", completion)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    marker = workspace / "verifier-ran"
+    command = f"exec {shlex.quote(sys.executable)} -B -c " + shlex.quote(
+        "from pathlib import Path; Path('verifier-ran').open('a').write('once\\n'); "
+        f"print({('the verifier found a mismatch' if check_exit else 'the verifier passed')!r}); "
+        f"raise SystemExit({check_exit})",
+    )
+
+    class Script:
+        lock = Lock()
+        requests = []
+        failures = []
+
+        def answer(self, body):
+            assert body["max_tokens"] == 8192
+            if len(self.requests) == 1:
+                return "inspect-quote", "read_file_lines", {"path": "quote.py"}
+            if len(self.requests) == 2:
+                [verifier] = body["tools"]
+                assert verifier["function"]["name"] == "run_command"
+                assert verifier["function"]["parameters"]["properties"]["command"]["enum"] == [command]
+                return "required-verifier", "run_command", {"command": command}
+            assert len(self.requests) == 3 and not body.get("tools")
+            if fault == "valid":
+                return "The required check found a mismatch and exited with code 7." if check_exit \
+                    else "The required check passed."
+            return unsolicited
+
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        env["XDG_DATA_HOME"] = str(tmp_path / "data")
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+        ))
+        options = ["--model", f"openrouter:{MODEL}", "--engine", "lite", "--allowed-tools", "run_command",
+                   "--max-tool-rounds", "2", "--output-format", "jsonl", "--require-check", command,
+                   "--reserve-check-round", "--pin-task", "-p", "Inspect and verify the checkout."]
+        result = subprocess.run(
+            [str(entry), "--config", str(profile), *options],
+            cwd=workspace, env=env, text=True, capture_output=True, timeout=35,
+        )
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        if fault == "missing-terminal":
+            assert result.returncode == 1, (result.stderr, script.failures)
+            assert "provider_outcome_unknown" in result.stdout
+        else:
+            if check_exit:
+                assert result.returncode == 9, (result.stderr, script.failures)
+                final = frames[-1]["result"]
+                assert final["response"] == (
+                    "The required check found a mismatch and exited with code 7." if fault == "valid"
+                    else _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+                )
+                assert final["required_check"]["status"] == "failed" and final["required_check"]["exit_code"] == 7
+            else:
+                # A passed required check keeps the durable tool rejection
+                # exit (7) with its passed check still present.
+                assert result.returncode == 7, (result.stderr, script.failures)
+                final = frames[-1]["result"]
+                assert final["response"] == _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+                assert final["required_check"]["status"] == "passed"
+                assert final["tool_stop"] == "invalid_tool_proposal"
+            assert not any(frame["type"] == "tool.proposed" and frame["step"] == 2 for frame in frames)
+            assert "ready = False" not in json.dumps(frames)
+            # A normal resume of the closed result replays the same
+            # verification record without sending more model requests.
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [closed_turn] = journal.streams(str(workspace), "coding")
+            resumed = subprocess.run(
+                [str(entry), "--config", str(profile), "--output-format", "jsonl",
+                 "--resume-turn", closed_turn["id"]],
+                cwd=workspace, env=env, text=True, capture_output=True, timeout=35,
+            )
+            assert resumed.returncode == (9 if check_exit else 7), (resumed.stderr, script.failures)
+            replay = [json.loads(line) for line in resumed.stdout.splitlines()]
+            assert replay[-1]["result"]["required_check"] == final["required_check"]
+            assert replay[-1]["result"]["response"] == final["response"]
+    assert len(script.requests) == 3 and not script.failures
+    assert marker.read_text() == "once\n"
+    assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+
+
 @pytest.mark.parametrize("mode", ["live", "reopen", "older-host"])
 def test_recorded_edit_feedback_shows_the_removed_line_before_verification(tmp_path, monkeypatch, mode):
     pytest.importorskip("openrouter")

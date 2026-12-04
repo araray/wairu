@@ -753,7 +753,8 @@ def print_command(
                         recorder.receipt("turn.replayed", receipts.tail)
                     if stream:
                         stream.replayed = True
-                    exit_code = _emit_headless(receipts.closed, output_format, stream)
+                    exit_code = _emit_headless(receipts.closed, output_format, stream,
+                                               empty_catalog_rejection=_empty_catalog_rejection(receipts))
                     return exit_code
                 if key_from_dotenv is not None and ("headless_route" not in receipts.opened or receipts.budget_id):
                     raise ValueError("--key-from-dotenv requires a recorded direct provider route to resume.")
@@ -1606,7 +1607,8 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
                     and not answer.get("response_validation", {}).get("reason"):
                 payload["verified_completion"] = marker
             await _record_headless_result(receipts, payload)
-        return _emit_headless(payload, output_format, stream)
+        return _emit_headless(payload, output_format, stream,
+                              empty_catalog_rejection=_empty_catalog_rejection(receipts))
     print(answer["response"])
     if turn.tool_round_limit_reached:
         print(tool_limit_notice(turn.tool_round_limit_reached), file=sys.stderr)
@@ -1687,7 +1689,37 @@ async def _record_headless_result(receipts, payload):
     await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
 
 
-def _emit_headless(payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None) -> int:
+def _empty_catalog_rejection(receipts) -> bool:
+    """Whether the terminal saved step is a verified tools-disabled rejection.
+
+    The journal's turn.closed validator derives the durable TOOL_REJECTED
+    stop from the typed final rejected step; this inspects the same saved
+    receipt (exact issue code, zero callable tools, and the deterministic
+    host diagnostic) so the CLI can prefer the required-check exit code
+    where the command emits its result, without changing the closed format.
+    """
+    if receipts is None:
+        return False
+    from wairu.sessions.tool_dispatch import _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+
+    step = receipts.steps.get(max(receipts.steps, default=-1), {})
+    rejection = step.get("tool_rejection")
+    issue = rejection.get("issue") if isinstance(rejection, dict) else None
+    return (
+        isinstance(rejection, dict)
+        and rejection.get("reason") == "rejected"
+        and rejection.get("repair") is False
+        and isinstance(issue, dict)
+        and issue.get("code") == "unadvertised_tool"
+        and not step.get("calls")
+        and step.get("text") == _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
+    )
+
+
+def _emit_headless(
+    payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None,
+    *, empty_catalog_rejection: bool = False,
+) -> int:
     validation = payload.get("response_validation", {})
     invalid = validation.get("status") == "invalid_response"
     if invalid:
@@ -1719,6 +1751,8 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
     stop_code = _tool_stop_code(payload.get("tool_stop"))
     if stop_code == EXIT_TOOL_STALLED and _verified_completion(payload):
         return EXIT_OK
+    if stop_code == EXIT_TOOL_REJECTED and empty_catalog_rejection and check and check["status"] == "failed":
+        return EXIT_REQUIRED_CHECK_FAILED
     if stop_code == EXIT_OK and check and check["status"] != "passed":
         return EXIT_REQUIRED_CHECK_FAILED
     return stop_code
