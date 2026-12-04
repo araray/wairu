@@ -32,6 +32,7 @@ Security
 from __future__ import annotations
 
 import asyncio
+import importlib.machinery
 import importlib.util
 import logging
 import math
@@ -149,6 +150,25 @@ SYMBOL_RANGE_DESCRIPTION = (
     " Use an `anchor` with `before`/`after` or a numbered range for other reads. Reuse next_read"
     " to continue the pinned revision."
 )
+ECMASCRIPT_SYMBOL_RANGE_DESCRIPTION = (
+    "Read known Python, JavaScript and TypeScript declarations with `symbol`: one exact"
+    " case-sensitive short or qualified name, e.g. {\"path\":\"src/module.py\",\"symbol\":\"Class.method\"}"
+    " or {\"path\":\"src/app.tsx\",\"symbol\":\"UI.Panel.render\"}. `symbol.start_line` and"
+    " `symbol.end_line` describe the full declaration span even if the page is truncated."
+    " Use an `anchor` with `before`/`after` or a numbered range for other reads. Reuse next_read"
+    " to continue the pinned revision."
+)
+SYMBOL_PROPERTY_DESCRIPTION = (
+    'One exact case-sensitive short or qualified declaration name, e.g. "UI.Panel.render".'
+)
+_ECMASCRIPT_SUFFIXES = frozenset({
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx",
+})
+_ECMASCRIPT_LABELS = {
+    "javascript": "JavaScript",
+    "typescript": "TypeScript",
+    "tsx": "TypeScript",
+}
 _SYMBOL_PARSE_BYTES = 512 * 1024
 
 
@@ -205,6 +225,27 @@ def _reader_lines_for_ast_span(source: str, start_line: int, end_line: int) -> t
     return start, end
 
 
+def _reader_rows_for_byte_span(payload: bytes, start_byte: int, end_byte: int) -> tuple[int, int]:
+    """Map an exact source byte span onto numbered-read rows.
+
+    Numbered reads split ``LINE_BREAK_RE`` boundaries (CRLF and the Unicode
+    and control separators), so decode the byte prefixes and count those
+    boundaries instead of trusting raw physical rows.  An exclusive end that
+    lands after a line break points at the last occupied row.
+    """
+    start_prefix = payload[:start_byte].decode("utf-8")
+    start = 1 + sum(1 for _ in LINE_BREAK_RE.finditer(start_prefix))
+    end_prefix = payload[:end_byte].decode("utf-8")
+    rows = 1
+    last_break_end = 0
+    for ending in LINE_BREAK_RE.finditer(end_prefix):
+        rows += 1
+        last_break_end = ending.end()
+    if last_break_end and last_break_end == len(end_prefix):
+        rows -= 1
+    return start, rows
+
+
 def _python_structure_available() -> bool:
     try:
         return importlib.util.find_spec("semantiscan") is not None
@@ -212,10 +253,41 @@ def _python_structure_available() -> bool:
         return False
 
 
-def file_range_parameters(*, anchored=True, symbol=False):
+def _ecmascript_symbols_available() -> bool:
+    """Whether the ECMAScript producer module and a grammar are importable.
+
+    Resolves module specs without executing the producer module, so tool
+    advertisement stays cheap and older Semantiscan releases without
+    ``semantiscan.analysis.declarations`` keep the Python-only catalog even
+    when tree-sitter grammars are installed.
+    """
+    try:
+        if importlib.util.find_spec("tree_sitter") is None:
+            return False
+        if (importlib.util.find_spec("tree_sitter_javascript") is None
+                and importlib.util.find_spec("tree_sitter_typescript") is None):
+            return False
+        parent_spec = importlib.util.find_spec("semantiscan")
+        if parent_spec is None or not parent_spec.submodule_search_locations:
+            return False
+        analysis_spec = importlib.machinery.PathFinder.find_spec(
+            "analysis", parent_spec.submodule_search_locations)
+        if analysis_spec is None or not analysis_spec.submodule_search_locations:
+            return False
+        declarations_spec = importlib.machinery.PathFinder.find_spec(
+            "declarations", analysis_spec.submodule_search_locations)
+        return declarations_spec is not None
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def file_range_parameters(*, anchored=True, symbol=False, symbol_description=""):
     model = _SymbolFileRange if symbol else (_AnchoredFileRange if anchored else _FileRange)
+    schema = model.model_json_schema()
+    if symbol_description:
+        schema["properties"]["symbol"]["description"] = symbol_description
     return {"ranges": {
-        "type": "array", "items": model.model_json_schema(),
+        "type": "array", "items": schema,
         "minItems": 1, "maxItems": _RANGE_COUNT_LIMIT, "required": True,
     }}
 
@@ -257,7 +329,10 @@ class FilesPlugin(WairuPlugin):
         if not self.config.get("batch_reads", False):
             return [definition for definition in definitions if definition.name != READ_FILE_RANGES]
         batch = next(definition for definition in definitions if definition.name == READ_FILE_RANGES)
-        if _python_structure_available():
+        if _ecmascript_symbols_available():
+            batch.parameters = file_range_parameters(symbol=True, symbol_description=SYMBOL_PROPERTY_DESCRIPTION)
+            batch.description = ECMASCRIPT_SYMBOL_RANGE_DESCRIPTION
+        elif _python_structure_available():
             batch.parameters = file_range_parameters(symbol=True)
             batch.description = SYMBOL_RANGE_DESCRIPTION
         else:
@@ -744,49 +819,102 @@ class FilesPlugin(WairuPlugin):
         pinned = getattr(getattr(self, "worker_checkout", None), "read_revision", None)
         if any(expected and expected != revision for expected in (expected_revision, pinned)):
             return {"error": "File revision changed. Start a new read to inspect the current file."}
-        if resolved.suffix not in (".py", ".pyi"):
-            return {"error": f"Symbol lookup reads Python declarations only (.py or .pyi), not: {path}",
-                    "code": "symbol_language_unsupported"}
+        if resolved.suffix in (".py", ".pyi"):
+            return self._locate_python_file_symbol(resolved, payload, symbol, revision, budget)
+        return self._locate_ecmascript_file_symbol(resolved, payload, symbol, revision, budget)
+
+    def _selected_symbol(self, entries, symbol: str, *, label: str, span_for) -> dict[str, Any]:
+        """Shared match, ambiguity and not-found selection over declaration entries.
+
+        ``span_for`` adapts an entry to reader rows; Python maps ast lines while
+        ECMAScript maps exact byte spans.  A failed map keeps the entry listed
+        with ``None`` rows and never leaks source text.
+        """
+        matches = [entry for entry in entries if symbol in (entry.name, entry.qualified_name)]
+        if not matches:
+            return {"error": f"The {label} symbol {symbol!r} was not found.", "code": "symbol_not_found"}
+        if len(matches) > 1:
+            spans = []
+            for entry in matches[:4]:
+                try:
+                    start, end = span_for(entry)
+                except ValueError:
+                    start = end = None
+                spans.append({"qualified_name": entry.qualified_name, "start_line": start,
+                              "end_line": end})
+            return {"error": f"The {label} symbol {symbol!r} matches more than one declaration. Use a qualified name.",
+                    "code": "symbol_ambiguous", "matches": spans}
+        found = matches[0]
+        try:
+            start, end = span_for(found)
+        except ValueError:
+            return {"error": "The symbol span could not be mapped onto numbered lines. "
+                             "Use a lexical or numbered read instead.",
+                    "code": "symbol_span_unmapped"}
+        return {"qualified_name": found.qualified_name, "start_line": start, "end_line": end}
+
+    def _locate_python_file_symbol(
+        self, resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
+    ) -> dict[str, Any]:
         try:
             source = payload.decode("utf-8-sig")
         except UnicodeDecodeError:
-            return {"error": "The file is not valid UTF-8, so symbol lookup refused it.", "code": "symbol_source_unavailable"}
+            return {"error": "The file is not valid UTF-8, so symbol lookup refused it.",
+                    "code": "symbol_source_unavailable"}
         try:
-            from semantiscan.analysis.structure import extract_python_structure
+            from semantiscan.analysis import extract_python_structure
         except (ImportError, OSError):
             return {"error": "Python symbol lookup requires the semantiscan package.",
                     "code": "symbol_parser_unavailable"}
         try:
             structure = extract_python_structure(source, str(resolved))
+            entries = structure.symbols
         except (SyntaxError, RecursionError, MemoryError, ValueError):
             return {"error": "The Python source could not be parsed for symbol lookup.",
                     "code": "symbol_parse_failed"}
-        if structure.import_sites is None:
-            return {"error": "The Python source could not be parsed for symbol lookup.", "code": "symbol_parse_failed"}
+        if entries is None or structure.import_sites is None:
+            return {"error": "The Python source could not be parsed for symbol lookup.",
+                    "code": "symbol_parse_failed"}
         budget.check()
-        matches = [entry for entry in structure.symbols if symbol in (entry.name, entry.qualified_name)]
-        if not matches:
-            return {"error": f"The Python symbol {symbol!r} was not found.", "code": "symbol_not_found"}
-        if len(matches) > 1:
-            spans = []
-            for entry in matches[:4]:
-                try:
-                    start, end = _reader_lines_for_ast_span(source, entry.start_line, entry.end_line)
-                except ValueError:
-                    start = end = None
-                spans.append({"qualified_name": entry.qualified_name, "start_line": start,
-                              "end_line": end})
-            return {"error": f"The Python symbol {symbol!r} matches more than one declaration. Use a qualified name.",
-                    "code": "symbol_ambiguous", "matches": spans}
-        found = matches[0]
+        selected = self._selected_symbol(
+            entries, symbol, label="Python",
+            span_for=lambda row: _reader_lines_for_ast_span(source, row.start_line, row.end_line),
+        )
+        return selected if "error" in selected else {**selected, "revision": revision}
+
+    def _locate_ecmascript_file_symbol(
+        self, resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
+    ) -> dict[str, Any]:
+        if resolved.suffix.lower() not in _ECMASCRIPT_SUFFIXES:
+            return {"error": f"The requested file type has no named symbol parser: {resolved}",
+                    "code": "symbol_language_unsupported"}
         try:
-            start, end = _reader_lines_for_ast_span(source, found.start_line, found.end_line)
-        except ValueError:
-            return {"error": "The symbol span could not be mapped onto numbered lines. "
-                             "Use a lexical or numbered read instead.",
-                    "code": "symbol_span_unmapped"}
-        return {"qualified_name": found.qualified_name, "start_line": start, "end_line": end,
-                "revision": revision}
+            # Both adapters import through the public semantiscan.analysis
+            # parent package so one warm import lock serves every worker.
+            from semantiscan.analysis import ecmascript_language, extract_ecmascript_declarations
+        except (ImportError, OSError):
+            return {"error": "Symbol lookup beyond Python requires the semantiscan package "
+                             "with its tree-sitter grammars.",
+                    "code": "symbol_parser_unavailable"}
+        language = ecmascript_language(str(resolved))
+        if language is None:
+            return {"error": f"The requested file type has no named symbol parser: {resolved}",
+                    "code": "symbol_language_unsupported"}
+        label = _ECMASCRIPT_LABELS.get(language, language)
+        try:
+            entries = extract_ecmascript_declarations(payload, language=language)
+        except (ImportError, OSError):
+            return {"error": f"{label} symbol lookup requires its tree-sitter grammar package.",
+                    "code": "symbol_parser_unavailable"}
+        except (ValueError, RecursionError, MemoryError):
+            return {"error": f"The {label} source could not be parsed for symbol lookup.",
+                    "code": "symbol_parse_failed"}
+        budget.check()
+        selected = self._selected_symbol(
+            entries, symbol, label=label,
+            span_for=lambda row: _reader_rows_for_byte_span(payload, row.start_byte, row.end_byte),
+        )
+        return selected if "error" in selected else {**selected, "revision": revision}
 
     def _locate_file_anchor(self, path: str, anchor: str, expected_revision: str, budget: SearchBudget) -> dict[str, Any]:
         try:
