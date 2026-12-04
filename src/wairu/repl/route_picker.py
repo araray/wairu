@@ -29,6 +29,8 @@ from wairu.repl.model_catalog import (
 
 _INSTANCE = re.compile(r"[\w.-]+")
 _PAGE = 24
+_DIM = "\x1b[2m"
+_DIM_RESET = "\x1b[22m"
 _CARD_LABELS = {"builtin": "bundled card", "user": "local card", "api": "API card"}
 _CAPABILITY_FILTERS = "has:tools, has:vision, has:schemas, has:reasoning"
 
@@ -857,6 +859,42 @@ def model_picker_request(session, argument: str) -> tuple[str | None, str | None
     return None
 
 
+def matching_provider_labels(names: Collection[str], query: str, labels: dict[str, str]) -> list[str]:
+    """Match case-insensitive words from the provider name or key status."""
+    terms = query.casefold().split()
+    return [
+        name for name in names
+        if all(term in f"{name} {labels.get(name, '')}".casefold() for term in terms)
+    ]
+
+
+def matching_route_references(rows: dict[str, LocalModelRoute], query: str) -> list[str]:
+    """Match model references plus their provider key status, keeping capability filters."""
+    terms = query.casefold().split()
+    required = {term.removeprefix("has:") for term in terms if term.startswith("has:")}
+    words = [term for term in terms if not term.startswith("has:")]
+    return [
+        reference for reference, row in rows.items()
+        if required.issubset(row.capabilities)
+        and all(term in f"{reference} {row.provider.credential_label}".casefold() for term in words)
+    ]
+
+
+def _ansi_prompt(prompt: Callable[..., Any]) -> Callable[[str], Any] | None:
+    """Return the ANSI formatter when this prompt renders terminal escape codes."""
+    owner = getattr(prompt, "__self__", None)
+    try:
+        from prompt_toolkit import PromptSession
+
+        if isinstance(owner, PromptSession):
+            from prompt_toolkit.formatted_text import ANSI
+
+            return ANSI
+    except (ImportError, TypeError):
+        return None
+    return None
+
+
 def matching_model_ids(models, query: str) -> list[str]:
     terms = query.casefold().split()
     return [model for model in models if all(term in model.casefold() for term in terms)]
@@ -870,12 +908,18 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
     if not worker and not key_menu and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
     async def choose(title: str, choices: Collection[str], *, labels=None, refresh=None, preview=None, notice="",
-                     query="", match=matching_model_ids) -> str | None:
+                     query="", match=matching_model_ids, subdued: Collection[str] = ()) -> str | None:
+        ansi = _ansi_prompt(prompt)
         matches = match(choices, query)
         offset = 0
         while True:
             visible = matches[offset:offset + _PAGE]
-            lines = [title, *(f"  {n}. {labels[row] if labels else row}" for n, row in enumerate(visible, 1))]
+            lines = [title]
+            for n, row in enumerate(visible, 1):
+                entry = f"  {n}. {labels[row] if labels else row}"
+                # Gray out missing-key providers when the terminal renders styles,
+                # and keep the numbered entry with its textual key label otherwise.
+                lines.append(f"{_DIM}{entry}{_DIM_RESET}" if ansi is not None and row in subdued else entry)
             if len(matches) > _PAGE:
                 lines.append(f"Showing {offset + 1}–{offset + len(visible)} of {len(matches)}"
                              " · :next / :prev page · Type part of a name to filter.")
@@ -885,7 +929,8 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 lines.append("Type ?MODEL to preview its model card.")
             if notice:
                 lines.append(notice)
-            reply = (await prompt("\n".join([*lines, "Number or search, blank cancels > "]))).strip()
+            message = "\n".join([*lines, "Number or search, blank cancels > "])
+            reply = (await prompt(ansi(message) if ansi is not None and _DIM in message else message)).strip()
             if not reply:
                 return None
             if reply.isascii() and reply.isdecimal() and len(reply) < 10 and 1 <= int(reply) <= len(visible):
@@ -926,10 +971,14 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         from wairu.repl.commands import console
 
         if instance is None:
-            providers = {row.name: str(row) for row in await provider_choices(session)}
+            rows = await provider_choices(session)
+            providers = {row.name: str(row) for row in rows}
             if not providers:
                 raise ValueError("No provider instances are configured.")
-            instance = await choose("Manage provider keys", providers, labels=providers)
+            instance = await choose("Manage provider keys", providers, labels=providers,
+                                    notice="Filter by name or key status, for example missing.",
+                                    match=lambda names, query: matching_provider_labels(names, query, providers),
+                                    subdued={row.name for row in rows if row.subdued})
         if instance is None:
             return
         try:
@@ -971,26 +1020,30 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 raise ValueError("No local models found. Use /model pick INSTANCE or /model INSTANCE:MODEL.")
             reference = await choose(
                 "Choose a vision model for the draft" if vision_required else "Find a model across providers",
-                rows, query=model_query or "", notice=f"Filter by {_CAPABILITY_FILTERS}.",
+                rows, query=model_query or "", notice=f"Filter by {_CAPABILITY_FILTERS} or key status.",
                 labels={key: f"{key} · {row.provider.credential_label}" for key, row in rows.items()},
-                match=matching_local_routes,
+                match=matching_route_references,
+                subdued={key for key, row in rows.items() if row.provider.subdued},
             )
             if reference is None:
                 return None
             provider, effort_model = rows[reference].provider.name, reference.split(":", 1)[1]
         if provider is None:
-            providers = {row.name: str(row) for row in await provider_choices(session)}
-            notice = ""
+            rows = await provider_choices(session)
+            providers = {row.name: str(row) for row in rows}
+            notice = "Filter by name or key status, for example environment or missing."
             if not worker:
                 providers[":add"] = "Add OpenAI-compatible endpoint (:add)"
-                notice = "Type :add to configure an endpoint."
+                notice += " Type :add to configure an endpoint."
             if provider_only:
                 providers[":keys"] = "Manage provider keys (:keys)"
                 notice += " Type :keys to manage credentials."
             if not providers:
                 raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
             provider = await choose("Choose a worker provider" if worker else "Choose a provider", list(providers),
-                                    labels=providers, notice=notice)
+                                    labels=providers, notice=notice,
+                                    match=lambda names, query: matching_provider_labels(names, query, providers),
+                                    subdued={row.name for row in rows if row.subdued})
             if provider is None:
                 return None
             if provider == ":keys":

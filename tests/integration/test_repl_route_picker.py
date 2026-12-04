@@ -1905,10 +1905,45 @@ async def test_provider_picker_orders_ready_instances_and_uses_provider_default(
 
     async def pick(text):
         assert text.index("openrouter · environment") < text.index("missing · missing · add key")
+        # Without terminal styling the rows keep numbered entries and the textual key label.
+        assert "\x1b" not in text
         return "1"
 
     selected = await choose_route(session, pick, provider_only=True)
-    assert selected.model == "fixture-default"
+    assert selected.model == "fixture-default", "the ready provider default stays selectable"
+
+
+async def test_classic_provider_picker_searches_key_status_and_dims_missing(monkeypatch):
+    """Classic pickers match key-status words and dim missing rows on real terminals."""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.formatted_text import to_formatted_text
+
+    session = picker_session(monkeypatch)
+    prompts = []
+
+    class FixtureSession(PromptSession):
+        async def prompt_async(self, text):
+            prompts.append(text)
+            merged = []
+            for style, value in to_formatted_text(text):
+                if merged and merged[-1][0] == style:
+                    merged[-1][1] += value
+                else:
+                    merged.append([style, value])
+            if len(prompts) == 1:
+                assert any("missing · missing · add key" in value and "dim" in style
+                           for style, value in merged)
+                assert any("openrouter · environment" in value and "dim" not in style
+                           for style, value in merged)
+                assert any("Filter by name or key status" in value for _, value in merged)
+                return "environment"
+            assert any("openrouter · environment" in value and "dim" not in style
+                       for style, value in merged)
+            assert not any("missing · missing · add key" in value for _, value in merged)
+            return ""
+
+    assert await choose_route(session, FixtureSession().prompt_async, provider_only=True) is None
+    assert len(prompts) == 2
 
 
 async def test_preferred_provider_model_survives_reopen_and_stays_bound_to_destination(tmp_path, monkeypatch, capsys):
