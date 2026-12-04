@@ -2080,6 +2080,7 @@ class REPLSession:
             runtime = getattr(self._llmcore, "config", None)
             defaults = runtime.get("llmcore", {}) if callable(getattr(runtime, "get", None)) else {}
             bootstrap = {key: defaults.get(f"default_{key}") for key in ("provider", "model")}
+            key_route = self._interactive_key_route(options) if not budget_fields else None
             await receipts.open_interactive(
                 submission=submission,
                 reference_dirs=self._reference_dirs,
@@ -2090,6 +2091,7 @@ class REPLSession:
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
                 **response_fields,
                 **({"llmcore_bootstrap": bootstrap} if valid_llmcore_bootstrap(bootstrap) else {}),
+                **({"interactive_key_route": key_route} if key_route is not None else {}),
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
@@ -2153,6 +2155,24 @@ class REPLSession:
                 receipts, **({"draft_context": tracked} if tracked is not None else {}),
             ))
             return await self._drive_recorded_turn(receipts, recorder, spending=spending)
+
+    def _interactive_key_route(self, options: dict) -> dict[str, str] | None:
+        """Pin the destination of a credential-file compatible direct request."""
+        from wairu.credentials import CredentialError, launch_key_destination
+        from wairu.repl.model_catalog import provider_config_scope
+
+        provider, model = options.get("provider"), options.get("model")
+        if options.get("manual_route") is not True or not provider or not model:
+            return None
+        if (provider, model) != (self.provider, self.model):
+            return None
+        if not (scope := provider_config_scope(self._llmcore, provider)):
+            return None
+        try:
+            destination = launch_key_destination(self._llmcore.config, provider)
+        except CredentialError:
+            return None
+        return {"provider": provider, "scope": scope, "destination": destination}
 
     @asynccontextmanager
     async def _capture_recorded_turn(self, receipts: CodingReceipts, *, draft_context=None):

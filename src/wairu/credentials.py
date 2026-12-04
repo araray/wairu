@@ -1003,7 +1003,7 @@ def load_launch_provider_key(
             raise CredentialError(str(exc)) from None
     binding, settings = _require_binding(_provider_settings(session, config=config), instance)
     if expected_destination is not None and binding.fingerprint != expected_destination:
-        raise CredentialError("The saved provider destination changed. Restore it or start a new swarm.")
+        raise CredentialError("The saved provider destination changed. Restore the original provider configuration.")
     if existing := _existing_source(binding, settings):
         raise CredentialError(f"Clear the {existing} credential for {instance} before using --key-from-dotenv.")
     key = _read_dotenv_key(*source)

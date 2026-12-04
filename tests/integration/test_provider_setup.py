@@ -208,6 +208,114 @@ def test_interactive_dotenv_key_stays_private_across_named_route_reopen(tmp_path
         assert all(secret.encode() not in path.read_bytes() for secret in (selected, ambient, unused))
 
 
+@pytest.mark.parametrize("selector", ["--resume-turn", "--continue"])
+def test_interactive_dotenv_resume_uses_pinned_provider_before_reading_key_file(tmp_path, monkeypatch, selector):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    model = "team/chess"
+    key = "fixture-resume-provider-key"
+    received = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                received.append((self.path, self.headers.get("Authorization")))
+            return parsed
+
+    class Review(Script):
+        def answer(self, body):
+            assert body["model"] == model
+            if len(self.requests) == 1:
+                return "check-file", "read_file_lines", {"path": "review.txt", "offset": 1, "limit": 1}
+            assert "original read evidence" in str(replacement.native_feedback(body["messages"], "check-file"))
+            return "Recovered the exact file read."
+
+    cut_after_read = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, command, **body):
+    await original(self, kind, command, **body)
+    if kind == "tool.result" and body["result"]["tool_name"] == "read_file_lines":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "review.txt").write_text("original read evidence\n")
+    with replacement.serve(script := Review()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        original = (
+            f'[llmcore]\ndefault_provider="glm"\n[providers.glm]\ntype="openrouter"\n'
+            f'base_url="{base}/bound/v1"\ndefault_model="{model}"\napi_key_env_var="OPENROUTER_API_KEY"\n'
+            f'[storage.vector]\ntype=""\n[storage.session]\ntype="json"\npath="{tmp_path / "sessions"}"\n'
+            '[embedding]\nenabled=false\n[wairu.protocol]\ntool_loop="coding"\nstream_tools=false\n'
+        )
+        profile.write_text(original)
+        keyfile = tmp_path / "operator keys.env"
+        keyfile.write_text(f"SELECTED_KEY={key}\n")
+        source = ["--key-from-dotenv", str(keyfile), "SELECTED_KEY"]
+        base_args = ["--config", str(profile), "run", "--no-tui"]
+        interrupted = [sys.executable, "-c", cut_after_read, *base_args, "--session", "owner",
+                       "--model", f"glm:{model}", *source]
+        with Peer(interrupted, env, workspace, 45, tmp_path / "interrupted.log") as peer:
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"Read review.txt and report its first line.\r")
+            assert peer.process.wait(timeout=25) == -signal.SIGKILL
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        assert turn.opened["interactive_key_route"]["provider"] == "glm"
+        assert turn.closed is None and len(turn.results) == 1 and len(script.requests) == 1
+        checkpoint = list(received)
+        exact_turn = [*base_args, "--resume-turn", turn.id]
+        resume = exact_turn if selector == "--resume-turn" else [*base_args, "--continue"]
+
+        profile.write_text(original.replace("/bound/v1", "/changed/v1"))
+        missing_source = ["--key-from-dotenv", str(tmp_path / "missing.env"), "SELECTED_KEY"]
+        code, expired, stdout, stderr = replacement.invoke(entry, [*resume, *missing_source], env, workspace, 20)
+        assert code and not expired and b"different provider configuration" in stdout + stderr
+        assert received == checkpoint
+        profile.write_text(original)
+
+        code, expired, stdout, stderr = replacement.invoke(
+            entry, [*exact_turn, "--model", f"glm:{model}", *missing_source], env, workspace, 20,
+        )
+        assert code and not expired and b"Omit route options" in stdout + stderr
+        assert received == checkpoint
+
+        with Peer([str(entry), *resume, *source], env, workspace, 60, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Recovered the exact file read.")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    turn.load()
+    assert turn.closed["response"] == "Recovered the exact file read."
+    assert len(turn.results) == 1 and len(script.requests) == 2 and not script.failures
+    assert all(path.startswith("/bound/v1/") and auth == f"Bearer {key}" for path, auth in received)
+    assert all(key.encode() not in path.read_bytes() for path in tmp_path.glob("*.log"))
+
+
 def test_headless_dotenv_key_is_bound_to_the_recorded_provider(tmp_path, monkeypatch):
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():

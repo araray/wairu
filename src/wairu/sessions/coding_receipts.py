@@ -1052,6 +1052,19 @@ class CodingReceipts(JournalWriter):
                 or not valid_llmcore_bootstrap(body["llmcore_bootstrap"])
             ):
                 raise ValueError("Invalid recorded provider bootstrap defaults")
+            if "interactive_key_route" in body:
+                key_route, options = body["interactive_key_route"], body.get("options", {})
+                if (
+                    self.stream_category != "coding" or not body.get("parent_session") or "budget_id" in body
+                    or not isinstance(key_route, dict) or key_route.keys() != {"provider", "scope", "destination"}
+                    or not isinstance(options, dict) or options.get("manual_route") is not True or not options.get("model")
+                    or not isinstance(key_route["provider"], str) or not key_route["provider"]
+                    or key_route["provider"] != options.get("provider") or key_route["provider"] != body.get("provider")
+                    or options["model"] != body.get("model")
+                    or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                           for digest in (key_route["scope"], key_route["destination"]))
+                ):
+                    raise ValueError("Invalid recorded interactive credential route")
             if "max_tool_rounds" in body and (
                 self.stream_category != "coding" or version == 1
                 or type(body["max_tool_rounds"]) is not int or body["max_tool_rounds"] < 0

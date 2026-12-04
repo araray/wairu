@@ -10285,6 +10285,11 @@ cleared before launch. Both the classic terminal and AVUI support the
 flag. Use it with an explicit route and `--resume SESSION_ID` when
 reopening a settled conversation.
 
+For a recorded direct Lite turn, `run --resume-turn TURN_ID` and the
+same key-file flag reopen the turn on its saved provider. Use the
+original profile. The launcher checks the saved destination before
+reading the file. Older turns can supply the key through `/auth session`.
+
 ### Use a named dotenv key for one headless launch
 
 ```sh
