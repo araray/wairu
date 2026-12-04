@@ -276,10 +276,12 @@ class SwarmInspector(AgentTaskActionService):
         )
         self.graph_hint = Label("↑↓ Select · Enter Details · Ctrl+Q Quit")
         self.graph_shortcuts = Label("")
-        self.root = Stack(self.graph, self.status, self.graph_hint, self.graph_shortcuts, self.wake_dialog,
-                          self.peer_dialog, self.worker_reads, self.peer_picker, self.live_dialog)
-        self.composer = None
         self.composer_hint = Label("")
+        self.recovery_hint = Label("")
+        self.recovery_hint_text = ""
+        self.root = Stack(self.graph, self.status, self.graph_hint, self.graph_shortcuts, self.wake_dialog,
+                          self.peer_dialog, self.worker_reads, self.peer_picker, self.live_dialog, self.recovery_hint)
+        self.composer = None
         self._layout_roster()
         self.surface = _InspectorSurface(self.root, self._graph_key)
         self.surface.set_tracks([Length.fill()])
@@ -289,6 +291,7 @@ class SwarmInspector(AgentTaskActionService):
     def _layout_roster(self):
         self.root.set_tracks([
             Length.fill(), *([Length.cells(1)] * 3), *([Length.cells(0)] * 5),
+            Length.cells(1 if self.recovery_hint_text else 0),
             *([Length.cells(1), Length.cells(3)] if self.composer is not None else []),
         ])
 
@@ -305,10 +308,15 @@ class SwarmInspector(AgentTaskActionService):
             tree.mount(self.root, self.composer)
         self._layout_roster()
 
+    def _set_recovery_hint(self, text):
+        if text == self.recovery_hint_text:
+            return
+        self.recovery_hint_text = text
+        self.recovery_hint.set_text(text)
+        self._layout_roster()
+
     def _composer_commands(self, view):
         commands = ["/usage"] if self._permits(_USAGE) else []
-        if self._permits(_RECOVERY):
-            commands.append("/recovery [--member N ...]")
         if self._permits(_DISPATCH) and (action := view.get("dispatch_action")):
             commands.append(f"/{action}")
         retry = "/retry GEN CURSOR MEMBER …"
@@ -1644,10 +1652,12 @@ class SwarmInspector(AgentTaskActionService):
             can_message = bool(view.get("steering") and view["eligible"] and self._permits("swarm.steer.member"))
         else:
             can_message = has_worker and self._can_draft_worker_message()
-        if self.composer is None and (commands or can_message or _PEER_APPLY in optional):
+        if self.composer is None and (commands or can_message or _PEER_APPLY in optional
+                                      or self._permits(_RECOVERY)):
             self._show_composer()
         if self.composer is not None:
             self.composer_hint.set_text(" · ".join(("Tab", *commands)))
+        self._set_recovery_hint("/recovery · recover interrupted workers" if self._permits(_RECOVERY) else "")
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
@@ -1763,6 +1773,7 @@ class SwarmInspector(AgentTaskActionService):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.read_error = True
             self.composer_hint.set_text("Host unavailable")
+            self._set_recovery_hint("")
             if self.connection is None and self.last_roster is None:
                 raise
             if self.connection and self._unconfirmed_peer_plans:
