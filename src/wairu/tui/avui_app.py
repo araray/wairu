@@ -318,6 +318,8 @@ class WairuAvui:
         self.foreground_job_id = None
         self._running_tools: dict[asyncio.Task, tuple[str, str]] = {}
         self.turn: asyncio.Task | None = None
+        self._held_slash_command = None
+        self._held_slash_status = ""
         self._recorded_turn: _RecordedTurn | None = None
         self._model_request: _ModelRequest | None = None
         self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
@@ -1157,7 +1159,7 @@ class WairuAvui:
                 self._send_chat_draft(draft, done)
             return
         elif self.turn is not None and not self.turn.done():
-            self.notices.waiting("Turn in progress. Press Enter to retry.")
+            self._hold_busy_slash_command(draft)
             done(False, "Turn in progress")
             return
         elif token == "resume-turn" and self._staged_images():
@@ -2744,7 +2746,35 @@ class WairuAvui:
         cursor = len("".join(graphemes(draft)[:self.composer.cursor.grapheme]))
         return slash_completion_prefix(draft, cursor)
 
+    def _hold_busy_slash_command(self, draft):
+        """Keep a slash draft from a busy turn and cue the operator without dispatching."""
+        owner = self.turn
+        if owner is None or owner.done():
+            return
+        if self._held_slash_command is None:
+            self._held_slash_status = self.status.text
+        self._held_slash_command = (draft, owner)
+        self.status.set_text("Command kept · Wait for the turn to finish")
+        self.notices.waiting("Command kept · Wait for the turn to finish")
+
+    def _discard_held_slash_command(self):
+        if self._held_slash_command is None:
+            return
+        self._held_slash_command = None
+        if self.status.text in {"Command kept · Wait for the turn to finish", "Command kept · Enter runs it"}:
+            self.status.set_text(self._held_slash_status)
+        if self.live_activity.text == "Command kept · Enter runs it":
+            self.live_activity.set_text("")
+            self._layout_chat()
+
+    def _held_slash_ready(self):
+        held = self._held_slash_command
+        return (not self._closing and held is not None and held[1].done()
+                and self.turn is held[1] and self.composer.value == held[0])
+
     def _composer_changed(self, _change):
+        if self._held_slash_command is not None and self.composer.value != self._held_slash_command[0]:
+            self._discard_held_slash_command()
         if self.composer.value or self._prediction_hint is not None:
             self._cancel_prediction()
         tree = self.composer.tree
@@ -4143,14 +4173,21 @@ class WairuAvui:
             self.notices.announce(summary)
 
     def _show_live_activity(self):
+        held = self._held_slash_command
+        if held is not None and (self._closing or self.turn is not held[1] or self.composer.value != held[0]):
+            self._discard_held_slash_command()
         label = ""
         if self.turn is not None and not self.turn.done() and self.pending is None and self.pending_question is None:
             label = self._terminal_activity(compact=True).label
+        if not label and self._held_slash_ready():
+            label = "Command kept · Enter runs it"
         if label != self.live_activity.text:
             changed_height = bool(label) != bool(self.live_activity.text)
             self.live_activity.set_text(label)
             if changed_height:
                 self._layout_chat()
+        if self._held_slash_ready() and self.status.text == "Command kept · Wait for the turn to finish":
+            self.status.set_text("Command kept · Enter runs it")
 
     def _terminal_activity(self, *, compact=False) -> TerminalActivity:
         chat = self._foreground_chat

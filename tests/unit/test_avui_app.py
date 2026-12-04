@@ -3745,6 +3745,79 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
         await run
 
 
+async def test_busy_slash_command_keeps_draft_until_ready():
+    release = asyncio.Event()
+    old_release = asyncio.Event()
+    session = ReviewSession()
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(80, 24))))
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        old_turn = asyncio.create_task(old_release.wait())
+        host.turn = old_turn
+        draft = "/undo"
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host.composer.value == draft
+        assert host._held_slash_command == (draft, host.turn)
+        assert host.status.text == "Command kept · Wait for the turn to finish"
+        assert "Command kept · Wait for the turn to finish" in host.notices.history_text()
+
+        # Editing the draft drops the marker and its visible cue.
+        host.composer.set_text("edited")
+        assert host._held_slash_command is None
+        assert "Command kept" not in host.status.text
+        assert not host.live_activity.text
+
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host._held_slash_command == (draft, host.turn)
+
+        # Replacing the old owner with a new active turn keeps the newer draft
+        # and its owner together; the old task's completion settles nothing.
+        host.turn = asyncio.create_task(release.wait())
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host._held_slash_command == (draft, host.turn)
+
+        old_release.set()
+        await old_turn
+        host._show_live_activity()  # the 250 ms poll path
+        assert host._held_slash_command == (draft, host.turn)
+        assert host._held_slash_ready() is False
+        assert host.live_activity.text != "Command kept · Enter runs it"
+
+        # A final assistant message paints before the turn actually settles.
+        host.assistant_message("Final.")
+        await wait_for(lambda: any("Final." in b.content for b in host.model.blocks))
+        assert host._held_slash_ready() is False
+
+        calls = []
+
+        async def fake_process(text):
+            calls.append(text)
+
+        host._process = fake_process
+        release.set()
+        await wait_for(lambda: host.live_activity.text == "Command kept · Enter runs it")
+        assert host.status.text == "Command kept · Enter runs it"
+        assert calls == []  # readiness never auto-dispatches the retained draft
+
+        assert host.composer.submit()
+        await wait_for(lambda: calls == [draft])
+        assert host.composer.value == ""
+        assert host._held_slash_command is None
+        assert not host.live_activity.text
+    finally:
+        old_release.set()
+        release.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_historical_graph_addresses_a_successor_in_a_real_terminal(tmp_path, monkeypatch):
     import os
     import sys

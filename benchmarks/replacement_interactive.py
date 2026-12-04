@@ -417,7 +417,10 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
         if arm == "wairu" and decision == "allow" and not script.change_after_review:
             script.before_undo = fixture.grade(script.workspace, before, expected_artifacts=(script.counter.name,))
             peer.send(b"/undo\r")
-            peer.terminal(b"Reverted edit_file on")
+            marker = peer.terminal(b"Reverted edit_file on", "Command kept · Enter runs it".encode())
+            if marker == "Command kept · Enter runs it".encode():
+                peer.send(b"\r")
+                peer.terminal(b"Reverted edit_file on")
             expected = {**before, script.counter.name: script.before_undo["after"][script.counter.name]}
             script.undo_verified = (
                 fixture.snapshot(script.workspace) == expected and fixture.git_state(script.workspace) == before_git
