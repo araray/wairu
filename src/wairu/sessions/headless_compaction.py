@@ -377,6 +377,11 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         commands = []
         if receipts is not None and any(tool.name == SAVED_COMMAND_TOOL for tool in options.get("tools") or ()):
             commands = await asyncio.to_thread(saved_command_roster, receipts, sources, digest)
+    check_annotation = None
+    if commands:
+        from wairu.sessions.required_check import required_check_annotation
+
+        check_annotation = await asyncio.to_thread(required_check_annotation, receipts, commands)
     line_formats = (True, False) if "rolling_read_evidence" in policy else (False,)
     byte_policy = "bytes" in watermarks
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
@@ -393,6 +398,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                 coalesce_worktree_history=coalesce, prior_sources=prior_sources,
                 saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
                 saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
+                required_check=check_annotation,
             )
             cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
             if worker:

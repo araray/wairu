@@ -158,7 +158,8 @@ def _review_state(db, turn, *, admission=None):
 
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
-                     saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=()):
+                     saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
+                     required_check=None):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -181,6 +182,11 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         lines.append("Use read_saved_text with a saved_text selector to reopen historical feedback from this turn.")
     if saved_command_refs:
         lines.append("Use read_saved_command with a saved_command selector to read an earlier shell command or result.")
+    if required_check is not None:
+        lines.append(
+            f'The saved_command {required_check[0]} quote is the latest required check result. '
+            'Use read_saved_command with part="feedback" for that ref to reopen its diagnostics before repeating the verifier.'
+        )
     excerpts = []
     calls_in_group = {}
     remaining = byte_limit - len("\n".join(lines).encode())
@@ -236,6 +242,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             quote["saved_text"] = saved_text_refs[message.id]
         if saved_command_refs and message.id in saved_command_refs:
             quote["saved_command"] = saved_command_refs[message.id]
+            if required_check is not None and quote["saved_command"] == required_check[0]:
+                quote["required_check"] = required_check[1]
         line = json_line(quote)
         remaining -= 1 + len(line.encode())
         if remaining < 0:

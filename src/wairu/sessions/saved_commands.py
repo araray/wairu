@@ -7,6 +7,7 @@ import re
 from wairu.credentials import _provider_entries, provider_command_environment
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.required_check import matches_verifier_call, required_check_annotation, required_check_report
 from wairu.sessions.saved_text_reads import covered_tool_results, saved_text_page
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
@@ -67,8 +68,9 @@ def _source(turn, step, call_id):
     arguments = call["arguments"]
     command = arguments.get("command")
     if (not isinstance(command, str) or not command or "\0" in command or len(command.encode()) > _COMMAND_BYTES
-            or arguments.keys() - {"command", "timeout"}
-            or ("timeout" in arguments and type(arguments["timeout"]) is not int)):
+            or arguments.keys() - {"command", "timeout", "output_tail_lines"}
+            or ("timeout" in arguments and type(arguments["timeout"]) is not int)
+            or ("output_tail_lines" in arguments and type(arguments["output_tail_lines"]) is not int)):
         return None
     details = shell_exit_details("run_command", saved["result"])
     return (arguments, saved["result"], details) if details else None
@@ -90,6 +92,7 @@ def saved_command_roster(turn, covered, digest):
 
     entries = []
     verifier = None
+    check = required_check_report(turn)
     for message, assistant, step, call in covered_tool_results(turn, covered, "run_command"):
         call_id = call["id"]
         if not (data := _source(turn, step, call_id)):
@@ -107,7 +110,8 @@ def saved_command_roster(turn, covered, digest):
                 continue
         entry = _entry(turn, digest, message.id, assistant, step, call_id, arguments, result)
         entries.append(entry)
-        if arguments["command"] == turn.opened.get("required_check"):
+        if matches_verifier_call(call, turn.opened.get("required_check"), opening=turn.opened) or (
+                check is not None and entry["receipt"] == check.get("result_sequence")):
             verifier = entry
     latest = entries[-MAX_SAVED_COMMANDS:]
     if verifier is not None and verifier not in latest:
@@ -125,6 +129,11 @@ def valid_saved_command_roster(turn, cut):
         return False
     rendered = [(quote.get("source"), quote.get("result_for"), quote["saved_command"])
                 for quote in quotes if isinstance(quote, dict) and "saved_command" in quote]
+    if any(isinstance(quote, dict) and "required_check" in quote and "saved_command" not in quote
+           for quote in quotes):
+        return False
+    annotated = [(quote["saved_command"], quote["required_check"]) for quote in quotes
+                 if isinstance(quote, dict) and "required_check" in quote]
     positions = {source: index for index, source in enumerate(cut["source_ids"])}
     fields = {"ref", "source", "assistant", "step", "call_id", "receipt", "arguments_sha256", "result_sha256"}
     seen, last = set(), -1
@@ -145,6 +154,15 @@ def valid_saved_command_roster(turn, cut):
             return False
         seen.add(entry["receipt"])
         last = source
+    if annotated:
+        # The annotation is optional for backward compatibility, but when present
+        # it must quote the exact authoritative required-check receipt.
+        expected = required_check_annotation(turn, roster)
+        if (len(annotated) > 1 or expected is None
+                or any(ref != expected[0]
+                       or json.dumps(seen, sort_keys=True) != json.dumps(expected[1], sort_keys=True)
+                       for ref, seen in annotated)):
+            return False
     return rendered == [(entry["source"], entry["call_id"], entry["ref"]) for entry in roster]
 
 

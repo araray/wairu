@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from llmcore.models import Message
 
+from wairu.sessions.required_check import required_check_annotation
 from wairu.sessions.saved_commands import (
     MAX_SAVED_COMMANDS,
     SavedCommandReader,
@@ -21,7 +22,8 @@ from wairu.sessions.tool_dispatch import format_tool_result_content
 def recorded_commands(commands):
     turn = SimpleNamespace(id="a" * 32, steps={}, results={}, result_sequences={}, compact_feedback={},
                            offloaded_feedback={}, saved_command_refs={}, call_key=lambda step, call: (step, call),
-                           workspace="/recorded/checkout", opened={"required_check": commands[0]})
+                           workspace="/recorded/checkout", opened={"required_check": commands[0]},
+                           approvals={}, effect_sequences={})
     messages = []
     for step, command in enumerate(commands):
         arguments = {"command": command}
@@ -178,3 +180,127 @@ async def test_saved_command_selector_continues_across_cuts_for_the_same_receipt
     known.add("café")
     with pytest.raises(ValueError, match="secret handling"):
         await reader.read(prior_refs[0], limit=1)
+
+
+def annotated_cut(turn, messages, annotation):
+    digest = "sha256:" + "f" * 64
+    entries = saved_command_roster(turn, messages, digest)
+    quotes = []
+    for entry in entries:
+        quote = {"source": entry["source"], "result_for": entry["call_id"], "saved_command": entry["ref"]}
+        if annotation and entry["ref"] == annotation[0]:
+            quote["required_check"] = annotation[1]
+        quotes.append(json.dumps(quote))
+    return {"sequence": 200, "step": len(messages) + 1, "source_digest": digest,
+            "source_ids": [message.id for message in messages], "saved_commands": entries,
+            "text": "\n".join(quotes)}
+
+
+def test_required_check_annotation_quotes_the_exact_latest_receipt():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {"required_check": "make check"}
+    digest = "sha256:" + "f" * 64
+    roster = saved_command_roster(turn, messages, digest)
+    annotation = required_check_annotation(turn, roster)
+    ref, seen = annotation
+    entry = next(row for row in roster if row["ref"] == ref)
+    assert (entry["step"], entry["receipt"]) == (1, 51)
+    assert seen == {"status": "failed", "step": 1, "result_sequence": 51, "exit_code": 1, "timed_out": False}
+
+    assert valid_saved_command_roster(turn, annotated_cut(turn, messages, annotation))
+
+    # A changed status or receipt is refused during cut replay.
+    for key, value in (("status", "passed"), ("result_sequence", 1)):
+        forged = annotated_cut(turn, messages, annotation)
+        forged["text"] = forged["text"].replace(
+            f'"{key}": {json.dumps(seen[key])}', f'"{key}": {json.dumps(value)}', 1)
+        assert not valid_saved_command_roster(turn, forged)
+
+    # Without the annotation the old cut shape stays valid, but a different
+    # roster receipt cannot carry the annotation.
+    unannotated = annotated_cut(turn, messages, None)
+    assert valid_saved_command_roster(turn, unannotated)
+    misattributed = deepcopy(unannotated)
+    first = json.loads(misattributed["text"].splitlines()[0])
+    first["required_check"] = seen
+    misattributed["text"] = json.dumps(first) + "\n" + "\n".join(misattributed["text"].splitlines()[1:])
+    assert not valid_saved_command_roster(turn, misattributed)
+
+    # A different same-text shell call is not the required check: the exact
+    # configured verifier arguments pick the prioritized receipt.
+    turn.opened = {"required_check": "make check", "required_check_timeout": 240}
+    for step, timeout in ((0, 60), (1, 240)):
+        turn.steps[step]["calls"][0]["arguments"]["timeout"] = timeout
+        assistant = next(m for m in messages if m.role == "assistant" and m.id == f"a-{step}")
+        assistant.tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "timeout": timeout})
+    roster = saved_command_roster(turn, messages, digest)
+    assert roster[0]["step"] == 1
+    assert required_check_annotation(turn, roster)[0] == roster[0]["ref"]
+
+
+def test_roster_admits_an_output_tail_lines_verifier_argument():
+    turn, messages = recorded_commands(["make check"])
+    turn.opened = {"required_check": "make check", "required_check_tail_lines": 40}
+    turn.steps[0]["calls"][0]["arguments"]["output_tail_lines"] = 40
+    messages[0].tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "output_tail_lines": 40})
+    roster = saved_command_roster(turn, messages, "sha256:" + "f" * 64)
+    assert [entry["step"] for entry in roster] == [0]
+    assert required_check_annotation(turn, roster)[0] == roster[0]["ref"]
+
+
+def test_annotation_without_a_configured_verifier_is_none():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {}
+    roster = saved_command_roster(turn, messages, "sha256:" + "f" * 64)
+    assert roster
+    assert required_check_annotation(turn, roster) is None
+
+
+def test_annotation_rejects_forged_field_types():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {"required_check": "make check"}
+    cut = annotated_cut(turn, messages, required_check_annotation(
+        turn, saved_command_roster(turn, messages, "sha256:" + "f" * 64)))
+    assert valid_saved_command_roster(turn, cut)
+    # Canonical JSON comparison keeps Python equality booleans from passing:
+    # a bool exit code, a numeric timed_out flag and a float receipt sequence
+    # are all distinct JSON values.
+    for old, new in (("\"exit_code\": 1", "\"exit_code\": true"),
+                     ("\"timed_out\": false", "\"timed_out\": 0"),
+                     ("\"result_sequence\": 51", "\"result_sequence\": 51.0")):
+        forged = deepcopy(cut)
+        assert old in forged["text"]
+        forged["text"] = forged["text"].replace(old, new, 1)
+        assert not valid_saved_command_roster(turn, forged)
+
+
+def test_annotation_quote_without_a_selector_is_rejected():
+    turn, messages = recorded_commands(["make build", "make check"])
+    turn.opened = {"required_check": "make check"}
+    roster = saved_command_roster(turn, messages, "sha256:" + "f" * 64)
+    annotation = required_check_annotation(turn, roster)
+    corrupted = annotated_cut(turn, messages, annotation)
+    lines = corrupted["text"].splitlines()
+    target = next(line for line in lines if annotation[0] in line)
+    corrupted["text"] = "\n".join(line.replace(annotation[0], "") if line is target else line for line in lines)
+    assert not valid_saved_command_roster(turn, corrupted)
+
+
+def test_roster_pins_the_exact_verifier_beyond_capacity():
+    turn, messages = recorded_commands(
+        ["make check", "make check", *(f"make target-{i}" for i in range(17))])
+    turn.opened = {"required_check": "make check", "required_check_timeout": 240}
+    turn.steps[0]["calls"][0]["arguments"]["timeout"] = 240
+    messages[0].tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "timeout": 240})
+    # A later same-text call under a different configuration is not the verifier.
+    turn.steps[1]["calls"][0]["arguments"]["timeout"] = 60
+    messages[2].tool_calls[0]["function"]["arguments"] = json.dumps({"command": "make check", "timeout": 60})
+    cut = cut_for(turn, messages)
+    entries = cut["saved_commands"]
+    assert len(entries) == MAX_SAVED_COMMANDS
+    assert entries[0]["step"] == 0
+    assert [entry["step"] for entry in entries[1:]] == list(range(4, len(turn.steps)))
+    annotation = required_check_annotation(turn, entries)
+    assert annotation is not None and annotation[0] == entries[0]["ref"]
+    assert valid_saved_command_roster(turn, annotated_cut(turn, messages, annotation))
+    assert valid_saved_command_roster(turn, cut)

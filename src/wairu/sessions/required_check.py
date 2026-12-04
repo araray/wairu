@@ -439,6 +439,34 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     return {**report, **_shell_check_result(turn, step, key, detect_stale=True)}
 
 
+# Settled verifier outcomes a handoff may quote. Missing, pending, unconfirmed
+# and denied states carry no recorded receipt to reopen.
+REQUIRED_CHECK_ANNOTATION_STATUSES = ("failed", "timed_out", "inconsistent", "passed", "superseded")
+
+
+def required_check_annotation(turn, roster):
+    """Bind the latest settled required-check result to a current roster selector.
+
+    Returns (ref, annotation) when the saved shell roster carries the exact
+    receipt that required_check_report attributes to the latest settled verifier
+    call, or None when no roster entry matches. The annotation quotes only the
+    authoritative result fields, never the recorded output text.
+    """
+    report = required_check_report(turn)
+    if report is None or report["status"] not in REQUIRED_CHECK_ANNOTATION_STATUSES:
+        return None
+    step, sequence = report.get("step"), report.get("result_sequence")
+    if type(step) is not int or type(sequence) is not int:
+        return None
+    entry = next((row for row in roster
+                  if row.get("step") == step and row.get("receipt") == sequence), None)
+    if entry is None:
+        return None
+    annotation = {key: report[key] for key in ("status", "step", "result_sequence", "exit_code", "timed_out")
+                  if key in report}
+    return entry["ref"], annotation
+
+
 def stall_recovery_check(turn) -> dict | None:
     """Report the exact reserved verifier that recovered an ordinary tool stall.
 
