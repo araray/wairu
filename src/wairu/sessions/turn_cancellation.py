@@ -1,13 +1,14 @@
 """Durable stop requests for exact recorded coding turns."""
 
 import asyncio
+import sqlite3
 
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED, INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT
-from wairu.sessions.journal import CoordinatorBusy, JournalConflict, UninitializedJournal
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, UninitializedJournal, _is_contention
 
 _BOUNDARIES = """
     SELECT kind,seq FROM events WHERE stream=? AND kind IN
@@ -212,7 +213,17 @@ async def run_cancellable(receipts, work):
             done, _ = await asyncio.wait({task}, timeout=0.15)
             # A guarded admission can see the request before the polling loop.
             # Only the durable request authorizes cancellation and recovery.
-            if request := await asyncio.to_thread(pending_cancellation, receipts):
+            try:
+                request = await asyncio.to_thread(pending_cancellation, receipts)
+            except sqlite3.OperationalError as exc:
+                # After a timed-out wait the worker is still live: real SQLite
+                # contention on this optional probe must neither authorize
+                # cancellation nor count as its absence. The next poll
+                # iteration simply re-reads, and unrelated errors propagate.
+                if task.done() or not _is_contention(exc):
+                    raise
+                continue
+            if request:
                 return request, ""
             if done:
                 if task.cancelled() and receipts.opened:

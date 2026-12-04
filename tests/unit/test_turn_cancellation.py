@@ -4,6 +4,9 @@ import asyncio
 import sqlite3
 from uuid import uuid4
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 
 from wairu.host.protocol import HostError
@@ -15,6 +18,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.followups import ConversationFollowups
 from wairu.sessions.journal import JournalConflict, SessionJournal
+from wairu.sessions import turn_cancellation
 from wairu.sessions.turn_cancellation import (
     CancellationQueued,
     cancel_headless_turn,
@@ -95,6 +99,64 @@ async def test_cancel_fences_approvals_and_drains_the_exact_worker(tmp_path):
     await turn.add("turn.archived", "")
     assert host.call("turn.cancel.status", target)["state"] == "archived"
     assert host.call("turn.cancel.target", selected)["state"] == "idle"
+
+
+async def test_contention_poll_keeps_the_worker_alive():
+    """A real SQLite contention failure in the optional poll must not cancel the worker."""
+    calls = []
+    request = {"command_id": "later", "at": 2}
+    contention = sqlite3.OperationalError("database is locked")
+    contention.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+
+    def poll(_):
+        calls.append(True)
+        if len(calls) == 2:
+            raise contention
+        return request if len(calls) >= 3 else None
+
+    cancelled = False
+
+    async def work():
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            nonlocal cancelled
+            cancelled = True
+            raise
+
+    with patch.object(turn_cancellation, "pending_cancellation", poll):
+        assert await turn_cancellation.run_cancellable(SimpleNamespace(opened={}), work) == (request, "")
+    assert len(calls) >= 3  # The loop retried on a later iteration.
+    assert cancelled  # Only the durable request authorized the cancellation.
+
+
+async def test_unrelated_poll_errors_still_reach_the_worker():
+    error = sqlite3.OperationalError("disk I/O error")
+    error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+    calls = []
+
+    def poll(_):
+        calls.append(True)
+        if len(calls) == 1:
+            return None
+        raise error
+
+    cancelled = False
+
+    async def work():
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    with patch.object(turn_cancellation, "pending_cancellation", poll), pytest.raises(
+        sqlite3.OperationalError
+    ) as caught:
+        await turn_cancellation.run_cancellable(SimpleNamespace(opened={}), work)
+    assert caught.value is error
+    assert cancelled  # The active worker was drained before the error surfaced.
 
 
 async def test_cancellation_is_never_retargeted_and_records_a_competing_archive(tmp_path):
