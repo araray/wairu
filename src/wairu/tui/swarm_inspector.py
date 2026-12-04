@@ -57,6 +57,7 @@ from wairu.sessions.swarm_peer_authority import (
     format_peer_authority,
     validate_peer_request,
 )
+from wairu.sessions.swarm_recovery_view import parse_swarm_recovery_members
 from wairu.sessions.swarm_reads import READ_PAGE_SIZE, WORKER_READ_PAGE, WORKER_READ_SCHEMA
 from wairu.sessions.swarm_tree import SCHEMA as SWARM_TREE_SCHEMA
 from wairu.sessions.swarm_usage import format_swarm_usage, parse_swarm_usage_args, read_swarm_usage
@@ -99,6 +100,7 @@ _LINEAGE = "swarm.lineage"
 _TIMELINE_INBOX = "swarm.timeline.inbox"
 _TOOL_RECEIPT = "swarm.receipt"
 _USAGE = "swarm.usage"
+_RECOVERY = "swarm.recovery"
 _USAGE_ROW_LIMIT = 512
 _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
@@ -305,6 +307,8 @@ class SwarmInspector(AgentTaskActionService):
 
     def _composer_commands(self, view):
         commands = ["/usage"] if self._permits(_USAGE) else []
+        if self._permits(_RECOVERY):
+            commands.append("/recovery [--member N ...]")
         if self._permits(_DISPATCH) and (action := view.get("dispatch_action")):
             commands.append(f"/{action}")
         retry = "/retry GEN CURSOR MEMBER …"
@@ -387,6 +391,20 @@ class SwarmInspector(AgentTaskActionService):
                 self._reject(done, "Enter /usage [--member N] [--generation G] [--attempts]")
                 return
             self.pending[_USAGE] = asyncio.create_task(self._open_usage(scope, done))
+            return
+        if parts[:1] == ["/recovery"]:
+            if not self._permits(_RECOVERY):
+                self._reject(done, "Recovery inspection is unavailable on this host")
+                return
+            if _USAGE in self.pending or _RECOVERY in self.pending or self.usage_panel is not None:
+                self._reject(done, "A report is already open")
+                return
+            try:
+                members = parse_swarm_recovery_members(draft.strip()[len("/recovery"):])
+            except ValueError as exc:
+                self._reject(done, str(exc))
+                return
+            self.pending[_RECOVERY] = asyncio.create_task(self._open_recovery(members, done))
             return
         if parts[:1] == ["/retry"]:
             tokens = draft.split()[1:]
@@ -708,18 +726,36 @@ class SwarmInspector(AgentTaskActionService):
         asyncio.get_running_loop().call_soon(self._restore_inspection_parent)
 
     async def _open_usage(self, scope, done):
+        await self._open_report(
+            _USAGE,
+            formatter=lambda report: format_swarm_usage(report, row_limit=_USAGE_ROW_LIMIT),
+            buffer_lines=2 * _USAGE_ROW_LIMIT + 10, done=done,
+            local=partial(asyncio.to_thread, read_swarm_usage, self.journal, self.workspace, self.batch, **scope),
+            params=scope,
+        )
+
+    async def _open_recovery(self, members, done):
+        from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
+
+        await self._open_report(
+            _RECOVERY, formatter=format_swarm_recovery, buffer_lines=4 * 128 + 64, done=done,
+            local=partial(asyncio.to_thread, read_swarm_recovery, self.journal, self.workspace, self.batch, members),
+            params={"members": members},
+        )
+
+    async def _open_report(self, method, *, formatter, buffer_lines, done, local, params):
         try:
             if self.connection is None:
-                report = await asyncio.to_thread(read_swarm_usage, self.journal, self.workspace, self.batch, **scope)
+                report = await local()
             else:
-                report = await self._action(_USAGE, {"batch_id": self.batch, **scope})
-            content = format_swarm_usage(report, row_limit=_USAGE_ROW_LIMIT)
+                report = await self._action(method, {"batch_id": self.batch, **params})
+            content = formatter(report)
             tree = self.surface.tree
             if tree is None or self.tree_view is not None or self.result_view is not None or self.diff_view is not None:
-                raise ValueError("Return to the roster to open usage")
+                raise ValueError("Return to the roster to open a report")
             text = TextView(
                 WidgetConfig("swarm-usage-report", focusable=True),
-                TextBuffer(TextBufferConfig(max_lines=2 * _USAGE_ROW_LIMIT + 10, max_line_bytes=4096)),
+                TextBuffer(TextBufferConfig(max_lines=buffer_lines, max_line_bytes=4096)),
             )
             text.set_wrap(TextWrap.CHAR)
             text.set_selectable(True)
@@ -737,7 +773,7 @@ class SwarmInspector(AgentTaskActionService):
         else:
             done(True, "")
         finally:
-            self.pending.pop(_USAGE, None)
+            self.pending.pop(method, None)
 
     def _close_usage(self):
         tree, panel = self.surface.tree, self.usage_panel

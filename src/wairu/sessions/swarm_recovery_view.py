@@ -190,6 +190,16 @@ def format_swarm_recovery(report: dict) -> str:
     return clip_swarm_text("\n".join(lines), 32_768)
 
 
+def parse_swarm_recovery_members(arguments: str) -> list[int]:
+    fields = arguments.split()
+    if len(fields) % 2 or any(flag != "--member" for flag in fields[::2]):
+        raise ValueError("Use /recovery [--member N ...].")
+    values = fields[1::2]
+    if any(not value.isascii() or not value.isdecimal() or len(value) > 3 or int(value) < 1 for value in values):
+        raise ValueError("Use a positive worker ordinal after --member.")
+    return [int(value) for value in values]
+
+
 def parse_swarm_recovery(arguments: str) -> tuple[str, list[int]]:
     fields = arguments.split()
     options = fields[1:]

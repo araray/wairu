@@ -1128,6 +1128,41 @@ class HostClient:
             raise HostConnectionError("The host returned a different swarm timeline")
         return report
 
+    async def read_swarm_recovery(self, batch_id: str, *, members=()) -> dict[str, Any]:
+        """Read one read-only recovery projection across bounded frames on this pipe."""
+        try:
+            batch = UUID(batch_id).hex
+        except ValueError:
+            raise ValueError("Use a complete swarm batch ID.") from None
+        ordinals = list(members)
+        if any(type(member) is not int or not 1 <= member <= 128 for member in ordinals) or (
+                len(set(ordinals)) != len(ordinals)):
+            raise ValueError("Select each existing worker ordinal at most once.")
+        report = await self._read_view("swarm.recovery", "swarm.recovery.page", batch_id=batch,
+                                       **({"members": ordinals} if ordinals else {}))
+        workers = report.get("workers")
+        seen: set[int] = set()
+        reported: list[int] = []
+        malformed = False
+        if isinstance(workers, list):
+            for worker in workers:
+                if (not isinstance(worker, dict) or type(worker.get("ordinal")) is not int
+                        or not 1 <= worker["ordinal"] <= 128 or worker["ordinal"] in seen):
+                    malformed = True
+                    break
+                seen.add(worker["ordinal"])
+                reported.append(worker["ordinal"])
+        else:
+            malformed = True
+        if (report.get("schema") != "wairu.swarm.recovery.v1" or report.get("batch_id") != batch
+                or type(report.get("generation")) is not int or report["generation"] < 1
+                or type(report.get("through_seq")) is not int or report["through_seq"] < 1
+                or not isinstance(report.get("blockers"), list) or not isinstance(report.get("choices"), list)
+                or malformed
+                or (ordinals and reported != sorted(ordinals))):
+            raise HostConnectionError("The host returned a different swarm recovery")
+        return report
+
     async def read_swarm_lineage(self, worker_id: str) -> dict[str, Any]:
         """Read one stable worker's admitted continuation chain across bounded frames."""
         from wairu.sessions.swarm_continuations import member_ref

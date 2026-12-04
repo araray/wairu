@@ -652,12 +652,22 @@ def recovery(
     batch_id: str,
     member: list[int] | None = typer.Option(None, "--member", min=1, max=128, help="Repeat to inspect selected workers."),
     text: bool = typer.Option(False, "--text", help="Show recovery reasons and commands as text."),
+    socket_path: Path | None = typer.Option(None, "--socket", help="Read the recovery view from a shared local host."),
 ) -> None:
     """Inspect recovery options without starting any workers."""
     from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
 
     try:
-        report = read_swarm_recovery(default_journal(), str(Path.cwd().resolve()), batch_id, member or [])
+        if socket_path is None:
+            report = read_swarm_recovery(default_journal(), str(Path.cwd().resolve()), batch_id, member or [])
+        else:
+            from wairu.host.client import attach_host
+
+            async def read_recovery():
+                async with attach_host(socket_path, workspace=Path.cwd()) as client:
+                    return await client.read_swarm_recovery(batch_id, members=member or [])
+
+            report = asyncio.run(read_recovery())
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(format_swarm_recovery(report) if text else json.dumps(report))

@@ -128,7 +128,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.timeline", "swarm.timeline.page", "swarm.timeline.inbox", "swarm.receipt",
-         "swarm.lineage", "swarm.lineage.page",
+         "swarm.lineage", "swarm.lineage.page", "swarm.recovery", "swarm.recovery.page",
          "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
          "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", WORKER_MESSAGE_HISTORY,
@@ -733,6 +733,21 @@ class HostService:
                 require_fields(params, ("snapshot_id", "offset"))
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
                 return self._view_page("swarm lineage", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "swarm.recovery":
+                from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+
+                require_fields(params, ("batch_id",), ("members",))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                self._scope("swarm", batch)
+                members = params.get("members", [])
+                if not isinstance(members, list) or len(members) > 128 \
+                        or any(type(member) is not int or not 1 <= member <= 128 for member in members):
+                    raise HostError("invalid_params", "members must be worker ordinals")
+                return self._open_view("swarm recovery", read_swarm_recovery(self.journal, self.workspace, batch, members))
+            case "swarm.recovery.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
+                return self._view_page("swarm recovery", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "swarm.receipt":
                 from wairu.sessions.swarm_timeline import read_swarm_tool_receipt
                 from wairu.sessions.tool_inventory_receipts import ToolReceiptNotFound
