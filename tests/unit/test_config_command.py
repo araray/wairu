@@ -363,3 +363,158 @@ class TestCLIRegistration:
 
         command_names = [cmd.name for cmd in app.registered_commands]
         assert "config" in command_names
+
+
+# ---------------------------------------------------------------------------
+# Safe snapshot disclosure policy (Confy NEXT producer contract)
+# ---------------------------------------------------------------------------
+
+
+class _FakeSnapshotView:
+    """Minimal stand-in for a Confy SnapshotView producer object."""
+
+    def __init__(self, rows):
+        self._payload = {
+            "schema": "confy.snapshot.v1",
+            "provenance_available": True,
+            "entries": rows,
+            "digest": "x",
+        }
+
+    def as_dict(self):
+        return dict(self._payload)
+
+
+def confy_view(rows):
+    """Return a fake Confy view object exposing as_dict()."""
+    return _FakeSnapshotView(rows)
+
+
+class TestSnapshotDisclosure:
+    """Focused tests for wairu.config.snapshot disclosure behavior."""
+
+    def test_entries_paths_are_absolute_no_selector_prefixing(self):
+        """Producer rows carry absolute paths; Wairu adds no selector prefix."""
+        from wairu.config.snapshot import _project
+
+        snapshot = MagicMock()
+        snapshot.values = {"wairu": {"context": {"max_history_turns": 7}}}
+        snapshot.history.return_value = []
+        captured = {}
+
+        def fake_project(values, selector=(), *, disclosure_policy, history):
+            captured["root"] = disclosure_policy((), values)
+            captured["prefix"] = disclosure_policy(("wairu",), values["wairu"])
+            captured["leaf"] = disclosure_policy(("wairu", "context", "max_history_turns"), 7)
+            captured["history_path"] = history(("wairu", "context", "max_history_turns"))
+            captured["foreign"] = disclosure_policy(("providers",), {})
+            return confy_view([])
+
+        with patch("wairu.config.snapshot._load_project_snapshot", return_value=fake_project):
+            _project(snapshot, ())
+        assert captured["root"] == "show"
+        assert captured["prefix"] == "show"
+        assert captured["leaf"] == "show"
+        assert captured["foreign"] == "omit"
+        snapshot.history.assert_called_once_with(("wairu", "context", "max_history_turns"))
+
+    def test_invalid_reviewed_value_is_redacted(self):
+        from wairu.config.snapshot import _project
+
+        snapshot = MagicMock()
+        snapshot.values = {"wairu": {"protocol": {"tool_loop": "not-reviewed"}}}
+        snapshot.history.return_value = []
+
+        def fake_project(values, selector=(), *, disclosure_policy, history):
+            assert disclosure_policy(("wairu", "protocol", "tool_loop"), "not-reviewed") == "redact"
+            return confy_view([])
+
+        with patch("wairu.config.snapshot._load_project_snapshot", return_value=fake_project):
+            _project(snapshot, ())
+
+    def test_projection_entries_are_not_modified(self):
+        """Absent reviewed keys get no synthetic rows and paths stay untouched."""
+        from wairu.config.snapshot import public_snapshot
+
+        rows = [{"path": ["wairu", "context", "max_history_turns"], "type": "number", "value": 7}]
+        snapshot = MagicMock()
+        snapshot.values = {"wairu": {"context": {"max_history_turns": 7}}}
+        snapshot.history.return_value = []
+        with patch("wairu.config.snapshot._load_project_snapshot",
+                   return_value=lambda *a, **k: confy_view(rows)):
+            data = public_snapshot(snapshot, ())
+        assert data["entries"] == rows
+
+    def test_payload_adds_only_basis_and_scope(self):
+        from wairu.config.snapshot import snapshot_payload
+
+        snapshot = MagicMock()
+        snapshot.values = {}
+        snapshot.history.return_value = []
+        with patch("wairu.config.snapshot._load_project_snapshot",
+                   return_value=lambda *a, **k: confy_view([])):
+            payload = snapshot_payload(snapshot, (), "runtime")
+        assert payload["basis"] == "resolved-files"
+        assert payload["scope"] == "runtime"
+        assert set(payload) == {"schema", "provenance_available", "entries", "digest", "basis", "scope"}
+
+    def test_selector_rules(self):
+        from wairu.config import snapshot as snapshot_module
+
+        assert snapshot_module._selector_allowed(())
+        assert snapshot_module._selector_allowed(("wairu", "context"))
+        assert not snapshot_module._selector_allowed(("providers",))
+        assert not snapshot_module._selector_allowed(("wairu", "context", "max_history_turns", "deep"))
+        with pytest.raises(ValueError):
+            snapshot_module.public_snapshot(MagicMock(), ("providers",))
+
+    def test_no_arbitrary_string_disclosure(self):
+        """context_file and other free-form strings are outside the allowlist."""
+        from wairu.config.snapshot import _REVIEWED, _disclosure_policy
+
+        assert ("wairu", "project", "context_file") not in _REVIEWED
+        assert all(spec[0] in ("bool", "int", "enum") for spec in _REVIEWED.values())
+        assert _disclosure_policy()(("wairu", "project", "context_file"), "secret") == "omit"
+
+    def test_table_type_mismatch_is_omitted(self):
+        """A known table prefix overwritten by raw text or a list is omitted."""
+        from wairu.config.snapshot import _disclosure_policy
+
+        decide = _disclosure_policy()
+        # wairu.context is a reviewed prefix; when it holds a string or a
+        # list there is no table to traverse and the raw value must not show.
+        assert decide(("wairu", "context"), "arbitrary secret text") == "omit"
+        assert decide(("wairu", "context"), ["raw", "array"]) == "omit"
+        # Real tables along reviewed prefixes still traverse.
+        assert decide(("wairu", "context"), {"enabled": True}) == "show"
+        assert decide((), {"wairu": {}}) == "show"
+
+    def test_missing_confy_api_message(self):
+        from wairu.config.snapshot import CONFY_SNAPSHOT_UPDATE, public_snapshot
+
+        with patch("wairu.config.snapshot._load_project_snapshot", return_value=None), \
+                pytest.raises(ValueError) as exc:
+            public_snapshot(MagicMock(), ())
+        assert "Confy NEXT" in str(exc.value)
+        assert str(exc.value) == CONFY_SNAPSHOT_UPDATE
+
+    def test_terminal_zero_rows_message(self):
+        from wairu.config.snapshot import SESSION_TITLE, session_snapshot_text
+
+        snapshot = MagicMock()
+        snapshot.values = {}
+        snapshot.history.return_value = []
+        with patch("wairu.config.snapshot._load_project_snapshot",
+                   return_value=lambda *a, **k: confy_view([])):
+            text = session_snapshot_text(snapshot, "wairu.context")
+        assert text.startswith(SESSION_TITLE)
+        assert "No reviewed file settings" in text
+
+    def test_valid_action_list_names_snapshot(self):
+        """The unknown-action help line lists snapshot among valid actions."""
+        import inspect
+
+        from wairu.cli.commands import config as config_module
+
+        source = inspect.getsource(config_module.config_command)
+        assert "show, explain, snapshot, edit, validate, path" in source

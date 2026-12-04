@@ -1623,10 +1623,10 @@ def config(
     ctx: typer.Context,
     action: str = typer.Argument(
         "show",
-        help="Action: show, explain, edit, validate, path",
+        help="Action: show, explain, snapshot, edit, validate, path",
     ),
-    key: Optional[str] = typer.Argument(None, help="Configuration key for explain."),
-    scope: str = typer.Option("cli", "--scope", help="File resolution for show and explain: cli, runtime, or mcp."),
+    key: Optional[str] = typer.Argument(None, help="Configuration key for explain or snapshot."),
+    scope: str = typer.Option("cli", "--scope", help="File resolution for show, explain, and snapshot: cli, runtime, or mcp."),
 ) -> None:
     """
     Configuration management.
@@ -1634,6 +1634,7 @@ def config(
     [bold]Actions:[/bold]
         show       Display effective configuration with source annotations
         explain    Show the effective value and file contributions for one key
+        snapshot   Print the safe effective-configuration snapshot as JSON
         edit       Open user config file in $EDITOR
         validate   Check config syntax and values
         path       Print config file locations
@@ -1642,6 +1643,8 @@ def config(
         wairu config
         wairu config show
         wairu config edit
+        wairu config explain wairu.context.max_context_tokens
+        wairu config snapshot --scope runtime
         wairu config validate
     """
     from wairu.cli.commands.config import config_command

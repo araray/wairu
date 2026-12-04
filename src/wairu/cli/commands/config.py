@@ -5,6 +5,7 @@ Wairu Config Command
 Configuration management:
 - show: Display current effective configuration with source annotations
 - explain: Show the effective value and file contributions for a key
+- snapshot: Print the safe effective-configuration snapshot as JSON
 - edit: Open user config file in $EDITOR
 - validate: Check syntax and values of config files
 - path: Print config file paths
@@ -112,8 +113,8 @@ def config_command(
         config: Path to configuration file (CLI override).
     """
     action = action.lower()
-    if key is not None and action != "explain":
-        raise ValueError("Only explain takes a configuration key")
+    if key is not None and action not in ("explain", "snapshot"):
+        raise ValueError("Only explain and snapshot take a configuration key")
 
     if action == "show":
         _show_config(config, scope)
@@ -121,6 +122,8 @@ def config_command(
         if key is None:
             raise ValueError("Supply a dotted key to explain")
         _explain_config(config, key, scope)
+    elif action == "snapshot":
+        _snapshot_config(config, key, scope)
     elif action == "edit":
         _edit_config(config)
     elif action == "validate":
@@ -129,7 +132,7 @@ def config_command(
         _show_paths(config)
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
-        console.print("[dim]Valid actions: show, explain, edit, validate, path[/dim]")
+        console.print("[dim]Valid actions: show, explain, snapshot, edit, validate, path[/dim]")
     return 0
 
 
@@ -229,6 +232,21 @@ def _source_style(source: str) -> str:
         return "[bold blue](cli)[/bold blue]"
     else:
         return "[dim](default)[/dim]"
+
+
+# ---------------------------------------------------------------------------
+# snapshot
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_config(cli_config: Optional[Path], key: Optional[str], scope: ConfigScope) -> None:
+    """Print only the safe JSON snapshot of the resolved file configuration."""
+    from wairu.config.snapshot import snapshot_payload
+
+    selector = parse_key(key) if key else ()
+    snapshot = resolve_config(cli_config, scope=scope, track_provenance=True)
+    payload = snapshot_payload(snapshot, selector, scope)
+    print(json.dumps(payload, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------------------

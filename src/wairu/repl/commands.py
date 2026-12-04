@@ -2921,12 +2921,32 @@ class REPLCommandHandler:
             return True
         return False
 
-    @command("config", options=("reload",), help="Apply MCP profile edits with /config reload")
+    @command(
+        "config",
+        options=("reload", "snapshot", "snapshot wairu"),
+        help="Apply MCP profile edits with /config reload\n/config snapshot [KEY]    Show this session's loaded file settings",
+    )
     async def _cmd_config(self, args: str) -> bool:
         from rich.text import Text
 
-        if args.strip() != "reload":
-            console.print("Usage: /config reload")
+        stripped = args.strip()
+        if stripped == "snapshot" or stripped.startswith("snapshot "):
+            key = stripped[len("snapshot"):].strip()
+            snapshot = self.session._config_snapshot
+            if snapshot is None:
+                console.print("Active session file settings are unavailable in this session.")
+                return True
+            try:
+                from wairu.config.snapshot import session_snapshot_text
+
+                text = session_snapshot_text(snapshot, key)
+            except ValueError as exc:
+                console.print(Text(str(exc)))
+                return True
+            console.print(Text(text))
+            return True
+        if stripped != "reload":
+            console.print("Usage: /config reload  or  /config snapshot [DOTTED_KEY]")
             return True
         try:
             console.print(Text(await self.session.reload_configuration()))
