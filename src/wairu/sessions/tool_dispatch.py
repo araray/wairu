@@ -4273,8 +4273,13 @@ class ToolDispatcher:
                     continue
                 if needs_check:
                     if check_step is None:
-                        check_step = _round + 1
-                        await receipts.add("check.reminder", str(check_step), step=check_step)
+                        before = await asyncio.to_thread(
+                            receipts.check_checkpoint_candidate, _round + 1, observe_files=True)
+                        if before is not None:
+                            await receipts.add("check.checkpoint", str(_round + 1), **before)
+                        elif receipts.before_completion != _round + 1:
+                            check_step = _round + 1
+                            await receipts.add("check.reminder", str(check_step), step=check_step)
                     continue
                 if tool_rejection:
                     if tool_rejection["repair"]:
@@ -5493,6 +5498,7 @@ class ToolDispatcher:
         continuation = bool(previous and not previous["calls"] and (
             receipts.steering_enabled or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
             or step == receipts.check_reminder_step
+            or step == receipts.before_completion
             or step - 1 in receipts.checkpoints
             or previous.get("tool_rejection", {}).get("repair")
         ))

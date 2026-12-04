@@ -110,6 +110,7 @@ from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
+    HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS,
     HEADLESS_CHECK_FINISH_TURN_VERSION,
     HEADLESS_CHECKPOINTS_TURN_VERSION,
     HEADLESS_READY_CHECKPOINTS_TURN_VERSION,
@@ -1168,6 +1169,8 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
                 **({"timeout": "required_check_timeout" in opening,
                     "optional_preview": "required_check_tail_lines" not in opening}
                    if "required_check_timeout" in opening else {}),
+                before_completion=opening.get("finish_after_check") is True
+                and version in HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS,
             ),
             version=version,
         )

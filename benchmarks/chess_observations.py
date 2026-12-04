@@ -360,8 +360,9 @@ def _verification_steps(marks, requests, tool_calls):
         elif mark.get("tool_stall_at") is not None:
             row["tool_stall_at"] = mark["tool_stall_at"]
         elif mark["type"] == "check.checkpoint":
-            row.update({key: mark[key] for key in ("after_rounds", "ready_result_sequence", "ready_files_observed", "independent")
-                        if key in mark})
+            row.update({key: mark[key] for key in (
+                "after_rounds", "ready_result_sequence", "ready_files_observed", "independent", "before_completion",
+            ) if key in mark})
         for _, request in attempts:
             for index in request["tool_calls"]:
                 call = tool_calls[index - 1]

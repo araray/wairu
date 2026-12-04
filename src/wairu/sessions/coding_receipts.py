@@ -586,6 +586,7 @@ class CodingReceipts(JournalWriter):
         self.response_repair: dict[str, Any] | None = None
         self.check_reminder_step: int | None = None
         self.checkpoints: dict[int, int] = {}
+        self.before_completion: int | None = None
         self.checkpoint_allocations: dict[int, dict[str, int]] = {}
         self.check_finish: dict[str, int] | None = None
         self.opened: dict[str, Any] = {}
@@ -1291,10 +1292,16 @@ class CodingReceipts(JournalWriter):
             if candidate is None or body != candidate or (
                 "ready_result_sequence" in body and type(body["ready_result_sequence"]) is not int
             ) or ("after_rounds" in body and type(body["after_rounds"]) is not int
-            ) or ("independent" in body and body["independent"] is not True):
+            ) or ("independent" in body and body["independent"] is not True
+            ) or ("before_completion" in body and body["before_completion"] is not True):
                 raise ValueError("Invalid recorded required-check checkpoint")
             self.checkpoints[step] = sequence
-            self.checkpoint_allocations[body.get("after_rounds", step)] = body
+            if body.get("before_completion") is True:
+                # The opportunistic pre-completion check never consumes a
+                # scheduled checkpoint deadline.
+                self.before_completion = step
+            else:
+                self.checkpoint_allocations[body.get("after_rounds", step)] = body
         elif kind == "check.finish":
             candidate = self.check_finish_candidate(body.get("step"))
             if (candidate is None or body != candidate or type(body.get("result_sequence")) is not int):
@@ -3265,6 +3272,8 @@ class CodingReceipts(JournalWriter):
     def checkpoint_command(self, step: int) -> str | None:
         if step == self.check_checkpoint_step:
             return self.opened.get("check_checkpoint_command") or self.opened["required_check"]
+        if step == self.before_completion:
+            return self.opened["required_check"]
         return next((row["command"] for row in self.opened.get("checkpoints", ())
                      if self.checkpoint_allocations.get(row["after_rounds"], {}).get("step") == step), None)
 
@@ -3308,6 +3317,9 @@ class CodingReceipts(JournalWriter):
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or step != max(self.steps, default=-1) + 1):
             return None
+        before = self._before_completion_candidate(step)
+        if before is not None:
+            return before
         if step and not self._settled_tool_group(step - 1):
             return None
         deferred = base_check_evidence_policy(self.opened) in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
@@ -3329,6 +3341,31 @@ class CodingReceipts(JournalWriter):
                 check = required_check_report(self)
                 return candidate if check is not None and check["status"] != "passed" else None
         return None
+
+    def _before_completion_candidate(self, step: int) -> dict | None:
+        """Recognize the once-only opportunistic check ahead of verified synthesis.
+
+        It follows a normally settled model reply with no tool calls and a
+        pinned native history, while the exact required check is still needed
+        and at least one ordinary tool round remains after the check itself.
+        """
+        from wairu.sessions.required_check import before_completion_check_opening, check_reminder_needed
+
+        if (self.before_completion is not None
+                or not before_completion_check_opening(self.opened)
+                or self.check_finish is not None or self.response_schema is not None
+                or step + 1 >= self.ordinary_tool_round_limit
+                or step - 1 in self.checkpoints):
+            return None
+        previous = self.steps.get(step - 1)
+        if (not previous or previous["calls"] or previous.get("tool_round_rejected")
+                or previous.get("tool_rejection") or not previous.get("history")
+                or not previous.get("text") or previous["text"].isspace()
+                or output_limited_answer(previous)):
+            return None
+        if not check_reminder_needed(self):
+            return None
+        return {"step": step, "before_completion": True}
 
     def _scheduled_checkpoint(self, step, row, *, observe_files, recorded):
         deadline = row["after_rounds"]
@@ -3373,7 +3410,8 @@ class CodingReceipts(JournalWriter):
         if (self.opened.get("finish_after_check") is not True or self.check_finish is not None
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or type(step) is not int or not 1 <= step <= self.tool_round_limit
-                or step != max(self.steps, default=-1) + 1 or step - 1 in self.checkpoints
+                or step != max(self.steps, default=-1) + 1
+                or (step - 1 in self.checkpoints and self.before_completion != step - 1)
                 or not self._settled_tool_group(step - 1)):
             return None
         check = required_check_report(self)
@@ -3787,6 +3825,7 @@ class CodingReceipts(JournalWriter):
         if previous and not previous["calls"]:
             return bool((self.is_response_repair(self.inflight) or self.is_final_redraft(self.inflight)
                          or self.inflight == self.check_reminder_step
+                         or self.inflight == self.before_completion
                          or self.inflight - 1 in self.checkpoints
                          or previous.get("tool_rejection", {}).get("repair"))
                         and previous.get("history")) or bool(

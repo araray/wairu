@@ -42,6 +42,10 @@ REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET = 32
 # admits the bounded output_tail_lines preview on an ordinary verifier call
 # while reserved, checkpoint and reminder receipts keep strict replay matching.
 OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET = 64
+# A further offset over the optional-preview encodings: a newly recorded headless
+# finish-after-check turn admits one opportunistic checkpoint for the exact
+# required verifier ahead of the verified synthesis.
+BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET = 128
 # Preserve the checkpoint and staleness rules of each historical policy. Older
 # hosts reject the extended IDs before they can replay a different verdict.
 _TEST_SUMMARIES_POLICY_OFFSET = 16
@@ -52,6 +56,11 @@ _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS = frozenset(
 )
 _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS = frozenset(
     policy + OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET for policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
+)
+_BEFORE_COMPLETION_EVIDENCE_VERSIONS = frozenset(
+    policy + BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
+    for policy in (*_TEST_SUMMARIES_EVIDENCE_VERSIONS, *_REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS,
+                   *_OPTIONAL_PREVIEW_EVIDENCE_VERSIONS)
 )
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
@@ -97,6 +106,11 @@ INTERACTIVE_CHECK_TURN_VERSIONS = (
 )
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
+)
+# The pre-completion checkpoint is restricted to fresh headless reserved turns
+# that finish behind their verified check.
+HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS = frozenset(
+    version for version in RESERVED_CHECK_TURN_VERSIONS if version not in INTERACTIVE_CHECK_TURN_VERSIONS
 )
 CHECK_REMINDER_PROMPT = (
     "The required check has no current passing result. Call run_command once with the exact command "
@@ -151,7 +165,7 @@ def valid_check_timeout(value: object) -> bool:
 
 
 def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeout: bool = False,
-                                    optional_preview: bool = False) -> int:
+                                    optional_preview: bool = False, before_completion: bool = False) -> int:
     if turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("independent") for row in checkpoints):
         policy = INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION
     elif turn_version in READY_CHECKPOINTS_TURN_VERSIONS and any(row.get("require_ready") for row in checkpoints):
@@ -167,6 +181,8 @@ def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeou
         policy += REQUIRED_CHECK_TIMEOUT_EVIDENCE_POLICY_OFFSET
         if optional_preview:
             policy += OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
+    if before_completion:
+        policy += BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     return policy
 
 
@@ -174,6 +190,8 @@ def base_check_evidence_policy(opening: dict) -> int | None:
     policy = opening.get("required_check_evidence")
     if type(policy) is not int:
         return None
+    if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
+        policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     if policy in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
         policy -= OPTIONAL_PREVIEW_EVIDENCE_POLICY_OFFSET
     if policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS:
@@ -185,6 +203,13 @@ def valid_required_check_evidence(opening: dict) -> bool:
     raw = opening.get("required_check_evidence")
     if type(raw) is not int:
         return False
+    if raw in _BEFORE_COMPLETION_EVIDENCE_VERSIONS and (
+        opening.get("version") not in HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS
+        or opening.get("finish_after_check") is not True
+    ):
+        return False
+    if raw in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
+        raw -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     timeout_membership = (
         raw in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
         or raw in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS)
@@ -206,6 +231,11 @@ def valid_required_check_evidence(opening: dict) -> bool:
         return opening.get("version") in CHECK_REMINDER_VERSIONS
     expected = REQUIRED_CHECK_TAIL_EVIDENCE_VERSION if "required_check_tail_lines" in opening else REQUIRED_CHECK_EVIDENCE_VERSION
     return policy == expected
+
+
+def before_completion_check_opening(opening: dict) -> bool:
+    """Whether this opening admits the one opportunistic pre-completion check."""
+    return opening.get("required_check_evidence") in _BEFORE_COMPLETION_EVIDENCE_VERSIONS
 
 
 def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
@@ -574,6 +604,8 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
         policy = turn.opened.get("required_check_evidence")
+        if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
+            policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
         if (policy in _TEST_SUMMARIES_EVIDENCE_VERSIONS or policy in _REQUIRED_CHECK_TIMEOUT_EVIDENCE_VERSIONS
                 or policy in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS):
             evidence = observed_test_output("run_command", saved["result"])
@@ -734,7 +766,10 @@ def matches_turn_verifier_call(turn, step: int, call) -> bool:
     command = turn.opened.get("required_check")
     if matches_verifier_call(call, command, opening=turn.opened):
         return True
-    if turn.opened.get("required_check_evidence") not in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
+    policy = turn.opened.get("required_check_evidence")
+    if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
+        policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
+    if policy not in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
         return False
     if step == getattr(turn, "check_reminder_step", None) or step in turn.checkpoints:
         return False

@@ -304,6 +304,8 @@ def project_coding_timeline(rows, needed=()):
                 entry["ready_files_observed"] = len(files)
             if body.get("independent") is True:
                 entry["independent"] = True
+            if body.get("before_completion") is True:
+                entry["before_completion"] = True
         if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
             model_starts.pop(step, None)
             if body.get("stream_finish_reason") == "length":
@@ -896,7 +898,8 @@ def format_timeline_capture(capture):
 
 
 def format_timeline_entry(entry):
-    label = _LABELS[entry["kind"]]
+    label = ("Required check requested before completion" if entry.get("before_completion")
+             else _LABELS[entry["kind"]])
     if offload := entry.get("feedback_offload"):
         label = ("File and shell feedback offloaded" if offload["file_results"] and offload["shell_results"]
                  else "File feedback offloaded" if offload["file_results"] else "Shell feedback offloaded")

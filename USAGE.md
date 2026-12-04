@@ -10957,6 +10957,14 @@ superseded result leaves the repair path available. The `check.finish` event
 and `check_finish` usage field link the summary step to the passing shell
 receipt, including after resume.
 
+In a recorded headless turn with this setting, an apparent final answer
+can trigger the exact verifier once while an ordinary round still remains
+for repairs. The usual shell approval applies. A pass goes to the final
+summary. A failed check returns its output to the model with the ordinary
+tools available. The final reserved round remains available for a fresh
+check after the repair. The JSONL checkpoint includes
+`before_completion: true` and survives a restart at the same turn cursor.
+
 ### Require a JSON Schema for the answer
 
 ```sh
