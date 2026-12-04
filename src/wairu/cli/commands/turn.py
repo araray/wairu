@@ -261,6 +261,8 @@ def turn_usage(
             "steps", "tools", "budget_id", "spending",
         )
         payload = {key: report[key] for key in fields}
+        if count := report.get("automatic_idle_retries"):
+            payload["automatic_idle_retries"] = count
         if stop := report.get("tool_stop"):
             payload["tool_stop"] = stop
         if limit := report.get("tool_round_limit_reached"):

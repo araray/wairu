@@ -98,6 +98,7 @@ _CODING_LABELS = {
     "attempt.throttled_retry": "Confirmed HTTP 429 · provider retry scheduled",
     "attempt.capacity_retry": "Recovered request that never left the quota queue",
     "attempt.undispatched_retry": "Retry cleared by absence of spending admission",
+    "attempt.idle_retry": "Confirmed stream idle · provider retry authorized",
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
     "check.reminder": "Required shell check requested",
@@ -394,7 +395,7 @@ def project_coding_timeline(rows, needed=()):
                 if type(length) is int and length in (2, 3):
                     entry.update(stall_reason=body["reason"], cycle_length=length)
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
-                    "attempt.throttled_retry"):
+                    "attempt.throttled_retry", "attempt.idle_retry"):
             source = body.get("attempt_sequence")
             if _same_model_start(entries, source, step):
                 entry["original_attempt_sequence"] = source
@@ -424,7 +425,7 @@ def project_coding_timeline(rows, needed=()):
             if type(retry_sequence) is int:
                 retry = entries.get(retry_sequence, {})
                 if (retry.get("kind") in ("attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
-                                           "attempt.throttled_retry")
+                                           "attempt.throttled_retry", "attempt.idle_retry")
                     and retry.get("step") == step and "original_attempt_sequence" in retry):
                     entry["retry_sequence"] = retry_sequence
                     entry["prior_start_sequence"] = retry["original_attempt_sequence"]

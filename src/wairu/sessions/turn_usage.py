@@ -185,6 +185,48 @@ def model_request_records(db, turn, snapshot, *, include_timing=False):
     return list(requests.values())
 
 
+def idle_retry_links(db, turn, records):
+    """Attach receipt-only idle-resend links to exact request rows.
+
+    Derived only from journal-validated ``provider_retries`` plus the exact
+    ``attempt.started.owner_retry_sequence`` binding on the same step. Never
+    inferred from the latest request or from matching step, label, timestamps
+    or cost. Runs over every recorded request before a page is sliced, so a
+    pending or off-screen counterpart still links. Sequences and a boolean
+    only: no request payload, binding or replay pin.
+    """
+    authorizations = [retry for retry in turn.provider_retries.values()
+                      if retry.get("source") == "stream_idle"]
+    if not authorizations:
+        return
+    started = {}
+    for row in db.execute("""
+        SELECT seq, json_extract(body,'$.step') AS step,
+               json_extract(body,'$.owner_retry_sequence') AS owner
+        FROM events WHERE stream=? AND seq<=? AND kind='attempt.started'
+          AND json_extract(body,'$.owner_retry_sequence') IS NOT NULL
+        ORDER BY seq
+    """, (turn.id, turn.tail)):
+        started.setdefault(row["owner"], []).append(row)
+    rows = {row["request_sequence"]: row for row in records}
+    for retry in authorizations:
+        # One authorization may start more than once: a refused-before-send
+        # start, then a later start when saved input becomes available.
+        successors = [row for row in started.get(retry["sequence"], [])
+                      if row["step"] == retry["step"]]
+        bound = {"authorization_sequence": retry["sequence"],
+                 "original_attempt_sequence": retry["attempt_sequence"],
+                 "possible_additional_charge": True}
+        for successor in successors:
+            if retry_row := rows.get(successor["seq"]):
+                retry_row["idle_retry"] = dict(bound,
+                    retry_attempt_sequence=successor["seq"])
+        if successors:
+            bound["retry_attempt_sequence"] = successors[-1]["seq"]
+        if original := rows.get(retry["attempt_sequence"]):
+            original["idle_retry"] = dict(bound)
+
+
 def model_request_counts(db, turn, snapshot):
     return Counter(row["state"] for row in model_request_records(db, turn, snapshot))
 
@@ -426,6 +468,8 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
                 total["original_bytes"] += original
                 total["projected_bytes"] += projected
                 total["saved_bytes"] += original - projected
+    idle_retries = sum(1 for retry in turn.provider_retries.values()
+                       if retry.get("source") == "stream_idle")
     return {
         "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
         "closed": turn.closed is not None, "tool_stop": closing.get("tool_stop"),
@@ -443,6 +487,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         **offloads,
         **({"required_check": check} if check else {}),
         **{key: snapshot[key] for key in ("check_checkpoint", "checkpoints", "check_finish") if key in snapshot},
+        **({"automatic_idle_retries": idle_retries} if idle_retries else {}),
         **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
         **({"max_output_tokens": turn.opened["max_output_tokens"]} if "max_output_tokens" in turn.opened else {}),
         "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,

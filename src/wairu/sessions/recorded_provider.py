@@ -916,7 +916,14 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
             if before is not None and before > turn.tail:
                 raise ValueError("The request cursor is ahead of the turn journal")
             snapshot = turn_recovery_in(db, turn, live=turn.claimed(), include_spending=False)
-            page = [row for row in reversed(model_request_records(db, turn, snapshot, include_timing=include_timing))
+            records = model_request_records(db, turn, snapshot, include_timing=include_timing)
+            if include_usage:
+                from wairu.sessions.turn_usage import idle_retry_links
+
+                # Link before slicing so a pending or off-screen counterpart
+                # still binds to the same verified idle authorization.
+                idle_retry_links(db, turn, records)
+            page = [row for row in reversed(records)
                     if before is None or row["request_sequence"] < before][:limit + 1]
             page, more = page[:limit], len(page) > limit
             if include_usage:
@@ -994,6 +1001,12 @@ def turn_attempt_rows(report):
         if "receipt_elapsed_us" in request:
             state += f" · {format_elapsed_us(request['receipt_elapsed_us'])} to receipt"
         rows.append((label, state))
+        if link := request.get("idle_retry"):
+            detail = (f"authorized at #{link['authorization_sequence']} · stream idle · "
+                      f"original request #{link['original_attempt_sequence']} · additional charge possible")
+            if retry_at := link.get("retry_attempt_sequence"):
+                detail += f" · retry request #{retry_at}"
+            rows.append(("Idle retry", detail))
         if request.get("truncated_tool_stream"):
             rows.append(("Output limit", "Provider cut off the tool proposal before execution"))
         if outcome := request.get("provider_outcome"):

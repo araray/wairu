@@ -427,6 +427,9 @@ def format_watch_record(record):
                 for title in ("before", "after", "watermark"):
                     if (field := f"{title}_{unit}") in event:
                         label += f" · {title} {event[field]:,} estimated {unit}"
+        if event["type"] == "model.retry_scheduled" and event.get("reason") == "stream_idle":
+            label += (f" · stream idle · original request #{event['previous_attempt']}"
+                      " · additional charge possible")
         if event["type"] == "context.feedback_offloaded":
             label += f" · {format_feedback_offload(event)}"
         if page := event.get("saved_text_page"):

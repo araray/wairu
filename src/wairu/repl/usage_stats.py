@@ -1459,6 +1459,9 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         counts["unconfirmed"] -= 1
         counts["reply saved"] += 1
     rows.extend(_model_request_rows(counts))
+    if count := report.get("automatic_idle_retries"):
+        rows.append(("Automatic idle retries",
+                     f"{count} · stream idle · additional charge possible"))
     rows.extend(_recorded_activity_rows(report))
     if calls:
         rows.extend(_saved_usage_rows("Saved model steps", calls, client))

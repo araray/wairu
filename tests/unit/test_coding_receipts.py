@@ -225,6 +225,59 @@ def test_archive_preserves_earlier_uncertainty_when_the_latest_request_was_unsen
         assert "provider_not_sent" not in outcomes
 
 
+def test_idle_retry_links_pending_and_dispatched_successors():
+    from wairu.sessions.turn_usage import idle_retry_links
+
+    def db(successors):
+        return SimpleNamespace(execute=lambda sql, parameters: iter(successors))
+
+    turn = SimpleNamespace(id="turn", tail=40, provider_retries={
+        30: {"step": 2, "attempt_sequence": 25, "sequence": 30, "source": "stream_idle"},
+    })
+    original = {"request_sequence": 25, "state": "unconfirmed"}
+    idle_retry_links(db([]), turn, [original])
+    assert original["idle_retry"] == {
+        "authorization_sequence": 30, "original_attempt_sequence": 25,
+        "possible_additional_charge": True,
+    }
+
+    retry_row = {"request_sequence": 38, "state": "unconfirmed"}
+    idle_retry_links(db([{"seq": 38, "step": 2, "owner": 30}]), turn, [original, retry_row])
+    assert original["idle_retry"] == {
+        "authorization_sequence": 30, "original_attempt_sequence": 25,
+        "possible_additional_charge": True, "retry_attempt_sequence": 38,
+    }
+    assert retry_row["idle_retry"] == original["idle_retry"]
+
+    # A started event bound to a different retry or step is not a successor.
+    other = {"request_sequence": 31, "state": "unconfirmed"}
+    idle_retry_links(db([{"seq": 31, "step": 3, "owner": 30}]), turn, [original, other])
+    assert "retry_attempt_sequence" not in original["idle_retry"]
+    assert "idle_retry" not in other
+
+    # The reducer can restore the pending retry, so one authorization may
+    # start twice on the same step: a refused-before-send start, then a
+    # later start once the saved input is available again.
+    refusal = {"request_sequence": 38, "state": "not sent"}
+    later = {"request_sequence": 41, "state": "in progress"}
+    idle_retry_links(db([{"seq": 38, "step": 2, "owner": 30},
+                         {"seq": 41, "step": 2, "owner": 30}]),
+                    turn, [original, refusal, later])
+    assert refusal["idle_retry"] == {
+        "authorization_sequence": 30, "original_attempt_sequence": 25,
+        "possible_additional_charge": True, "retry_attempt_sequence": 38,
+    }
+    assert later["idle_retry"] == {
+        "authorization_sequence": 30, "original_attempt_sequence": 25,
+        "possible_additional_charge": True, "retry_attempt_sequence": 41,
+    }
+    assert original["idle_retry"] == {
+        "authorization_sequence": 30, "original_attempt_sequence": 25,
+        "possible_additional_charge": True, "retry_attempt_sequence": 41,
+    }
+    assert refusal["state"] == "not sent" and later["state"] == "in progress"
+
+
 def test_versioned_editor_offer_matches_the_approved_postimage(tmp_path):
     request = {"approved": True, "request_id": "review", "file": {
         "path": str(tmp_path / "file"), "before": "absent", "after": byte_revision(b"first\r\nlast"),
