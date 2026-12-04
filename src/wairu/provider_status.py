@@ -122,6 +122,13 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
         if route and route["model"] is None:
             route["model"] = _model_id(configured.get(route["provider"], {}).get("default_model"))
 
+    try:
+        from wairu.credentials import pending_gateway_changes
+
+        pending = pending_gateway_changes(context, instance=instance)
+    except (CredentialError, ImportError):
+        pending = {}
+
     names = set(configured) | (loaded or set())
     if configured_default:
         names.add(configured_default["provider"])
@@ -142,6 +149,7 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
         for route in (configured_default, selected):
             if route and route["provider"] == name:
                 model = route["model"]
+        pending_info = settings.get("pending_gateway_settings") or pending.get(name)
         rows.append({
             "instance": name,
             "configured": None if config_error else name in configured,
@@ -154,8 +162,8 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
             "model": model,
             "model_card": _model_card(name, adapter, model, adapter_class),
             "catalog": catalog_status(session, name) if session is not None else None,
-            **({"pending_gateway_settings": settings["pending_gateway_settings"]}
-               if loaded is not None and settings.get("pending_gateway_settings") else {}),
+            **({"pending_gateway_settings": pending_info}
+               if loaded is not None and pending_info else {}),
         })
     return {
         "configured_default": configured_default,

@@ -484,7 +484,7 @@ def _managed_gateway(settings):
 
 
 def _pending_gateway_settings(current, saved):
-    if not (_managed_gateway(current) or _managed_gateway(saved)):
+    if current is None and saved is None:
         return []
     if current is None:
         return ["added to profile"]
@@ -493,10 +493,11 @@ def _pending_gateway_settings(current, saved):
     fields = {
         "adapter": ("type",),
         "gateway address": ("base_url",),
-        "API protocol": ("responses_api", "transport"),
+        "API protocol": ("responses_api", "backend", "transport"),
         "default model": ("default_model",),
         "context window": ("fallback_context_length",),
         "credential source": ("api_key_env_var", "wairu_auth", "api_key"),
+        "upstream routing": ("provider_preferences", "guarded_endpoint"),
     }
     return [label for label, keys in fields.items() if any(current.get(key) != saved.get(key) for key in keys)]
 
@@ -507,10 +508,23 @@ def pending_gateway_changes(session, *, client=None, instance=None) -> dict[str,
     active = getattr(client, "config", None)
     if active is None:
         return {}
+    from llmcore.providers.manager import PROVIDER_MAP
+
     current = _provider_entries(active)
     saved = _provider_entries(_load_provider_config(session))
+
+    def tracked(name: str) -> bool:
+        """Only configured chat providers and managed gateways drift route selection."""
+        entries = (current.get(name), saved.get(name))
+        return any(
+            _managed_gateway(settings)
+            or (isinstance(settings, Mapping) and settings.get("type") in PROVIDER_MAP)
+            for settings in entries
+        )
+
     names = current.keys() | saved.keys() if instance is None else (instance,)
-    return {name: changes for name in names if (changes := _pending_gateway_settings(current.get(name), saved.get(name)))}
+    return {name: changes for name in names if tracked(name)
+            and (changes := _pending_gateway_settings(current.get(name), saved.get(name)))}
 
 
 def provider_inventory(session: Any, *, instance: str | None = None, config=None) -> dict[str, dict[str, Any]]:
@@ -523,17 +537,21 @@ def provider_inventory(session: Any, *, instance: str | None = None, config=None
     sources, _ = _credential_rows(known, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
     live = getattr(getattr(session, "_llmcore", None), "config", None)
     active = _provider_entries(live) if live is not None else {}
-    return {
-        name: {
-            "adapter": settings["type"],
-            "default_model": model if isinstance(model := settings.get("default_model"), str) else None,
+
+    def row_for(name: str, settings: Mapping[str, Any]) -> dict[str, Any]:
+        changes = _pending_gateway_settings(active.get(name), settings) if live is not None else []
+        return {
+            "adapter": settings.get("type") if isinstance(settings, Mapping) else None,
+            "default_model": model if isinstance(settings, Mapping)
+            and isinstance(model := settings.get("default_model"), str) else None,
             "credential": sources[name][0] if name in sources else None,
-            "responses_api": policy if (policy := settings.get("responses_api")) in ("never", "auto", "always") else None,
-            **({"pending_gateway_settings": changes}
-               if live is not None and (changes := _pending_gateway_settings(active.get(name), settings)) else {}),
+            "responses_api": policy if isinstance(settings, Mapping)
+            and (policy := settings.get("responses_api")) in ("never", "auto", "always") else None,
+            **({"pending_gateway_settings": changes} if changes else {}),
         }
-        for name, settings in entries.items()
-    }
+
+    inventory = {name: row_for(name, settings) for name, settings in entries.items()}
+    return inventory
 
 
 def configured_openrouter_endpoint(settings: Mapping[str, Any]) -> str | None:
