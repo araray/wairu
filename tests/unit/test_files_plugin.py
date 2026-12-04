@@ -87,6 +87,33 @@ async def test_repeated_workspace_prefix_offers_a_path_without_searching_it(tmp_
         (workspace / "chess/same-name.txt").write_text("perft in the real child\n")
         [match] = (await files.grep("perft", "chess"))["matches"]
         assert match["file"] == str(workspace / "chess/same-name.txt")
+        (engine / "ranges.py").write_text("def perft(board):\n    return 0\n")
+
+        # Wrong-path named (symbol) and anchored requests in one batch each hit
+        # the repeated-prefix hint with a public source-unavailable code and no lines.
+        [named, anchored] = (await files.read_file_ranges([
+            {"path": "chess/engine/ranges.py", "symbol": "perft"},
+            {"path": "chess/engine/ranges.py", "anchor": "return 0"},
+        ]))["results"]
+        assert named["code"] == "symbol_source_unavailable"
+        assert anchored["code"] == "anchor_source_unavailable"
+        for blocked in (named, anchored):
+            assert blocked["suggested_path"] == "engine/ranges.py"
+            assert blocked["error_code"] == "workspace_path_prefix"
+            assert "lines" not in blocked
+        # One anchor-only manual retry succeeds with the exact line and text.
+        [retried] = (await files.read_file_ranges(
+            [{"path": anchored["suggested_path"], "anchor": "return 0"}],
+        ))["results"]
+        assert retried["anchor_line"] == 2
+        assert retried["lines"] == ["2|    return 0"]
+        assert "suggested_path" not in retried
+
+    # The disabled hint policy still returns no suggested_path at all.
+    [plain] = (await files.read_file_ranges(
+        [{"path": "chess/engine/ranges.py", "anchor": "return 0"}],
+    ))["results"]
+    assert "suggested_path" not in plain and "error_code" not in plain
 
 
 async def test_repeated_prefix_hint_uses_the_worker_checkout_and_its_grants(tmp_path, monkeypatch):

@@ -902,6 +902,11 @@ class FilesPlugin(WairuPlugin):
         try:
             resolved = self._resolve(path)
             payload = snapshot_text(resolved, _SYMBOL_PARSE_BYTES, budget.stop)
+        except FileNotFoundError as exc:
+            hinted = self._missing_read_path(path, label="File", kind="file")
+            if "error_code" not in hinted:
+                return {"error": str(exc), "code": "symbol_source_unavailable"}
+            return {**hinted, "code": "symbol_source_unavailable"}
         except SearchSkip as exc:
             return {"error": f"The source is unavailable for symbol lookup ({exc}).", "code": "symbol_source_unavailable"}
         except OSError as exc:
@@ -1056,6 +1061,11 @@ class FilesPlugin(WairuPlugin):
         try:
             resolved = self._resolve(path)
             payload = snapshot_text(resolved, _DEFAULT_MAX_GREP_FILE_BYTES, budget.stop)
+        except FileNotFoundError as exc:
+            hinted = self._missing_read_path(path, label="File", kind="file")
+            if "error_code" not in hinted:
+                return {"error": str(exc), "code": "anchor_source_unavailable"}
+            return {**hinted, "code": "anchor_source_unavailable"}
         except SearchSkip as exc:
             return {"error": f"The source is unavailable for anchor search ({exc}).", "code": "anchor_source_unavailable"}
         except OSError as exc:
