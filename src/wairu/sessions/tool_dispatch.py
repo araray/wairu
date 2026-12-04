@@ -3134,6 +3134,17 @@ class ToolDispatcher:
         ):
             raise UnsettledTurn("contract_changed", "The recorded turn requires its admitted output contract")
         guarded_worker = worker_turn and worker_turn.worker.guarded
+        # [wairu.protocol] tools_disabled_stream_rejection: a recorded,
+        # direct, unguarded native worker turn shares the foreground
+        # tools-disabled rejection receipt boundaries.  Its pinned
+        # MemberRoute proves the route without a spend guard, so the
+        # predicate admits the normal exact live route instead of
+        # requiring no member route at all.
+        direct_unguarded_worker = bool(
+            worker_turn and worker_turn.worker.native_stream and not guarded_worker
+            and self._spend_guard is None and self._coding_pool is None
+            and self._member_route == worker_turn.worker.route
+        )
         if guarded_worker and (
             not self.coding_loop or self._request_schedule is None or not self._spend_guard
             or self._spend_guard.owner != worker_turn.worker.owner(worker_turn.worker.generation)
@@ -3882,7 +3893,8 @@ class ToolDispatcher:
             # precedence over the model output.  A tool_calls finish without
             # a rejection receipt stays unconfirmed.
             if (
-                not cached and reply is not None and not worker_turn
+                not cached and reply is not None
+                and (not worker_turn or direct_unguarded_worker)
                 and not llmcore_tools
                 and finish_reason == "tool_calls"
             ):
@@ -3893,19 +3905,32 @@ class ToolDispatcher:
                 # zero assistant calls plus the exact rejection marker and a
                 # valid issue reconcile to the plain diagnostic, whether the
                 # reply arrived live or was already saved.
+                disabled_issue = rejection_metadata.get(_TOOL_PROPOSAL_ISSUE)
+                disabled_issue_ok = (
+                    valid_tool_proposal_issue(disabled_issue)
+                    and disabled_issue.get("code") == "unadvertised_tool"
+                )
+                # Accept the zero-call "rejected" receipt when the typed
+                # issue is a valid unadvertised_tool, or on the existing
+                # foreground (non-worker) path, which keeps its fallback for
+                # an older invalid/absent receipt and only attaches a valid
+                # issue.  Worker rounds without a valid issue stay
+                # unconfirmed unless the reply still proposes tools or is a
+                # direct unguarded worker call, which is an unknown provider
+                # outcome.
                 if (
                     tools_disabled_rejection == "rejected"
                     and not reply.assistant.tool_calls
+                    and (disabled_issue_ok or not worker_turn)
                 ):
                     tool_rejection = {"reason": tools_disabled_rejection, "repair": False}
-                    disabled_issue = rejection_metadata.get(_TOOL_PROPOSAL_ISSUE)
-                    if valid_tool_proposal_issue(disabled_issue):
+                    if disabled_issue_ok:
                         tool_rejection["issue"] = disabled_issue
                     response_text = _TOOLS_DISABLED_REJECTION_DIAGNOSTIC
                     rejected_round = True
                     if self._recorder:
                         self._recorder.round_rejected(issue=tool_rejection.get("issue"))
-                elif reply.assistant.tool_calls:
+                elif reply.assistant.tool_calls or direct_unguarded_worker:
                     raise UnsettledTurn(
                         "provider_outcome_unknown",
                         "The recorded model stream proposed unadvertised tools",
@@ -4609,6 +4634,17 @@ class ToolDispatcher:
         if interactive_compaction and not self.supports_interactive_compaction():
             raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        # [wairu.protocol] tools_disabled_stream_rejection: a recorded,
+        # direct, unguarded native worker turn shares the foreground
+        # tools-disabled rejection receipt boundaries.  Its pinned
+        # MemberRoute proves the route without a spend guard, so the
+        # predicate admits the normal exact live route instead of
+        # requiring no member route at all.
+        direct_unguarded_worker = bool(
+            worker_turn and worker_turn.worker.native_stream and not worker_turn.worker.guarded
+            and self._spend_guard is None and self._coding_pool is None
+            and self._member_route == worker_turn.worker.route
+        )
         worker_compaction = worker_rolling_policy(receipts.opened) if worker_turn else None
         refusal = None
         reactive = receipts.reactive_context
@@ -4884,10 +4920,12 @@ class ToolDispatcher:
                     # the legacy boundaries; old llmcore without the keyword is
                     # never told about it.
                     if (
-                        transport in ("text", "tools") and completion and not worker_turn
+                        transport in ("text", "tools") and completion
+                        and (not worker_turn or direct_unguarded_worker)
                         and not receipts.interactive
                         and not prepared_options.get("tools")
-                        and self._spend_guard is None and self._member_route is None
+                        and self._spend_guard is None
+                        and (self._member_route is None or direct_unguarded_worker)
                         and owner_retry is None and not retired
                         and prepared_options.get("context_recovery") is None
                         and _accepts_kwarg(self._llmcore.chat, "accept_tools_disabled_stream_rejection")
