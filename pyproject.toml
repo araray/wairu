@@ -53,12 +53,14 @@ rag = [
     "semantiscan>=0.39.35",
     "tree-sitter-javascript>=0.23,<0.26",
     "tree-sitter-typescript>=0.23,<0.24",
+    "tree-sitter-cpp>=0.23.4,<0.24",
 ]
 index-evidence = [
     "semantiscan>=0.39.35",
     "chromadb>=0.4.0",
     "tree-sitter-javascript>=0.23,<0.26",
     "tree-sitter-typescript>=0.23,<0.24",
+    "tree-sitter-cpp>=0.23.4,<0.24",
 ]
 research = [
     "semantiscan[doc]>=0.39.35",

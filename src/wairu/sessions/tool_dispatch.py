@@ -875,6 +875,26 @@ def _catalog_before_anchored_ranges(definitions: list[Any]) -> list[Any]:
             for td in definitions]
 
 
+def _catalog_before_cpp_symbol_description(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import (
+        CPP_PYTHON_SYMBOL_RANGE_DESCRIPTION,
+        CPP_SYMBOL_RANGE_DESCRIPTION,
+        ECMASCRIPT_SYMBOL_RANGE_DESCRIPTION,
+        SYMBOL_PROPERTY_DESCRIPTION,
+        SYMBOL_RANGE_DESCRIPTION,
+        file_range_parameters,
+    )
+
+    return [replace(td, description=SYMBOL_RANGE_DESCRIPTION,
+                    parameters=file_range_parameters(symbol=True))
+            if _is_builtin_range_reader(td) and td.description == CPP_PYTHON_SYMBOL_RANGE_DESCRIPTION
+            else replace(td, description=ECMASCRIPT_SYMBOL_RANGE_DESCRIPTION,
+                         parameters=file_range_parameters(symbol=True, symbol_description=SYMBOL_PROPERTY_DESCRIPTION))
+            if _is_builtin_range_reader(td) and td.description == CPP_SYMBOL_RANGE_DESCRIPTION
+            else td
+            for td in definitions]
+
+
 def _catalog_before_ecmascript_symbol_description(definitions: list[Any]) -> list[Any]:
     from wairu.plugins.builtin.files import (
         ECMASCRIPT_SYMBOL_RANGE_DESCRIPTION,
@@ -925,7 +945,11 @@ def _historical_local_tool_catalogs(definitions: list[Any]) -> Iterable[list[Any
 
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
     shapes = [definitions]
-    ecmascript_description = _catalog_before_ecmascript_symbol_description(definitions)
+    cpp_description = _catalog_before_cpp_symbol_description(definitions)
+    if any(current is not old for current, old in zip(definitions, cpp_description, strict=True)):
+        shapes.append(cpp_description)
+        yield cpp_description
+    ecmascript_description = _catalog_before_ecmascript_symbol_description(shapes[-1])
     if any(current is not old for current, old in zip(definitions, ecmascript_description, strict=True)):
         shapes.append(ecmascript_description)
         yield ecmascript_description

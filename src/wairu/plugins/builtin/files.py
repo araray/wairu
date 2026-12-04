@@ -158,11 +158,48 @@ ECMASCRIPT_SYMBOL_RANGE_DESCRIPTION = (
     " Use an `anchor` with `before`/`after` or a numbered range for other reads. Reuse next_read"
     " to continue the pinned revision."
 )
+CPP_SYMBOL_RANGE_DESCRIPTION = (
+    "Read known Python, JavaScript, TypeScript and C++ declarations with `symbol`: one exact"
+    " case-sensitive short or qualified name, e.g. {\"path\":\"src/module.py\",\"symbol\":\"Class.method\"},"
+    " {\"path\":\"src/app.tsx\",\"symbol\":\"UI.Panel.render\"} or {\"path\":\"src/engine.cpp\",\"symbol\":\"namespace::function\"}."
+    " C++ overloads stay ambiguous until `symbol` copies the exact selector from a symbol_ambiguous"
+    " match (e.g. \"game::Board::step(int square) const\") together with that result's revision as"
+    " expected_revision. `symbol.start_line` and `symbol.end_line` describe the full declaration span"
+    " even if the page is truncated. Use an `anchor` with `before`/`after` or a numbered range for"
+    " other reads. Reuse next_read to continue the pinned revision."
+)
+CPP_PYTHON_SYMBOL_RANGE_DESCRIPTION = (
+    "Read known Python and C++ declarations with `symbol`: one exact case-sensitive short or"
+    " qualified name, e.g. {\"path\":\"src/module.py\",\"symbol\":\"Class.method\"} or"
+    " {\"path\":\"src/engine.cpp\",\"symbol\":\"namespace::function\"}. C++ overloads stay ambiguous"
+    " until `symbol` copies the exact selector from a symbol_ambiguous match (e.g."
+    " \"game::Board::step(int square) const\") together with that result's revision as"
+    " expected_revision. `symbol.start_line` and `symbol.end_line` describe the full declaration"
+    " span even if the page is truncated. Use an `anchor` with `before`/`after` or a numbered range"
+    " for other reads. Reuse next_read to continue the pinned revision."
+)
 SYMBOL_PROPERTY_DESCRIPTION = (
     'One exact case-sensitive short or qualified declaration name, e.g. "UI.Panel.render".'
 )
+CPP_SYMBOL_PROPERTY_DESCRIPTION = (
+    'One exact case-sensitive short or qualified declaration name, e.g. "UI.Panel.render" or'
+    ' "namespace::function". C++ overloads are ambiguous; copy one exact selector (e.g.'
+    ' "game::Board::step(int square) const") from the symbol_ambiguous matches as symbol.'
+)
+CPP_PYTHON_SYMBOL_PROPERTY_DESCRIPTION = (
+    "Exact Python or C++ declaration name, e.g. Class.method or namespace::function. "
+    "Copy a returned C++ overload selector to disambiguate."
+)
 _ECMASCRIPT_SUFFIXES = frozenset({
     ".js", ".jsx", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx",
+})
+# Fallback mirror of the producer's C++ suffix mapping.  Only consulted when
+# ``semantiscan.analysis.cpp_language`` cannot be imported, so a known C++
+# extension reports the missing optional package (``symbol_parser_unavailable``)
+# instead of an unknown language.
+_CPP_FALLBACK_SUFFIXES = frozenset({
+    ".c++", ".cc", ".cpp", ".cxx", ".h", ".h++", ".hh", ".hpp", ".hxx",
+    ".inl", ".ipp", ".tcc", ".tpp", ".txx",
 })
 _ECMASCRIPT_LABELS = {
     "javascript": "JavaScript",
@@ -281,6 +318,48 @@ def _ecmascript_symbols_available() -> bool:
         return False
 
 
+def _cpp_symbols_available() -> bool:
+    """Whether the C++ producer module and the ``tree_sitter_cpp`` grammar exist.
+
+    Resolves module specs without executing anything, mirroring
+    :func:`_ecmascript_symbols_available`, so older Semantiscan releases
+    without ``semantiscan.analysis.cpp_declarations`` keep the previous
+    catalog even when the C++ grammar is installed.
+    """
+    try:
+        if importlib.util.find_spec("tree_sitter") is None:
+            return False
+        if importlib.util.find_spec("tree_sitter_cpp") is None:
+            return False
+        parent_spec = importlib.util.find_spec("semantiscan")
+        if parent_spec is None or not parent_spec.submodule_search_locations:
+            return False
+        analysis_spec = importlib.machinery.PathFinder.find_spec(
+            "analysis", parent_spec.submodule_search_locations)
+        if analysis_spec is None or not analysis_spec.submodule_search_locations:
+            return False
+        cpp_spec = importlib.machinery.PathFinder.find_spec(
+            "cpp_declarations", analysis_spec.submodule_search_locations)
+        return cpp_spec is not None
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def _cpp_suffix_language(path: str) -> str | None:
+    """Return ``"cpp"`` for known C++ suffixes, else *None*.
+
+    Uses the producer's own ``cpp_language`` mapping when importable and the
+    small fallback table otherwise, so a known C++ extension can still be
+    routed to a ``symbol_parser_unavailable`` answer when the optional package
+    is absent.
+    """
+    try:
+        from semantiscan.analysis import cpp_language
+    except (ImportError, OSError):
+        return "cpp" if Path(path).suffix.lower() in _CPP_FALLBACK_SUFFIXES else None
+    return "cpp" if cpp_language(path) == "cpp" else None
+
+
 def file_range_parameters(*, anchored=True, symbol=False, symbol_description=""):
     model = _SymbolFileRange if symbol else (_AnchoredFileRange if anchored else _FileRange)
     schema = model.model_json_schema()
@@ -329,7 +408,16 @@ class FilesPlugin(WairuPlugin):
         if not self.config.get("batch_reads", False):
             return [definition for definition in definitions if definition.name != READ_FILE_RANGES]
         batch = next(definition for definition in definitions if definition.name == READ_FILE_RANGES)
-        if _ecmascript_symbols_available():
+        if _cpp_symbols_available():
+            if _ecmascript_symbols_available():
+                batch.parameters = file_range_parameters(
+                    symbol=True, symbol_description=CPP_SYMBOL_PROPERTY_DESCRIPTION)
+                batch.description = CPP_SYMBOL_RANGE_DESCRIPTION
+            else:
+                batch.parameters = file_range_parameters(
+                    symbol=True, symbol_description=CPP_PYTHON_SYMBOL_PROPERTY_DESCRIPTION)
+                batch.description = CPP_PYTHON_SYMBOL_RANGE_DESCRIPTION
+        elif _ecmascript_symbols_available():
             batch.parameters = file_range_parameters(symbol=True, symbol_description=SYMBOL_PROPERTY_DESCRIPTION)
             batch.description = ECMASCRIPT_SYMBOL_RANGE_DESCRIPTION
         elif _python_structure_available():
@@ -790,8 +878,11 @@ class FilesPlugin(WairuPlugin):
             )
             if "error" in page:
                 return page
-            return {**page, "symbol": {"qualified_name": position["qualified_name"],
-                                       "start_line": position["start_line"], "end_line": position["end_line"]}}
+            symbol_meta = {"qualified_name": position["qualified_name"],
+                           "start_line": position["start_line"], "end_line": position["end_line"]}
+            if position.get("selector"):
+                symbol_meta["selector"] = position["selector"]
+            return {**page, "symbol": symbol_meta}
         if not request.anchor:
             return await self.read_file_lines(
                 **request.model_dump(exclude={"anchor", "before", "after", "symbol"}),
@@ -821,16 +912,23 @@ class FilesPlugin(WairuPlugin):
             return {"error": "File revision changed. Start a new read to inspect the current file."}
         if resolved.suffix in (".py", ".pyi"):
             return self._locate_python_file_symbol(resolved, payload, symbol, revision, budget)
+        if _cpp_suffix_language(path) == "cpp":
+            return self._locate_cpp_file_symbol(resolved, payload, symbol, revision, budget)
         return self._locate_ecmascript_file_symbol(resolved, payload, symbol, revision, budget)
 
-    def _selected_symbol(self, entries, symbol: str, *, label: str, span_for) -> dict[str, Any]:
+    def _selected_symbol(self, entries, symbol: str, *, label: str, span_for, revision: str = "") -> dict[str, Any]:
         """Shared match, ambiguity and not-found selection over declaration entries.
 
         ``span_for`` adapts an entry to reader rows; Python maps ast lines while
-        ECMAScript maps exact byte spans.  A failed map keeps the entry listed
-        with ``None`` rows and never leaks source text.
+        ECMAScript and C++ map exact byte spans.  A failed map keeps the entry listed
+        with ``None`` rows and never leaks source text.  C++ entries carry an
+        optional overload ``selector``: the symbol argument may match the short
+        name, qualified name or that selector exactly, and ambiguity matches
+        expose it (bounded by the symbol length cap 256) so the exact overload can
+        be reopened.  ``revision`` pins the ambiguity result for that reopen.
         """
-        matches = [entry for entry in entries if symbol in (entry.name, entry.qualified_name)]
+        matches = [entry for entry in entries
+                   if symbol in (entry.name, entry.qualified_name, getattr(entry, "selector", None))]
         if not matches:
             return {"error": f"The {label} symbol {symbol!r} was not found.", "code": "symbol_not_found"}
         if len(matches) > 1:
@@ -840,10 +938,18 @@ class FilesPlugin(WairuPlugin):
                     start, end = span_for(entry)
                 except ValueError:
                     start = end = None
-                spans.append({"qualified_name": entry.qualified_name, "start_line": start,
-                              "end_line": end})
-            return {"error": f"The {label} symbol {symbol!r} matches more than one declaration. Use a qualified name.",
-                    "code": "symbol_ambiguous", "matches": spans}
+                match = {"qualified_name": entry.qualified_name, "start_line": start,
+                         "end_line": end}
+                selector = getattr(entry, "selector", None)
+                if selector and len(selector) <= 256:
+                    match["selector"] = selector
+                spans.append(match)
+            ambiguity = {"error": f"The {label} symbol {symbol!r} matches more than one declaration."
+                                  " Retry with the exact qualified name or a returned overload selector.",
+                         "code": "symbol_ambiguous", "matches": spans}
+            if revision:
+                ambiguity["revision"] = revision
+            return ambiguity
         found = matches[0]
         try:
             start, end = span_for(found)
@@ -851,7 +957,11 @@ class FilesPlugin(WairuPlugin):
             return {"error": "The symbol span could not be mapped onto numbered lines. "
                              "Use a lexical or numbered read instead.",
                     "code": "symbol_span_unmapped"}
-        return {"qualified_name": found.qualified_name, "start_line": start, "end_line": end}
+        selected = {"qualified_name": found.qualified_name, "start_line": start, "end_line": end}
+        selector = getattr(found, "selector", None)
+        if selector and len(selector) <= 256:
+            selected["selector"] = selector
+        return selected
 
     def _locate_python_file_symbol(
         self, resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
@@ -879,6 +989,32 @@ class FilesPlugin(WairuPlugin):
         selected = self._selected_symbol(
             entries, symbol, label="Python",
             span_for=lambda row: _reader_lines_for_ast_span(source, row.start_line, row.end_line),
+        )
+        return selected if "error" in selected else {**selected, "revision": revision}
+
+    def _locate_cpp_file_symbol(
+        self, resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
+    ) -> dict[str, Any]:
+        try:
+            # Imports through the public semantiscan.analysis parent package so
+            # one warm import lock serves every worker.
+            from semantiscan.analysis import extract_cpp_declarations
+        except (ImportError, OSError):
+            return {"error": "C++ symbol lookup requires the semantiscan package "
+                             "with the tree-sitter-cpp grammar.",
+                    "code": "symbol_parser_unavailable"}
+        try:
+            entries = extract_cpp_declarations(payload)
+        except (ImportError, OSError):
+            return {"error": "C++ symbol lookup requires its tree-sitter grammar package.",
+                    "code": "symbol_parser_unavailable"}
+        except (ValueError, RecursionError, MemoryError):
+            return {"error": "The C++ source could not be parsed for symbol lookup.",
+                    "code": "symbol_parse_failed"}
+        budget.check()
+        selected = self._selected_symbol(
+            entries, symbol, label="C++", revision=revision,
+            span_for=lambda row: _reader_rows_for_byte_span(payload, row.start_byte, row.end_byte),
         )
         return selected if "error" in selected else {**selected, "revision": revision}
 
