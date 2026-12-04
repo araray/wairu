@@ -1282,16 +1282,22 @@ def test_rolling_archive_advertises_the_grouped_required_check_selector_and_stat
     assert 'read_saved_command with part="feedback"' in text
     assert "FAILED tests/test_history.py" not in text
     rows = [_json.loads(line) for line in text.splitlines() if line.startswith("{")]
-    assert all(row.get("result_for") != "read-0" for row in rows)
+    assert all(row.get("text") != verifier_feedback for row in rows)
+    # The grouped verifier exchange still appears as a structured reference row
+    # bound to its exact selector and settled status annotation.
+    [pointer] = [row for row in rows if row.get("saved_command") == selector]
+    assert pointer["result_for"] == "read-0" and pointer["required_check"] == annotation
+    assert all(row.get("result_for") != "read-0" or "saved_command" in row for row in rows)
     # Distinct user text survives, and the latest native exchange stays rendered
     # complete, in order, with its feedback.
     assert distinct in [row["text"] for row in rows if row.get("role") == "user"]
-    tool_rows = [row for row in rows if row.get("result_for")]
+    tool_rows = [row for row in rows if row.get("result_for") and "saved_command" not in row]
     assert tool_rows[-1]["result_for"] == "check" and tool_rows[-1]["text"] == "verified"
     assert all(row.get("text") == message.content for row, message in
                [(row, next(m for m in messages if m.id == row["source"])) for row in tool_rows])
     call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
-    assert call_ids == [row["result_for"] for row in rows if "result_for" in row]
+    assert call_ids == [row["result_for"] for row in rows
+                        if "result_for" in row and "saved_command" not in row]
 
     # When the verifier exchange still fits, the row-level annotation binds the
     # same selector and status directly on the rendered quote.
@@ -1310,6 +1316,151 @@ def test_rolling_archive_advertises_the_grouped_required_check_selector_and_stat
     assert selector in fitted and "status=failed" in fitted
     [check_row] = [row for row in fitted_quotes if row.get("result_for") == "verify"]
     assert check_row["required_check"] == annotation and check_row["saved_command"] == selector
+
+
+def _rolling_archive_fixture():
+    """Messages plus retained rosters whose old exchanges exceed the cap."""
+    from llmcore.models import Message
+
+    task = "Keep the original task."
+    check_selector = "d" * 32
+    annotation = {"status": "passed", "step": 11, "result_sequence": 42, "exit_code": 0, "timed_out": False}
+    distinct = "A distinct mid-history instruction."
+    messages = [Message(role="user", content=task)]
+
+    def add_shell(number, *, command, feedback):
+        call = _call(f"shell-{number}", "run_command", {"command": command})
+        messages.extend((
+            Message(role="user", content=f"Inspect batch {number}."),
+            Message(role="assistant", content=f"Reading batch {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=feedback, tool_call_id=f"shell-{number}"),
+        ))
+
+    def add_file(number, *, path, feedback):
+        call = _call(f"file-{number}", "read_file", {"path": path})
+        messages.extend((
+            Message(role="user", content=f"Read page {number}."),
+            Message(role="assistant", content=f"Reading page {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=feedback, tool_call_id=f"file-{number}"),
+        ))
+
+    # Old shell and file exchanges far exceed what fits beside the recent
+    # groups, so most of their roster receipts must be archived references.
+    # The oldest shell exchange is the latest required check result: its huge
+    # verifier feedback never fits beside the recent groups.
+    shell_ids, file_ids = [], []
+    for number in range(4):
+        add_shell(number, command=f"echo settled-{number}", feedback="Settled shell output. " * 2000)
+        shell_ids.append(messages[-1].id)
+        add_file(number, path=f"notes-{number}.txt", feedback="Archived page. " * 2000)
+        file_ids.append(messages[-1].id)
+    messages.append(Message(role="user", content=distinct))
+    for number in range(4, 7):
+        add_shell(number, command=f"echo settled-{number}", feedback="Settled shell output. " * 40)
+        shell_ids.append(messages[-1].id)
+        add_file(number, path=f"notes-{number}.txt", feedback="Archived page. " * 40)
+        file_ids.append(messages[-1].id)
+    call = _call("verify-now", "run_command", {"command": "python -m pytest -q"})
+    messages.extend((
+        Message(role="assistant", content="Checking now.", tool_calls=call["tool_calls"]),
+        Message(role="tool", content="passed", tool_call_id="verify-now"),
+    ))
+    # Retained rosters in source order, mirroring saved_command_roster and
+    # match_saved_text_reads: (source, native call binding, selector).
+    command_roster = [(source, f"shell-{number}", f"{chr(98 + number) * 32}")
+                      for number, source in enumerate(shell_ids)]
+    text_roster = [(source, f"file-ref-{number:032}") for number, source in enumerate(file_ids)]
+    command_roster.append((messages[-1].id, "verify-now", "9f" * 16))
+    return {
+        "messages": messages, "distinct": distinct, "annotation": annotation,
+        "command_roster": command_roster, "text_roster": text_roster,
+        "check_selector": command_roster[0][2], "check_source": shell_ids[0],
+        "refs": {source: ref for source, _, ref in command_roster},
+        "text_refs": {source: ref for source, ref in text_roster},
+    }
+
+
+def test_rolling_archive_reference_rows_match_retained_rosters():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    from wairu.sessions.coding_handoff import _archive_extract
+
+    case = _rolling_archive_fixture()
+    text, quotes = _archive_extract(
+        case["messages"], MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=case["refs"],
+        saved_text_refs=case["text_refs"],
+        required_check=(case["check_selector"], case["annotation"]),
+    )
+    assert len(text.encode()) <= MAX_HANDOFF_BYTES
+    rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    # One-to-one, ordered correspondence with the retained rosters: every
+    # roster entry renders exactly one structured row, in source order, with
+    # the original source ID and its native call binding.
+    shell_rows = [(row["source"], row.get("result_for"), row["saved_command"])
+                  for row in rows if "saved_command" in row]
+    file_rows = [(row["source"], row["saved_text"]) for row in rows if "saved_text" in row]
+    assert shell_rows == case["command_roster"]
+    assert file_rows == case["text_roster"]
+    # The archived verifier receipt keeps the exact settled annotation, with no
+    # manufactured feedback text on the reference row.
+    [check_row] = [row for row in rows if row.get("saved_command") == case["check_selector"]]
+    assert check_row["required_check"] == case["annotation"]
+    assert check_row["source"] == case["check_source"]
+    assert check_row["result_for"] == "shell-0" and "text" not in check_row
+    # Only genuine archive pointer rows lack quoted text: recent detailed
+    # shell exchanges legitimately preserve their settled output verbatim.
+    assert not any("Settled shell output" in str(row.get("text", ""))
+                   for row in rows if "saved_command" in row and "text" not in row)
+    # Distinct user text survives verbatim, and detailed native pairs stay
+    # together in original order.
+    assert case["distinct"] in [row["text"] for row in rows if row.get("role") == "user"]
+    by_id = {message.id: message for message in case["messages"]}
+    detailed = [row for row in rows if row.get("result_for") and "text" in row]
+    assert detailed and all(row["text"] == by_id[row["source"]].content for row in detailed)
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in detailed]
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert rows[index + 1].get("result_for") == row["calls"][0]["id"]
+    # The header names the archived verifier selector and its settled status
+    # without simulating any of its recorded output.
+    assert case["check_selector"] in text and "status=passed" in text
+    assert 'read_saved_command with part="feedback"' in text
+
+
+def test_rolling_archive_reserves_reference_bytes_when_budgeting_detailed_groups():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    from wairu.sessions.coding_handoff import _archive_extract
+
+    case = _rolling_archive_fixture()
+    # A tight cap must still render every roster reference: pointer bytes are
+    # reserved before optional detailed groups are selected.
+    tight = 24000
+    text, quotes = _archive_extract(
+        case["messages"], tight, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=case["refs"],
+        saved_text_refs=case["text_refs"],
+        required_check=(case["check_selector"], case["annotation"]),
+    )
+    assert len(text.encode()) <= tight
+    rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    assert [(row["source"], row.get("result_for"), row["saved_command"])
+            for row in rows if "saved_command" in row] == case["command_roster"]
+    assert [(row["source"], row["saved_text"])
+            for row in rows if "saved_text" in row] == case["text_roster"]
+    assert case["distinct"] in [row["text"] for row in rows if row.get("role") == "user"]
+    # The tighter cap drops detailed exchanges rather than the references, and
+    # the roomier cap still quotes some exchanges in full.
+    loose_text, _ = _archive_extract(
+        case["messages"], MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=case["refs"],
+        saved_text_refs=case["text_refs"],
+        required_check=(case["check_selector"], case["annotation"]),
+    )
+    loose_rows = [json.loads(line) for line in loose_text.splitlines() if line.startswith("{")]
+    assert sum("calls" in row for row in loose_rows) > sum("calls" in row for row in rows)
 
 
 def _invoke(config, args, *, expected=0):

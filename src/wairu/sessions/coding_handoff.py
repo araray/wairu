@@ -288,9 +288,9 @@ def _grouped_evidence_notes(options, grouped_refs):
     notes = []
     if grouped_refs:
         notes.append(
-            "Older native exchanges are grouped in the archived history and are not quoted here; "
-            "read_saved_command still reopens their saved shell results by selector: "
-            + ", ".join(grouped_refs) + "."
+            "Older native exchanges stay grouped in the archived history and are not quoted here; "
+            "each retained shell receipt appears below as a compact saved_command reference "
+            "row that read_saved_command reopens by selector."
         )
     required_check = options.get("required_check")
     if required_check is not None and required_check[0] not in grouped_refs:
@@ -304,7 +304,7 @@ def _grouped_evidence_notes(options, grouped_refs):
     elif required_check is not None:
         fields = ", ".join(f"{key}={value}" for key, value in sorted(required_check[1].items()))
         notes.append(
-            f"The latest required check result stays in the grouped history with saved_command "
+            f"The latest required check result is archived with saved_command "
             f"selector {required_check[0]} ({fields}). Use read_saved_command with part=\"feedback\" "
             "for that ref to reopen its diagnostics before repeating the verifier."
         )
@@ -338,6 +338,30 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **o
     header_bytes = len(probe_text.encode()) - sum(row_bytes.values())
     saved_command_refs = options.get("saved_command_refs") or {}
 
+    # Retained roster receipts whose native exchange no longer fits must still
+    # appear as structured quote rows, because admission validates a one-to-one,
+    # ordered correspondence between the roster and the rendered rows. Each
+    # omitted entry gets a compact pointer row carrying the original source ID,
+    # the native call binding and the exact selector (plus the exact verifier
+    # annotation) instead of a prose-only mention, and the serialized bytes of
+    # every pointer are reserved before any optional detailed group is chosen.
+    saved_text_refs = options.get("saved_text_refs") or {}
+    required_check = options.get("required_check")
+    pointer_rows = []
+    for message in sources:
+        pointer = None
+        if message.id in saved_command_refs:
+            call_id = message.tool_call_id or message.metadata.get("tool_call_id")
+            pointer = {"source": message.id, "result_for": call_id,
+                       "saved_command": saved_command_refs[message.id]}
+            if required_check is not None and pointer["saved_command"] == required_check[0]:
+                pointer["required_check"] = required_check[1]
+        elif message.id in saved_text_refs:
+            pointer = {"source": message.id, "saved_text": saved_text_refs[message.id]}
+        if pointer is not None:
+            pointer_rows.append((message.id, pointer))
+    pointer_bytes = sum(1 + len(json_line(pointer).encode()) for _, pointer in pointer_rows)
+
     # Protected text: the first occurrence of every distinct user instruction
     # keeps its exact serialized cost and quote before any optional exchange
     # group is considered, so repeated text stays interpretable through its
@@ -360,6 +384,7 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **o
                 selected.update(message.id for message in span)
         return selected
 
+    header_bytes += pointer_bytes
     selected, note_bytes = set(), 0
     for _ in range(8):
         candidate = fit(byte_limit - header_bytes - note_bytes)
@@ -382,8 +407,24 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **o
             selected = candidate
     if not selected:
         raise HandoffSizeExceeded()
-    return _literal_extract([m for m in sources if m.id in selected], byte_limit,
-                            head_chars=bound, tail_chars=bound, archived_notes=notes, **options)
+    archived_pointers = [pointer for source, pointer in pointer_rows if source not in selected]
+    archived_bytes = sum(1 + len(json_line(pointer).encode()) for pointer in archived_pointers)
+    text, excerpts = _literal_extract([m for m in sources if m.id in selected], byte_limit - archived_bytes,
+                                      head_chars=bound, tail_chars=bound, archived_notes=notes, **options)
+    if not archived_pointers:
+        return text, excerpts
+    # Splice the reference rows into the rendered history in source order, so
+    # the quoted rows and the archived pointers together match the retained
+    # rosters one-to-one and in order.
+    lines = text.split("\n")
+    first_row = next(index for index, line in enumerate(lines) if line.startswith("{"))
+    positions = {message.id: index for index, message in enumerate(sources)}
+    merged = sorted(
+        [(positions[quote["source"]], 1, line) for quote, line in zip(excerpts, lines[first_row:])]
+        + [(positions[pointer["source"]], 0, json_line(pointer)) for pointer in archived_pointers],
+        key=lambda item: (item[0], item[1]),
+    )
+    return "\n".join([*lines[:first_row], *(line for _, _, line in merged)]), [*excerpts]
 
 
 def _select_sources(messages, keep_recent, *, offload_images=False, through_images=frozenset()):
