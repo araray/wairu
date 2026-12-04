@@ -167,6 +167,7 @@ TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool propos
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "approval_expired", "stale_target", "unavailable", "timeout", "execution_failed",
     "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
+    "preview_unavailable", "preview_too_large",
 })
 
 
