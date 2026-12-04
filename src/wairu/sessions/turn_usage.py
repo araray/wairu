@@ -11,6 +11,7 @@ from math import ceil
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, coding_turn
 from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
 from wairu.sessions.provider_tool_usage import (
+    normalize_provider_usage,
     provider_tool_usage_fields,
     saved_provider_usage,
     tool_usage_observations,
@@ -40,9 +41,15 @@ WORKSPACE_USAGE_MAX = 200
 def capture_model_usage(reply):
     metadata = getattr(reply.assistant, "metadata", None)
     metadata = metadata if isinstance(metadata, Mapping) else {}
-    fields = provider_tool_usage_fields(reply.usage)
-    observed = saved_provider_usage(metadata)
-    if charge := getattr(reply.usage, "openrouter_spend", None):
+    return capture_live_model_usage(reply.usage, observed=saved_provider_usage(metadata))
+
+
+def capture_live_model_usage(usage, *, observed=None):
+    """Make the same receipt from live per-call usage or a saved completion."""
+    fields = provider_tool_usage_fields(usage)
+    if observed is None:
+        observed = normalize_provider_usage(getattr(usage, "provider_usage", None))
+    if charge := getattr(usage, "openrouter_spend", None):
         fields["reported_cost_usd"] = float(charge["reported_fee_usd"])
         if upstream := (observed or {}).get("upstream_provider"):
             fields["upstream_provider"] = upstream

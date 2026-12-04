@@ -15,6 +15,64 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 
 
+def test_buffered_terminal_usage_is_journaled_and_available_after_reopen(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from wairu.sessions.turn_usage import read_turn_usage
+
+    class Model:
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.lock = Lock()
+
+        def answer(self, body):
+            assert not body.get("stream") and not body.get("tools")
+            return "Buffered reply saved."
+
+    model = Model()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        base = [str(entry), *flags[:2], "run", "--no-tui", "--max-tool-rounds", "0"]
+        with Peer([*base, "--session", "owner"], env, workspace, 40, tmp_path / "before.log") as peer:
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"Reply briefly.\r")
+            peer.terminal(b"Buffered reply saved.")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/usage recorded\r")
+            peer.terminal(b"20 / 5 tokens")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        report = read_turn_usage(journal, str(workspace), stream["id"])
+        [step] = report["steps"]
+        assert step["source"] == "provider-reported"
+        assert step["fields"]["prompt_tokens"] == 20 and step["fields"]["completion_tokens"] == 5
+        assert step["fields"]["model"] == fixture.MODEL
+
+        with Peer([*base, "--resume", "owner"], env, workspace, 40, tmp_path / "reopened.log") as peer:
+            peer.terminal(b"Buffered reply saved.")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/usage recorded\r")
+            peer.terminal(b"20 / 5 tokens")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert len(model.requests) == 1 and not model.failures
+
+
 def test_workspace_status_follows_a_headless_turn_through_process_loss_and_recovery(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")

@@ -4239,6 +4239,16 @@ class ToolDispatcher:
                         binding["stream_finish_reason"] = finish
                     if reply.assistant.metadata.get(_TRUNCATED_NATIVE_TOOL_STREAM) is True:
                         binding["truncated_tool_stream"] = True
+                elif receipts.stream_category == "coding" and self._pending_recorded_usage is not None:
+                    # A buffered native response can return usage without a
+                    # saved-reply lookup. Context-cache fallback is not tied
+                    # to this call strongly enough for a per-attempt receipt.
+                    meter, source = self._pending_recorded_usage
+                    if source != "estimate":
+                        from wairu.sessions.turn_usage import capture_live_model_usage
+
+                        model_usage = capture_live_model_usage(meter)
+                        binding["model_usage"] = model_usage
                 if receipts.budget_id:
                     attempt = receipts.provider_attempt["completion"]["key"]
                     spend = self._recorded_spending(reply, attempt, receipts)
@@ -4304,7 +4314,7 @@ class ToolDispatcher:
                     self._record_usage(reply.usage, sample=model_usage, trace_usage=not saved, estimated_cost=estimate)
                 elif pending_usage is not None:
                     meter, source = pending_usage
-                    self._record_usage(meter, source=source)
+                    self._record_usage(meter, source=source, sample=model_usage)
                 elif usage_fields:
                     self._record_provider_usage_details(usage_fields)
                 if saved:
