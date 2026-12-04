@@ -661,26 +661,37 @@ def reserved_round_notice(receipts, step: int) -> str | None:
     )
 
 
-def verifier_arguments(opening: dict, command: str) -> dict:
+def pinned_verifier_arguments(command: str, output_tail_lines: int | None = None,
+                             timeout: int | None = None) -> dict:
+    """Build the exact run_command arguments shared by the reserved schema, the
+    exact-match reducer and the prompt example. A configured zero is kept as a
+    real value whenever it is valid."""
     arguments = {"command": command}
-    if command == opening.get("required_check"):
-        if "required_check_tail_lines" in opening:
-            arguments["output_tail_lines"] = opening["required_check_tail_lines"]
-        if "required_check_timeout" in opening:
-            arguments["timeout"] = opening["required_check_timeout"]
+    if output_tail_lines is not None:
+        arguments["output_tail_lines"] = output_tail_lines
+    if timeout is not None:
+        arguments["timeout"] = timeout
     return arguments
 
 
+def verifier_arguments(opening: dict, command: str) -> dict:
+    if command == opening.get("required_check"):
+        return pinned_verifier_arguments(command, opening.get("required_check_tail_lines"),
+                                         opening.get("required_check_timeout"))
+    return {"command": command}
+
+
+VERIFIER_ARGUMENTS_NOTE = (
+    "Call run_command with exactly the following JSON object as its arguments. "
+    "Omit every argument absent from this object. Include timeout and output_tail_lines "
+    "only when present in this object. Omit them when they are not configured. "
+    "Other ordinary shell commands keep their usual options.\n"
+)
+
+
 def verifier_prompt_command(command: str, output_tail_lines: int | None, timeout: int | None = None) -> str:
-    value = json.dumps(command)
-    if output_tail_lines is not None:
-        value += f"\n\nFor this verifier, pass output_tail_lines={output_tail_lines} in run_command."
-    if timeout is not None:
-        value += (
-            f"\n\nFor this verifier, pass timeout={timeout} in run_command. Include that timeout argument in "
-            "the early verifier call too, or the call is not this turn's required check."
-        )
-    return value
+    arguments = pinned_verifier_arguments(command, output_tail_lines, timeout)
+    return f"{json.dumps(command)}\n\n{VERIFIER_ARGUMENTS_NOTE}{json.dumps(arguments)}"
 
 
 def matches_verifier_call(call, command: str | None, *, opening: dict | None = None) -> bool:

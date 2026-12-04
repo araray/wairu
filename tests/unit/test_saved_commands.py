@@ -7,7 +7,12 @@ from types import SimpleNamespace
 import pytest
 from llmcore.models import Message
 
-from wairu.sessions.required_check import required_check_annotation
+from wairu.sessions.required_check import (
+    VERIFIER_ARGUMENTS_NOTE,
+    required_check_annotation,
+    verifier_arguments,
+    verifier_prompt_command,
+)
 from wairu.sessions.saved_commands import (
     MAX_SAVED_COMMANDS,
     SavedCommandReader,
@@ -42,6 +47,41 @@ def recorded_commands(commands):
         turn.results[key] = {"shell_completion": step + 10, "result": result, "local_shell_workspace": turn.workspace}
         turn.result_sequences[key] = step + 50
     return turn, messages
+
+
+def test_verifier_prompt_arguments_matches_verifier_arguments_contract():
+    command = 'echo "build  stage"  done'
+    cases = [
+        {},
+        {"required_check_timeout": 240},
+        {"required_check_tail_lines": 5},
+        {"required_check_timeout": 240, "required_check_tail_lines": 5},
+    ]
+    expected_options = [
+        set(),
+        {"timeout"},
+        {"output_tail_lines"},
+        {"timeout", "output_tail_lines"},
+    ]
+    for case_options, option_keys in zip(cases, expected_options):
+        opening = dict(required_check=command, **case_options)
+        rendered = verifier_prompt_command(command, opening.get("required_check_tail_lines"),
+                                           opening.get("required_check_timeout"))
+        prompt_command, _, prompt_json = rendered.partition("\n\n")
+        assert json.loads(prompt_command) == command
+        assert prompt_json.startswith(VERIFIER_ARGUMENTS_NOTE)
+        decoded = json.loads(prompt_json[len(VERIFIER_ARGUMENTS_NOTE):])
+        assert decoded == verifier_arguments(opening, command)
+        assert decoded["command"] == command
+        assert set(decoded) == {"command", *option_keys}
+
+    other = "make other-check"
+    other_opening = dict(required_check="make other-check")
+    other_rendered = verifier_prompt_command(other, other_opening.get("required_check_tail_lines"),
+                                             other_opening.get("required_check_timeout"))
+    other_json = json.loads(other_rendered.partition("\n\n")[2][len(VERIFIER_ARGUMENTS_NOTE):])
+    assert other_json == verifier_arguments(opening, other)
+    assert verifier_arguments(opening, other) == {"command": other}
 
 
 def cut_for(turn, messages, digest="sha256:" + "f" * 64):
