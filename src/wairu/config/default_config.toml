@@ -233,6 +233,15 @@ tool_role = "auto"
 # has no tools. "legacy" preserves the original feedback-only request.
 tool_loop = "coding"
 
+# Recorded direct streams stop being live once the model stops sending
+# reasoning, text, tool-call or usage chunks. After this many seconds of
+# no model progress, a stalled recorded stream is closed and the turn
+# stays provider_outcome_unknown for explicit provider-retry
+# authorization. 0 disables the deadline. Values below 2 seconds are
+# rejected because llmcore batches stream activity samples at up to one
+# second.
+# stream_idle_seconds = 90
+
 # Cap tool-capable steps per new Lite turn. Set 0 for replies without tools.
 # max_tool_rounds = 5
 

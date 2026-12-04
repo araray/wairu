@@ -1,0 +1,180 @@
+# src/wairu/sessions/stream_idle.py
+"""[wairu.protocol] ``stream_idle_seconds`` — recorded Lite stream liveness.
+
+A provider that keeps the HTTP transport open while sending only SSE
+comments and empty normalized deltas used to hold Wairu's recorded turn
+open until the endpoint itself closed, leaving the turn in an unknown
+outcome. The policy adds a per-async-task monotonic idle deadline around
+stream opening and draining: only model progress — advances in
+``reasoning_chunks``/``text_chunks``/``tool_call_chunks``/``usage_chunks``
+as reported by llmcore's ``AttemptContextPolicy.stream_activity_observer``
+— resets the deadline. An increase in the raw chunk count or in HTTP bytes
+alone is not activity. An idle expiry closes the active async iterator
+through the existing cleanup while the durable state stays
+``provider_outcome_unknown``.
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import math
+from contextlib import asynccontextmanager
+from dataclasses import replace as dataclass_replace
+from secrets import token_bytes
+from typing import Any
+
+DEFAULT_STREAM_IDLE_SECONDS = 90.0
+# llmcore batches activity samples at up to one second, so anything under
+# two seconds cannot distinguish a stalled stream from sampling jitter.
+MIN_STREAM_IDLE_SECONDS = 2.0
+STREAM_ACTIVITY_FIELDS = ("reasoning_chunks", "text_chunks", "tool_call_chunks", "usage_chunks")
+
+
+class StreamIdleExpiry(Exception):
+    """The recorded stream passed its idle deadline without model progress."""
+
+    def __init__(self, idle_seconds: float) -> None:
+        self.idle_seconds = float(idle_seconds)
+        super().__init__(
+            f"The recorded model stream made no model progress for {self.idle_seconds:g} seconds",
+        )
+
+
+def stream_idle_seconds_from_config(section: object, *, override: object = None) -> float | None:
+    """Shared parser/default for the headless and interactive entry points.
+
+    Returns the enabled deadline in seconds, or ``None`` when disabled
+    (``0``). Raises ``ValueError`` for non-numeric, non-finite or too-short
+    values.
+    """
+    value = override if override is not None else DEFAULT_STREAM_IDLE_SECONDS
+    if isinstance(section, dict) and "stream_idle_seconds" in section:
+        value = section["stream_idle_seconds"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            "stream_idle_seconds must be a number of seconds (0 disables the stream idle deadline)"
+        )
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(
+            "stream_idle_seconds must be a finite number of seconds (0 disables the stream idle deadline)"
+        )
+    if seconds == 0:
+        return None
+    if seconds < MIN_STREAM_IDLE_SECONDS:
+        raise ValueError(
+            "stream_idle_seconds must be 0 (disable) or at least 2 seconds: "
+            "llmcore batches stream activity samples at up to one second"
+        )
+    return seconds
+
+
+class StreamIdleGuard:
+    """Watch model progress and enforce one monotonic idle deadline.
+
+    The guard runs entirely in the task that awaits the stream: a single
+    :func:`asyncio.timeout` spans stream opening (and draining), rescheduled
+    whenever llmcore reports an increase in semantic activity counters. A
+    provider-raised ``TimeoutError`` or an outer pause/cancellation stays
+    distinct from an actual idle expiry via ``timeout.expired()``.
+    """
+
+    def __init__(self, idle_seconds: float) -> None:
+        self.idle_seconds = float(idle_seconds)
+        self._counts = {field: 0 for field in STREAM_ACTIVITY_FIELDS}
+        self._timeout: asyncio.Timeout | None = None
+        self.expired = False
+
+    def observe(self, activity: Any) -> None:
+        """Record one llmcore stream-activity sample; never raises."""
+        try:
+            counts = {field: int(getattr(activity, field)) for field in STREAM_ACTIVITY_FIELDS}
+        except (AttributeError, TypeError, ValueError):
+            return
+        changed = any(counts[field] != self._counts[field] for field in STREAM_ACTIVITY_FIELDS)
+        increased = any(counts[field] > self._counts[field] for field in STREAM_ACTIVITY_FIELDS)
+        if changed:
+            self._counts = counts
+        timeout = self._timeout
+        if increased and timeout is not None:
+                # Reschedule inside the active timeout: this runs in the
+                # stream-consuming task, between its awaits.
+                timeout.reschedule(asyncio.get_running_loop().time() + self.idle_seconds)
+
+    def progressed(self) -> bool:
+        """Whether any normalized model-progress chunk has been observed."""
+        return any(bool(self._counts[field]) for field in STREAM_ACTIVITY_FIELDS)
+
+    @asynccontextmanager
+    async def guarded(self):
+        """One idle deadline spanning stream opening AND draining.
+
+        The same original task carries the single active timer from the
+        moment the stream is opened until draining (and its ``aclosing``
+        cleanup) ends, so activity between opening and the first drained
+        chunk cannot reset the clock.
+
+        ``asyncio.timeout`` converts the cancellation of an expired deadline
+        into ``TimeoutError`` in its ``__aexit__`` — outside the body — so
+        the mapping to :class:`StreamIdleExpiry` must happen after the
+        ``async with``. A provider-raised ``TimeoutError`` (deadline not
+        expired) and an outer ``CancelledError`` propagate unchanged, keeping
+        watchdog expiry distinct from provider or operator failures.
+        """
+        try:
+            async with asyncio.timeout(self.idle_seconds) as timeout:
+                self._timeout = timeout
+                try:
+                    yield self
+                finally:
+                    self._timeout = None
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            self.expired = True
+            raise StreamIdleExpiry(self.idle_seconds)
+
+
+def attach_stream_idle_watchdog(method: Any, stream_args: dict[str, Any], idle_seconds: float | None):
+    """Chain the idle watchdog onto ``stream_args``' attempt-context policy.
+
+    Returns the :class:`StreamIdleGuard`, or ``None`` when the deadline is
+    disabled or the installed llmcore lacks the observation capability. An
+    existing policy keeps every trace/persistence observer; a watchdog-only
+    context carries no content capture and a fresh 32-byte key.
+    """
+    if idle_seconds is None:
+        return None
+    try:
+        from llmcore.routing.context_manifest import AttemptContextPolicy
+    except ImportError:
+        return None
+    if not hasattr(AttemptContextPolicy, "stream_activity_observer"):
+        return None
+    try:
+        accepts = "attempt_context" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        accepts = False
+    if not accepts:
+        return None
+    guard = StreamIdleGuard(idle_seconds)
+
+    def observe_stream(activity):
+        guard.observe(activity)
+        return prior_stream(activity) if prior_stream is not None else None
+
+    prior_stream = None
+    policy = stream_args.get("attempt_context")
+    if policy is not None:
+        prior_stream = getattr(policy, "stream_activity_observer", None)
+        try:
+            stream_args["attempt_context"] = dataclass_replace(
+                policy, stream_activity_observer=observe_stream,
+            )
+        except (TypeError, ValueError):
+            return None
+    else:
+        stream_args["attempt_context"] = AttemptContextPolicy(
+            token_bytes(32), capture_manifest=False, stream_activity_observer=observe_stream,
+        )
+    return guard

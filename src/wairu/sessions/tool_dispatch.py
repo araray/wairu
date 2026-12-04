@@ -46,6 +46,8 @@ import time
 import uuid
 from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
+
+from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -2115,6 +2117,7 @@ class ToolDispatcher:
         tool_role: str = "auto",
         coding_loop: bool = False,
         stream_tools: bool = False,
+        stream_idle_seconds: float | None = DEFAULT_STREAM_IDLE_SECONDS,
         tool_schema_budget: int = 0,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         tool_limit_synthesis: bool = False,
@@ -2251,6 +2254,7 @@ class ToolDispatcher:
         # previous round's tool calls).
         self._last_response_streamed = False
         self._stream_tools = stream_tools
+        self._stream_idle_seconds = stream_idle_seconds
         self._stream_completion = None
         self._pending_recorded_usage = None
         # SF-1: optional two-stage moderation guard (None = disabled, the
@@ -7899,45 +7903,72 @@ class ToolDispatcher:
             chat = self._llmcore.chat
             keyed = "completion_key" in kwargs
             stream_args = {**kwargs, **self._provider_trace_options(chat, kwargs), "stream": True}
-            if _accepts_arguments(chat, stream_args):
-                try:
-                    response = await chat(**stream_args)
-                except TypeError as exc:
-                    if keyed:
-                        raise UnsettledTurn("provider_outcome_unknown", "The recorded model stream could not be opened") from exc
-                    raise
-                if hasattr(response, "__aiter__"):
-                    try:
-                        async with aclosing(response) if keyed else nullcontext():
-                            text = await self._consume_stream(response)
-                    except RequiredContextOverflow:
-                        raise
-                    except Exception as exc:
-                        if "context_recovery" in kwargs:
-                            from llmcore.context import ContextRequestRejected, ContextRetryRefused
+            # [wairu.protocol] stream_idle_seconds: a per-async-task monotonic
+            # idle deadline around stream opening and draining for keyed
+            # recorded direct streams. None keeps the legacy unbounded drain.
+            from wairu.sessions.stream_idle import StreamIdleExpiry, attach_stream_idle_watchdog
 
-                            if isinstance(exc, (ContextRequestRejected, ContextRetryRefused)):
+            # Spend-guarded streams keep the legacy unbounded behavior: the
+            # watchdog is only for keyed recorded direct streams.
+            guard = (
+                attach_stream_idle_watchdog(chat, stream_args, self._stream_idle_seconds)
+                if keyed and self._spend_guard is None else None
+            )
+            if _accepts_arguments(chat, stream_args):
+                # [wairu.protocol] ONE idle deadline in the original task spans
+                # stream opening and draining (aclosing inside), so the clock
+                # is not reset between those steps. nullcontext keeps the
+                # legacy unbounded behavior when the watchdog is off.
+                try:
+                    async with guard.guarded() if guard is not None else nullcontext():
+                        try:
+                            response = await chat(**stream_args)
+                        except TypeError as exc:
+                            if keyed:
+                                raise UnsettledTurn("provider_outcome_unknown", "The recorded model stream could not be opened") from exc
+                            raise
+                        if hasattr(response, "__aiter__"):
+                            try:
+                                async with aclosing(response) if keyed else nullcontext():
+                                    text = await self._consume_stream(response)
+                            except UnsettledTurn:
                                 raise
-                        if keyed:
-                            if self._spend_guard and (status := self._spend_guard.failure_status(exc)):
-                                raise UnsettledTurn(status, str(exc)) from exc
-                            raise UnsettledTurn(
-                                "provider_outcome_unknown", "The recorded model stream did not finish",
-                            ) from exc
-                        raise
+                            except RequiredContextOverflow:
+                                raise
+                            except Exception as exc:
+                                if "context_recovery" in kwargs:
+                                    from llmcore.context import ContextRequestRejected, ContextRetryRefused
+
+                                    if isinstance(exc, (ContextRequestRejected, ContextRetryRefused)):
+                                        raise
+                                if keyed:
+                                    if self._spend_guard and (status := self._spend_guard.failure_status(exc)):
+                                        raise UnsettledTurn(status, str(exc)) from exc
+                                    raise UnsettledTurn(
+                                        "provider_outcome_unknown", "The recorded model stream did not finish",
+                                    ) from exc
+                                raise
+                except StreamIdleExpiry as exc:
+                    raise UnsettledTurn(
+                        "provider_outcome_unknown",
+                        f"The recorded model stream made no model progress for {exc.idle_seconds:g} seconds",
+                    ) from exc
+                except UnsettledTurn:
+                    raise
+                if not hasattr(response, "__aiter__"):
+                    # Backend ignored stream=True → full non-streamed response.
                     if keyed:
-                        self._stream_completion = await self._read_stream_completion(kwargs, text)
-                        if verify_direct_destination:
-                            self._verify_worker_reply(route, self._stream_completion.usage)
-                        self._record_usage(self._stream_completion.usage, defer=True)
-                    else:
-                        await self._record_usage_from_context_info()
-                    return text
-                # Backend ignored stream=True → full non-streamed response.
+                        raise UnsettledTurn("provider_outcome_unknown", "The recorded model request returned no stream")
+                    await self._record_usage_from_context_info()
+                    return response
                 if keyed:
-                    raise UnsettledTurn("provider_outcome_unknown", "The recorded model request returned no stream")
+                    self._stream_completion = await self._read_stream_completion(kwargs, text)
+                    if verify_direct_destination:
+                        self._verify_worker_reply(route, self._stream_completion.usage)
+                    self._record_usage(self._stream_completion.usage, defer=True)
+                    return text
                 await self._record_usage_from_context_info()
-                return response
+                return text
             if keyed:
                 raise UnsettledTurn("contract_changed", "The client cannot open the recorded model stream")
         return await self._chat_nonstreaming(kwargs)

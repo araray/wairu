@@ -53,6 +53,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from wairu.credentials import CredentialError, provider_instance_name
+from wairu.sessions.stream_idle import stream_idle_seconds_from_config
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 from wairu.repl.model_catalog import EFFORTS, provider_config_scope
@@ -439,6 +440,10 @@ def print_command(
         if check_timeout is not None:
             check_fields["required_check_timeout"] = check_timeout
         output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
+        # Recorded direct streams stop being live once the model stops
+        # sending progress chunks; one shared parser/default for headless
+        # and interactive entry points.
+        stream_idle_seconds = stream_idle_seconds_from_config(protocol_section)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -936,6 +941,7 @@ def print_command(
                 tool_role=tool_role,
                 coding_loop=journaled or coding_loop_from_config(protocol_section, schema_budget=tool_schema_budget),
                 **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                stream_idle_seconds=stream_idle_seconds,
                 **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
                 **({"receipts": receipts} if receipts else {}),
                 **({"request_guidance": workspace_instructions["text"]}
@@ -1151,6 +1157,7 @@ async def _run_headless(
     draft_context=None,
     key_from_dotenv: tuple[Path, str] | None = None,
     tool_catalog_permission: Callable[[Any], bool] | None = None,
+    stream_idle_seconds: float | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -1380,6 +1387,7 @@ async def _run_headless(
             max_tool_rounds=max_tool_rounds,
             tool_limit_synthesis=True,
             stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),
+            stream_idle_seconds=stream_idle_seconds,
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
             **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": partial(stream.tool_activity, progress_only=receipts is not None)} if stream else {}),

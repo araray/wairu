@@ -44,6 +44,7 @@ from wairu.project_context import ProjectContextSnapshot, capture_project_contex
 from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
 from wairu.repl.provider_attempt import LastProviderAttempt, ProviderAttempt, provider_failure
+from wairu.sessions.stream_idle import stream_idle_seconds_from_config
 
 # W1: token detectors come from the single source of truth in
 # wairu.sessions.signals (the same constants the wairu-core spells receive
@@ -2997,6 +2998,9 @@ class REPLSession:
                 skilldocs=self._require_grimoire_runtime().skilldocs,
                 tool_inventory_sources=self._tool_inventory_sources,
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
+                stream_idle_seconds=stream_idle_seconds_from_config(
+                    self._wairu_config_section("protocol"),
+                ),
                 program_config=self._config if self._wairu_config_section("protocol").get("program_tools") is True else None,
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
                 moderation=moderation,
