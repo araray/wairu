@@ -4,7 +4,6 @@ import hashlib
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -139,13 +138,24 @@ def _anchor_starts(content: str, anchor: str) -> Iterator[int]:
         position = content.find(anchor, position + len(anchor))
 
 
+def _sampled_anchor_positions(positions: Iterator[int]) -> list[int]:
+    """Keep the first two and the last match without buffering them all."""
+    sampled: list[int] = []
+    for position in positions:
+        if len(sampled) < _EDIT_HINT_MATCHES:
+            sampled.append(position)
+        else:
+            sampled[-1] = position
+    return sampled
+
+
 def _rejected_anchor_positions(content: str, anchor: str) -> tuple[str, list[int]]:
-    positions = list(islice(_anchor_starts(content, anchor), _EDIT_HINT_MATCHES))
+    positions = _sampled_anchor_positions(_anchor_starts(content, anchor))
     if positions or not LINE_BREAK_RE.search(anchor):
         return "exact_anchor", positions
     lines = dict.fromkeys(line.strip() for line in LINE_BREAK_RE.split(anchor) if len(line.strip()) >= 8)
     for line in sorted(lines, key=len, reverse=True)[:_EDIT_HINT_MATCHES]:
-        positions = list(islice(_anchor_starts(content, line), _EDIT_HINT_MATCHES))
+        positions = _sampled_anchor_positions(_anchor_starts(content, line))
         if positions:
             return "surviving_anchor_line", positions
     return "exact_anchor", []

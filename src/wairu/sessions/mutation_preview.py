@@ -85,19 +85,31 @@ class MutationPreview:
 
 def edit_rejection_feedback(preview: MutationPreview, path: str) -> str:
     """Give an authorized reader bounded coordinates, never file contents."""
-    reads = [
-        {
+    reads = []
+    for location in preview.edit_locations:
+        entry = {
             "edit": location.edit, "basis": location.basis, "line": location.line, "column": location.column,
             "next_read": {
                 "path": path, "offset": location.line, "column_offset": max(0, location.column - 80),
                 "limit": 6, "max_chars": 2048, "expected_revision": preview.revision,
             },
         }
-        for location in preview.edit_locations
-    ]
+        if location.line > 1:
+            offset = max(1, location.line - 2)
+            entry["before_read"] = {
+                "path": path, "offset": offset, "column_offset": 0,
+                "limit": location.line - offset, "max_chars": 768,
+                "expected_revision": preview.revision,
+            }
+        reads.append(entry)
     return (
         f"{preview.error}\nRead these candidate locations with read_file_lines. "
-        f"They are pinned to the file before the rejected batch.\n{json.dumps(reads, ensure_ascii=True)}"
+        "They are pinned to the file before the rejected batch. "
+        "When a candidate line is not unique, first read its before_read window, "
+        "identify the intended occurrence by that preceding context, and copy that "
+        "unique context into both old and new using the pinned expected_revision. "
+        "A surviving_anchor_line basis locates the context line, not the whole match.\n"
+        f"{json.dumps(reads, ensure_ascii=True)}"
     )
 
 
