@@ -1686,8 +1686,11 @@ def _recorded_activity_rows(report) -> Rows:
                      f"{sources:,} {'source result' if sources == 1 else 'source results'}"))
     for key, label in (("shell_feedback_offload", "Shell feedback offload"), ("file_feedback_offload", "File feedback offload")):
         if feedback := report.get(key):
-            rows.append((label, f"{feedback['original_bytes']:,} → {feedback['projected_bytes']:,} bytes"
-                         f" · {feedback['results']:,} results"))
+            description = (f"{feedback['original_bytes']:,} → {feedback['projected_bytes']:,} bytes"
+                           f" · {feedback['results']:,} results")
+            if unchanged := feedback.get("unchanged_results"):
+                description += f" · {unchanged:,} unchanged {'reread' if unchanged == 1 else 'rereads'}"
+            rows.append((label, description))
     for label, timing in (
         ("Request to receipt", report["model_request_timing"]),
         ("Approval wait", tools["timings"]["approval_wait_us"]),

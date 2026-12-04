@@ -257,6 +257,20 @@ def offload_shell_feedback_from_config(section: object) -> int | None:
     return FINAL_SHELL_OFFLOAD_POLICY if policy else None
 
 
+def unchanged_file_feedback_count(projection, file_calls):
+    """Count repeat confirmations without exporting source paths or feedback."""
+    count = 0
+    for call_id in file_calls:
+        try:
+            file_feedback = json.loads(projection[call_id])
+        except (ValueError, RecursionError):
+            continue
+        if (isinstance(file_feedback, dict) and type(receipt := file_feedback.get("unchanged_since_result")) is int
+                and receipt > 0):
+            count += 1
+    return count
+
+
 def feedback_offload_metadata(body):
     """Report the size and kind of an offload without exposing result text."""
     projection, files = body.get("feedback"), body.get("saved_text_calls", [])
@@ -271,6 +285,7 @@ def feedback_offload_metadata(body):
     return {
         "original_bytes": original, "projected_bytes": projected, "projected_results": len(projection),
         "file_results": len(files), "shell_results": len(projection) - len(files),
+        **({"unchanged_file_results": count} if (count := unchanged_file_feedback_count(projection, files)) else {}),
         **({"reader": "owner"} if body.get("reader") == "owner" and not files else {}),
     }
 
@@ -278,6 +293,8 @@ def feedback_offload_metadata(body):
 def format_feedback_offload(metadata):
     counts = [f"{count:,} {name} {'result' if count == 1 else 'results'}"
               for name in ("file", "shell") if (count := metadata.get(f"{name}_results", 0))]
+    if unchanged := metadata.get("unchanged_file_results"):
+        counts.append(f"{unchanged:,} unchanged {'reread' if unchanged == 1 else 'rereads'}")
     return f"{metadata['original_bytes']:,} → {metadata['projected_bytes']:,} bytes · " + " · ".join(counts)
 
 

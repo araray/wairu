@@ -16,6 +16,7 @@ from wairu.sessions.provider_tool_usage import (
     tool_usage_observations,
     valid_recorded_usage_fields,
 )
+from wairu.sessions.tool_outcomes import unchanged_file_feedback_count
 from wairu.sessions.turn_timing import covered_turn_timing, request_transition_timing
 
 _SOURCES = {"provider-reported", "locally estimated"}
@@ -579,6 +580,9 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
                 total["original_bytes"] += original
                 total["projected_bytes"] += projected
                 total["saved_bytes"] += original - projected
+        if unchanged := unchanged_file_feedback_count(projection["feedback"], files):
+            file_totals = offloads["file_feedback_offload"]
+            file_totals["unchanged_results"] = file_totals.get("unchanged_results", 0) + unchanged
     idle_retries = sum(1 for retry in turn.provider_retries.values()
                        if retry.get("source") == "stream_idle")
     return {

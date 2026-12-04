@@ -15,6 +15,8 @@ SAVED_TEXT_READ_TOOL = "read_saved_text"
 SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
 SEARCHABLE_FILE_FEEDBACK_POLICY = 2
+COMPACT_FILE_FEEDBACK_POLICY = 3
+FILE_FEEDBACK_REPEAT_WINDOW = 8
 MAX_SAVED_TEXT_READS = 32
 MAX_SAVED_TEXT_MATCH_CHARS = 128
 MAX_SAVED_TEXT_MATCH_BYTES = 4 * MAX_SAVED_TEXT_MATCH_CHARS
@@ -23,17 +25,22 @@ FILE_FEEDBACK_EXCERPT_CHARS = 300
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
+def searchable_file_feedback(policy):
+    """Whether the policy admits read_saved_text match seeking."""
+    return type(policy) is int and policy in (SEARCHABLE_FILE_FEEDBACK_POLICY, COMPACT_FILE_FEEDBACK_POLICY)
+
+
 def offload_file_feedback_from_config(section):
     enabled = section.get("offload_file_feedback", False) if isinstance(section, dict) else False
     if type(enabled) is not bool:
         raise ValueError("wairu.protocol.offload_file_feedback must be a boolean")
-    return SEARCHABLE_FILE_FEEDBACK_POLICY if enabled else False
+    return COMPACT_FILE_FEEDBACK_POLICY if enabled else False
 
 
 def file_feedback_policy(opened):
     """Read the file feedback policy admitted by a recorded turn."""
     policy = opened.get("offload_file_feedback")
-    if policy is True or (type(policy) is int and policy == SEARCHABLE_FILE_FEEDBACK_POLICY):
+    if policy is True or searchable_file_feedback(policy):
         return policy
     return None
 
@@ -136,30 +143,50 @@ def match_saved_text_reads(turn, covered):
 
 
 def offloaded_file_feedback(turn, step, call_id):
-    """Produce the exact excerpt and selector from an admitted local read receipt."""
+    """Project a large local read with a selector tied to its receipt."""
     execution = _verified_result(turn, step - 1, call_id)
     if not execution or execution["tool_name"] != "read_file":
         return None
-    searchable = file_feedback_policy(turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY
-    instruction = (
-        "Use read_saved_text with the saved_text selector: pass match for a name or fragment, "
-        "or use offset for exact ranges."
-        if searchable else "Use read_saved_text with the saved_text selector to read the original feedback."
-    )
     feedback = _saved_feedback(execution)
     full = feedback.encode("utf-8")
     if len(full) < FILE_FEEDBACK_MIN_BYTES:
         return None
     sequence = turn.result_sequences[turn.call_key(step - 1, call_id)]
-    ref = _selector(turn, "file_feedback", sequence)
-    projected = json.dumps({
-        "path": execution["local_text_source"], "saved_text": ref, "available_bytes": len(full),
-        "head": feedback[:FILE_FEEDBACK_EXCERPT_CHARS], "tail": feedback[-FILE_FEEDBACK_EXCERPT_CHARS:],
-        "instruction": instruction,
-    }, ensure_ascii=False, separators=(",", ":"))
+    path = execution["local_text_source"]
+    fields = {"path": path, "saved_text": _selector(turn, "file_feedback", sequence), "available_bytes": len(full)}
+    policy = file_feedback_policy(turn.opened)
+    earlier = _matching_file_result(turn, step, feedback, path) if policy == COMPACT_FILE_FEEDBACK_POLICY else None
+    if earlier is not None:
+        fields.update({
+            "unchanged_since_result": earlier,
+            "instruction": "The live read confirmed the same bytes as the earlier read of this file in this "
+                           "turn. Use read_saved_text with the saved_text selector (pass match for a name or "
+                           "fragment) or a narrow live line read for more context.",
+        })
+    else:
+        instruction = (
+            "Use read_saved_text with the saved_text selector: pass match for a name or fragment, "
+            "or use offset for exact ranges."
+            if searchable_file_feedback(policy) else
+            "Use read_saved_text with the saved_text selector to read the original feedback."
+        )
+        fields.update(head=feedback[:FILE_FEEDBACK_EXCERPT_CHARS], tail=feedback[-FILE_FEEDBACK_EXCERPT_CHARS:],
+                      instruction=instruction)
+    projected = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
     if len(projected.encode()) >= len(full):
         return None
     return feedback, projected
+
+
+def _matching_file_result(turn, step, feedback, path):
+    """Return the receipt for the latest matching, already projected read."""
+    for old_step in range(step - 1, max(0, step - FILE_FEEDBACK_REPEAT_WINDOW - 1), -1):
+        for old_call in reversed(turn.offloaded_feedback.get(old_step, {}).get("saved_text_calls", ())):
+            execution = _verified_result(turn, old_step - 1, old_call)
+            if (execution is not None and execution["local_text_source"] == path
+                    and _saved_feedback(execution) == feedback):
+                return turn.result_sequences[turn.call_key(old_step - 1, old_call)]
+    return None
 
 
 def _saved_text_source(turn, ref):
@@ -295,7 +322,7 @@ def observe_saved_text_page(turn, body, sequence):
     try:
         page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024),
                           match=arguments.get("match"),
-                          searchable=file_feedback_policy(turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY)
+                          searchable=searchable_file_feedback(file_feedback_policy(turn.opened)))
     except ValueError:
         return None
     if execution.get("result") != page:
@@ -362,7 +389,7 @@ class SavedTextReader:
         return saved_text_tool_definition(
             self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
             file_feedback=file_feedback_policy(self.turn.opened) is not None,
-            searchable=file_feedback_policy(self.turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY,
+            searchable=searchable_file_feedback(file_feedback_policy(self.turn.opened)),
         )
 
     async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None):
@@ -376,7 +403,7 @@ class SavedTextReader:
         if not await asyncio.to_thread(self.allowed, name, source):
             raise ValueError("Saved text access was withdrawn")
         page = _text_page(execution, entry, offset, limit, match=match,
-                          searchable=file_feedback_policy(self.turn.opened) == SEARCHABLE_FILE_FEEDBACK_POLICY)
+                          searchable=searchable_file_feedback(file_feedback_policy(self.turn.opened)))
         if not await asyncio.to_thread(self.allowed, name, source) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
             raise ValueError("Saved text access was withdrawn")
         return page

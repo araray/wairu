@@ -106,8 +106,8 @@ from wairu.sessions.saved_commands import (
     SAVED_COMMAND_TOOL, SavedCommandReader, saved_commands_enabled, shell_evidence_allowed, shell_receipt_allowed,
 )
 from wairu.sessions.saved_text_reads import (
-    MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SEARCHABLE_FILE_FEEDBACK_POLICY, SavedTextReader,
-    offloaded_file_feedback,
+    MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SavedTextReader,
+    offloaded_file_feedback, searchable_file_feedback,
     retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled, saved_text_tool_definition,
 )
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
@@ -3023,7 +3023,7 @@ class ToolDispatcher:
                         and self._is_tool_allowed("read_file") and self._is_tool_allowed(SAVED_TEXT_READ_TOOL)):
                     entries.append((saved_text_tool_definition(
                         SavedTextReader.read, file_feedback=True,
-                        searchable=offload_file_feedback == SEARCHABLE_FILE_FEEDBACK_POLICY,
+                        searchable=searchable_file_feedback(offload_file_feedback),
                     ), None))
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))

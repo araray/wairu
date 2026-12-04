@@ -483,8 +483,8 @@ def test_saved_file_seek_uses_utf8_offsets_and_returns_terminal_misses():
         _saved_text_match_page(text, 0, 6, "hélice")
 
 
-@pytest.mark.parametrize("searchable", [False, True], ids=["legacy-offset", "literal-seek"])
-def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, searchable):
+@pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
+def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
     from benchmarks import replacement as fixture
     from wairu.cli.turn_watch import format_watch_record, watch_turn
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -499,7 +499,11 @@ def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill
     workspace.mkdir()
     source = workspace / "source.txt"
     original = "FILE_START\n" + "a" * 4100 + "ORIGINAL-MIDDLE" + "b" * 4100 + "\nFILE_END"
+    changed = original.replace("ORIGINAL-MIDDLE", "CHANGED-MIDDLE").replace("FILE_END", "CHANGED-END")
     source.write_text(original)
+    searchable = policy is not True
+    repeated = policy == 3
+    source_reads = 2 if repeated else 1
 
     class Script:
         def __init__(self):
@@ -509,16 +513,27 @@ def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill
         def answer(self, body):
             messages = body["messages"]
             catalog = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body.get("tools", ())}
-            if len(self.requests) < 3:
+            request = len(self.requests)
+            if request <= source_reads + 1:
                 assert ("match" in catalog["read_saved_text"]["properties"]) is searchable
-            if len(self.requests) == 1:
+            if request == 1:
                 return "source", "read_file", {"path": "source.txt"}
             _, reply = fixture.native_feedback(messages, "source")
             assert "ORIGINAL-MIDDLE" not in reply[1] and len(reply[1].encode()) < 1000
             projection = json.loads(reply[1])
             assert projection["path"] == "source.txt" and projection["available_bytes"] > 8000
             assert "FILE_START" in projection["head"] and "FILE_END" in projection["tail"]
-            if len(self.requests) == 2:
+            if repeated:
+                if request == 2:
+                    return "repeat", "read_file", {"path": "source.txt"}
+                _, repeat = fixture.native_feedback(messages, "repeat")
+                again = json.loads(repeat[1])
+                assert again["path"] == projection["path"] and again["available_bytes"] == projection["available_bytes"]
+                assert again["saved_text"] != projection["saved_text"] and type(again["unchanged_since_result"]) is int
+                assert "head" not in again and "tail" not in again
+                assert len(repeat[1].encode()) < len(reply[1].encode()) * .6
+                projection = again
+            if request == source_reads + 1:
                 selector = {"match": "ORIGINAL-MIDDLE"} if searchable else {"offset": 4000}
                 return "reopen", "read_saved_text", {"ref": projection["saved_text"], **selector, "limit": 256}
             _, evidence = fixture.native_feedback(messages, "reopen")
@@ -527,6 +542,12 @@ def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill
             if searchable:
                 assert page["match_start"] == page["start"]
                 assert page["match_end"] - page["match_start"] == len("ORIGINAL-MIDDLE")
+            if repeated and request == source_reads + 2:
+                return "current", "read_file", {"path": "source.txt"}
+            if repeated:
+                _, current = fixture.native_feedback(messages, "current")
+                fresh = json.loads(current[1])
+                assert "CHANGED-END" in fresh["tail"] and "unchanged_since_result" not in fresh
             return "Recovered original source evidence."
 
     cut = """
@@ -538,16 +559,17 @@ original = CodingReceipts.add
 
 async def save_and_cut(self, kind, key, **body):
     await original(self, kind, key, **body)
-    if kind == 'feedback.offloaded':
+    if kind == 'feedback.offloaded' and body['step'] == CUT_STEP:
         os.kill(os.getpid(), signal.SIGKILL)
 
 CodingReceipts.add = save_and_cut
 next_main()
 """
-    if not searchable:
+    cut = f"CUT_STEP = {source_reads}\n" + cut
+    if not repeated:
         cut = (
             "from wairu.cli.commands import print_cmd\n"
-            "print_cmd.offload_file_feedback_from_config = lambda section: bool(section.get('offload_file_feedback'))\n"
+            f"print_cmd.offload_file_feedback_from_config = lambda section: {policy!r}\n"
             + cut
         )
     script = Script()
@@ -572,34 +594,41 @@ next_main()
                              "-p", "Recover original source evidence."],
             env, workspace, 40,
         )
-        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (output, error, script.failures)
-        [offload] = [row for row in map(json.loads, output.splitlines()) if row["type"] == "context.feedback_offloaded"]
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == source_reads, (output, error, script.failures)
+        opening_offloads = [row for row in map(json.loads, output.splitlines()) if row["type"] == "context.feedback_offloaded"]
+        assert len(opening_offloads) == source_reads
+        offload = opening_offloads[-1]
         assert offload["file_results"] == 1 and offload["projected_bytes"] < 1000
         profile.write_text(base)
-        source.write_text("CHANGED after process loss\n")
+        source.write_text(changed)
         code, expired, output, error = fixture.invoke(
             entry, [*args, "--resume-turn", offload["turn_id"], "--trace-context", "--trace-file", str(resumed_trace)],
             env, workspace, 40,
         )
-        assert code == 0 and not expired and len(script.requests) == 3 and not script.failures, (output, error, script.failures)
+        assert code == 0 and not expired and len(script.requests) == source_reads + 2 + repeated, (
+            output, error, script.failures,
+        )
         frames = list(map(json.loads, output.splitlines()))
-        [replayed] = [row for row in frames if row["type"] == "context.feedback_offloaded"]
-        assert replayed["replayed"] and replayed["at"] == offload["at"]
+        [replayed] = [row for row in frames if row["type"] == "context.feedback_offloaded" and row["at"] == offload["at"]]
+        assert replayed["replayed"] and replayed["projected_bytes"] == offload["projected_bytes"]
         assert frames[-1]["result"]["response"] == "Recovered original source evidence."
-        assert source.read_text() == "CHANGED after process loss\n"
+        assert source.read_text() == changed
 
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         turn = CodingReceipts(journal, str(workspace), offload["turn_id"])
         turn.load()
-        if searchable:
-            assert type(turn.opened["offload_file_feedback"]) is int and turn.opened["offload_file_feedback"] == 2
-        else:
-            assert turn.opened["offload_file_feedback"] is True
-        assert list(row["result"]["tool_name"] for row in turn.results.values()) == ["read_file", "read_saved_text"]
+        admitted = turn.opened["offload_file_feedback"]
+        assert type(admitted) is type(policy) and admitted == policy
         [page] = turn.saved_text_pages.values()
         assert page["feedback_offload_sequence"] == offload["at"]
+        assert page["source_result_sequence"] == turn.result_sequences[
+            turn.call_key(source_reads - 1, "repeat" if repeated else "source")
+        ]
+        if repeated:
+            projection = json.loads(turn.offloaded_feedback[source_reads]["feedback"]["repeat"])
+            assert projection["unchanged_since_result"] == turn.result_sequences[turn.call_key(0, "source")]
         inventory = read_tool_inventory(journal, str(workspace), turn.id)
-        attempt, = [row["sequence"] for row in inventory["attempts"] if row["step"] == 1]
+        attempt, = [row["sequence"] for row in inventory["attempts"] if row["step"] == source_reads]
         view = read_tool_inventory(journal, str(workspace), turn.id, attempt)
         execution = view["tool_execution"]
         assert execution["calls"][0]["saved_text_page"] == page
@@ -609,14 +638,21 @@ next_main()
         )
         assert code == 0 and not expired, (output, error)
         usage = json.loads(output)
-        assert usage["file_feedback_offload"]["saved_bytes"] == offload["original_bytes"] - offload["projected_bytes"]
+        all_offloads = opening_offloads + [row for row in frames if row["type"] == "context.feedback_offloaded"
+                                          and not row["replayed"]]
+        assert usage["file_feedback_offload"]["saved_bytes"] == sum(
+            row["original_bytes"] - row["projected_bytes"] for row in all_offloads
+        )
+        assert usage["file_feedback_offload"].get("unchanged_results", 0) == int(repeated)
+        assert replayed.get("unchanged_file_results", 0) == int(repeated)
+        assert ("1 unchanged reread" in json.dumps(usage["rows"])) is repeated
         assert "shell_feedback_offload" not in usage
 
         timeline = inspect_timeline([opening_trace, resumed_trace], journal=journal, workspace=str(workspace))
         events = {row["sequence"]: row for row in timeline["events"]}
         assert events[offload["at"]]["feedback_offload"] == {key: offload[key] for key in (
             "original_bytes", "projected_bytes", "projected_results", "file_results", "shell_results",
-        )}
+        )} | ({"unchanged_file_results": 1} if repeated else {})
         assert events[page["result_sequence"]]["saved_text_page"] == page
         prepared = [item for event in timeline["events"] for observed in event.get("observed_in", ())
                     for route in observed.get("routes", ())
@@ -634,6 +670,7 @@ next_main()
         watch_turn(journal, str(workspace), turn.id, watched.append, after=offload["at"] - 1, once=True)
         by_sequence = {row["sequence"]: row for row in watched if row["type"] == "receipt"}
         assert "1 file result" in format_watch_record(by_sequence[offload["at"]])
+        assert ("1 unchanged reread" in format_watch_record(by_sequence[offload["at"]])) is repeated
         read = by_sequence[page["result_sequence"]]
         assert read["events"][0]["saved_text_page"] == page and "Historical bytes" in format_watch_record(read)
         assert all(private not in json.dumps([timeline, watched]) for private in ("source.txt", "ORIGINAL-MIDDLE", "CHANGED"))

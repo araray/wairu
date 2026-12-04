@@ -4361,8 +4361,14 @@ byte span, or an empty page at the end of the saved feedback if the text
 is absent. Leave `match` out to read from a byte offset. Use the live
 reader to check the working file's current contents. Recorded turns keep
 their admitted reader and excerpts on resume.
+
+When a recent read of the same file returned identical feedback, the
+current live read can send a short confirmation with its own saved
+selector and a reference to the matching result. A fresh read that
+returns different feedback sends the ordinary excerpts.
 `wairu turn usage TURN_ID` and `/usage turn TURN_ID` report the bytes saved
-and any historical ranges read.
+and any historical ranges read. Usage and turn traces also count the
+unchanged rereads that used the shorter confirmation.
 
 #### Run a shell command from chat
 
