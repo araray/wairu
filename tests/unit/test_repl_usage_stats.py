@@ -196,6 +196,108 @@ async def test_status_tracks_native_attempts_through_failover_and_clears_when_sc
 
 
 @pytest.mark.asyncio
+async def test_status_latency_attributes_process_local_first_text_to_a_sole_direct_stream_return():
+    from wairu.repl.provider_attempt import LastProviderAttempt
+
+    attempts = LastProviderAttempt()
+    current = session(_provider_attempts=attempts)
+
+    def chat(*, attempt_observer=None):
+        pass
+
+    def emit(observe, instance, ordinal, sequence, phase, **detail):
+        observe(SimpleNamespace(
+            request_id="a" * 32, attempt_id=str(ordinal) * 32, ordinal=ordinal, sequence=sequence,
+            elapsed_ns=sequence * 100, phase=phase, provider="adapter", configured_instance=instance,
+            model="model", streaming=True, dropped_before=0, private_body="fixture-private-body", **detail,
+        ))
+
+    def run_request(settle_streamed=True, sample=True, emit_extra=None):
+        with attempts.tracking():
+            observe = attempts.options(chat)["attempt_observer"]
+            attempts.note_dispatch()
+            emit(observe, "first", 1, 1, "resolved")
+            emit(observe, "first", 1, 2, "stream_opened")
+            if sample:
+                attempts.note_first_text()
+            emit(observe, "first", 1, 3, "stream_consumed")
+            if emit_extra is not None:
+                emit_extra(observe)
+            emit(observe, "first", 1, 4, "finished", outcome="returned")
+            attempts.settle_first_text(streamed=settle_streamed)
+
+    label = "First streamed text \u00b7 this process \u00b7 first:model"
+
+    # Two distinct direct streaming returns: each attributable return is measured once.
+    run_request()
+    rows = dict(await status_rows(current, "latency first"))
+    assert rows["This process \u00b7 first:model"].startswith("1/1 returned")
+    assert rows[label].endswith("1/1 returns measured from dispatch")
+    history = dict(await status_rows(current, "attempts first"))
+    assert "first streamed text" in history["This process"] and "from dispatch" in history["This process"]
+
+    run_request()
+    rows = dict(await status_rows(current, "latency first"))
+    assert rows[label].endswith("2/2 returns measured from dispatch")
+
+    # A buffered response, a silent stream, and a failed terminal scope measure nothing.
+    run_request(settle_streamed=False)
+    run_request(sample=False)
+
+    def failover(observe):
+        emit(observe, "gateway", 1, 5, "resolved")
+        emit(observe, "gateway", 1, 6, "finished", outcome="failed", status_code=429)
+        emit(observe, "backup", 2, 7, "resolved")
+        emit(observe, "backup", 2, 8, "stream_consumed")
+        emit(observe, "backup", 2, 9, "finished", outcome="returned")
+
+    # Fallback plus a later streaming return: more than one observed route, nothing attributed.
+    with attempts.tracking():
+        observe = attempts.options(chat)["attempt_observer"]
+        attempts.note_dispatch()
+        emit(observe, "gateway", 1, 1, "resolved")
+        emit(observe, "gateway", 1, 2, "finished", outcome="failed", status_code=429)
+        emit(observe, "backup", 2, 3, "resolved")
+        emit(observe, "backup", 2, 4, "stream_consumed")
+        attempts.note_first_text()
+        emit(observe, "backup", 2, 5, "finished", outcome="returned")
+        attempts.settle_first_text(streamed=True)
+
+    def failure(observe):
+        emit(observe, "first", 1, 5, "finished", outcome="closed")
+
+    run_request(emit_extra=failure)
+
+    rows = dict(await status_rows(current, "latency"))
+    assert rows["This process \u00b7 first:model"].startswith("5/6 returned")
+    assert rows[label].endswith("2/5 returns measured from dispatch")
+    assert "First streamed text \u00b7 this process \u00b7 backup:model" not in rows
+    assert "First streamed text \u00b7 this process \u00b7 gateway:model" not in rows
+    assert "fixture-private-body" not in str(rows)
+
+    # Concurrent tracking scopes never touch each other's samples or rows.
+    async def concurrent():
+        with attempts.tracking():
+            observe = attempts.options(chat)["attempt_observer"]
+            attempts.note_dispatch()
+            await asyncio.sleep(0)
+            emit(observe, "first", 1, 1, "resolved")
+            emit(observe, "first", 1, 2, "stream_opened")
+            attempts.note_first_text()
+            emit(observe, "first", 1, 3, "finished", outcome="returned")
+            attempts.settle_first_text(streamed=True)
+
+    await asyncio.gather(concurrent(), concurrent())
+    rows = dict(await status_rows(current, "latency first"))
+    assert rows[label].endswith("4/7 returns measured from dispatch")
+
+    with attempts.tracking():
+        assert attempts.options(chat)["attempt_observer"] is not None
+        attempts.settle_first_text(streamed=True)
+    assert rows[label].endswith("4/7 returns measured from dispatch")
+
+
+@pytest.mark.asyncio
 async def test_status_latency_reports_timed_returns_and_retained_outcomes(tmp_path, monkeypatch):
     from wairu.sessions import journal as journal_module
     from wairu.sessions.recorded_provider import _record_first_stream_text

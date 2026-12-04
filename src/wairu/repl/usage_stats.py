@@ -567,7 +567,11 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
         if summarize:
             rows.extend(_provider_latency_rows(recent, saved, limit))
         else:
-            rows.extend(("This process", timed(item.summary(), "finished", item.finished_at)) for item in recent)
+            for item in recent:
+                summary = timed(item.summary(), "finished", item.finished_at)
+                if item.first_text_ns is not None:
+                    summary += f" · first streamed text {item.first_text_ns / 1_000_000_000:.3f}s from dispatch"
+                rows.append(("This process", summary))
             for item in saved:
                 label = f"Turn {_display(item.turn_id)} · step {item.step + 1} · request #{item.request_sequence}"
                 summary = format_route_outcome(item.route, transport=True)
@@ -623,18 +627,19 @@ def _latency_percentiles(samples):
 def _provider_latency_rows(recent, saved, limit: int) -> Rows:
     rows = [("Sample", f"{len(recent) + len(saved):,} outcomes · up to {limit:,} recent · "
                        "latency from route resolution to finish")]
-    live = ((item.instance, item.model, item.outcome, item.elapsed_ns, None) for item in recent)
+    live = ((item.instance, item.model, item.outcome, item.elapsed_ns, item.first_text_ns) for item in recent)
     journaled = (
         (item.route["instance"], item.route["model"], item.route["outcome"], item.route.get("duration_ns"),
          item.first_stream_text_ns)
         for item in saved
     )
-    for source, observations in (("This process", live), ("Journaled conversation", journaled)):
-        rows.extend(_provider_latency_groups(source, observations))
+    for source, observations, first_label in (("This process", live, "this process"),
+                                               ("Journaled conversation", journaled, None)):
+        rows.extend(_provider_latency_groups(source, observations, first_label))
     return rows
 
 
-def _provider_latency_groups(source, observations) -> Rows:
+def _provider_latency_groups(source, observations, first_label=None) -> Rows:
     rows: Rows = []
     groups = defaultdict(list)
     for instance, model, outcome, elapsed, first_text in observations:
@@ -654,7 +659,8 @@ def _provider_latency_groups(source, observations) -> Rows:
         route = f"{_display(instance)}:{_display(model)}"
         rows.append((f"{source} · {route}", detail))
         if first_texts := sorted(first for _, _, first in group if first is not None):
-            rows.append((f"First streamed text · {route}", f"{_latency_percentiles(first_texts)} · "
+            label = f"First streamed text · {first_label} · {route}" if first_label else f"First streamed text · {route}"
+            rows.append((label, f"{_latency_percentiles(first_texts)} · "
                          f"{len(first_texts):,}/{returned:,} returns measured from dispatch"))
     return rows
 

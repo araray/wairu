@@ -7881,11 +7881,18 @@ class ToolDispatcher:
                 kwargs["validate_tool_proposal"] = self._tool_proposal_validator
 
         stream_options = {"recorded_transport": recorded_transport} if recorded_transport is not None else {}
-        with self._provider_attempts.tracking() if self._provider_attempts is not None else nullcontext():
+        attempts = self._provider_attempts
+        with self._provider_attempts.tracking() if attempts is not None else nullcontext():
+            if attempts is not None:
+                attempts.note_dispatch()
             if self._recorder is not None:
                 with self._recorder.attempt(len(tools or []), len(extra_messages or []), len(staged or [])):
-                    return await self._send_chat_request(kwargs, **stream_options)
-            return await self._send_chat_request(kwargs, **stream_options)
+                    text = await self._send_chat_request(kwargs, **stream_options)
+            else:
+                text = await self._send_chat_request(kwargs, **stream_options)
+            if attempts is not None:
+                attempts.settle_first_text(streamed=self._last_response_streamed)
+            return text
 
     async def _send_chat_request(
         self, kwargs: dict[str, Any], *, recorded_transport: Literal["buffered", "text", "tools"] | None = None,
@@ -8266,6 +8273,8 @@ class ToolDispatcher:
                     record_first_stream_text()
                     if self._recorder is not None:
                         self._recorder.first_stream_text()
+                    if self._provider_attempts is not None:
+                        self._provider_attempts.note_first_text()
                     visible = True
                 record_live_text(text)
                 if self._on_stream_preview is not None:
