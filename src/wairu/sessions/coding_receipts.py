@@ -661,6 +661,12 @@ class CodingReceipts(JournalWriter):
                 or body.get("repeated_tool_failure") not in REPEATED_TOOL_FAILURE_POLICIES
             ):
                 raise ValueError("Invalid headless tool stall policy")
+            if "headless_retry_idle_once" in body and (
+                body["headless_retry_idle_once"] is not True
+                or self.stream_category != "coding" or self.parent or body.get("parent_session")
+                or "budget_id" in body or "pool_name" in body or "swarm_scope" in body
+            ):
+                raise ValueError("Invalid headless stream-idle retry policy")
             if "tool_limit_synthesis" in body:
                 policy = body["tool_limit_synthesis"]
                 supported = WORKER_SYNTHESIS_POLICIES if self.stream_category == "swarm-turn" else (
@@ -1438,13 +1444,20 @@ class CodingReceipts(JournalWriter):
             self.inflight = body["step"]
             self.provider_attempt = {**body, "sequence": sequence}
             self.pending_provider_retry = None
-        elif kind in {"attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.throttled_retry"}:
+        elif kind in {"attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.throttled_retry", "attempt.idle_retry"}:
             attempt = self.provider_attempt or {}
             if (
                 not self.provider_retry_eligible or body["step"] != self.inflight
                 or body["attempt_sequence"] != attempt["sequence"]
                 or body["replay_pin"] != attempt["replay_pin"]
                 or body["observed_sequence"] != sequence - 1
+                # attempt.idle_retry relies on the shared scope predicate plus
+                # the common retry fields above; no duplicate idle condition.
+                or (kind == "attempt.idle_retry" and not self.idle_retry_scope(
+                    step=body["step"], attempt_sequence=body["attempt_sequence"],
+                    replay_pin=body["replay_pin"], observed_sequence=body["observed_sequence"],
+                    cursor=sequence - 1,
+                ))
                 or (kind == "attempt.capacity_retry" and not attempt.get("capacity_queue"))
                 or (kind == "attempt.undispatched_retry" and (
                     self.category != "coding" or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
@@ -1469,6 +1482,8 @@ class CodingReceipts(JournalWriter):
                 retry["source"] = "spend_ledger"
             elif kind == "attempt.throttled_retry":
                 retry["source"] = "rate_limit"
+            elif kind == "attempt.idle_retry":
+                retry["source"] = "stream_idle"
             self.provider_retries[body["observed_sequence"]] = retry
             self.pending_provider_retry = retry
             self.inflight = None
@@ -3782,6 +3797,80 @@ class CodingReceipts(JournalWriter):
 
             await self.add(
                 "attempt.owner_retry", str(observed_sequence), step=self.inflight,
+                attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
+                observed_sequence=observed_sequence, before_insert=check_pending_reply,
+            )
+        return _public_provider_retry(self.provider_retries[observed_sequence])
+
+    def idle_retry_used(self) -> bool:
+        """Whether the turn already spent its one automatic idle resend."""
+        return any(retry.get("source") == "stream_idle" for retry in self.provider_retries.values())
+
+    def idle_retry_scope(
+        self, *, step: int, attempt_sequence: int, replay_pin: str | None,
+        observed_sequence: int, cursor: int,
+    ) -> bool:
+        """Shared stream-idle resend scope for the guard and the reducer.
+
+        True only for an opt-in, headless direct coding turn — no budget,
+        pool, swarm or parent — whose in-flight attempt is a native stream
+        bound to the observed cursor by a verifiable replay pin, when this
+        turn has not spent its one automatic idle resend and no resend was
+        already recorded for this step. The protected control fence
+        (closed, cancelled, paused, archived, stopped context retries)
+        stays inside ``provider_retry_eligible``.
+        """
+        attempt = self.provider_attempt or {}
+        completion = attempt.get("completion") or {}
+        return (
+            self.stream_category == "coding"
+            and not self.parent
+            and (self.opened or {}).get("headless_retry_idle_once") is True
+            and not self.budget_id and not self.pool_name and not (self.opened or {}).get("swarm_scope")
+            and self.provider_retry_eligible
+            and bool(attempt.get("replay_pin")) and replay_pin == attempt.get("replay_pin")
+            and attempt.get("sequence") == attempt_sequence
+            and attempt.get("step") == step
+            and bool(completion) and (completion.get("stream") or completion.get("tool_stream"))
+            and observed_sequence == cursor
+            and not self.idle_retry_used()
+            and not any(retry["step"] == step for retry in self.provider_retries.values())
+        )
+
+    async def authorize_idle_provider_retry(self, observed_sequence: int) -> dict[str, Any]:
+        """Authorize the opt-in automatic resend after a verified idle expiry.
+
+        Runs under the live coordinator: the turn state is already loaded and
+        the expiry was observed in this process, so this shares the exact
+        cursor, replay-pin and saved-completion checks of the coordinated
+        owner resend while persisting a distinct ``attempt.idle_retry``
+        receipt whose admission the reducer alone re-validates.
+        """
+        if self.idle_retry_used():
+            raise ValueError("The automatic stream-idle retry was already authorized for this turn")
+        if observed_sequence not in self.provider_retries:
+            if self.tail != observed_sequence:
+                raise JournalConflict("Turn changed. Inspect its current through_seq.")
+            attempt = self.provider_attempt
+            # Refuse before any write: an inadmissible authorization must
+            # never append an event the reducer would reject, so the
+            # journal stays readable for the manual recovery offer.
+            if (
+                attempt is None or self.inflight is None
+                or not self.idle_retry_scope(
+                    step=self.inflight, attempt_sequence=attempt["sequence"],
+                    replay_pin=attempt.get("replay_pin"), observed_sequence=observed_sequence,
+                    cursor=self.tail,
+                )
+            ):
+                raise ValueError("No opt-in automatic stream-idle resend is admissible for this turn")
+
+            def check_pending_reply(db):
+                if self.pending_openrouter_reply_in(db):
+                    raise ValueError("The OpenRouter reply is saved. Resume to verify its original charge.")
+
+            await self.add(
+                "attempt.idle_retry", str(observed_sequence), step=self.inflight,
                 attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
                 observed_sequence=observed_sequence, before_insert=check_pending_reply,
             )

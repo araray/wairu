@@ -53,7 +53,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from wairu.credentials import CredentialError, provider_instance_name
-from wairu.sessions.stream_idle import stream_idle_seconds_from_config
+from wairu.sessions.stream_idle import (
+    headless_retry_idle_once_from_config, stream_idle_seconds_from_config,
+)
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 from wairu.repl.model_catalog import EFFORTS, provider_config_scope
@@ -444,6 +446,17 @@ def print_command(
         # sending progress chunks; one shared parser/default for headless
         # and interactive entry points.
         stream_idle_seconds = stream_idle_seconds_from_config(protocol_section)
+        # [wairu.protocol] headless_retry_idle_once: snapshot the opt-in
+        # automatic one-time idle resend into the recorded turn opening at
+        # creation only; a resume reads the durable opening, never live config.
+        # Managed routes keep their existing startup, first charge and HTTP 429
+        # boundaries, so only a direct-eligible recorded new turn — no budget,
+        # pool or swarm scope — persists the opt-in.
+        headless_retry_idle_once = (
+            headless_retry_idle_once_from_config(protocol_section)
+            if record_turn and resume_turn is None
+            and budget is None and pool is None and not swarm else False
+        )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -900,6 +913,7 @@ def print_command(
                            if allow_questions else {}),
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                         **({"offload_file_feedback": True} if offload_file_feedback else {}),
+                        **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}

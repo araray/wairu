@@ -242,6 +242,15 @@ tool_loop = "coding"
 # second.
 # stream_idle_seconds = 90
 
+# Opt-in: after a verified stream idle expiry on a recorded headless Lite
+# coding turn, automatically authorize ONE resend of the exact recorded
+# request (same journal cursor and replay pin as --retry-provider-at). Only
+# admitted when no ordinary response text was delivered in the attempt;
+# reasoning and incomplete tool arguments do not block it. A second expiry,
+# guarded, pooled, interactive or swarm work stays on the manual cursor.
+# Values other than true/false are rejected. Default false.
+# headless_retry_idle_once = false
+
 # Cap tool-capable steps per new Lite turn. Set 0 for replies without tools.
 # max_tool_rounds = 5
 

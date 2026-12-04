@@ -251,3 +251,31 @@ async def test_unkeyed_recorded_non_stream_reply_records_usage():
 
 import pytest  # noqa: E402  (kept near the dispatcher tests it marks)
 from wairu.sessions.coding_receipts import UnsettledTurn  # noqa: E402
+from wairu.sessions.tool_dispatch import ToolDispatcher  # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_idle_expiry_carries_immediately_drained_visible_text():
+    # [wairu.protocol] headless_retry_idle_once safety invariant: the
+    # no-visible-output fence must not depend on llmcore's batched activity
+    # samples. One nonempty chunk actually drained by ``_consume_stream``
+    # marks the attempt, so a watchdog expiry after visible text can never
+    # carry the automatic resend marker.
+    async def fake_chat(*args, attempt_context=None, stream=False, **kw):
+        async def chunks():
+            yield "Visible beginning."
+            await asyncio.sleep(5)
+
+        return chunks()
+
+    dispatcher = ToolDispatcher(
+        SimpleNamespace(chat=fake_chat), "fixture", coding_loop=True, stream_idle_seconds=0.1,
+    )
+    with pytest.raises(UnsettledTurn) as caught:
+        await dispatcher._send_chat_request(
+            {"completion_key": "k", "tools": None}, recorded_transport="text",
+        )
+    failure = caught.value
+    assert failure.state == "provider_outcome_unknown"
+    assert failure.stream_idle is True
+    assert failure.idle_text_chunks >= 1

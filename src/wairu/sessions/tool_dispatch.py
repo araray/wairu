@@ -2255,6 +2255,11 @@ class ToolDispatcher:
         self._last_response_streamed = False
         self._stream_tools = stream_tools
         self._stream_idle_seconds = stream_idle_seconds
+        # [wairu.protocol] headless_retry_idle_once: nonempty output actually
+        # drained this attempt — set immediately in ``_consume_stream`` so the
+        # no-visible-output fence does not depend on llmcore's batched
+        # activity samples.
+        self._attempt_stream_text = 0
         self._stream_completion = None
         self._pending_recorded_usage = None
         # SF-1: optional two-stage moderation guard (None = disabled, the
@@ -4911,6 +4916,39 @@ class ToolDispatcher:
                     continue
                 if reactive and isinstance(exc, ContextRetryRefused):
                     await stop_context_retry(receipts, step, exc.detail, not_sent=True)
+                if (
+                    # [wairu.protocol] headless_retry_idle_once: admission of
+                    # the one opt-in automatic resend happens inside the
+                    # recorded dispatch loop, after ``_chat`` has fully closed
+                    # the idle iterator, alongside the throttled-retry case.
+                    # Only a typed watchdog expiry marker with no visible
+                    # output may apply; EOF, unrelated timeouts, visible
+                    # partial answers, saved replies, unknown storage and a
+                    # second stall keep their normal boundaries.
+                    getattr(exc, "stream_idle", False) is True
+                    and not getattr(exc, "idle_text_chunks", 0)
+                    and owner_retry is None
+                    and attempt is not None
+                    and (receipts.provider_attempt or {}).get("sequence") is not None
+                    and receipts.idle_retry_scope(
+                        step=step, attempt_sequence=receipts.provider_attempt["sequence"],
+                        replay_pin=replay_pin, observed_sequence=receipts.tail, cursor=receipts.tail,
+                    )
+                ):
+                    # Capture the observed cursor before the awaited lookup;
+                    # the pre-insert check and replay predicate must stay in
+                    # one shared path (authorize_idle_provider_retry).
+                    cursor = receipts.tail
+                    try:
+                        recovered = await self._lookup_saved_completion(receipts)
+                    except Exception:
+                        raise exc from None  # unknown storage keeps its boundary
+                    if recovered is None:
+                        # We hold the live coordinator lease, so the attempt's
+                        # own boundary is the observed sequence; the reducer
+                        # re-validates the shared scope at admission.
+                        await receipts.authorize_idle_provider_retry(cursor)
+                        continue
                 raise
 
     async def _review_notice_input(self, receipts, step, jobs, options, *, result_reader=False):
@@ -7937,6 +7975,7 @@ class ToolDispatcher:
                 try:
                     async with guard.guarded() if guard is not None else nullcontext():
                         try:
+                            self._attempt_stream_text = 0
                             response = await chat(**stream_args)
                         except TypeError as exc:
                             if keyed:
@@ -7964,10 +8003,17 @@ class ToolDispatcher:
                                     ) from exc
                                 raise
                 except StreamIdleExpiry as exc:
-                    raise UnsettledTurn(
+                    failure = UnsettledTurn(
                         "provider_outcome_unknown",
                         f"The recorded model stream made no model progress for {exc.idle_seconds:g} seconds",
-                    ) from exc
+                    )
+                    # [wairu.protocol] headless_retry_idle_once: only a verified
+                    # watchdog expiry may carry the automatic one-time resend
+                    # marker; other timeouts and provider failures stay
+                    # ordinary unsettled outcomes.
+                    failure.stream_idle = True
+                    failure.idle_text_chunks = max(exc.text_chunks, self._attempt_stream_text)
+                    raise failure from exc
                 except UnsettledTurn:
                     raise
                 if not hasattr(response, "__aiter__"):
@@ -8212,6 +8258,9 @@ class ToolDispatcher:
             if not text:
                 continue
             parts.append(text)
+            # Immediate per-attempt visible-output marker: any nonempty
+            # drained chunk counts, independent of batched sampling.
+            self._attempt_stream_text = getattr(self, "_attempt_stream_text", 0) + 1
             if not self._suppress_model_text:
                 if not visible and text.strip():
                     record_first_stream_text()

@@ -466,6 +466,9 @@ class CodingFrames:
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,
                       retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin,
                       **({"held_attempt": body["held_attempt"]} if "held_attempt" in body else {}))
+        elif kind == "attempt.idle_retry":
+            self.emit("model.retry_scheduled", step=body["step"], reason="stream_idle",
+                      previous_attempt=body["attempt_sequence"], possible_additional_charge=True, **origin)
         elif kind == "attempt.context_rejected":
             proof = body["rejection"]
             self.emit("model.context_rejected", step=body["step"], **origin, **self._request_link(body),

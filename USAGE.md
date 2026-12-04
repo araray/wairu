@@ -1168,6 +1168,23 @@ If the resend also loses its response, inspect the new cursor before deciding ag
 An older reply or a session change without matching completion evidence stops
 with `history_changed` and leaves the session intact.
 
+For recorded headless Lite turns there is an opt-in automatic version of the
+same resend. Set:
+
+```toml
+[wairu.protocol]
+headless_retry_idle_once = true
+```
+
+The choice is snapshotted into the turn's opening. If the stream idle watchdog
+(`stream_idle_seconds`) then verifies that a model request stopped making
+progress, and no ordinary response text was delivered in that attempt
+(reasoning and incomplete tool arguments do not count), Wairu authorizes one
+resend of the exact recorded request itself and emits one
+`model.retry_scheduled` JSONL event with a `stream_idle` reason; the resend may
+incur an additional provider charge. A second expiry, visible output, or any
+other timeout or provider failure keeps the manual `--retry-provider-at` cursor.
+
 An unbudgeted recorded Lite step on a direct native route can retry once
 after a confirmed HTTP 429. Wairu requires complete rejection evidence from
 llmcore and a verifiable original request. The retry keeps the original

@@ -30,11 +30,32 @@ MIN_STREAM_IDLE_SECONDS = 2.0
 STREAM_ACTIVITY_FIELDS = ("reasoning_chunks", "text_chunks", "tool_call_chunks", "usage_chunks")
 
 
+def headless_retry_idle_once_from_config(section: object) -> bool:
+    """Parse ``[wairu.protocol] headless_retry_idle_once`` — strict boolean.
+
+    Opt-in, default ``False``: an automatic one-time resend of the exact
+    recorded Lite model request after a verified stream idle expiry. Any
+    non-boolean value is a configuration error, never a silent default.
+    """
+    value = False
+    if isinstance(section, dict) and "headless_retry_idle_once" in section:
+        value = section["headless_retry_idle_once"]
+    if type(value) is not bool:
+        raise ValueError(
+            "headless_retry_idle_once must be a boolean "
+            "(true admits one automatic resend after a stream idle expiry)"
+        )
+    return value
+
+
 class StreamIdleExpiry(Exception):
     """The recorded stream passed its idle deadline without model progress."""
 
     def __init__(self, idle_seconds: float) -> None:
         self.idle_seconds = float(idle_seconds)
+        # Ordinary response text observed before the expiry (reasoning and
+        # incomplete native tool arguments do not count). Set by the guard.
+        self.text_chunks = 0
         super().__init__(
             f"The recorded model stream made no model progress for {self.idle_seconds:g} seconds",
         )
@@ -84,6 +105,7 @@ class StreamIdleGuard:
         self._counts = {field: 0 for field in STREAM_ACTIVITY_FIELDS}
         self._timeout: asyncio.Timeout | None = None
         self.expired = False
+        self.text_chunks = 0
 
     def observe(self, activity: Any) -> None:
         """Record one llmcore stream-activity sample; never raises."""
@@ -94,7 +116,11 @@ class StreamIdleGuard:
         changed = any(counts[field] != self._counts[field] for field in STREAM_ACTIVITY_FIELDS)
         increased = any(counts[field] > self._counts[field] for field in STREAM_ACTIVITY_FIELDS)
         if changed:
+            # llmcore batches samples at up to one second, so a text count is
+            # only ever monotonic evidence that ordinary response text was
+            # delivered in this attempt.
             self._counts = counts
+            self.text_chunks = max(self.text_chunks, counts["text_chunks"])
         timeout = self._timeout
         if increased and timeout is not None:
                 # Reschedule inside the active timeout: this runs in the
@@ -132,7 +158,9 @@ class StreamIdleGuard:
             if not timeout.expired():
                 raise
             self.expired = True
-            raise StreamIdleExpiry(self.idle_seconds)
+            expiry = StreamIdleExpiry(self.idle_seconds)
+            expiry.text_chunks = self.text_chunks
+            raise expiry
 
 
 def attach_stream_idle_watchdog(method: Any, stream_args: dict[str, Any], idle_seconds: float | None):
