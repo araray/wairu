@@ -1579,7 +1579,7 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
         with Peer(command, env, tmp_path, 90, transcript) as peer:
             def submit_after_reply(text, marker):
                 peer.send(text + b"\r")
-                while peer.terminal(marker, b"Press Enter to retry.") != marker:
+                while peer.terminal(marker, b"Press Enter to retry.", "Command kept · Enter runs it".encode("utf-8")) != marker:
                     peer.send(b"\r")
 
             peer.terminal(ready)
