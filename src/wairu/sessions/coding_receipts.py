@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import re
+from copy import deepcopy
 import sqlite3
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -4343,8 +4344,8 @@ def _review_turn(journal, workspace, turn_id):
     return turn
 
 
-def read_headless_approval(journal, workspace, turn_id, request_id=None):
-    turn = _review_turn(journal, workspace, turn_id)
+def _headless_approval_view(turn, request_id):
+    """Select one concrete offer and project its ordinary public review."""
     if request_id is None:
         requests = list(turn.pending_approval_requests())
         if len(requests) != 1:
@@ -4364,8 +4365,88 @@ def read_headless_approval(journal, workspace, turn_id, request_id=None):
         state = "allowed" if decision["approved"] else "denied"
     elif turn.closed or turn.cancelled or key in turn.results:
         state = "unavailable"
-    return {**request, "through_seq": turn.tail, "workspace": turn.workspace, "state": state,
-            "arguments": call["arguments"], **({"decision_sequence": turn.approval_sequences[key]} if decision else {})}
+    return request, {**request, "through_seq": turn.tail, "workspace": turn.workspace, "state": state,
+                     "arguments": call["arguments"],
+                     **({"decision_sequence": turn.approval_sequences[key]} if decision else {})}
+
+
+def read_headless_approval(journal, workspace, turn_id, request_id=None):
+    return _headless_approval_view(_review_turn(journal, workspace, turn_id), request_id)[1]
+
+
+class PreparedHeadlessApproval:
+    """One validated headless offer reused for its corresponding decision.
+
+    Preparation replays and fully validates the recorded turn once. The
+    object is short-lived, binds the decision to the selected offer, its
+    exact arguments, the turn and the workspace, and never runs a tool or
+    advances the live model: the decision is only an ``approval.decided``
+    receipt guarded by the journal's expected-tail check and the ordinary
+    cancellation and budget fences.
+    """
+
+    __slots__ = ("_turn", "_request_id")
+
+    def __init__(self, turn, request_id: str) -> None:
+        self._turn = turn
+        self._request_id = request_id
+
+    def read(self) -> dict[str, Any]:
+        # A detached copy: mutating a caller's nested arguments or preview
+        # must never reach the retained validated projection.
+        return deepcopy(_headless_approval_view(self._turn, self._request_id)[1])
+
+    def _adopt(self, receipt):
+        # Fold one newly committed decision into the retained projection so a
+        # retry on this object reuses the exact receipt without replaying the
+        # journal. Adoption happens at most once.
+        turn = self._turn
+        key = next(
+            key for key, request in turn.requests.items()
+            if request["request_id"] == self._request_id
+        )
+        if key in turn.approvals:
+            return
+        event = deepcopy({name: value for name, value in receipt.items() if name not in ("turn_id", "sequence")})
+        turn.tail = receipt["sequence"]
+        turn._apply("approval.decided", event, receipt["sequence"])
+
+    def decide(self, cursor, approved, *, arguments_sha256=None, denial_reason=None):
+        turn = self._turn
+        if type(cursor) is not int or cursor < 1 or type(approved) is not bool:
+            raise ValueError("A tool decision requires a current journal cursor and an allow or deny choice")
+        view = _headless_approval_view(turn, self._request_id)[1]
+        if view["state"] == "pending" and cursor != view["through_seq"]:
+            # The prepared offer is bound to its own snapshot cursor; never
+            # accept an arbitrary newer cursor on this object.
+            raise JournalConflict("Stale approval cursor")
+        try:
+            receipt = _decide_recorded_approval(
+                turn, self._request_id, cursor, approved,
+                arguments_sha256=arguments_sha256, denial_reason=denial_reason,
+            )
+        except JournalConflict:
+            if view["state"] != "pending":
+                raise
+            # The commit raced. Keep the original cursor and settle on the
+            # ordinary path: it returns the exact concurrent receipt or
+            # reports its own JournalConflict.
+            return decide_headless_approval(
+                turn.journal, turn.workspace, turn.id, self._request_id, cursor, approved,
+                arguments_sha256=arguments_sha256, denial_reason=denial_reason,
+            )
+        if view["state"] == "pending":
+            self._adopt(receipt)
+        # A detached copy: mutating a caller's nested receipt must never reach
+        # the stored request or the adopted decision.
+        return deepcopy(receipt)
+
+
+def prepare_headless_approval(journal, workspace, turn_id, request_id=None):
+    """Validate the recorded turn once and bind one offer for review and decision."""
+    turn = _review_turn(journal, workspace, turn_id)
+    request, _ = _headless_approval_view(turn, request_id)
+    return PreparedHeadlessApproval(turn, request["request_id"])
 
 
 def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, approved, *, arguments_sha256=None,

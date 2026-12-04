@@ -16,8 +16,10 @@ from wairu.sessions.coding_receipts import (
     CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
+    decide_headless_approval,
     decide_interactive_approval,
     history_receipt,
+    prepare_headless_approval,
     reconcile_edit,
     saved_history,
     valid_single_editor_offer,
@@ -575,3 +577,135 @@ async def test_archive_checks_exact_prefix_and_complete_native_pairs():
     reply.content = "changed bytes"
     with pytest.raises(ValueError, match="unavailable or has changed"):
         await _prefix(client, opening)
+
+
+async def _open_headless_review_turn(tmp_path, *, command="ls"):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    turn = CodingReceipts(journal, workspace)
+    await turn.add("turn.opened", "", version=CODING_RECEIPT_VERSION,
+                   llmcore_session_id=f"headless-{turn.id}", headless_cancellation=True,
+                   headless_pause=True, headless_review=True)
+    call = {"id": "call", "name": "run_command", "arguments": {"command": command}}
+    await turn.add("attempt.settled", "0", step=0, calls=[call])
+    await turn._offer_approval(call, 0, None)
+    return journal, workspace, turn
+
+
+def _count_replays(journal):
+    original = journal.replay_in
+    replays = []
+
+    def counting(*args, **kwargs):
+        replays.append(1)
+        return original(*args, **kwargs)
+
+    journal.replay_in = counting
+    return replays
+
+
+async def test_prepared_headless_approval_replays_once_for_read_and_decision(tmp_path):
+    journal, workspace, turn = await _open_headless_review_turn(tmp_path)
+    replays = _count_replays(journal)
+
+    prepared = prepare_headless_approval(journal, workspace, turn.id)
+    assert len(replays) == 1
+    review = prepared.read()
+    assert len(replays) == 1
+    [request] = turn.requests.values()
+    assert review == {
+        **request, "through_seq": turn.tail, "workspace": workspace, "state": "pending",
+        "arguments": {"command": "ls"},
+    }
+
+    cursor = turn.tail
+    receipt = prepared.decide(cursor, True, arguments_sha256=review["arguments_sha256"])
+    assert len(replays) == 1
+    assert prepared.decide(cursor, True, arguments_sha256=review["arguments_sha256"]) == receipt
+    assert len(replays) == 1
+    assert receipt == {
+        "request_id": request["request_id"], "step": 0, "call_id": "call", "file": None,
+        "approved": True, "reviewed_at": cursor, "turn_id": turn.id, "sequence": cursor + 1,
+    }
+    assert decide_headless_approval(
+        journal, workspace, turn.id, request["request_id"], cursor, True,
+        arguments_sha256=review["arguments_sha256"],
+    ) == receipt
+
+
+async def test_prepared_headless_approval_retries_idempotently_and_fences_stale_identity(tmp_path):
+    journal, workspace, turn = await _open_headless_review_turn(tmp_path)
+    replays = _count_replays(journal)
+    prepared = prepare_headless_approval(journal, workspace, turn.id)
+    cursor = turn.tail
+    with pytest.raises(JournalConflict, match="Stale approval cursor"):
+        prepared.decide(cursor - 1, True)
+    receipt = prepared.decide(cursor, True)
+    assert len(replays) == 1
+    assert prepared.decide(cursor, True) == receipt
+    assert len(replays) == 1
+    assert prepared.read()["state"] == "allowed"
+    turn.load()
+    await turn.add("recovery.blocked", str(turn.tail), state="outcome_unknown", detail="Reply lost")
+    with pytest.raises(JournalConflict, match="The approval already has a different decision"):
+        prepared.decide(turn.tail, True)
+
+    with pytest.raises(JournalConflict, match="The approval differs from the reviewed proposal"):
+        prepared.decide(cursor, True, arguments_sha256="a" * 64)
+    with pytest.raises(ValueError, match="Unknown approval request in this turn"):
+        prepare_headless_approval(journal, workspace, turn.id, "0" * 32)
+    with pytest.raises(ValueError, match="current journal cursor"):
+        prepared.decide(cursor, "yes")
+
+
+async def test_prepared_decision_validates_operator_denials(tmp_path):
+    from wairu.sessions.tool_outcomes import OPERATOR_DENIAL_SOURCE
+
+    journal, workspace, turn = await _open_headless_review_turn(tmp_path)
+    [request] = turn.requests.values()
+    prepared = prepare_headless_approval(journal, workspace, turn.id)
+    cursor = turn.tail
+    with pytest.raises(ValueError, match="A reason can only accompany an operator denial"):
+        prepared.decide(cursor, True, denial_reason="Not safe")
+    denied = prepared.decide(cursor, False, denial_reason="Not safe")
+    assert denied["approved"] is False and denied["denial_reason"] == "Not safe"
+    assert denied["source"] == OPERATOR_DENIAL_SOURCE and "shell_grant" not in denied
+    assert prepared.decide(cursor, False, denial_reason="Not safe") == denied
+    assert prepared.read()["state"] == "denied"
+    assert decide_headless_approval(
+        journal, workspace, turn.id, request["request_id"], cursor, False, denial_reason="Not safe",
+    ) == denied
+
+
+async def test_prepared_review_is_detached_from_the_validated_projection(tmp_path):
+    journal, workspace, turn = await _open_headless_review_turn(tmp_path)
+    prepared = prepare_headless_approval(journal, workspace, turn.id)
+    review = prepared.read()
+    digest = review["arguments_sha256"]
+    review["arguments"]["command"] = "echo cached"
+    review["file"] = {"path": "notes.txt", "before": "absent", "after": "draft"}
+    cursor = turn.tail
+    receipt = prepared.decide(cursor, True)
+    assert receipt["approved"] is True
+    assert prepared.read()["arguments"] == {"command": "ls"}
+    assert prepared.read()["file"] is None
+    turn.load()
+    assert turn.requests["0/call"]["arguments_sha256"] == digest
+
+
+async def test_prepared_decision_follows_the_ordinary_path_when_the_journal_advances(tmp_path):
+    journal, workspace, turn = await _open_headless_review_turn(tmp_path)
+    prepared = prepare_headless_approval(journal, workspace, turn.id)
+    [request] = turn.requests.values()
+    stale_cursor = turn.tail
+    await turn.add("recovery.blocked", str(turn.tail), state="outcome_unknown", detail="Reply lost")
+    with pytest.raises(JournalConflict, match="Stale approval cursor"):
+        prepared.decide(stale_cursor, True)
+
+    other = prepare_headless_approval(journal, workspace, turn.id)
+    concurrent_cursor = turn.tail
+    concurrent = decide_headless_approval(
+        journal, workspace, turn.id, request["request_id"], concurrent_cursor, True,
+        arguments_sha256=request["arguments_sha256"],
+    )
+    assert other.decide(concurrent_cursor, True, arguments_sha256=request["arguments_sha256"]) == concurrent
