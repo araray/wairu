@@ -36,6 +36,8 @@ _ASSET_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0
 _PENDING_ASSET_LIMIT = 64
 _ASSET_FAILURE_LIMIT = 8
 _MOVE_REQUEST_LIMIT = 8
+_NAVIGATION_BUDGET = 8
+_PAGE_NAVIGATION_DEADLINE_EXCEEDED = "page_navigation_deadline_exceeded"
 _MAX_CANVAS_CLIP_RADIUS = 24
 _KEYBOARD_SQUARES = ("e2", "e4")
 _FAILURE_SNAPSHOT = """
@@ -226,12 +228,36 @@ class _Page:
                 self.record_static_failure(*request, load_failed=True)
 
     def call(self, method, **params):
+        return self._request(method, None, **params)
+
+    def _request(self, method, deadline, **params):
         self.sequence += 1
         self.connection.send(json.dumps({"id": self.sequence, "method": method, "params": params}))
-        while (frame := json.loads(self.connection.recv())).get("id") != self.sequence:
-            self.observe(frame)
+        # Ordinary CDP roundtrips keep the connection timeout untouched; only a
+        # deadline-bounded receive temporarily overrides and then restores it.
+        restore = self.connection.gettimeout()
+        try:
+            while (frame := json.loads(self._receive(deadline))).get("id") != self.sequence:
+                self.observe(frame)
+        finally:
+            if deadline is not None:
+                self.connection.settimeout(restore)
         _require("error" not in frame, "browser_protocol_error")
         return frame["result"]
+
+    def _receive(self, deadline):
+        if deadline is None:
+            return self.connection.recv()
+        from websocket import WebSocketTimeoutException
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GradeFailure(_PAGE_NAVIGATION_DEADLINE_EXCEEDED)
+        self.connection.settimeout(remaining)
+        try:
+            return self.connection.recv()
+        except WebSocketTimeoutException:
+            raise GradeFailure(_PAGE_NAVIGATION_DEADLINE_EXCEEDED) from None
 
     def evaluate(self, expression):
         result = self.call("Runtime.evaluate", expression=expression, returnByValue=True)
@@ -241,17 +267,23 @@ class _Page:
     def navigate(self, origin):
         self.reset_observations()
         self.loaded_documents.clear()
-        navigation = self.call("Page.navigate", url=origin)
+        # One monotonic deadline covers the Page.navigate acknowledgement and the
+        # matching loader's load event; the WebSocket timeout is restored on every exit.
+        deadline = time.monotonic() + _NAVIGATION_BUDGET
+        navigation = self._request("Page.navigate", deadline, url=origin)
         loader = navigation.get("loaderId")
         _require(loader and "errorText" not in navigation, "page_navigation_failed")
         self.document_loader = loader
         self.static_failures = {key: row for key, row in self.static_failures.items() if key[0] == loader}
-        deadline = time.monotonic() + 4
-        while loader not in self.loaded_documents and time.monotonic() < deadline:
-            # A protocol roundtrip receives lifecycle events dispatched while the page loads.
-            self.call("Page.getFrameTree")
-            time.sleep(0.08)
-        _require(loader in self.loaded_documents, "page_load_timed_out")
+        while loader not in self.loaded_documents:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GradeFailure(_PAGE_NAVIGATION_DEADLINE_EXCEEDED)
+            # A deadline-bounded roundtrip receives lifecycle events dispatched while the page loads.
+            self._request("Page.getFrameTree", deadline)
+            remaining = deadline - time.monotonic()
+            if loader not in self.loaded_documents and remaining > 0:
+                time.sleep(min(0.08, remaining))
 
     def find(self, selector, expression, *, issue, timeout=4):
         code = f"(() => {{ const node = document.querySelector({json.dumps(selector)}); {expression} }})()"

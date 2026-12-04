@@ -1,5 +1,7 @@
 import importlib
+import itertools
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +12,109 @@ import pytest
 def grader(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     return importlib.import_module("chess_browser_grade")
+
+
+def _transport_timeout(monkeypatch):
+    try:
+        from websocket import WebSocketTimeoutException
+    except ImportError:
+        WebSocketTimeoutException = type("WebSocketTimeoutException", (Exception,), {})
+        monkeypatch.setitem(sys.modules, "websocket", SimpleNamespace(WebSocketTimeoutException=WebSocketTimeoutException))
+    return WebSocketTimeoutException
+
+
+class _FakeTransport:
+    # Frames are (delay, frame) pairs: recv() advances the fake monotonic clock by
+    # `delay` before returning, or raises the transport timeout when the delay
+    # exceeds the timeout most recently set by the page.
+    def __init__(self, script, clock, timeout_exception):
+        self.script = iter(script)
+        self.clock = clock
+        self.timeout_exception = timeout_exception
+        self.sent = []
+        self.timeout = 3.0
+        self.timeouts = [3.0]
+
+    def send(self, payload):
+        self.sent.append(json.loads(payload))
+
+    def gettimeout(self):
+        return self.timeout
+
+    def settimeout(self, value):
+        self.timeout = value
+        self.timeouts.append(value)
+
+    def recv(self):
+        delay, frame = next(self.script)
+        if delay > self.timeout:
+            raise self.timeout_exception("read timed out")
+        self.clock[0] += delay
+        return json.dumps(frame)
+
+
+def _page_with_transport(grader, monkeypatch, script, timeout_exception=None):
+    clock = [0.0]
+    monkeypatch.setattr(grader, "time", SimpleNamespace(monotonic=lambda: clock[0],
+                                                         sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    transport = _FakeTransport(script, clock, timeout_exception)
+    return grader._Page(transport, "http://127.0.0.1:4000/"), transport, clock
+
+
+def _load_event(loader):
+    return {"method": "Page.lifecycleEvent", "params": {"name": "load", "loaderId": loader}}
+
+
+def test_navigation_budget_covers_a_delayed_acknowledgement_and_load(grader, monkeypatch):
+    _transport_timeout(monkeypatch)
+    unrelated = {"method": "Page.lifecycleEvent", "params": {"name": "firstMeaningfulPaint", "loaderId": "other"}}
+    # The ack lands after 3s; the load-event receive then takes 3.2s, which is
+    # longer than the ordinary 3s timeout but within the shared 8s deadline.
+    page, transport, clock = _page_with_transport(grader, monkeypatch, itertools.chain(
+        [(0.0, unrelated), (4.4, {"id": 1, "result": {"loaderId": "loader-1"}})],
+        [(3.2, _load_event("loader-1")), (0.0, {"id": 2, "result": {}})],
+    ))
+
+    page.navigate("http://127.0.0.1:4000/")
+
+    assert [call["method"] for call in transport.sent] == ["Page.navigate", "Page.getFrameTree"]
+    assert page.document_loader == "loader-1"
+    assert clock[0] < grader._NAVIGATION_BUDGET  # One shared deadline for ack plus load.
+    assert transport.timeouts == pytest.approx([3.0, 8.0, 8.0, 3.0, 3.6, 0.4, 3.0])
+    assert transport.timeout == 3.0
+
+
+def test_navigation_deadline_bounds_a_load_that_fails_to_arrive(grader, monkeypatch):
+    timeout = _transport_timeout(monkeypatch)
+    unrelated = {"method": "Page.lifecycleEvent", "params": {"name": "firstMeaningfulPaint", "loaderId": "other"}}
+    # The ack consumes 7.5s of the budget, so polling for the matching loader
+    # must time out on the remaining half second instead of the ordinary timeout.
+    page, transport, clock = _page_with_transport(grader, monkeypatch, itertools.chain(
+        [(7.5, {"id": 1, "result": {"loaderId": "loader-1"}})],
+        itertools.repeat((0.5, unrelated)),
+    ), timeout)
+
+    with pytest.raises(grader.GradeFailure, match="page_navigation_deadline_exceeded") as failure:
+        page.navigate("http://127.0.0.1:4000/")
+
+    assert str(failure.value) == "page_navigation_deadline_exceeded"
+    assert [call["method"] for call in transport.sent] == ["Page.navigate", "Page.getFrameTree"]  # Sent once, never retried.
+    assert clock[0] <= grader._NAVIGATION_BUDGET + 0.5
+    assert "127.0.0.1" not in str(failure.value) and "Page.navigate" not in str(failure.value)
+    assert transport.timeouts[-1] == 3.0  # Restored even on the deadline failure.
+
+
+def test_navigation_restores_the_ordinary_transport_timeout_on_success_and_failure(grader, monkeypatch):
+    timeout = _transport_timeout(monkeypatch)
+    unrelated = {"method": "Page.lifecycleEvent", "params": {"name": "firstMeaningfulPaint", "loaderId": "other"}}
+
+    # Each poll receive stalls longer than the shrinking remaining budget, so the
+    # fake transport raises a real WebSocketTimeoutException mid-countdown.
+    page, transport, _ = _page_with_transport(grader, monkeypatch, itertools.repeat((3.5, unrelated)), timeout)
+    with pytest.raises(grader.GradeFailure, match="page_navigation_deadline_exceeded"):
+        page.navigate("http://127.0.0.1:4000/")
+    assert transport.timeouts == pytest.approx([3.0, 8.0, 4.5, 1.0, 3.0])
+    assert transport.timeout == 3.0  # The ordinary timeout is restored on the failure path too.
 
 
 def test_chess_browser_uses_a_fresh_app_after_a_renderer_crashes(grader, monkeypatch, tmp_path):
