@@ -345,7 +345,9 @@ class PluginRegistry:
         return f"<PluginRegistry loaded={len(self._plugins)} enabled={len(self._enabled)}>"
 
 
-def workspace_plugin_config(section: Any, *, managed_execution=None) -> dict[str, dict[str, Any]]:
+def workspace_plugin_config(
+    section: Any, *, managed_execution=None, batch_reads_default: bool = False,
+) -> dict[str, dict[str, Any]]:
     """Read filesystem and code-search settings from the effective plugins section."""
     if not isinstance(section, dict):
         section = {}
@@ -367,6 +369,33 @@ def workspace_plugin_config(section: Any, *, managed_execution=None) -> dict[str
         config.setdefault("shell", {}).update(
             managed_foreground=True, detach_after_seconds=config["jobs"].get("detach_after_seconds", 0),
         )
+    # Transient default for the wairu-next profile: opt the files plugin into
+    # read_file_ranges unless the user set batch_reads explicitly.  Applied to
+    # this in-memory copy only — never persisted back to the profile.
+    if batch_reads_default:
+        config = apply_batch_reads_default(config)
+    return config
+
+
+def apply_batch_reads_default(
+    config: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Apply the transient ``batch_reads`` default to a plugins config mapping.
+
+    Returns the same object when nothing changes.  When the default is added,
+    a fresh top-level mapping and a fresh ``files`` mapping are returned so the
+    caller's original mapping (and its hashes) stay untouched.  An explicit
+    ``batch_reads`` setting — ``true``, ``false`` or an invalid value — is
+    always respected and never overwritten.
+    """
+    files = config.get("files")
+    if isinstance(files, dict) and "batch_reads" in files:
+        return config
+    config = dict(config)
+    files = dict(files) if isinstance(files, dict) else {}
+    files["batch_reads"] = True
+    files["_implicit_batch_reads"] = True
+    config["files"] = files
     return config
 
 

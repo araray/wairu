@@ -239,6 +239,7 @@ def print_command(
     check_tail_lines: int | None = None,
     check_timeout: int | None = None,
     scoped_instructions_default: bool = False,
+    batch_reads_default: bool = False,
     swarm: bool = False,
     swarm_retry: str | None = None,
     preview_context: bool = False,
@@ -519,7 +520,7 @@ def print_command(
     # user-config fallback.
     memory_section = wairu_config.get("memory", {}) if isinstance(wairu_config, dict) else {}
     recall_enabled = isinstance(memory_section, dict) and memory_section.get("long_term") is True
-    from wairu.plugins.registry import workspace_plugin_config
+    from wairu.plugins.registry import workspace_plugin_config, apply_batch_reads_default
 
     plugin_config = workspace_plugin_config(
         wairu_config.get("plugins"),
@@ -941,6 +942,10 @@ def print_command(
                 worker_capture = WorkerCapture(
                     directory, context=trace_context, http=trace_http, http_bodies=trace_worker_http_bodies,
                 )
+            # Keep plugin_config for binding; default only applies to the lite run.
+            headless_plugin_config = plugin_config
+            if batch_reads_default and run_engine == "lite":
+                headless_plugin_config = apply_batch_reads_default(plugin_config)
             work = partial(
                 _run_headless,
                 prompt=resolved_prompt,
@@ -963,7 +968,7 @@ def print_command(
                    if not receipts and workspace_instructions and workspace_instructions["text"] else {}),
                 recorder=recorder,
                 **({"worker_capture": worker_capture} if worker_capture else {}),
-                plugin_config=plugin_config,
+                plugin_config=headless_plugin_config,
                 hooks=hook_runner,
                 moderation=moderation_guard,
                 attachments=attachments,

@@ -997,6 +997,11 @@ def _historical_coding_catalogs(advertised, system_prompt, job_waits):
     managed = tuple(td for td in advertised if td.name in MANAGED_JOB_TOOLS and _native_managed_plugin(td))
     additions = [(tool,) for tool in (*job_waits, *new_jobs)]
     additions.extend(group for group in (terminal, managed) if group)
+    # The implicit wairu-next range reader joins the additive groups: catalogs
+    # recorded before it existed (or after an explicit opt-out) are valid
+    # variants.  The active per-step catalog still enforces visibility.
+    if range_reader := next((td for td in advertised if _implicit_builtin_range_reader(td)), None):
+        additions.append((range_reader,))
     for added in additions:
         names = {td.name for td in added}
         for active, prompt in tuple(catalogs):
@@ -1172,6 +1177,14 @@ def _is_builtin_range_reader(tool) -> bool:
     handler = getattr(tool, "handler", None)
     return (type(getattr(handler, "__self__", None)) is FilesPlugin
             and getattr(handler, "__func__", None) is FilesPlugin.read_file_ranges)
+
+
+def _implicit_builtin_range_reader(tool) -> bool:
+    """True for the native FilesPlugin range reader added by batch_reads_default."""
+    if not _is_builtin_range_reader(tool):
+        return False
+    config = getattr(tool.handler.__self__, "config", None)
+    return isinstance(config, dict) and config.get("_implicit_batch_reads") is True
 
 
 def _foreground_file_read(tool) -> bool:
@@ -2936,8 +2949,13 @@ class ToolDispatcher:
                        for td, source in entries]
         if self.coding_loop:
             entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source) for td, source in entries]
+        schema_budget = 0 if planning else self.tool_schema_budget
+        if schema_budget > 0:
+            # A pinned schema budget preserves the user's budgeted catalog:
+            # only the implicitly added local range reader is dropped here.
+            entries = [(td, source) for td, source in entries if not _implicit_builtin_range_reader(td)]
         deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
-                                          schema_budget=0 if planning else self.tool_schema_budget)
+                                          schema_budget=schema_budget)
         definitions = ([td for td, _ in entries if td is plan_tool or self._tool_is_advertisable(td)]
                        if self.max_tool_rounds else [])
         if deferred:
@@ -3390,10 +3408,14 @@ class ToolDispatcher:
             tool_entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source)
                             for td, source in tool_entries]
         # Keep blocked definitions available for diagnosis if a model invents a call.
-        advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         schema_budget = 0 if planning else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
         )
+        if schema_budget > 0:
+            # A pinned schema budget preserves the user's budgeted catalog:
+            # only the implicitly added local range reader is dropped here.
+            tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
+        advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         deferred = self._deferred_catalog(tool_entries, max_tool_rounds, schema_budget=schema_budget)
         if deferred:
             search = deferred.definition()

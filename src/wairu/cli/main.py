@@ -551,6 +551,7 @@ def main_callback(
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),
                 **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),
+                **({"batch_reads_default": True} if ctx.obj.get("next_profile") else {}),
                 **({"resume_turn": resume_turn} if resume_turn is not None else {}),
                 **({"retry_provider_at": retry_provider_at} if retry_provider_at is not None else {}),
                 **({"budget": budget} if budget is not None else {}),
