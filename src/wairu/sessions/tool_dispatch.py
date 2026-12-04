@@ -3055,6 +3055,7 @@ class ToolDispatcher:
             check_reminder_needed,
             checkpoint_repair_prompt,
             readiness_guidance,
+            reserved_round_notice,
             required_check_report,
             smoke_check_report,
             verifier_arguments,
@@ -4366,6 +4367,10 @@ class ToolDispatcher:
                     continuation = f"{continuation} {worker_signal}"
             elif reserves_check and (repair_guidance := checkpoint_repair_prompt(receipts, _round + 1)):
                 continuation = repair_guidance
+            elif (reserves_check and llmcore_tools
+                    and receipts.opened.get("reserved_check_guidance") is True
+                    and (round_notice := reserved_round_notice(receipts, _round + 1))):
+                continuation = f"{continuation}\n\n{round_notice}"
             if (checkpoint_round and (smoke_command := receipts.checkpoint_command(_round))
                     and smoke_command != receipts.opened["required_check"]):
                 continuation += f"\n\n{SMOKE_CHECK_FEEDBACK}"

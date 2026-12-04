@@ -686,6 +686,10 @@ class CodingReceipts(JournalWriter):
                 version not in HEADLESS_CHECK_TURN_VERSIONS or not valid_check_timeout(body["required_check_timeout"])
             ):
                 raise ValueError("Invalid recorded required-check timeout")
+            if "reserved_check_guidance" in body and (
+                version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
+            ):
+                raise ValueError("Invalid recorded reserved-check guidance")
             if {"required_check_evidence", "required_check_tail_lines", "required_check_timeout"} & body.keys() and (
                 version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
                 or not valid_required_check_evidence(body)

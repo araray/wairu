@@ -117,7 +117,7 @@ _SINGLE_CHECKPOINT_FIELDS = {"check_after_rounds", "check_checkpoint_command"}
 CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files"})
 READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
-                         "required_check_tail_lines", "required_check_timeout")
+                         "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance")
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,6 +609,27 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
         f"{budget} before the reserved verification round, which can only run the exact check. "
         "If the available evidence identifies a repair, apply it now. "
         "Use the remaining ordinary rounds for changes or essential diagnostics. Report any unresolved blocker."
+    )
+
+
+def reserved_check_guidance(limit: int) -> str:
+    return (
+        f"Ordinary tool rounds are limited to {limit} before the reserved verification round, which runs the "
+        "exact check separately. Prioritize useful evidence and finish the task while ordinary tools are "
+        "available; leave the exact check for the reserved round as needed."
+    )
+
+
+def reserved_round_notice(receipts, step: int) -> str | None:
+    limit = receipts.ordinary_tool_round_limit
+    remaining = limit - step
+    if remaining not in (1, 2):
+        return None
+    budget = ("One ordinary tool round remains" if remaining == 1 else
+              f"{remaining} ordinary tool rounds remain")
+    return (
+        f"{budget} before the reserved verification round. "
+        "Use the remaining ordinary rounds for essential work."
     )
 
 
