@@ -1165,8 +1165,9 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
             required_check_profile_version=opening["version"],
             required_check_evidence=required_check_evidence_version(
                 version, opening.get("checkpoints", ()),
-                timeout=("required_check_timeout" in opening),
-                optional_preview="required_check_tail_lines" not in opening,
+                **({"timeout": "required_check_timeout" in opening,
+                    "optional_preview": "required_check_tail_lines" not in opening}
+                   if "required_check_timeout" in opening else {}),
             ),
             version=version,
         )
