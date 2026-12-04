@@ -283,7 +283,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     from llmcore.models import Message, Role
     from llmcore.tokens import LocalMessageCounter
 
-    from wairu.sessions.coding_handoff import _handoff, _literal_extract, _select_sources
+    from wairu.sessions.coding_handoff import _archive_extract, _handoff, _literal_extract, _select_sources
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -387,15 +387,18 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
     alias_repeats = not worker and byte_policy
 
-    async def attempt(alias_repeated_user_text, omit_tool_roles=False):
+    async def attempt(alias_repeated_user_text, omit_tool_roles=False, archive=False, sizes=None, budget=None):
         declined = "compaction_unavailable"
         fallback = None
-        for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
+        # The archive rendering ignores optional excerpt sizes, so it is tried
+        # once instead of repeating equivalent archive candidates.
+        for (head_chars, tail_chars), line_evidence in product(sizes or excerpt_sizes, line_formats):
             text_roster = [matched_reads[msg.id] for msg in sources
                            if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
             try:
                 text, excerpts = await asyncio.to_thread(
-                    _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
+                    _archive_extract if archive else _literal_extract, sources,
+                    budget if budget is not None else MAX_HANDOFF_BYTES - len(prefix.encode()),
                     head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
                     worktree_read_pages=exact_pages,
                     coalesce_worktree_history=coalesce, prior_sources=prior_sources,
@@ -444,6 +447,21 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         # Final byte-cap fallback: native tool-result rows with result_for imply
         # the tool role, so the repeated "role" field may be omitted entirely.
         decision, declined = await attempt(True, omit_tool_roles=True)
+    if (decision is None and byte_policy and not interactive and not worker
+            and reactive_step is None and declined == "compaction_unavailable"):
+        # Rolling archive fallback for ordinary headless byte-watermark
+        # preparation: every literal variant refused the long
+        # eligible range on size, so quote a bounded rendering of complete
+        # native exchange groups while the full occurrence interval stays bound.
+        decision, declined = await attempt(False, archive=True, sizes=excerpt_sizes[:1])
+        if decision is None and reactive_step is None:
+            # A cap-filling archive rendering can still fail the established
+            # byte reduction check. Keep one smaller bounded archive candidate
+            # with a static derived text budget instead of a greedy shrink
+            # loop; it preserves distinct user text, the commanded verifier
+            # evidence and the full bound source interval.
+            decision, declined = await attempt(False, archive=True, sizes=excerpt_sizes[:1],
+                                               budget=MAX_HANDOFF_BYTES // 2)
     if decision is not None:
         return decision
     return {"outcome": declined, **observation} if diagnose_skip else None

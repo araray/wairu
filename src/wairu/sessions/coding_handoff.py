@@ -159,7 +159,8 @@ def _review_state(db, turn, *, admission=None):
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
-                     required_check=None, alias_repeated_user_text=False, omit_tool_roles=False):
+                     required_check=None, alias_repeated_user_text=False, omit_tool_roles=False,
+                     archived_notes=()):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -193,6 +194,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             f'The saved_command {required_check[0]} quote is the latest required check result. '
             'Use read_saved_command with part="feedback" for that ref to reopen its diagnostics before repeating the verifier.'
         )
+    lines.extend(archived_notes)
     excerpts = []
     calls_in_group = {}
     remaining = byte_limit - len("\n".join(lines).encode())
@@ -279,6 +281,109 @@ def _bounded_literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=
                 raise
             head_chars //= 2
             tail_chars //= 2
+
+
+def _grouped_evidence_notes(options, grouped_refs):
+    """Name grouped older evidence in the rendered header without quoting it."""
+    notes = []
+    if grouped_refs:
+        notes.append(
+            "Older native exchanges are grouped in the archived history and are not quoted here; "
+            "read_saved_command still reopens their saved shell results by selector: "
+            + ", ".join(grouped_refs) + "."
+        )
+    required_check = options.get("required_check")
+    if required_check is not None and required_check[0] not in grouped_refs:
+        # The required check stays quoted in full: name its selector and
+        # settled status in the header beside the detailed row.
+        fields = ", ".join(f"{key}={value}" for key, value in sorted(required_check[1].items()))
+        notes.append(
+            f"The latest required check result stays quoted in full with saved_command "
+            f"selector {required_check[0]} ({fields}).",
+        )
+    elif required_check is not None:
+        fields = ", ".join(f"{key}={value}" for key, value in sorted(required_check[1].items()))
+        notes.append(
+            f"The latest required check result stays in the grouped history with saved_command "
+            f"selector {required_check[0]} ({fields}). Use read_saved_command with part=\"feedback\" "
+            "for that ref to reopen its diagnostics before repeating the verifier."
+        )
+    return tuple(notes)
+
+
+def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **options):
+    """Bounded rendering for an interval no literal variant can render in full.
+
+    Distinct user text stays exact, and complete native exchange groups are
+    quoted newest-first while they still fit the handoff cap. Groups that no
+    longer fit stay available in the intact archived history, which replay and
+    saved links reopen by occurrence; the caller still binds the full ordered
+    occurrence interval. Grouped saved shell results keep their selector and
+    the latest required-check annotation rendered in the header instead of a
+    hidden roster entry. Protected content alone that exceeds the cap still
+    raises so the recorded skip outcome is preserved.
+    """
+    from llmcore.context.messages import tool_exchange_spans
+
+    spans = [sources[first:last] for first, last in tool_exchange_spans(sources)]
+    # Keep quoted groups complete: a bound at least as large as the longest
+    # message disables the head/tail excerpting in the literal rendering.
+    bound = max((len(message.content) for message in sources), default=0)
+    # One full pass prices every formatted row and the fixed header exactly.
+    # The selection below only reuses those byte costs, so no candidate is
+    # serialized again per added group.
+    slack = byte_limit + sum(len(message.content.encode()) for message in sources) + 512 * len(sources) + 4096
+    probe_text, excerpts = _literal_extract(sources, slack, head_chars=bound, tail_chars=bound, **options)
+    row_bytes = {message.id: 1 + len(json_line(quote).encode()) for message, quote in zip(sources, excerpts)}
+    header_bytes = len(probe_text.encode()) - sum(row_bytes.values())
+    saved_command_refs = options.get("saved_command_refs") or {}
+
+    # Protected text: the first occurrence of every distinct user instruction
+    # keeps its exact serialized cost and quote before any optional exchange
+    # group is considered, so repeated text stays interpretable through its
+    # same_text_as alias while the rendering keeps source order.
+    first_user = {}
+    for message in sources:
+        if message.role == "user":
+            first_user.setdefault(message.content, message.id)
+    reserved = set(first_user.values())
+
+    def fit(remaining):
+        selected = set(reserved)
+        remaining -= sum(row_bytes[message.id] for message in sources if message.id in reserved)
+        if remaining < 0:
+            raise HandoffSizeExceeded()
+        for span in reversed(spans):
+            optional = sum(row_bytes[message.id] for message in span if message.id not in reserved)
+            if optional <= remaining:
+                remaining -= optional
+                selected.update(message.id for message in span)
+        return selected
+
+    selected, note_bytes = set(), 0
+    for _ in range(8):
+        candidate = fit(byte_limit - header_bytes - note_bytes)
+        grouped = [saved_command_refs[message.id] for message in sources
+                   if message.id not in candidate and message.id in saved_command_refs]
+        notes = _grouped_evidence_notes(options, grouped)
+        updated = sum(1 + len(note.encode()) for note in notes)
+        if candidate == selected and updated == note_bytes:
+            break
+        selected, note_bytes = candidate, updated
+    else:
+        # Keep the notices authoritative: budget them before the oldest group.
+        selected, note_bytes = fit(byte_limit - header_bytes), 0
+        grouped = [saved_command_refs[message.id] for message in sources
+                   if message.id not in selected and message.id in saved_command_refs]
+        notes = _grouped_evidence_notes(options, grouped)
+        note_bytes = sum(1 + len(note.encode()) for note in notes)
+        candidate = fit(byte_limit - header_bytes - note_bytes)
+        if all(message.id in candidate for message in sources if message.id in selected):
+            selected = candidate
+    if not selected:
+        raise HandoffSizeExceeded()
+    return _literal_extract([m for m in sources if m.id in selected], byte_limit,
+                            head_chars=bound, tail_chars=bound, archived_notes=notes, **options)
 
 
 def _select_sources(messages, keep_recent, *, offload_images=False, through_images=frozenset()):

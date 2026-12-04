@@ -1136,6 +1136,182 @@ async def test_byte_watermark_final_fallback_omits_repeated_tool_roles_under_the
             assert rows[index + 1].get("result_for") == row["calls"][0]["id"]
 
 
+async def test_byte_watermark_rolling_archive_extends_the_full_interval_under_the_cap():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import _handoff, _literal_extract
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    quote = "Repeat the operator continuation verbatim. " * 20
+    distinct = "A unique instruction that must keep its own full text."
+    messages = [Message(role="user", content=task)]
+
+    def add_group(number):
+        call = _call(f"read-{number}", "run_command", {"command": f"echo settled-{number}"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content=f"Inspecting the saved output {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=f"Settled output {number}. " * 20, tool_call_id=f"read-{number}"),
+        ))
+
+    def smallest_variant():
+        return len(_literal_extract(
+            messages[1:-2], MAX_HANDOFF_BYTES * 8, head_chars=0, tail_chars=0, native_calls=True,
+            alias_repeated_user_text=True, omit_tool_roles=True)[0].encode())
+
+    for number in range(400):
+        add_group(number)
+        if number == 20:
+            messages.append(Message(role="user", content=distinct))
+        if number >= 2 and smallest_variant() > MAX_HANDOFF_BYTES:
+            add_group(number + 1)
+            add_group(number + 2)
+            break
+    else:
+        pytest.fail("the fixture never exceeded the handoff cap")
+    groups = len(messages) // 3
+    # Every existing literal variant, including the compactest projection,
+    # refuses this long eligible range on size.
+    assert smallest_variant() > MAX_HANDOFF_BYTES
+
+    call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["outcome"] == "compacted"
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    # The bounded rendering still binds the same full ordered occurrence
+    # interval, so replay and saved links reopen the original tool results.
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    assert cut["source_ids"] == [message.id for message in session.messages[resolved.start:resolved.end]]
+    rows = [json.loads(line) for line in cut["text"].splitlines() if line.startswith("{")]
+    by_id = {message.id: message for message in messages}
+    assert {row["source"] for row in rows} <= set(cut["source_ids"])
+    # Distinct user text survives verbatim alongside the archived exchanges.
+    user_rows = [row for row in rows if row.get("role") == "user"]
+    assert distinct in [row["text"] for row in user_rows]
+    assert quote in [row["text"] for row in user_rows]
+    # Quoted older native exchanges stay complete, not truncated excerpts.
+    tool_rows = [row for row in rows if row.get("result_for")]
+    assert tool_rows and all(row.get("text") == by_id[row["source"]].content for row in tool_rows)
+    # Kept declarations stay paired with their results in original order, and
+    # the rendering drops groups instead of exceeding the cap.
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids and call_ids == [row["result_for"] for row in rows if "result_for" in row]
+    assert len(call_ids) < groups
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert rows[index + 1].get("result_for") == row["calls"][0]["id"]
+
+    # A fitting richer variant is untouched: normal excerpts still render it.
+    rich_messages = [Message(role="user", content=task)]
+    for number in range(6):
+        rich_call = _call(f"rich-{number}", "run_command", {"command": "echo rich"})
+        rich_messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=rich_call["tool_calls"]),
+            Message(role="tool", content="Saved output. " * 80, tool_call_id=f"rich-{number}"),
+        ))
+    rich_call = _call("rich-check", "run_command", {"command": "echo verified"})
+    rich_latest = Message(role="assistant", content="", tool_calls=rich_call["tool_calls"])
+    rich_feedback = Message(role="tool", content="verified", tool_call_id="rich-check")
+    rich_session = ChatSession(messages=[*rich_messages, rich_latest])
+    rich_options = {"extra_messages": [rich_latest, rich_feedback]}
+    rich = await _prepare_cut(rich_session, policy, None, task, "Finish.", rich_options)
+    assert rich["outcome"] == "compacted" and rich["after_bytes"] < rich["before_bytes"]
+    rich_rows = [json.loads(line) for line in rich["text"].splitlines() if line.startswith("{")]
+    assert any(row.get("head") for row in rich_rows)
+    assert [row["text"] for row in rich_rows if row.get("role") == "user"] == [quote] * 6
+
+
+def test_rolling_archive_advertises_the_grouped_required_check_selector_and_status():
+    import json as _json
+
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+    from llmcore.models import Message
+
+    from wairu.sessions.coding_handoff import _archive_extract
+
+    task = "Keep the original task."
+    selector = "a" * 32
+    annotation = {"status": "failed", "step": 3, "result_sequence": 9, "exit_code": 2, "timed_out": False}
+    distinct = "A distinct mid-history instruction."
+    messages = [Message(role="user", content=task)]
+
+    def add_group(number, *, command, feedback):
+        call = _call(f"read-{number}", "run_command", {"command": command})
+        messages.extend((
+            Message(role="user", content=f"Inspect batch {number}."),
+            Message(role="assistant", content=f"Reading batch {number}.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content=feedback, tool_call_id=f"read-{number}"),
+        ))
+
+    # Older verifier output far exceeds what can fit beside the selected
+    # recent groups and the protected user text, so it is grouped instead of
+    # rendered as a detailed row.
+    verifier_feedback = "FAILED tests/test_history.py\n" * 4800
+    add_group(0, command="python -m pytest -q", feedback=verifier_feedback)
+    messages.append(Message(role="user", content=distinct))
+    for number in range(1, 5):
+        add_group(number, command=f"echo settled-{number}", feedback="Settled output. " * 2000)
+    call = _call("check", "run_command", {"command": "echo verified"})
+    messages.extend((
+        Message(role="assistant", content="Checking now.", tool_calls=call["tool_calls"]),
+        Message(role="tool", content="verified", tool_call_id="check"),
+    ))
+    refs = {messages[3].id: selector}
+
+    text, quotes = _archive_extract(
+        messages, MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        alias_repeated_user_text=True, saved_command_refs=refs,
+        required_check=(selector, annotation),
+    )
+    assert len(text.encode()) <= MAX_HANDOFF_BYTES
+    # The grouped verifier result is identified by its exact bound selector and
+    # settled status without simulating any of its recorded output.
+    assert selector in text and "status=failed" in text
+    assert 'read_saved_command with part="feedback"' in text
+    assert "FAILED tests/test_history.py" not in text
+    rows = [_json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    assert all(row.get("result_for") != "read-0" for row in rows)
+    # Distinct user text survives, and the latest native exchange stays rendered
+    # complete, in order, with its feedback.
+    assert distinct in [row["text"] for row in rows if row.get("role") == "user"]
+    tool_rows = [row for row in rows if row.get("result_for")]
+    assert tool_rows[-1]["result_for"] == "check" and tool_rows[-1]["text"] == "verified"
+    assert all(row.get("text") == message.content for row, message in
+               [(row, next(m for m in messages if m.id == row["source"])) for row in tool_rows])
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in rows if "result_for" in row]
+
+    # When the verifier exchange still fits, the row-level annotation binds the
+    # same selector and status directly on the rendered quote.
+    small = [Message(role="user", content=task)]
+    add = small.extend
+    small_call = _call("verify", "run_command", {"command": "python -m pytest -q"})
+    add((
+        Message(role="user", content="Run the verifier."),
+        Message(role="assistant", content="Running the verifier.", tool_calls=small_call["tool_calls"]),
+        Message(role="tool", content="FAILED tests/test_history.py", tool_call_id="verify"),
+    ))
+    fitted, fitted_quotes = _archive_extract(
+        small, MAX_HANDOFF_BYTES, native_calls=True, omit_tool_roles=True,
+        saved_command_refs={small[3].id: selector}, required_check=(selector, annotation),
+    )
+    assert selector in fitted and "status=failed" in fitted
+    [check_row] = [row for row in fitted_quotes if row.get("result_for") == "verify"]
+    assert check_row["required_check"] == annotation and check_row["saved_command"] == selector
+
+
 def _invoke(config, args, *, expected=0):
     from wairu.cli.main import app
 
