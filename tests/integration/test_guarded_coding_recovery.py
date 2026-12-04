@@ -17,7 +17,8 @@ import pytest
 
 
 @contextmanager
-def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False, respond=None):
+def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False, respond=None,
+                   settings=""):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
@@ -121,6 +122,7 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
         f'default_model="{model}"\napi_key_env_var="WAIRU_TEST_LOCAL_KEY"\n'
         'responses_api="never"\nthinking="disabled"\n'
         '[wairu.protocol]\ntool_loop="coding"\n'
+        f'{settings}'
     )
     if pool:
         with config.open("a") as stream:
@@ -639,16 +641,18 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
         assert harness.cli(*resume)["response"] == result["response"] and len(harness.calls) == 1
 
 
-@pytest.mark.parametrize(("provider", "model", "scheduled", "explicit", "limit_source"), [
-    ("deepseek", "deepseek-chat", True, False, None),
-    ("kimi", "moonshot-v1-8k", False, False, None),
-    ("openai", "gpt-4.1-mini", False, False, None),
-    ("openai", "gpt-4.1-mini", False, True, None),
-    ("openrouter", "z-ai/glm-5.3-flash", True, True, "openrouter_free_tier_per_minute"),
-    ("openrouter", "z-ai/glm-5.3-flash", True, True, "upstream_provider_shared_pool"),
+@pytest.mark.parametrize(("provider", "model", "scheduled", "explicit", "limit_source", "settings"), [
+    ("deepseek", "deepseek-chat", True, False, None, ""),
+    ("kimi", "moonshot-v1-8k", False, False, None, ""),
+    ("openai", "gpt-4.1-mini", False, False, None, ""),
+    ("openai", "gpt-4.1-mini", False, True, None, ""),
+    ("openrouter", "z-ai/glm-5.3-flash", True, True, "openrouter_free_tier_per_minute", ""),
+    ("openrouter", "z-ai/glm-5.3-flash", True, True, "upstream_provider_shared_pool", ""),
+    ("openrouter", "z-ai/glm-5.3-flash", True, True, "upstream_provider_shared_pool",
+     '[wairu.compaction]\nauto="literal"\nreactive=true\n'),
 ], ids=["scheduled-deepseek", "ungrouped-kimi", "buffered-openai", "explicit-buffered-openai",
-        "openrouter-account", "openrouter-upstream"])
-def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider, model, scheduled, explicit, limit_source):
+        "openrouter-account", "openrouter-upstream", "openrouter-reactive"])
+def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider, model, scheduled, explicit, limit_source, settings):
     from benchmarks import replacement
     from wairu.host.client import connect_host
     from wairu.host.protocol import TURN_PROVIDER_PHASES, TURN_TOOLS_TRANSPORT
@@ -687,7 +691,7 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
         request.end_headers()
         request.wfile.write(data)
 
-    with guarded_coding(tmp_path, provider, model, respond=respond) as harness:
+    with guarded_coding(tmp_path, provider, model, respond=respond, settings=settings) as harness:
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         workspace = str(tmp_path)
         scheduler = RouteScheduler(journal, workspace)

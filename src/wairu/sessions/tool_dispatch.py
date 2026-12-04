@@ -4711,14 +4711,29 @@ class ToolDispatcher:
             ):
                 if receipts.managed_budget_route and completion.get("spend") and completion.get("stream"):
                     throttle = ThrottleProbe(completion["key"])
-                elif not receipts.budget_id and not prepared_options.get("context_recovery") and (
-                        self._can_seal_direct_stream(prepared_options)
-                        or can_observe_direct_throttle(
-                            self._llmcore, prepared_options.get("provider") or self._provider,
-                            prepared_options.get("route_options") or {},
-                        )
-                ):
-                    throttle = ThrottleProbe()
+                elif not receipts.budget_id:
+                    recovery = prepared_options.get("context_recovery")
+                    reactive_opt_in = (
+                        reactive and recovery is not None
+                        and getattr(recovery, "retry_after", None) is None
+                        and getattr(recovery, "target", None) is None
+                    )
+                    if recovery is None or reactive_opt_in:
+                        # An ordinary attempt with no context policy keeps the
+                        # direct one-shot cooldown proof on non-budgeted
+                        # routes. Reactive compaction merely opts the request
+                        # into context rejection handling; the direct
+                        # one-shot cooldown proof still applies while the
+                        # reactive replacement carries no prior rejection or
+                        # target. An ordinary pinned handoff or rolling cut
+                        # keeps it.
+                        if (
+                                self._can_seal_direct_stream(prepared_options)
+                                or can_observe_direct_throttle(
+                                    self._llmcore, prepared_options.get("provider") or self._provider,
+                                    prepared_options.get("route_options") or {},
+                                )):
+                            throttle = ThrottleProbe()
             ancestry = None
             if (self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None
                     and not (worker_turn and (receipts.rolling_cut or receipts.context_retry))):
