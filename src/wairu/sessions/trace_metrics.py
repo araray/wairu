@@ -39,6 +39,7 @@ class _AttemptMetrics:
         self.fallbacks = 0
         self.durations = []
         self.tokens, self.token_reports = Counter(), Counter()
+        self.first_text, self.first_text_pending = [], 0
 
     def observe(self, row, *, route=False):
         self.outcomes[row["outcome"]] += 1
@@ -52,16 +53,60 @@ class _AttemptMetrics:
                     self.tokens[key] += row[key]
                     self.token_reports[key] += 1
 
+    def observe_first_text(self, samples, *, pending=0):
+        self.first_text.extend(samples)
+        self.first_text_pending += pending
+
     def report(self):
         return {"attempts": sum(self.outcomes.values()), "outcomes": dict(sorted(self.outcomes.items())),
                 "statuses": dict(sorted(self.statuses.items())), "fallback_attempts": self.fallbacks}
 
     def route(self, identity):
-        return {
+        row = {
             **dict(zip(_ROUTE_KEYS, identity, strict=True)), **self.report(),
             "resolution_to_finish": _distribution(self.durations),
             "tokens": {key: {"reported": self.token_reports[key], "total": self.tokens.get(key)} for key in _TOKEN_KEYS},
         }
+        if self.first_text or self.first_text_pending:
+            row["first_stream_text"] = _distribution([*self.first_text, *(None,) * self.first_text_pending])
+        return row
+
+
+def _route_first_stream_text(timing, observations, coverage):
+    """Split native host first streamed text samples across the exact routes.
+
+    Every native streaming observation enters its route's measured or unmeasured
+    denominator exactly once per capture-local host attempt. A sample is passed
+    through only when one ordinal-1 returned streaming route with observed
+    resolved and finished phases, complete provider coverage and no matching
+    unavailable observer shares that attempt with a valid host clock and first
+    text interval. Buffered observations can only add ambiguity, council
+    participant rows never inherit timing and the global host summary remains
+    independent.
+    """
+    delivered = {} if timing.clock_invalid else timing.first_stream_text_samples()
+    unavailable = {row["attempt"] for row in coverage.get("unavailable_calls", ())}
+    clean = coverage.get("missing_observations") == 0
+    counts = Counter(item["attempt"] for item in observations)
+    measured, unmeasured = defaultdict(list), Counter()
+    for item in observations:
+        # A buffered attempt owns a host sample that belongs to no route.
+        if not item.get("streaming"):
+            continue
+        identity = tuple(item.get(key) for key in _ROUTE_KEYS)
+        sample = delivered.get(item["attempt"]) if (
+            clean and item["attempt"] not in unavailable
+            and counts[item["attempt"]] == 1
+            and item.get("streaming") and "participant" not in item
+            and item.get("route_ordinal") == 1
+            and item.get("outcome") == "returned"
+            and "resolved" in item.get("phases", ()) and item.get("finished")
+        ) else None
+        if sample is not None:
+            measured[identity].append(sample)
+        else:
+            unmeasured[identity] += 1
+    return measured, unmeasured
 
 
 def _adopted_totals(replies):
@@ -225,6 +270,11 @@ def inspect_trace_metrics(paths=(), *, conversation=None, limit=None):
         if portable:
             capture["timing"] = "redacted"
             continue
+        measured, unmeasured = _route_first_stream_text(timing, observations, coverage)
+        for identity, samples in measured.items():
+            routes[identity].observe_first_text(samples)
+        for identity, count in unmeasured.items():
+            routes[identity].observe_first_text((), pending=count)
         if timing.clock_invalid:
             capture["timing"] = "invalid_clock"
             continue
@@ -335,6 +385,8 @@ def format_trace_metrics(report):
             ]
             if tokens:
                 lines.append("    Tokens · " + " · ".join(tokens))
+            if first := row.get("first_stream_text"):
+                lines.append(f"    {_LABELS['first_stream_text']} · {_timing_text(first)}")
     return "\n".join(lines)
 
 

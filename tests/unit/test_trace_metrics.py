@@ -93,6 +93,97 @@ def test_metrics_group_routes_and_pool_samples_without_mixing_shareable_exports(
     assert "copy · duplicate" in text and "broken · invalid" in text
 
 
+def write_route_trace(path, *, run, rows):
+    """Write a native capture with host and provider rows in elapsed-ms order."""
+    path.write_text("".join(json.dumps({
+        "schema": "wairu.trace.v3", "run": run * 32, "kind": kind, "seq": index,
+        "elapsed_ns": time * MS, **fields,
+    }) + "\n" for index, (time, kind, fields) in enumerate(rows, 1)))
+
+
+def test_metrics_route_first_stream_text_requires_streaming_evidence(tmp_path):
+    delivered, buffered, ambiguous, gapped = (tmp_path / name for name in ("d", "b", "a", "g"))
+    revision = "c" * 64
+    route = {"provider_request": "e" * 32, "provider_attempt": "f" * 32, "route_ordinal": 1,
+             "attempt": 1, "streaming": True, "dropped_before": 0, "provider": "deepseek",
+             "configured_instance": "review", "model": "team/parser", "destination_revision": revision}
+
+    # One clean streaming route: intact host window, resolved and finished phases.
+    write_route_trace(delivered, run="1", rows=[
+        (0, "run.started", {}),
+        (10, "attempt.started", {"attempt": 1}),
+        (15, "provider.observation", {**route, "observation_sequence": 1, "observed_ns": 0, "phase": "resolved"}),
+        (25, "provider.observation", {**route, "observation_sequence": 2, "observed_ns": 5 * MS,
+                                      "phase": "finished", "outcome": "returned"}),
+        (30, "attempt.returned", {"attempt": 1, "first_stream_text_at_ns": 30 * MS}),
+        (40, "run.closed", {"dropped": 0}),
+    ])
+
+    # Buffered attempt: the host sample exists but never enters the denominator.
+    write_route_trace(buffered, run="2", rows=[
+        (0, "run.started", {}),
+        (10, "attempt.started", {"attempt": 1}),
+        (15, "provider.observation", {**route, "streaming": False, "observation_sequence": 1,
+                                      "observed_ns": 0, "phase": "resolved"}),
+        (25, "provider.observation", {**route, "streaming": False, "observation_sequence": 2,
+                                      "observed_ns": 5 * MS, "phase": "finished", "outcome": "returned"}),
+        (30, "attempt.returned", {"attempt": 1, "first_stream_text_at_ns": 20 * MS}),
+        (40, "run.closed", {"dropped": 0}),
+    ])
+
+    # Ambiguous fallback: two provider routes share the host attempt.
+    fallback_route = {**route, "provider_request": "a" * 32, "provider_attempt": "b" * 32,
+                      "route_ordinal": 2,
+                      "configured_instance": "fallback", "provider": "kimi"}
+    write_route_trace(ambiguous, run="3", rows=[
+        (0, "run.started", {}),
+        (10, "attempt.started", {"attempt": 1}),
+        (15, "provider.observation", {**route, "observation_sequence": 1, "observed_ns": 0,
+                                      "phase": "resolved"}),
+        (20, "provider.observation", {**route, "observation_sequence": 2, "observed_ns": 5 * MS,
+                                      "phase": "finished", "outcome": "failed"}),
+        (25, "provider.observation", {**fallback_route, "observation_sequence": 3, "observed_ns": 6 * MS,
+                                      "phase": "resolved"}),
+        (35, "provider.observation", {**fallback_route, "observation_sequence": 4, "observed_ns": 9 * MS,
+                                      "phase": "finished", "outcome": "returned"}),
+        (40, "attempt.returned", {"attempt": 1, "first_stream_text_at_ns": 25 * MS}),
+        (50, "run.closed", {"dropped": 0}),
+    ])
+
+    # Incomplete evidence: a missing provider observation spoils the host sample.
+    write_route_trace(gapped, run="4", rows=[
+        (0, "run.started", {}),
+        (10, "attempt.started", {"attempt": 1}),
+        (15, "provider.observation", {**route, "observation_sequence": 2, "observed_ns": 0, "phase": "resolved"}),
+        (25, "provider.observation", {**route, "observation_sequence": 3, "observed_ns": 5 * MS,
+                                      "phase": "finished", "outcome": "returned"}),
+        (30, "attempt.returned", {"attempt": 1, "first_stream_text_at_ns": 30 * MS}),
+        (40, "run.closed", {"dropped": 0}),
+    ])
+
+    report = inspect_trace_metrics([delivered, buffered, ambiguous, gapped])
+    routes = report["routes"]
+    assert [row["attempts"] for row in routes] == [4, 1]
+    primary, fallback = routes
+    assert primary["attempts"] == 4 and fallback["attempts"] == 1
+    assert "route_ordinal" not in primary and "route_ordinal" not in fallback
+    assert primary["first_stream_text"] == {
+        "measured": 1, "unmeasured": 2, "min_ns": 20 * MS, "p50_ns": 20 * MS,
+        "p95_ns": 20 * MS, "max_ns": 20 * MS, "sum_ns": 20 * MS,
+    }
+    assert fallback["first_stream_text"] == {"measured": 0, "unmeasured": 1}
+    assert report["timing"]["first_stream_text"]["measured"] == 4
+
+    from wairu.sessions.trace_metrics import format_trace_metrics
+
+    text = format_trace_metrics(report)
+    measured_route_text = "First streamed text · p50 20.0 ms · p95 20.0 ms · max 20.0 ms · 1 measured · 2 unmeasured"
+    assert measured_route_text in text
+    routes_text = text.split("Native routes", 1)[1]
+    assert "First streamed text · 0 measured · 1 unmeasured" in routes_text
+    assert text.count("First streamed text") == 3
+
+
 def test_recent_metrics_keep_catalog_binding_and_conversation_scope(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     journal = SessionJournal(tmp_path / "journal")
