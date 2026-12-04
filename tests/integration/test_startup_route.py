@@ -219,6 +219,7 @@ def test_installed_trace_capture_toggles_without_restarting(tmp_path, monkeypatc
             peer.terminal(b"estimated tokens")
             peer.terminal(b"HTTP request 1")
             peer.send(b"/trace http latest\r")
+            peer.terminal(b"HTTP exchanges")
             peer.terminal(b"HTTP 200")
             peer.send(b"/trace capture off\r")
             peer.terminal("Trace capture for the next turn · Off".encode())
@@ -346,6 +347,9 @@ def test_classic_terminal_preserves_the_first_draft_through_model_setup(tmp_path
             peer.terminal(b"Choose a provider")
             peer.send(b"openai\r")
             if key_source == "session":
+                peer.terminal(b"API key for openai")
+                peer.terminal(b"The system keyring is unavailable")
+                peer.send(b"\r")
                 peer.terminal(b"Enter session-only key for openai")
                 peer.send(key.encode() + b"\r")
             peer.terminal(b"Choose a model on openai")
