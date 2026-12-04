@@ -148,6 +148,11 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     current_turn_meter = activity.current_turn_meter if activity else None
     recorded_turn_id = activity.recorded_turn_id if activity else None
     rows: Rows = [("Activity", activity.label)] if activity and current_turn_meter is not None else []
+    if scope == "last" and getattr(session, "active_engine", None) == "darwin" and usage_turn_number(session) == 0 \
+            and (not activity or activity.current_turn_meter is None):
+        # A cold, idle Darwin session has no live meter yet; summarize the
+        # latest saved turn durably, mirroring /usage last --attempts above.
+        return await _saved_darwin_last_rows(session)
     if scope == "last" and getattr(session, "_record_coding_turns", False) is True:
         if recorded_turn_id or current_turn_meter is None:
             if saved_turn := await _last_turn_usage_rows(session, turn_id=recorded_turn_id):
@@ -1403,6 +1408,62 @@ async def _saved_darwin_attempt_rows(session, terms) -> Rows:
     rows = [("Darwin · saved turn", f"{saved_id} · {total:,} observations"), *_format_darwin_attempt_rows(records)]
     if before is not None:
         rows.append(("Older attempts", f"/usage darwin {saved_id} --before {before} --limit {options.get('limit', 12)}"))
+    return rows
+
+
+async def _saved_darwin_last_rows(session) -> Rows:
+    """Summarize the latest saved Darwin turn for a cold /usage last."""
+    from wairu.sessions.darwin_attempts import read_darwin_turn_summary
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.usage import TokenDetails, UsageRoute
+
+    parent = _text(session.get_session_info().get("session_id"))
+    empty = [("Darwin · saved", "No saved Darwin attempts for this conversation")]
+    if not parent:
+        return empty
+    try:
+        saved = await asyncio.to_thread(
+            read_darwin_turn_summary, default_journal(), str(Path.cwd().resolve()), parent,
+        )
+    except (OSError, TypeError, sqlite3.Error) as exc:
+        logger.debug("Saved Darwin turn summary unavailable (%s)", type(exc).__name__)
+        raise ValueError("Could not read saved Darwin attempts for this conversation.") from None
+    if saved is None:
+        return empty
+    turn_id, total, records = saved
+    rows = [("Darwin · saved turn", f"{turn_id} · {total:,} attempts")]
+    inputs = [record for record in records if "prompt_tokens" in record]
+    outputs = [record for record in records if "completion_tokens" in record]
+    if inputs:
+        rows.append(("Darwin · input",
+                     f"{sum(record['prompt_tokens'] for record in inputs):,} tokens · {len(inputs):,}/{total:,} attempts reported"))
+    else:
+        rows.append(("Darwin · input", f"Unavailable · 0/{total:,} attempts reported"))
+    if outputs:
+        rows.append(("Darwin · output",
+                     f"{sum(record['completion_tokens'] for record in outputs):,} tokens · {len(outputs):,}/{total:,} attempts reported"))
+    else:
+        rows.append(("Darwin · output", f"Unavailable · 0/{total:,} attempts reported"))
+    groups: dict[UsageRoute, list] = {}
+    details = TokenDetails()
+    for record in records:
+        route = UsageRoute.observed(record.get("provider"), record.get("model"), record.get("configured_instance"))
+        if route is not None:
+            groups.setdefault(route, []).append(record)
+        details.merge(TokenDetails.observed(record))
+    if grouped := sorted(groups.items(), key=lambda item: (-len(item[1]), str(item[0]))):
+        rows.append(("Darwin · routes", " · ".join(
+            f"{_route(route.instance or route.provider, route.model)} {len(entries):,} attempts"
+            for route, entries in grouped
+        )))
+    costs = [record["cost"] for record in records if "cost" in record]
+    if estimate := format_estimated_cost(math.fsum(costs) if costs else None, len(costs), total):
+        rows.append(("Darwin · estimate", estimate))
+    fees = [record["reported_cost_usd"] for record in records if "reported_cost_usd" in record]
+    if fee_total := format_reported_fees(math.fsum(fees) if fees else None, len(fees), total):
+        rows.append(("Darwin · provider-reported fees", fee_total))
+    rows.extend(_live_token_detail_rows("Darwin · saved", details, total))
+    rows.append(("Usage details", f"/usage last --attempts · /usage darwin {turn_id}"))
     return rows
 
 

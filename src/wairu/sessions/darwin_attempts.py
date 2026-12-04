@@ -41,7 +41,7 @@ def _attempt_fields(record: dict) -> dict:
         fields["outcome"] = outcome
     if valid_provider_failure(failure := record.get("failure")):
         fields["failure"] = failure
-    for key in ("elapsed_ns", "prompt_tokens", "completion_tokens"):
+    for key in ("elapsed_ns", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens"):
         if type(value := record.get(key)) is int and 0 <= value < 2**63:
             fields[key] = value
     if (cost := nonnegative_usd(record.get("cost"))) is not None:
@@ -180,6 +180,27 @@ def read_darwin_attempt_page(journal, workspace, parent, turn_id=None, *, before
         return None
     records = [(row["seq"], _attempt_fields(json.loads(row["body"]))) for row in rows[:limit]]
     return selected["id"], count, records, records[-1][0] if len(rows) > limit else None
+
+
+def read_darwin_turn_summary(journal, workspace, parent):
+    """Read the latest saved turn's entire attempt cohort in one snapshot.
+
+    Selection matches read_darwin_attempt_page, but without a page limit so
+    the summary covers every saved attempt, not just the newest window.
+    """
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            selected = db.execute("""
+                SELECT id, tail FROM streams WHERE workspace=? AND parent=? AND category=?
+                    ORDER BY created DESC, id LIMIT 1
+            """, (workspace, parent, DARWIN_ATTEMPTS)).fetchone()
+            if selected is None:
+                return None
+            records = darwin_attempts_in(db, selected["id"])
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    return selected["id"], selected["tail"], records
 
 
 def darwin_attempts_in(db, turn_id):
