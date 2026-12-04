@@ -763,15 +763,24 @@ def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=No
     workspace = str(workspace.resolve())
     journal, turn_id = _trial_turn(run, workspace, turn_id)
     bindings = {item.path: item.binding for item in recorded_turn_captures(
-        journal, workspace, turn_id, limit=_TRIAL_CAPTURE_LIMIT + int(interactive),
+        journal, workspace, turn_id, limit=_TRIAL_CAPTURE_LIMIT + 1,
     )}
+    root = run.resolve()
+    flat = [path for path in bindings if path.parent == root / "trace"]
     if capture_paths:
         selected, omitted = _explicit_captures(run, capture_paths), 0
     elif interactive:
-        directory = run.absolute() / "trace"
-        paths = [path for path in bindings if path.parent == directory]
+        omitted = max(0, len(flat) - _TRIAL_CAPTURE_LIMIT)
+        selected = [(path.stem, None, path) for path in reversed(flat[:_TRIAL_CAPTURE_LIMIT])]
+    elif flat:
+        paths = [path for path in bindings if path in flat or (
+            path.parent.name == "native" and path.parent.parent.is_relative_to(root)
+        )]
         omitted = max(0, len(paths) - _TRIAL_CAPTURE_LIMIT)
-        selected = [(path.stem, None, path) for path in reversed(paths[:_TRIAL_CAPTURE_LIMIT])]
+        selected = [
+            (str(path.relative_to(root)), root if path in flat else path.parent.parent, path)
+            for path in reversed(paths[:_TRIAL_CAPTURE_LIMIT])
+        ]
     else:
         continuations = sorted(path for path in run.glob("resume-*") if not path.is_symlink() and path.is_dir())
         omitted = max(0, len(continuations) + 1 - _TRIAL_CAPTURE_LIMIT)
