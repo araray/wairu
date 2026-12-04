@@ -182,7 +182,7 @@ class TurnRecovery:
         return await asyncio.to_thread(missing_recorded_provider_credential, self._session, provider, startup_provider)
 
     async def configure_provider(self, observed: RecoveryReview) -> str:
-        from wairu.credentials import register_provider_credential
+        from wairu.credentials import CredentialError, register_provider_credential
 
         snapshot, current = await self.inspect()
         if current != observed or snapshot is None:
@@ -192,8 +192,17 @@ class TurnRecovery:
         if (target := recovery_credential_target(snapshot)) is None:
             return "Refresh recovery to see the current credential source."
         provider, session_only, _ = target
+
+        async def review_unchanged():
+            latest, review = await self.inspect()
+            if latest is None or review != current or recovery_credential_target(latest) != target:
+                raise CredentialError("Turn changed. Refresh recovery before continuing.")
+            if latest["coordinator_active"]:
+                raise CredentialError("Another coordinator owns this turn.")
+
         _, message = await register_provider_credential(
             self._session, provider, allow_session=True, session_only=session_only,
+            review_unchanged=review_unchanged,
         )
         return message
 

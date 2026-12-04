@@ -1009,8 +1009,15 @@ def load_launch_provider_key(
     return keys
 
 
+async def _recheck_recovery_review(review_unchanged) -> None:
+    """Re-run the recovery review guard captured when the key action opened."""
+    if review_unchanged is not None:
+        await review_unchanged()
+
+
 async def _register_session_key(
     session, binding: _Binding, settings, *, dotenv_source: tuple[Path, str] | None = None,
+    review_unchanged=None,
 ) -> tuple[bool, str]:
     keys = getattr(session, "_session_provider_keys", None)
     if keys is None:
@@ -1023,6 +1030,7 @@ async def _register_session_key(
     if dotenv_source is None:
         key = await _read_key(session, f"Enter session-only key for {binding.instance} ({binding.destination}): ")
     else:
+        await _recheck_recovery_review(review_unchanged)
         key = await asyncio.to_thread(_read_dotenv_key, *dotenv_source)
     if binding.provider_type == "vllm" and key == "EMPTY":
         raise CredentialError("Enter the API key required by this endpoint.")
@@ -1033,6 +1041,7 @@ async def _register_session_key(
             or (_has_authenticated_client(session, binding.instance)
                 and _private_provider_binding(session, binding.instance) != binding)):
         raise CredentialError("Provider settings changed while entering the key. Select the provider again.")
+    await _recheck_recovery_review(review_unchanged)
     keys.put(binding, key)
     from wairu.repl.model_catalog import invalidate_catalog
 
@@ -1045,6 +1054,7 @@ async def _register_session_key(
 async def register_provider_credential(
     session: Any, instance: str, *, allow_session: bool = False, session_only: bool = False,
     active_config=None, expected_binding: _Binding | None = None, dotenv_source: tuple[Path, str] | None = None,
+    review_unchanged=None,
 ) -> tuple[bool, str]:
     """Register a key from private input or one named dotenv entry."""
     try:
@@ -1060,7 +1070,8 @@ async def register_provider_credential(
             if current != binding:
                 raise CredentialError("Provider settings changed on disk. Use /reload before setting its key here.")
         if session_only:
-            return await _register_session_key(session, binding, settings, dotenv_source=dotenv_source)
+            return await _register_session_key(session, binding, settings, dotenv_source=dotenv_source,
+                                               review_unchanged=review_unchanged)
         vault = SecretServiceKeyring()
         temporary = (dotenv_source is None and allow_session
                      and getattr(session, "_session_provider_keys", None) is not None)
@@ -1076,7 +1087,7 @@ async def register_provider_credential(
         if temporary:
             vault_available = mode not in {"locked", _AMBIGUOUS}
             if not vault_available and not sys.stdin.isatty():
-                return await _register_session_key(session, binding, settings)
+                return await _register_session_key(session, binding, settings, review_unchanged=review_unchanged)
             ui = getattr(session, "_ui", None)
             choose = getattr(ui, "prompt_provider_key_storage", None) if ui is not None else read_provider_key_storage
             if not callable(choose):
@@ -1085,16 +1096,17 @@ async def register_provider_credential(
                 choose(binding.instance) if vault_available else choose(binding.instance, vault_available=False)
             )
             if storage == "session":
-                return await _register_session_key(session, binding, settings)
+                return await _register_session_key(session, binding, settings, review_unchanged=review_unchanged)
             if storage == "file-session" or (storage == "file-vault" and vault_available):
                 source = await _choose_dotenv_source(session, binding)
                 return await register_provider_credential(
                     session, instance, session_only=storage == "file-session", dotenv_source=source,
-                    active_config=active_config, expected_binding=binding,
+                    active_config=active_config, expected_binding=binding, review_unchanged=review_unchanged,
                 )
             if storage != "vault" or not vault_available:
                 raise CredentialError("Credential setup cancelled.")
         if dotenv_source is not None:
+            await _recheck_recovery_review(review_unchanged)
             key = await asyncio.to_thread(_read_dotenv_key, *dotenv_source)
         else:
             verb = "Replace" if mode in {"saved", "locked"} else "Enter"
@@ -1104,6 +1116,7 @@ async def register_provider_credential(
         current, current_settings = _require_binding(await asyncio.to_thread(read_settings, session), binding.instance)
         if current.fingerprint != binding.fingerprint:
             raise CredentialError("Provider settings changed during credential setup. Select the provider again.")
+        await _recheck_recovery_review(review_unchanged)
         await asyncio.to_thread(vault.put, binding, key)
         from wairu.repl.model_catalog import invalidate_catalog
 
