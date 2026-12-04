@@ -249,6 +249,70 @@ def read_last_turn_usage(journal, workspace, parent, *, turn_id=None, include_he
     return _read_turn_usage(journal, workspace, parent, turn_id, include_headless=include_headless)
 
 
+def read_last_journaled_chat_route(journal, workspace, parent, session_id):
+    """Read the served route from the latest settled visible turn of one history.
+
+    Matches only recorded interactive turns of this exact workspace, parent and
+    llmcore history, finalized with a settled terminal reply, and returns the
+    validated model_usage receipt of the final settled step. Never opens a
+    provider request; reads one local journal snapshot.
+    """
+    if not parent or not session_id:
+        return None
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.provider_tool_usage import valid_recorded_usage_fields
+    from wairu.sessions.turn_recovery import recorded_turn_route
+
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        cursor = db.execute(f"""
+            SELECT s.id FROM streams s
+            JOIN events opening ON opening.stream=s.id AND opening.seq=1
+            JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
+            WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+              AND json_extract(opening.body,'$.llmcore_session_id')=?
+            ORDER BY closing.rowid DESC
+        """, (workspace, parent, session_id))
+        for row in cursor:
+            turn = CodingReceipts(journal, workspace, row["id"], parent=parent)
+            try:
+                turn.load_in(db)
+                if turn.archived or turn.cancelled or turn.claimed():
+                    continue
+                if turn.inflight is not None or turn.closed is None or not turn.steps:
+                    continue
+                if turn.closed.get("session_id") != session_id:
+                    continue
+                final_step = max(turn.steps)
+                if turn.steps[final_step].get("calls"):
+                    # A locally closed tool-only turn has no completed
+                    # assistant reply, so its model usage is not this row's.
+                    continue
+                receipt = None
+                for _, usage, _ in _model_step_receipts(db, turn, (final_step,)):
+                    receipt = usage
+                if not isinstance(receipt, dict) or not valid_model_usage(receipt):
+                    continue
+                fields = receipt.get("fields")
+                if not isinstance(fields, dict) or not valid_recorded_usage_fields(fields):
+                    continue
+                provider, model = fields.get("provider"), fields.get("model")
+                if not provider or not model:
+                    continue
+            except (ValueError, KeyError, TypeError, OSError):
+                continue
+            route = {"provider": provider, "model": model}
+            if fields.get("configured_instance") and fields["configured_instance"] != provider:
+                route["configured_instance"] = fields["configured_instance"]
+            if fields.get("reported_model") and fields["reported_model"] != model:
+                route["reported_model"] = fields["reported_model"]
+            effort = recorded_turn_route(turn).get("effort")
+            if isinstance(effort, str) and effort.isprintable() and len(effort) <= 32:
+                route["requested_effort"] = effort
+            return route
+    return None
+
+
 def read_turn_usage(journal, workspace, turn_id):
     """Read one exact turn in the local workspace, including headless turns."""
     return _read_turn_usage(journal, workspace, None, turn_id)

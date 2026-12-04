@@ -342,6 +342,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         if reported and reported != last_service["model"]:
             served += f" · reported as {_display(reported)}"
         rows.append((last_route_title, served))
+    elif journaled := await _last_journaled_chat_route(workspace, parent, saved_id):
+        rows.append(("Last journaled chat route", journaled))
     if last_attempt := last_attempt_row(session):
         rows.append(last_attempt)
     if started := _timestamp(getattr(session, "_started_at", None)):
@@ -1396,6 +1398,28 @@ async def _saved_darwin_attempt_rows(session, terms) -> Rows:
     if before is not None:
         rows.append(("Older attempts", f"/usage darwin {saved_id} --before {before} --limit {options.get('limit', 12)}"))
     return rows
+
+
+async def _last_journaled_chat_route(workspace: str, parent: str | None, session_id: str | None) -> str | None:
+    """Fall back to the exact settled journal route when no client can serve one."""
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.turn_usage import read_last_journaled_chat_route as read_route
+
+    if not parent or not session_id:
+        return None
+    try:
+        route = await asyncio.to_thread(read_route, default_journal(), workspace, parent, session_id)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        logger.debug("Journaled chat route unavailable (%s)", type(exc).__name__)
+        return None
+    if not isinstance(route, dict) or not route.get("provider") or not route.get("model"):
+        return None
+    served = _route(route.get("configured_instance") or route["provider"], route["model"])
+    if reported := _text(route.get("reported_model")):
+        served += f" · reported as {_display(reported)}"
+    if effort := _text(route.get("requested_effort")):
+        served += f" · effort {_display(effort)}"
+    return served
 
 
 def _format_darwin_attempt_rows(records) -> Rows:
