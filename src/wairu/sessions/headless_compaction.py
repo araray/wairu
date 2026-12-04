@@ -387,7 +387,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
     alias_repeats = not worker and byte_policy
 
-    async def attempt(alias_repeated_user_text):
+    async def attempt(alias_repeated_user_text, omit_tool_roles=False):
         declined = "compaction_unavailable"
         first_reduction = None
         for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
@@ -400,6 +400,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     worktree_read_pages=exact_pages,
                     coalesce_worktree_history=coalesce, prior_sources=prior_sources,
                     alias_repeated_user_text=alias_repeated_user_text,
+                    omit_tool_roles=omit_tool_roles,
                     saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
                     saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
                     required_check=check_annotation,
@@ -438,6 +439,10 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         # Repeated exact user text can keep the literal handoff over the hard cap.
         # Retry by aliasing later occurrences to an earlier one with the same text.
         decision, declined = await attempt(True)
+    if decision is None and alias_repeats:
+        # Final byte-cap fallback: native tool-result rows with result_for imply
+        # the tool role, so the repeated "role" field may be omitted entirely.
+        decision, declined = await attempt(True, omit_tool_roles=True)
     if decision is not None:
         return decision
     return {"outcome": declined, **observation} if diagnose_skip else None

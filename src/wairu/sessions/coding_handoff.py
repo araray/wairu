@@ -159,7 +159,7 @@ def _review_state(db, turn, *, admission=None):
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
-                     required_check=None, alias_repeated_user_text=False):
+                     required_check=None, alias_repeated_user_text=False, omit_tool_roles=False):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -182,6 +182,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      "numbered_read_from points to the full page containing the returned rows.")
     elif alias_repeated_user_text:
         lines.append("same_text_as quotes the exact user text of the named occurrence.")
+    if omit_tool_roles:
+        lines.append("Native tool-result rows with result_for imply the tool role.")
     if saved_text_refs:
         lines.append("Use read_saved_text with a saved_text selector to reopen historical feedback from this turn.")
     if saved_command_refs:
@@ -248,6 +250,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             quote["saved_command"] = saved_command_refs[message.id]
             if required_check is not None and quote["saved_command"] == required_check[0]:
                 quote["required_check"] = required_check[1]
+        if omit_tool_roles and quote["role"] == "tool" and quote.get("result_for"):
+            del quote["role"]
         line = json_line(quote)
         remaining -= 1 + len(line.encode())
         if remaining < 0:

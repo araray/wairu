@@ -1059,6 +1059,79 @@ async def test_byte_watermark_fallback_aliases_repeated_user_text_to_stay_under_
             assert index + 1 < len(rows) and rows[index + 1].get("result_for") == row["calls"][0]["id"]
 
 
+async def test_byte_watermark_final_fallback_omits_repeated_tool_roles_under_the_cap():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import _handoff, _literal_extract
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    quote = "Repeat the operator continuation verbatim. " * 20
+    messages = [Message(role="user", content=task)]
+
+    def add_group(number):
+        call = _call(f"read-{number}", "run_command", {"command": "echo saved"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Settled output. " * 150, tool_call_id=f"read-{number}"),
+        ))
+
+    def minimal_sizes():
+        # The smallest explicit-role projection no longer fits, while dropping
+        # the repeated "role" on paired tool results still does.
+        sources = messages[1:-2]
+        extract = lambda **extra: _literal_extract(
+            sources, MAX_HANDOFF_BYTES * 8, head_chars=0, tail_chars=0, native_calls=True,
+            alias_repeated_user_text=True, **extra)[0]
+        return len(extract().encode()), len(extract(omit_tool_roles=True).encode())
+
+    for number in range(300):
+        add_group(number)
+        if number >= 2 and minimal_sizes()[0] > MAX_HANDOFF_BYTES:
+            add_group(number + 1)
+            add_group(number + 2)
+            break
+    else:
+        pytest.fail("the fixture never exceeded the handoff cap")
+    alias_bytes, fallback_bytes = minimal_sizes()
+    assert alias_bytes > MAX_HANDOFF_BYTES >= fallback_bytes
+
+    call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+
+    cut = await _prepare_cut(session, policy, None, task, "Finish.", options)
+
+    assert cut["outcome"] == "compacted"
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    quotes = cut["text"].splitlines()
+    rows = [json.loads(line) for line in quotes if line.startswith("{")]
+    assert "Native tool-result rows with result_for imply the tool role." in "\n".join(quotes)
+    # The reviewed occurrence prefix and its native tool bindings survive.
+    assert cut["source_ids"] == [message.id for message in messages[1:-2]]
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    by_id = {message.id: message for message in messages}
+    for row in rows:
+        if "result_for" in row:
+            assert "role" not in row and by_id[row["source"]].role == "tool"
+        else:
+            assert row["role"] == by_id[row["source"]].role
+    assert any(row["role"] == "user" for row in rows)
+    call_ids = [row["calls"][0]["id"] for row in rows if "calls" in row]
+    assert call_ids == [row["result_for"] for row in rows if "result_for" in row]
+    assert call_ids == [f"read-{number}" for number in range(len(call_ids))] and len(call_ids) >= 170
+    for index, row in enumerate(rows):
+        if "calls" in row:
+            assert rows[index + 1].get("result_for") == row["calls"][0]["id"]
+
+
 def _invoke(config, args, *, expected=0):
     from wairu.cli.main import app
 
