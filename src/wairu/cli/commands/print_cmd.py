@@ -117,6 +117,7 @@ from wairu.sessions.required_check import (
     REQUIRED_CHECK_TURN_VERSION,
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
     required_check_report,
+    verified_completion_evidence,
     reserved_check_fields,
     required_check_evidence_version,
     valid_check_command,
@@ -1525,6 +1526,11 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
             **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
         }
         if receipts:
+            if (marker := verified_completion_evidence(receipts)) is not None \
+                    and _tool_stop_code(turn.tool_stop) == EXIT_TOOL_STALLED \
+                    and not turn.output_truncated and not receipts.truncated_tool_stream \
+                    and not answer.get("response_validation", {}).get("reason"):
+                payload["verified_completion"] = marker
             await _record_headless_result(receipts, payload)
         return _emit_headless(payload, output_format, stream)
     print(answer["response"])
@@ -1604,9 +1610,24 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
         print(TRUNCATED_TOOL_NOTICE if payload.get("truncated_tool_stream") else OUTPUT_LIMIT_NOTICE, file=sys.stderr)
         return EXIT_OUTPUT_TRUNCATED
     stop_code = _tool_stop_code(payload.get("tool_stop"))
+    if stop_code == EXIT_TOOL_STALLED and _verified_completion(payload):
+        return EXIT_OK
     if stop_code == EXIT_OK and check and check["status"] != "passed":
         return EXIT_REQUIRED_CHECK_FAILED
     return stop_code
+
+
+def _verified_completion(payload: dict[str, Any]) -> bool:
+    """Whether a recorded stall-recovery marker authorizes a clean exit."""
+    marker = payload.get("verified_completion")
+    check = payload.get("required_check")
+    return (isinstance(marker, dict) and isinstance(check, dict)
+            and marker.get("status") == "passed" and check.get("status") == "passed"
+            and type(marker.get("step")) is int and type(marker.get("stall_step")) is int
+            and marker["step"] == marker["stall_step"] + 1
+            and marker["step"] == check.get("step")
+            and marker.get("result_sequence") == check.get("result_sequence")
+            and marker.get("command_sha256") == check.get("command_sha256"))
 
 
 def _tool_stop_code(stop: str | None) -> int:

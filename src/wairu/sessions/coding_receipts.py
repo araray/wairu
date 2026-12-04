@@ -99,6 +99,7 @@ from wairu.sessions.required_check import (
     valid_check_after_rounds,
     valid_check_command,
     valid_check_tail_lines,
+    verified_completion_evidence,
     valid_checkpoints,
     valid_ready_file_evidence,
     valid_required_check_evidence,
@@ -2434,8 +2435,20 @@ class CodingReceipts(JournalWriter):
             reached = body.get("tool_round_limit_reached")
             if (reached is not None and type(reached) is not int) or reached != self.tool_round_limit_reached:
                 raise ValueError("The closed result differs from the recorded tool round limit")
+            marker = verified_completion_evidence(self)
+            saved_marker = body.get("verified_completion")
+            if saved_marker is not None and (truncated
+                    or (body.get("response_validation") or {}).get("reason") is not None):
+                raise ValueError("A verified recovery marker requires a valid untruncated outcome")
+            if saved_marker is not None and saved_marker != marker:
+                raise ValueError("The verified recovery marker differs from its recomputed evidence")
             if self.tool_stall and not self.response_schema:
-                if body.get("response") != stalled_tool_response(expected_stop, final_step.get("text", "")):
+                expose = saved_marker is not None and marker is not None
+                expected = stalled_tool_response(expected_stop, final_step.get("text", ""), expose_text=expose)
+                if expose:
+                    from wairu.repl.session import clean_assistant_text
+                    expected = clean_assistant_text(expected)
+                if body.get("response") != expected:
                     raise ValueError("The closed response differs from the tool stall outcome")
             self.closed = body
         elif kind == "turn.paused" and self.opened.get("headless_pause"):

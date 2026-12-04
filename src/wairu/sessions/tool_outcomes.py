@@ -278,17 +278,17 @@ def tool_limit_notice(limit: int) -> str:
     return f"Tool round limit reached ({limit}). The final request had tools disabled."
 
 
-def stalled_tool_response(reason: str, text: str) -> str:
-    if reason == TOOL_MIXED_STALLED:
-        return TOOL_MIXED_STALL_MESSAGE
+def stalled_tool_response(reason: str, text: str, *, expose_text: bool = False) -> str:
     notice = {
+        TOOL_MIXED_STALLED: TOOL_MIXED_STALL_MESSAGE,
         TOOL_READ_STALLED: TOOL_READ_STALL_MESSAGE,
         TOOL_READ_CYCLE_STALLED: TOOL_READ_CYCLE_MESSAGE,
         TOOL_FAILURE_CYCLE_STALLED: TOOL_FAILURE_CYCLE_MESSAGE,
     }.get(reason)
     if notice is None:
-        return TOOL_STALL_MESSAGE
-    return f"{notice}\n\n{text.strip()}" if text.strip() else notice
+        notice = TOOL_STALL_MESSAGE
+    expose = expose_text or notice not in (TOOL_STALL_MESSAGE, TOOL_MIXED_STALL_MESSAGE)
+    return f"{notice}\n\n{text.strip()}" if text.strip() and expose else notice
 
 
 def recorded_reply_notices(result: dict):

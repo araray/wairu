@@ -3058,6 +3058,7 @@ class ToolDispatcher:
             required_check_report,
             smoke_check_report,
             verifier_arguments,
+            verified_completion_evidence,
         )
 
         check_reminder_enabled = bool(
@@ -4373,7 +4374,8 @@ class ToolDispatcher:
                     continuation += f" {check_conflict_detail(smoke)}. The early checkpoint is incomplete."
             if (
                 check_reminder_enabled
-                and (check := required_check_report(receipts, pending=True))["status"] == "inconsistent"
+                and (check := required_check_report(receipts, pending=True))
+                and check["status"] == "inconsistent"
                 and check["step"] == _round
             ):
                 continuation += f"\n\n{check_conflict_detail(check)}. The required check is incomplete."
@@ -4400,7 +4402,9 @@ class ToolDispatcher:
 
         if tool_stall:
             stop = tool_stall.get("reason", TOOL_STALLED)
-            response_text = stalled_tool_response(stop, response_text)
+            expose = bool(receipts and not structured_output and verified_completion_evidence(receipts))
+            saved_text = (receipts.steps[max(receipts.steps, default=-1)].get("text") or "") if receipts else ""
+            response_text = stalled_tool_response(stop, saved_text if expose else response_text, expose_text=expose)
         elif check_after_rejection:
             stop = TOOL_REJECTED
             if empty_synthesis:

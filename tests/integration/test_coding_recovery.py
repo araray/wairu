@@ -1906,8 +1906,13 @@ def test_stalled_turn_recovers_only_its_reserved_verifier(workspace, monkeypatch
     if cut == "tools.stalled" and case != "verify-stop-legacy":
         assert turn.local_stall_at is None and turn.check_reminder_step is None
     code, result, error = run_host(workspace, ["--resume-turn", turn.id])
-    assert code == 6 and result["tool_stop"] == "repeated_tool_failure", (result, error)
+    expected = 0 if (case, status) == ("verify-stop", "passed") else 6
+    assert code == expected and result["tool_stop"] == "repeated_tool_failure", (result, error)
     assert result["required_check"]["status"] == status
+    assert ("verified_completion" in result) is (expected == 0), result
+    if expected == 0:
+        marker = result["verified_completion"]
+        assert marker["status"] == "passed" and marker["step"] == marker["stall_step"] + 1 == 2
     turn.load()
     assert turn.tool_stall["step"] == 1
     executed = status != "missing"

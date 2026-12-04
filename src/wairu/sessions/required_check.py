@@ -416,6 +416,60 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     return {**report, **_shell_check_result(turn, step, key, detect_stale=True)}
 
 
+def stall_recovery_check(turn) -> dict | None:
+    """Report the exact reserved verifier that recovered an ordinary tool stall.
+
+    Authorization requires the verifier run at the step immediately after the
+    recorded stall, under the post-stall evidence policy, with a passing result
+    that is still current (not superseded by a later effect).
+    """
+    stall = turn.tool_stall
+    if not stall:
+        return None
+    report = required_check_report(turn)
+    if (report is None or report["status"] != "passed"
+            or type(report.get("step")) is not int
+            or report["step"] != stall["step"] + 1
+            or report["step"] != getattr(turn, "check_reminder_step", None)
+            or not check_follows_tool_stall(turn, report["step"])):
+        return None
+    return report
+
+
+def verified_completion_evidence(turn) -> dict | None:
+    """Assemble the single stall-recovery marker shared by the CLI and reader.
+
+    Requires the passing post-stall verifier plus a later tools-disabled
+    synthesis with actual nonempty assistant text and no admitted calls,
+    rejection or length cutoff, and never authorizes a local-stall closure.
+    """
+    if (turn.local_stall_at is not None or turn.interactive
+            or turn.stream_category != "coding"
+            or turn.truncated_tool_stream):
+        return None
+    from wairu.sessions.tool_outcomes import output_limited_answer
+
+    report = stall_recovery_check(turn)
+    if report is None:
+        return None
+    synthesis = turn.steps.get(max(turn.steps, default=-1), {})
+    if (synthesis.get("step", -1) <= report["step"]
+            or synthesis.get("calls") or synthesis.get("tool_rejection") is not None
+            or synthesis.get("tool_round_rejected")
+            or synthesis.get("output_truncated") or synthesis.get("truncated_tool_stream")
+            or synthesis.get("stream_finish_reason") not in (None, "stop")
+            or output_limited_answer(synthesis)
+            or not (synthesis.get("text") or "").strip()):
+        return None
+    return {
+        "status": "passed", "step": report["step"],
+        "stall_step": turn.tool_stall["step"],
+        "stall_sequence": turn.tool_stall["sequence"],
+        "result_sequence": report["result_sequence"],
+        "command_sha256": report["command_sha256"],
+    }
+
+
 def smoke_check_report(turn, step: int | None, command: str) -> dict:
     report = {"command_sha256": contract_digest({"command": command}),
               "status": "missing" if turn.closed else "pending"}
