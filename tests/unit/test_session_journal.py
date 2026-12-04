@@ -2,8 +2,10 @@
 
 import multiprocessing
 import os
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,30 @@ def append(journal, **updates):
         "body": {"items": ["a", "b"]},
     }
     return journal.append(**(fields | updates))
+
+
+def lock_holder(directory, seconds, ready, done):
+    """A separate process holding an established WRITE lock, then releasing it."""
+    db = sqlite3.connect(str(SessionJournal(directory).path), isolation_level=None, timeout=0)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    finally:
+        ready.set()
+    time.sleep(seconds)
+    db.close()
+    done.set()
+
+
+def bootstrap(directory, ordinal, ready, start, results):
+    journal = SessionJournal(directory)
+    ready.put(ordinal)
+    start.wait(10)
+    try:
+        append(journal, stream=f"stream-{ordinal}", command=str(ordinal), body={"ordinal": ordinal})
+    except sqlite3.OperationalError:
+        results.put("busy")
+    else:
+        results.put("committed")
 
 
 def contender(directory, ordinal, ready, start, results):
@@ -117,6 +143,91 @@ with open(sys.argv[1], 'r+b') as handle:
         fcntl.lockf(handle, fcntl.LOCK_EX, 1)
         assert append(journal, expected_tail=1, command="second") == 2
         subprocess.run([sys.executable, "-c", probe, str(journal.path)], check=True, timeout=5)
+
+
+def test_cold_bootstrap_admits_concurrent_independent_streams(tmp_path):
+    """Ten processes racing on a fresh journal all commit their own stream."""
+    context = multiprocessing.get_context("spawn")
+    ready, start, results = context.Queue(), context.Event(), context.Queue()
+    children = [
+        context.Process(target=bootstrap, args=(tmp_path, i, ready, start, results)) for i in range(10)
+    ]
+    for child in children:
+        child.start()
+    try:
+        assert {ready.get(timeout=15) for _ in children} == set(range(10))
+        start.set()
+        assert {results.get(timeout=15) for _ in children} == {"committed"}
+    finally:
+        for child in children:
+            child.join(5)
+            if child.is_alive():
+                child.kill()
+                child.join()
+    assert len(SessionJournal(tmp_path).streams("repo", "swarm", limit=50)) == 10
+
+
+def test_durable_append_waits_out_a_bounded_write_lock_holder(tmp_path):
+    journal = SessionJournal(tmp_path)
+    append(journal)
+    context = multiprocessing.get_context("spawn")
+    ready, done = context.Event(), context.Event()
+    holder = context.Process(target=lock_holder, args=(tmp_path, 5.1, ready, done))
+    holder.start()
+    try:
+        assert ready.wait(10)
+        assert append(journal, expected_tail=1, command="second") == 2
+    finally:
+        holder.join(5)
+        if holder.is_alive():
+            holder.kill()
+            holder.join()
+    assert done.wait(5)
+    assert [row["seq"] for row in journal.events("repo", "swarm", "batch")] == [1, 2]
+
+
+def test_explicit_short_timeout_fails_promptly_during_a_lock(tmp_path):
+    journal = SessionJournal(tmp_path)
+    append(journal)
+    context = multiprocessing.get_context("spawn")
+    ready, done = context.Event(), context.Event()
+    holder = context.Process(target=lock_holder, args=(tmp_path, 1.0, ready, done))
+    holder.start()
+    try:
+        assert ready.wait(10)
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError):
+            with journal.transaction(write=True, timeout=0.12):
+                pass
+        assert time.monotonic() - started < 1
+        assert not done.is_set()
+    finally:
+        holder.join(5)
+        if holder.is_alive():
+            holder.kill()
+            holder.join()
+    assert append(journal, expected_tail=1, command="second") == 2
+
+
+def test_failed_effect_rolls_back_and_a_fresh_transaction_runs_its_callback_once(tmp_path):
+    journal = SessionJournal(tmp_path)
+    append(journal)
+    calls = []
+
+    def failing_effect(db):
+        calls.append("failed")
+        raise ValueError("effect failed")
+
+    with pytest.raises(ValueError, match="effect failed"):
+        append(journal, expected_tail=1, command="second", before_insert=failing_effect)
+    assert calls == ["failed"]
+    assert [row["seq"] for row in journal.events("repo", "swarm", "batch")] == [1]
+
+    def effect(db):
+        calls.append("committed")
+
+    assert append(journal, expected_tail=1, command="second", before_insert=effect) == 2
+    assert calls == ["failed", "committed"]
 
 
 async def test_repeating_an_old_command_preserves_the_writer_cursor(tmp_path):

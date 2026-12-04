@@ -8,10 +8,12 @@ import hashlib
 import json
 import os
 import sqlite3
+import random
 import stat
+import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager  # closing still guards read-only opens
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,25 @@ from wairu.config import get_user_data_dir
 from wairu.sessions.conversation_index import install_conversation_index
 
 _VERSION = 1
+_BUSY_CODES = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+_DEFAULT_WRITE_TIMEOUT = 5.0
+
+
+def _is_contention(exc: BaseException) -> bool:
+    """Recognize transient write-lock contention, including extended codes.
+
+    Errors that carry no SQLite code are unrelated to contention and are
+    never mistaken for it; the original exception is preserved either way.
+    """
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    try:
+        code = exc.sqlite_errorcode
+    except AttributeError:
+        return False
+    if not code:
+        return False
+    return code in _BUSY_CODES or (code & 0xFF) in _BUSY_CODES
 
 
 def _create_private_database(path: Path) -> None:
@@ -87,23 +108,83 @@ class SessionJournal:
         self.path = directory / "sessions.sqlite3"
 
     @contextmanager
-    def transaction(self, *, write: bool = False, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+    def transaction(
+        self, *, write: bool = False, timeout: float | None = None
+    ) -> Iterator[sqlite3.Connection]:
+        default_caller = timeout is None
+        if default_caller:
+            timeout = _DEFAULT_WRITE_TIMEOUT
         if write:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _create_private_database(self.path)
-        elif not self.path.is_file():
+            db = self._acquire_write_transaction(timeout, default_caller=default_caller)
+            try:
+                yield db
+                db.commit()
+            finally:
+                db.close()
+            return
+        if not self.path.is_file():
             raise FileNotFoundError("No local session journal")
-        uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
+        uri = self.path.absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, _VERSION):
                 raise ValueError("Unsupported Wairu journal version")
-            if write:
+            if version == 0:
+                raise UninitializedJournal("Uninitialized Wairu journal")
+            yield db
+
+    def _acquire_write_transaction(
+        self, timeout: float, *, default_caller: bool = False
+    ) -> sqlite3.Connection:
+        """Open a write connection and BEGIN IMMEDIATE with bounded contention recovery.
+
+        A busy error from private file creation, connection, the WAL
+        transition or taking the write lock is retried only here, before
+        the caller sees the connection; the callback, the yielded context
+        and the commit are never replayed.
+
+        The deadline is one total acquisition budget covering the busy wait,
+        every reopen and every retry. Default callers get a bounded but
+        generous budget (1.5x the five-second busy window) so a durable
+        writer that releases after a real transaction still wins the lock;
+        an explicitly short timeout gets exactly that much total time.
+
+        The schema version is read and validated while holding the write
+        lock, so a competing process that commits a new schema version
+        during the wait is rejected instead of yielding a connection.
+        """
+        uri = self.path.absolute().as_uri() + "?mode=rw"
+        deadline = time.monotonic() + (timeout * 1.5 if default_caller else timeout)
+        delay = 0.05
+        last_contention: sqlite3.OperationalError | None = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and last_contention is not None:
+                # Contention exhausted the budget: surface the real SQLite error.
+                raise last_contention
+            db = None
+            try:
+                # Reconnecting each attempt lets a competing process finish a
+                # concurrent WAL transition or release the write lock.
+                db = sqlite3.connect(
+                    uri, uri=True, isolation_level=None,
+                    timeout=max(0.0, min(timeout, remaining)),
+                )
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                # Give each independently blocking step the remaining budget.
+                db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA synchronous=FULL")
+                db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.0) * 1000)}")
                 db.execute("BEGIN IMMEDIATE")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, _VERSION):
+                    raise ValueError("Unsupported Wairu journal version")
                 if version == 0:
                     db.execute("""CREATE TABLE IF NOT EXISTS streams (
                         id TEXT PRIMARY KEY, workspace TEXT NOT NULL, parent TEXT NOT NULL,
@@ -119,11 +200,23 @@ class SessionJournal:
                     )""")
                     db.execute(f"PRAGMA user_version={_VERSION}")
                 install_conversation_index(db)
-            elif version == 0:
-                raise UninitializedJournal("Uninitialized Wairu journal")
-            yield db
-            if write:
-                db.commit()
+            except sqlite3.OperationalError as exc:
+                if db is not None:
+                    db.close()
+                remaining = deadline - time.monotonic()
+                if not _is_contention(exc):
+                    raise
+                last_contention = exc
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.25) * (0.5 + random.random())
+            except BaseException:
+                if db is not None:
+                    db.close()
+                raise
+            else:
+                return db
 
     def append(
         self,
