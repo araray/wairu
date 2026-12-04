@@ -138,9 +138,16 @@ ANCHORED_RANGE_DESCRIPTION = (
     "with `before` and `after` for context when the line number is unknown. A numbered range "
     "uses read_file_lines arguments. Reuse next_read to continue the pinned revision."
 )
-SYMBOL_RANGE_DESCRIPTION = ANCHORED_RANGE_DESCRIPTION + (
+PRE_SYMBOL_RANGE_GUIDANCE = ANCHORED_RANGE_DESCRIPTION + (
     " A `symbol` reads one exact Python declaration by its case-sensitive short or qualified"
     " name, e.g. \"ToolDispatcher._execute_tool_round\"."
+)
+SYMBOL_RANGE_DESCRIPTION = (
+    "Read known Python declarations with `symbol`: one exact case-sensitive short or qualified"
+    " name, e.g. {\"path\":\"src/module.py\",\"symbol\":\"Class.method\"}. `symbol.start_line` and"
+    " `symbol.end_line` describe the full selected declaration even if the page is truncated."
+    " Use an `anchor` with `before`/`after` or a numbered range for other reads. Reuse next_read"
+    " to continue the pinned revision."
 )
 _SYMBOL_PARSE_BYTES = 512 * 1024
 

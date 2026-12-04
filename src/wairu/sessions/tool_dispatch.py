@@ -875,6 +875,14 @@ def _catalog_before_anchored_ranges(definitions: list[Any]) -> list[Any]:
             for td in definitions]
 
 
+def _catalog_before_symbol_description(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import PRE_SYMBOL_RANGE_GUIDANCE, SYMBOL_RANGE_DESCRIPTION
+
+    return [replace(td, description=PRE_SYMBOL_RANGE_GUIDANCE)
+            if _is_builtin_range_reader(td) and td.description == SYMBOL_RANGE_DESCRIPTION else td
+            for td in definitions]
+
+
 def _catalog_before_symbol_ranges(definitions: list[Any]) -> list[Any]:
     from wairu.plugins.builtin.files import ANCHORED_RANGE_DESCRIPTION, file_range_parameters
 
@@ -905,8 +913,12 @@ def _historical_local_tool_catalogs(definitions: list[Any]) -> Iterable[list[Any
 
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
     shapes = [definitions]
-    anchored = _catalog_before_symbol_ranges(definitions)
-    if any(current is not old for current, old in zip(definitions, anchored, strict=True)):
+    symbol_description = _catalog_before_symbol_description(definitions)
+    if any(current is not old for current, old in zip(definitions, symbol_description, strict=True)):
+        shapes.append(symbol_description)
+        yield symbol_description
+    anchored = _catalog_before_symbol_ranges(shapes[-1])
+    if any(current is not old for current, old in zip(shapes[-1], anchored, strict=True)):
         yield anchored
         shapes.append(anchored)
     numbered = _catalog_before_anchored_ranges(shapes[-1])
