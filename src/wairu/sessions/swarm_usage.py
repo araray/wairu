@@ -197,6 +197,18 @@ def _guarded_rows(db, receipt, manifest, starts, member, *, provider_requests=No
     return list(ledger.values())
 
 
+def _admitted_route_fallback(pending, route):
+    # A recorded worker step whose usage carries no route evidence still belongs
+    # to the immutable admitted MemberRoute. Only fill the missing reporting
+    # keys; never invent a serving route or a token sample.
+    if isinstance(route, MemberRoute) and route.instance is not None and \
+            not UsageRoute.observed(pending.get("provider"), pending.get("model"), pending.get("configured_instance")):
+        labels = _route({"provider": route.provider, "configured_instance": route.instance, "model": route.model})
+        if len(labels) == 3:
+            pending.update(labels)
+            pending["route_source"] = "admitted"
+
+
 def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_requests=None, compare_input=False):
     journal, workspace = receipt.journal, receipt.workspace
     for ordinal, origin, iteration, stream, _, worker in swarm_worker_turns(
@@ -247,9 +259,11 @@ def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_request
                         pending["provider_usage"] = observed
                         if pair := compare_input_tokens(observations.get(pending["start_sequence"]), observed):
                             pending["input_comparison"] = pair
+                _admitted_route_fallback(pending, worker.route)
                 yield pending
                 pending = None
         if pending is not None:
+            _admitted_route_fallback(pending, worker.route)
             yield pending
 
 
@@ -582,6 +596,8 @@ def _swarm_route_totals(rows):
     for route, attempts in by_route.items():
         ledger_count = sum(row["source"] == "ledger" for row in attempts)
         totals[route] = {**_totals(attempts, bool(ledger_count)), "ledger_entries": ledger_count}
+        if admitted := sum(row.get("route_source") == "admitted" for row in attempts):
+            totals[route]["route_sources"] = {"admitted": admitted}
     return totals
 
 
@@ -695,6 +711,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     lines.extend(f"Member {row['member']} · g{row['generation']} · {_summary(row)}" for row in members[:row_limit])
     for row in attempts[:row_limit]:
         label = f"  Member {row['member']} · g{row['generation']} · {row['state'].replace('_', ' ')}"
+        if row.get("route_source") == "admitted":
+            label += " · admitted route"
         if route := row.get("configured_instance") or row.get("provider"):
             label += f" · {route}:{row.get('model', 'default')}"
         if row["source"] == "ledger":
