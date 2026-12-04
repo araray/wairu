@@ -579,10 +579,10 @@ def resume_cooldown(command, flags, env, root, script, timeout):
     if boundary is None:
         return (1, False, b"", b"Did not interrupt at a recorded 429 cooldown."), checks
     turn, sequence, retry_at = boundary
-    checks["interrupted_at_retry_receipt"] = (
-        len(script.requests) == script.step + 1 and pending_rate_limit_retry(root, script.step) == boundary
-        and time.time_ns() // 1_000_000 < retry_at
-    )
+    # Observe request-count and retry-deadline right at the kill boundary; the
+    # post-mortem SQLite poll is redundant and can race the recovery snapshot.
+    early = len(script.requests) == script.step + 1 and time.time_ns() // 1_000_000 < retry_at
+    checks["interrupted_at_retry_receipt"] = False
     recovered = invoke(command, ["turn", "recovery", turn, "--json"], env, script.workspace, timeout)
     (root / "recovery.json").write_bytes(recovered[2])
     recovery = json.loads(recovered[2]) if recovered[0] == 0 else {}
@@ -592,6 +592,13 @@ def resume_cooldown(command, flags, env, root, script, timeout):
         and pending.get("source") == "rate_limit" and pending.get("retry_at_ms") == retry_at
         and pending.get("authorization_sequence") == sequence and len(script.requests) == script.step + 1
     )
+    if recovered[0] == 0:
+        # The recovery CLI snapshot is authoritative: its journal cursor and the
+        # saved authorization must both match the sequence observed at the kill.
+        checks["interrupted_at_retry_receipt"] = (
+            early and recovery.get("through_seq") == sequence
+            and pending.get("authorization_sequence") == sequence
+        )
     mtime = (script.workspace / "quote.py").stat().st_mtime_ns
     resume = [*flags[:2], "--engine", "lite",
               "--allowed-tools", ",".join(TOOLS["wairu"]), "--output-format", "json",
