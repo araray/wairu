@@ -6,6 +6,7 @@ Tests the CLI entry point, command parsing, and basic functionality.
 """
 
 import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -123,6 +124,8 @@ class TestRunCommand:
     @pytest.mark.parametrize(("flags", "engine", "recorded"), [
         (["--provider", "fixture", "--model", "team/model"], "lite", True),
         (["--route", "deep"], "lite", True),
+        (["--provider", "fixture", "--model", "team/model", "--key-from-dotenv", "keys.env", "CHOSEN_KEY"], "lite", True),
+        (["run", "--provider", "fixture", "--model", "team/model", "--key-from-dotenv", "keys.env", "CHOSEN_KEY"], "lite", True),
         (["run", "--no-tui", "--budget", "workspace"], "lite", True),
         (["run", "--no-tui", "--no-record-turns"], "lite", False),
         (["run", "--no-tui", "--engine", "darwin"], "darwin", False),
@@ -153,6 +156,9 @@ class TestRunCommand:
             assert options["named_launch_route"] == selected
         if "--budget" in flags:
             assert options["budget"] == "workspace"
+        if "--key-from-dotenv" in flags:
+            assert options["key_from_dotenv"] == (Path("keys.env"), "CHOSEN_KEY")
+            assert options["provider_keys"].isolated_launch
 
     def test_next_entry_point_falls_back_to_classic_when_avui_is_unavailable(self, monkeypatch, capsys):
         from wairu.cli.commands.run import run_command

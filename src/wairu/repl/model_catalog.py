@@ -264,11 +264,9 @@ def _catalog_config(session, client):
     if client is not None:
         return client.config
 
-    from llmcore.api import LLMCore
+    from wairu.credentials import _load_provider_config
 
-    from wairu.config import llmcore_config_path
-
-    return LLMCore.load_config(llmcore_config_path(session.config_path))
+    return _load_provider_config(session)
 
 
 def restore_catalogs(session) -> None:

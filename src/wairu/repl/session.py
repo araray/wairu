@@ -272,6 +272,7 @@ class REPLSession:
         trace_worker_http_bodies: int | None = None,
         startup_route: Optional["StartupRoute"] = None,
         provider_keys: SessionProviderKeys | None = None,
+        launch_key_provider: str | None = None,
         restore_session_route: bool = False,
         launch_effort: str | None = None,
         launch_provider_default: bool = False,
@@ -299,6 +300,7 @@ class REPLSession:
         self._tool_schema_budget_override = tool_schema_budget_override
         self._owns_provider_keys = provider_keys is None
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
+        self._launch_key_provider = launch_key_provider
         self.provider = provider
         self.model = model
         self.route_sources = dict(route_sources or ())
@@ -4594,14 +4596,20 @@ class REPLSession:
         from wairu.config import llmcore_config_path
         from wairu.credentials import (
             check_selected_provider_key,
+            isolated_launch_options,
             llmcore_credential_options,
             mark_private_provider_credentials,
+            require_launch_provider_key,
         )
 
         overrides = {
             f"llmcore.default_{key}": value
             for key, value in (("provider", provider), ("model", model)) if value
         }
+        dotenv_options = {}
+        if self._session_provider_keys.isolated_launch:
+            dotenv_options = isolated_launch_options(LLMCore.create)
+            overrides["llmcore.provider_warm_up_enabled"] = False
         bindings = {}
         credentials = llmcore_credential_options(
             LLMCore.create, session_keys=self._session_provider_keys, resolved_bindings=bindings,
@@ -4611,7 +4619,13 @@ class REPLSession:
             config_overrides=overrides or None,
             **self._grimoire_runtime.llmcore_options(),
             **credentials,
+            **dotenv_options,
         )
+        if self._launch_key_provider is not None:
+            await require_launch_provider_key(
+                client, self._launch_key_provider, self._session_provider_keys, bindings,
+            )
+            self._launch_key_provider = None
         mark_private_provider_credentials(client, bindings)
         client._wairu_tracks_private_credentials = bool(credentials)
         return await check_selected_provider_key(client, provider)

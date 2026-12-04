@@ -7,6 +7,7 @@ import asyncio
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from llmcore.exceptions import LLMCoreError
@@ -694,14 +695,12 @@ class OperatorSwarmLaunch:
             if expected_destinations:
                 self._check_reused_destinations(expected_destinations)
             if route_scopes:
-                from llmcore.api import LLMCore
-
-                from wairu.config import llmcore_config_path
+                from wairu.credentials import CredentialError
                 from wairu.repl.model_catalog import require_provider_scopes
 
                 try:
-                    config = LLMCore.load_config(llmcore_config_path(self.config_path))
-                except LLMCoreError as exc:
+                    config = self._read_provider_config()
+                except CredentialError as exc:
                     raise ValueError("Could not load the provider configuration for the saved worker routes.") from exc
                 require_provider_scopes(config, route_scopes)
             if reviewed_worktrees:
@@ -728,10 +727,16 @@ class OperatorSwarmLaunch:
         )
         return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), budget, submission.stream)
 
-    def _check_reused_destinations(self, expected):
-        from llmcore.api import LLMCore
+    def _read_provider_config(self):
+        from wairu.credentials import _load_provider_config
 
-        from wairu.config import llmcore_config_path
+        return _load_provider_config(SimpleNamespace(
+            config_path=self.config_path,
+            _session_provider_keys=getattr(self.session, "_session_provider_keys", None),
+        ))
+
+    def _check_reused_destinations(self, expected):
+        from wairu.credentials import CredentialError
         from wairu.repl.model_catalog import provider_config_scope, require_provider_scopes
         from wairu.sessions.coding_pool import checked_destination
 
@@ -749,9 +754,9 @@ class OperatorSwarmLaunch:
                 if scope := provider_config_scope(client, instance):
                     scopes[instance] = scope
             if scopes:
-                config = LLMCore.load_config(llmcore_config_path(self.config_path))
+                config = self._read_provider_config()
                 require_provider_scopes(config, scopes)
-        except (LLMCoreError, ValueError):
+        except (CredentialError, LLMCoreError, ValueError):
             raise ValueError(message) from None
 
 

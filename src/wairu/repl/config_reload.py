@@ -23,13 +23,11 @@ def _validate_layers(snapshot) -> None:
 
 def check_conversation_reload(session) -> None:
     """Verify the edited profile before closing the active conversation."""
-    from llmcore.api import LLMCore
-
-    from wairu.config import llmcore_config_path
+    from wairu.credentials import _load_provider_config
 
     _validate_layers(resolve_config(session.config_path, scope="runtime"))
     try:
-        proposed = LLMCore.load_config(llmcore_config_path(session.config_path)).get("storage.session", {})
+        proposed = _load_provider_config(session).get("storage.session", {})
     except Exception:
         raise ValueError("Could not read the edited llmcore profile.") from None
     client = session._llmcore

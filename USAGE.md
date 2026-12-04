@@ -10270,6 +10270,21 @@ request. A recorded turn keeps its opening catalog policy on resume.
 Use `--review-tools` when an operator will decide gated calls during the
 run. [Review an exact proposal](#review-one-tool-call-in-a-headless-run)
 
+### Use a named dotenv key for an interactive launch
+
+```sh
+wairu-next run --model openrouter:z-ai/glm-5.3-flash --effort low \
+  --key-from-dotenv /path/to/private.env OPENROUTER_API_KEY_NEW
+```
+
+Select a configured instance with `--provider`, an exact
+`--model INSTANCE:MODEL`, or `--route NAME`. Wairu uses the named entry
+as a session key for that provider and keeps it in memory. An existing
+environment or profile key for the provider takes precedence and must be
+cleared before launch. Both the classic terminal and AVUI support the
+flag. Use it with an explicit route and `--resume SESSION_ID` when
+reopening a settled conversation.
+
 ### Use a named dotenv key for one headless launch
 
 ```sh

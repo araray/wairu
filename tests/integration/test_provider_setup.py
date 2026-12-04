@@ -123,6 +123,91 @@ async def test_provider_remove_is_scoped_to_managed_gateways_in_this_profile(tmp
     assert list(tmp_path.iterdir()) == [profile]
 
 
+def test_interactive_dotenv_key_stays_private_across_named_route_reopen(tmp_path, monkeypatch):
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    model = "team/chess"
+    selected, ambient, unused = "fixture-launch-key", "fixture-ambient-key", "fixture-unused-key"
+    received = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                received.append((self.path, self.headers.get("Authorization")))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(script := Script()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        workspace = tmp_path / "work"
+        workspace.mkdir()
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(
+            f'[llmcore]\ndefault_provider="glm"\nprovider_warm_up_enabled=true\n'
+            f'[providers.glm]\ntype="openrouter"\nbase_url="{base}/selected/v1"\ndefault_model="{model}"\n'
+            'api_key_env_var="OPENROUTER_API_KEY"\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path="{tmp_path / "sessions"}"\n[embedding]\nenabled=false\n'
+        )
+        (workspace / ".env").write_text(
+            f'OPENROUTER_API_KEY={ambient}\nLLMCORE_PROVIDERS__GLM__BASE_URL={base}/ambient/v1\n'
+        )
+        keyfile = tmp_path / "provider keys.env"
+        keyfile.write_text(f'OPENROUTER_API_KEY_NEW={selected}\nUNRELATED_PRIVATE={unused}\n')
+        file_flags = ["--key-from-dotenv", str(keyfile), "OPENROUTER_API_KEY_NEW"]
+        cmd = [str(entry), "--config", str(profile), "run", "--no-tui", "--max-tool-rounds", "0"]
+        route = ["--model", f"glm:{model}"]
+
+        for flags, environment, variable, message in (
+            (route, {**env, "OPENROUTER_API_KEY": unused}, file_flags[-1], b"environment credential"),
+            (route, env, "MISSING", b"missing or empty"),
+            ([], env, file_flags[-1], b"requires --provider"),
+        ):
+            code, timed_out, stdout, stderr = replacement.invoke(
+                cmd[0], [*cmd[1:], *flags, *file_flags[:-1], variable], environment, workspace, 20,
+            )
+            assert code and not timed_out and message in stdout + stderr
+            assert all(secret.encode() not in stdout + stderr for secret in (selected, ambient, unused))
+        assert not received
+
+        with Peer([*cmd, "--session", "owner", *route, *file_flags], env, workspace, 50, tmp_path / "original.log") as peer:
+            peer.terminal(b"wairu [owner]")
+            assert not received
+            peer.send(b"Remember the approved chess route.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/model save private\r")
+            peer.terminal(b"Saved route private")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        with Peer([*cmd, "--resume", "owner", "--route", "private", *file_flags], env,
+                  workspace, 50, tmp_path / "reopened.log") as peer:
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [owner]")
+            assert len(script.requests) == 1
+            peer.send(b"Confirm that the earlier message is available.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert len(script.requests) == 2 and not script.failures
+    assert all(path.startswith("/selected/v1/") and auth == f"Bearer {selected}" for path, auth in received)
+    assert all(request["body"]["model"] == model for request in script.requests)
+    assert "Remember the approved chess route." in json.dumps(script.requests[-1]["body"])
+    for path in [*tmp_path.glob("*.log"), *(tmp_path / "sessions").glob("*.json")]:
+        assert all(secret.encode() not in path.read_bytes() for secret in (selected, ambient, unused))
+
+
 def test_headless_dotenv_key_is_bound_to_the_recorded_provider(tmp_path, monkeypatch):
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():

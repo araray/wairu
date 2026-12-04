@@ -47,7 +47,6 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from functools import partial
-from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -369,7 +368,9 @@ def print_command(
         else:
             if any(value is not None for value in (provider, model, effort, resume_turn, budget, pool)):
                 raise ValueError("Use --route without --provider, --model, --effort, --resume-turn, --budget or --pool.")
-            named_launch_route = read_named_launch_route(config, route)
+            named_launch_route = read_named_launch_route(
+                config, route, **({"load_dotenv_file": False} if key_from_dotenv is not None else {}),
+            )
             provider, model, qualified = named_launch_route.choice.provider, named_launch_route.choice.model, True
         if key_from_dotenv is not None and resume_turn is None:
             provider = provider_instance_name(provider)
@@ -2121,8 +2122,10 @@ async def _create_llmcore(
     from wairu.config import llmcore_config_path
     from wairu.credentials import (
         check_selected_provider_key,
+        isolated_launch_options,
         llmcore_credential_options,
         load_launch_provider_key,
+        require_launch_provider_key,
     )
 
     config_overrides: dict[str, Any] = {}
@@ -2135,15 +2138,13 @@ async def _create_llmcore(
     resolved_bindings = {}
     dotenv_options = {}
     if key_from_dotenv is not None:
-        if provider is None or not {"load_dotenv_file", "provider_api_key_resolver"}.issubset(
-            signature(LLMCore.create).parameters,
-        ):
-            raise CredentialError("--key-from-dotenv requires a selected provider and llmcore's isolated provider factory.")
+        if provider is None:
+            raise CredentialError("--key-from-dotenv requires a selected provider.")
+        dotenv_options = isolated_launch_options(LLMCore.create)
         keys = await asyncio.to_thread(
             load_launch_provider_key, SimpleNamespace(config_path=config), provider, key_from_dotenv,
             scope=saved_scope, expected_destination=expected_key_destination,
         )
-        dotenv_options["load_dotenv_file"] = False
         config_overrides["llmcore.provider_warm_up_enabled"] = False
     try:
         client = await LLMCore.create(
@@ -2155,10 +2156,8 @@ async def _create_llmcore(
             **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
                if defer_grimoire_rune_requirement is not None else {}),
         )
-        if keys is not None and (provider not in client.get_available_providers()
-                                 or not (binding := resolved_bindings.get(provider)) or not keys.has(binding)):
-            await client.close()
-            raise CredentialError("The selected provider could not use the dotenv key. Check its configuration.")
+        if keys is not None:
+            await require_launch_provider_key(client, provider, keys, resolved_bindings)
     finally:
         if keys is not None:
             keys.clear()

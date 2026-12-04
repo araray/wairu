@@ -402,7 +402,7 @@ def main_callback(
     route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
     key_from_dotenv: tuple[Path, str] | None = typer.Option(
         None, "--key-from-dotenv", metavar="FILE VARIABLE",
-        help="Use one literal dotenv value as the selected provider's key for this direct headless launch.",
+        help="Use one literal dotenv value as the selected provider's key for this launch.",
     ),
     max_tool_rounds: int | None = typer.Option(
         None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",
@@ -457,8 +457,10 @@ def main_callback(
         raise typer.BadParameter("Place --effort after the run subcommand, or use it with --print.")
     if route is not None and ctx.invoked_subcommand is not None:
         raise typer.BadParameter("Place --route after the run subcommand, or use it with --print.")
-    if key_from_dotenv is not None and (preview_context or (print_prompt is None and resume_turn is None)):
-        raise typer.BadParameter("Use --key-from-dotenv with --print or --resume-turn. Omit it for context previews.")
+    if key_from_dotenv is not None and ctx.invoked_subcommand is not None:
+        raise typer.BadParameter("Place --key-from-dotenv after the run subcommand, or use it without a subcommand.")
+    if key_from_dotenv is not None and preview_context:
+        raise typer.BadParameter("Omit --key-from-dotenv for context previews.")
     if max_tool_rounds is not None and ctx.invoked_subcommand is not None:
         raise typer.BadParameter("Place --max-tool-rounds after the run subcommand, or use it with --print.")
     if tool_schema_budget is not None and ctx.invoked_subcommand is not None:
@@ -626,6 +628,7 @@ def main_callback(
             **({"engine": engine} if engine is not None or next_profile else {}),
             **({"effort": effort} if effort is not None else {}),
             **({"route": route} if route is not None else {}),
+            **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
             **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
             **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
             **({"required_check": require_check} if require_check is not None else {}),
@@ -1005,6 +1008,10 @@ def run(
     ),
     effort: str | None = typer.Option(None, "--effort", help="Reasoning effort for a new direct model route."),
     route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
+    key_from_dotenv: tuple[Path, str] | None = typer.Option(
+        None, "--key-from-dotenv", metavar="FILE VARIABLE",
+        help="Use one literal dotenv value as the selected provider's key for this Lite session.",
+    ),
     max_tool_rounds: int | None = typer.Option(
         None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",
     ),
@@ -1145,6 +1152,7 @@ def run(
         **({"pool": pool} if pool is not None else {}),
         **({"effort": effort} if effort is not None else {}),
         **({"route": route} if route is not None else {}),
+        **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
         **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
         **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
         **({"response_schema": schema} if schema is not None else {}),

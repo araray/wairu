@@ -27,7 +27,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
-from wairu.credentials import SessionProviderKeys
+from wairu.credentials import CredentialError, SessionProviderKeys, load_launch_provider_key, provider_instance_name
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
 from wairu.sessions.required_check import (
@@ -130,6 +130,7 @@ def run_command(
     next_profile: bool = False,
     effort: str | None = None,
     route: str | None = None,
+    key_from_dotenv: tuple[Path, str] | None = None,
     response_schema: "ResponseSchema | None" = None,
     tool_round_limit: int | None = None,
     tool_schema_budget_override: int | None = None,
@@ -183,6 +184,12 @@ def run_command(
         engine, record_turns = "lite", True
     from wairu.router import is_auto_model
 
+    if key_from_dotenv is not None:
+        if resume_turn is not None or budget is not None or pool is not None or (
+            engine is not None and normalize_engine(engine) != "lite"
+        ):
+            raise ConfigurationError("--key-from-dotenv requires a direct Lite session or a settled conversation.")
+        engine = "lite"
     resume_route_override = False
     if continue_session or resume_session is not None:
         from wairu.sessions.journal import default_journal
@@ -232,15 +239,23 @@ def run_command(
     named_launch_route = None
     try:
         if route is None:
-            provider, model, qualified = parse_launch_model(config, provider, model)
+            provider, model, qualified = parse_launch_model(
+                config, provider, model, load_dotenv_file=key_from_dotenv is None,
+            )
         else:
             from wairu.repl.startup_route import read_named_launch_route
 
             if (any(value is not None for value in (provider, model, effort, budget, pool))
                     or (resume_turn is not None and not resume_route_override)):
                 raise ValueError("Use --route without --provider, --model, --effort, --resume-turn, --budget or --pool.")
-            named_launch_route = read_named_launch_route(config, route)
+            named_launch_route = read_named_launch_route(
+                config, route, **({"load_dotenv_file": False} if key_from_dotenv is not None else {}),
+            )
             qualified = False
+        if key_from_dotenv is not None and named_launch_route is None:
+            provider = provider_instance_name(provider)
+            if provider is None or (is_auto_model(model) and not qualified):
+                raise ValueError("--key-from-dotenv requires --provider, --model INSTANCE:MODEL or --route for a direct route.")
     except ValueError as exc:
         raise ConfigurationError(str(exc)) from None
     # A provider-qualified model called 'auto' is still an exact model ID.
@@ -314,6 +329,7 @@ def run_command(
                 **({"launch_effort": effort or "default"}
                    if direct_launch and (effort is not None or model is not None or provider is None) else {}),
                 **({"named_launch_route": named_launch_route} if named_launch_route is not None else {}),
+                **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
                 **({"scoped_instructions_default": True} if next_profile else {}),
@@ -347,10 +363,11 @@ async def _run_conversations(**options) -> None:
     launch_route = {key: options.get(key) for key in ("provider", "model", "persona", "launch_effort")}
     if options.get("resume_route_override"):
         launch_route.clear()
-    provider_keys = SessionProviderKeys()
+    provider_keys = SessionProviderKeys(isolated_launch=options.get("key_from_dotenv") is not None)
     try:
         while True:
             selection = await _run_interactive(**options, provider_keys=provider_keys)
+            options.pop("key_from_dotenv", None)
             options.pop("resume_draft", None)
             options.pop("resume_route_override", None)
             if isinstance(selection, FreshConversation):
@@ -397,6 +414,7 @@ async def _run_interactive(
     trace_worker_http_bodies: int | None = None,
     fresh: FreshConversation | None = None,
     provider_keys: SessionProviderKeys | None = None,
+    key_from_dotenv: tuple[Path, str] | None = None,
     conversation_resume: bool = False,
     resume_route_override: bool = False,
     launch_effort: str | None = None,
@@ -421,7 +439,7 @@ async def _run_interactive(
     from wairu.repl.session import VALID_ENGINES
     from wairu.router import is_auto_model
 
-    if resume_route_override:
+    if resume_route_override or (key_from_dotenv is not None and session_id is not None):
         from wairu.sessions.coding_receipts import pending_interactive
         from wairu.sessions.journal import default_journal
 
@@ -565,6 +583,19 @@ async def _run_interactive(
     if named_launch_route is not None:
         provider, model = named_launch_route.choice.provider, named_launch_route.choice.model
         provider_source = model_source = "named launch route"
+    launch_key_provider = None
+    if key_from_dotenv is not None:
+        from types import SimpleNamespace
+
+        launch_key_provider = provider
+        try:
+            provider_keys = await asyncio.to_thread(
+                load_launch_provider_key, SimpleNamespace(config_path=config), provider, key_from_dotenv,
+                scope=named_launch_route.scope if named_launch_route is not None else None,
+                session_keys=provider_keys,
+            )
+        except CredentialError as exc:
+            raise ConfigurationError(str(exc)) from None
     effective_provider, provider_source = _launch_setting(early_config, "default_provider", provider, provider_source)
     effective_model, model_source = _launch_setting(early_config, "default_model", model, model_source)
     provider_default_model = provider is not None and model is None and (
@@ -611,6 +642,7 @@ async def _run_interactive(
         persona=persona,
         engine=engine,
         provider_keys=provider_keys,
+        **({"launch_key_provider": launch_key_provider} if launch_key_provider is not None else {}),
         route_sources=route_sources,
         **({"launch_effort": launch_effort} if launch_effort is not None else {}),
         **({"launch_provider_default": True} if provider_default_model and launch_effort is None else {}),
@@ -639,6 +671,8 @@ async def _run_interactive(
             repl_session._session_start_hook_fired = True
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
+        if launch_key_provider is not None and repl_session._llmcore is None:
+            raise ConfigurationError(repl_session.startup_route_notice or "Could not activate the route with the imported key.")
         if fresh is not None and not fresh.reloading and fresh.worker_route is not None:
             await repl_session.restore_worker_route(fresh.worker_route)
         startup_notice = repl_session.startup_route_notice or startup_notice

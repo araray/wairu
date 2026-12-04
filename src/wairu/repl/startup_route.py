@@ -302,7 +302,7 @@ def read_named_routes(config_path) -> dict[str, StartupRoute]:
         raise ValueError("Could not read the named routes for this config profile.") from None
 
 
-def read_named_launch_route(config_path, name: str) -> StartupRoute:
+def read_named_launch_route(config_path, name: str, *, load_dotenv_file: bool = True) -> StartupRoute:
     """Resolve an explicit launch by name and check its destination before opening a client."""
     name = name.lower()
     if not _ROUTE_NAME.fullmatch(name):
@@ -311,7 +311,14 @@ def read_named_launch_route(config_path, name: str) -> StartupRoute:
     if selection is None:
         raise ValueError("No route saved under that name for this config profile. Use /model saved to list routes.")
     try:
-        scope = session_provider_scope(SimpleNamespace(config_path=config_path), selection.choice.provider)
+        session = SimpleNamespace(config_path=config_path)
+        if load_dotenv_file:
+            scope = session_provider_scope(session, selection.choice.provider)
+        else:
+            from wairu.credentials import _load_provider_config
+
+            config = _load_provider_config(session, load_dotenv_file=False)
+            scope = provider_config_scope(SimpleNamespace(config=config), selection.choice.provider)
     except Exception:
         raise ValueError("Could not check the saved provider configuration.") from None
     if scope != selection.scope:
@@ -535,10 +542,14 @@ async def apply_exact_launch_route(
     session, provider: str, model: str | None, effort: str | None, *, scope=None, listed_effort=False,
 ) -> str | None:
     """Open and validate the exact launch route before publishing its client."""
+    from wairu.credentials import CredentialError
+
     if effort not in (None, "default") and (reason := _effort_unavailable(session)):
         return reason
     try:
         client = await session._build_route_client(provider, model)
+    except CredentialError as exc:
+        return str(exc)
     except Exception:
         from wairu.provider_status import provider_startup_issue
 

@@ -113,8 +113,9 @@ class _Binding:
 class SessionProviderKeys:
     """In-memory terminal credentials bound to the same destination as vault entries."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, isolated_launch: bool = False) -> None:
         self._keys: dict[str, tuple[str, str]] = {}
+        self.isolated_launch = isolated_launch
 
     def __bool__(self) -> bool:
         return bool(self._keys)
@@ -412,6 +413,9 @@ def _load_provider_config(session: Any, *, load_dotenv_file: bool = True) -> Any
 
     path = llmcore_config_path(getattr(session, "config_path", None))
     loader = getattr(LLMCore, "load_config", None)
+    keys = getattr(session, "_session_provider_keys", None)
+    if isinstance(keys, SessionProviderKeys) and keys.isolated_launch:
+        load_dotenv_file = False
     options = {}
     if not load_dotenv_file:
         if not callable(loader) or "load_dotenv_file" not in inspect.signature(loader).parameters:
@@ -986,8 +990,9 @@ def launch_key_destination(config: Any, instance: str) -> str:
 def load_launch_provider_key(
     session: Any, instance: str, source: tuple[Path, str], *, scope: str | None = None,
     expected_destination: str | None = None,
+    session_keys: SessionProviderKeys | None = None,
 ) -> SessionProviderKeys:
-    """Bind one headless launch key before constructing any provider."""
+    """Bind one launch key before constructing any provider."""
     config = _load_provider_config(session, load_dotenv_file=False)
     if scope is not None:
         from wairu.repl.model_catalog import require_provider_scopes
@@ -1004,9 +1009,24 @@ def load_launch_provider_key(
     key = _read_dotenv_key(*source)
     if binding.provider_type == "vllm" and key == "EMPTY":
         raise CredentialError("Enter the API key required by this endpoint.")
-    keys = SessionProviderKeys()
+    keys = session_keys if session_keys is not None else SessionProviderKeys(isolated_launch=True)
     keys.put(binding, key)
     return keys
+
+
+async def require_launch_provider_key(client, provider, keys, resolved_bindings):
+    """Require the selected adapter to have resolved the imported launch key."""
+    binding = resolved_bindings.get(provider)
+    if provider not in client.get_available_providers() or binding is None or not keys.has(binding):
+        await client.close()
+        raise CredentialError("The selected provider could not use the dotenv key. Check its configuration.")
+
+
+def isolated_launch_options(create) -> dict[str, bool]:
+    """Require llmcore's isolated factory when a launch uses an explicit key file."""
+    if not {"load_dotenv_file", "provider_api_key_resolver"}.issubset(inspect.signature(create).parameters):
+        raise CredentialError("--key-from-dotenv requires llmcore's isolated provider factory.")
+    return {"load_dotenv_file": False}
 
 
 async def _recheck_recovery_review(review_unchanged) -> None:
