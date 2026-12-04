@@ -1,5 +1,6 @@
 """A recovered result describes the observed target and the approved edit's scope."""
 
+import asyncio
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -29,6 +30,7 @@ from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.process_jobs import READ_SWARM_RESULT, SWARM_REVIEW_TOOLS
 from wairu.sessions.tool_dispatch import _swarm_review_admitted, tool_outcome_ok
+from wairu.sessions.turn_pausing import HeadlessPauseQueued, pause_headless_turn
 
 
 async def test_saved_history_requires_the_recorded_prefix_even_when_a_new_turn_allows_empty_history():
@@ -602,6 +604,72 @@ def _count_replays(journal):
 
     journal.replay_in = counting
     return replays
+
+
+def _count_read_transactions(journal):
+    original = journal._acquire_read_transaction
+    reads = []
+
+    def counting(timeout, *, default_caller=False):
+        reads.append(1)
+        return original(timeout, default_caller=default_caller)
+
+    journal._acquire_read_transaction = counting
+    return reads
+
+
+async def test_headless_approval_poll_reads_pause_and_event_in_one_snapshot(tmp_path):
+    journal, workspace, turn = await _open_headless_review_turn(tmp_path)
+    [request] = turn.requests.values()
+    reads = _count_read_transactions(journal)
+
+    rows = await asyncio.to_thread(turn._headless_approval_snapshot)
+    assert rows == [] and turn.approvals == {}
+    assert len(reads) == 1
+
+    prepared = prepare_headless_approval(SessionJournal(journal.path.parent), workspace, turn.id)
+    cursor = turn.tail
+    assert prepared.decide(cursor, True, arguments_sha256=request["arguments_sha256"])["approved"] is True
+
+    rows = await asyncio.to_thread(turn._headless_approval_snapshot)
+    assert len(reads) == 2
+    assert turn._adopt_approval_rows(request, rows) is True
+    assert turn.approvals["0/call"]["approved"] is True
+
+    SessionJournal(journal.path.parent).append(
+        stream=turn.id, workspace=workspace, parent=turn.parent, category=turn.category,
+        expected_tail=turn.tail, command="recovery.blocked/poll-fixture", kind="recovery.blocked",
+        body={"state": "outcome_unknown", "detail": "Reply lost"},
+    )
+    rows = await asyncio.to_thread(turn._headless_approval_snapshot)
+    with pytest.raises(UnsettledTurn, match="The pending approval boundary changed"):
+        turn._adopt_approval_rows(request, rows)
+
+
+async def test_headless_approval_poll_pause_wins_over_committed_decision(tmp_path):
+    journal, workspace, turn = await _open_headless_review_turn(tmp_path)
+    [request] = turn.requests.values()
+    reads = _count_read_transactions(journal)
+
+    prepared = prepare_headless_approval(SessionJournal(journal.path.parent), workspace, turn.id)
+    cursor = turn.tail
+    committed = prepared.decide(cursor, True, arguments_sha256=request["arguments_sha256"])
+
+    with turn.claim():
+        receipt = await pause_headless_turn(
+            SessionJournal(journal.path.parent), workspace, turn.id, uuid4().hex, committed["sequence"],
+        )
+    assert receipt["state"] == "queued"
+
+    with pytest.raises(HeadlessPauseQueued, match="Operator pause queued for this turn"):
+        await asyncio.to_thread(turn._headless_approval_snapshot)
+    assert len(reads) == 1 and turn.approvals == {}
+
+    rows = journal.events(workspace, "coding", turn.id, after=cursor, limit=10)
+    assert [event["kind"] for event in rows] == ["approval.decided"]
+    assert rows[0]["body"]["request_id"] == request["request_id"]
+    assert turn.effects == {} and "0/call" not in turn.approvals
+    assert committed["approved"] is True
 
 
 async def test_prepared_headless_approval_replays_once_for_read_and_decision(tmp_path):

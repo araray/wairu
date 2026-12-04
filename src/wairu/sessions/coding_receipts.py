@@ -3627,13 +3627,11 @@ class CodingReceipts(JournalWriter):
         )
 
     async def headless_approval(self, call, step, preview, *, review_arguments=None, **bindings):
-        from wairu.sessions.turn_pausing import require_effect_continuation
-
         request, _ = await self._offer_approval(call, step, preview, review_arguments=review_arguments, **bindings)
         key = self.call_key(step, call["id"])
         while key not in self.approvals:
-            await asyncio.to_thread(require_effect_continuation, self)
-            if not await self.adopt_approval_decision(request):
+            rows = await asyncio.to_thread(self._headless_approval_snapshot)
+            if not self._adopt_approval_rows(request, rows):
                 await asyncio.sleep(0.15)
         return self.approvals[key]["approved"]
 
@@ -3697,11 +3695,15 @@ class CodingReceipts(JournalWriter):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def adopt_approval_decision(self, request: dict) -> bool:
-        """Advance past a decision that another client recorded at this offer."""
-        rows = await asyncio.to_thread(
-            self.journal.events, self.workspace, self.category, self.id, after=self.tail, limit=1,
-        )
+    def _headless_approval_snapshot(self) -> list[dict[str, Any]]:
+        """Read the pause fence and the next scoped event from one snapshot."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            require_no_pause(db, self.workspace, self.id)
+            return self.journal.events_in(db, self.workspace, self.category, self.id, after=self.tail, limit=1)
+
+    def _adopt_approval_rows(self, request: dict, rows: list[dict[str, Any]]) -> bool:
+        """Adopt the exact matching next approval decision once."""
         if not rows:
             return False
         event = rows[0]
@@ -3710,6 +3712,13 @@ class CodingReceipts(JournalWriter):
         self.tail = event["seq"]
         self._apply(event["kind"], event["body"], event["seq"])
         return True
+
+    async def adopt_approval_decision(self, request: dict) -> bool:
+        """Advance past a decision that another client recorded at this offer."""
+        rows = await asyncio.to_thread(
+            self.journal.events, self.workspace, self.category, self.id, after=self.tail, limit=1,
+        )
+        return self._adopt_approval_rows(request, rows)
 
     def pending_approval_requests(self) -> Iterator[dict]:
         if not (self.closed or self.archive_request or self.cancelled):

@@ -374,24 +374,33 @@ class SessionJournal:
         if after < 0 or not 1 <= limit <= 500:
             raise ValueError("Invalid journal cursor or page size")
         with self.transaction() as db:
-            if not db.execute(
-                "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
-                (workspace, category, stream),
-            ).fetchone():
-                raise ValueError("Unknown stream in this workspace")
-            return [
-                {
-                    "seq": row["seq"],
-                    "at": row["at"],
-                    "kind": row["kind"],
-                    "body": json.loads(row["body"]),
-                }
-                for row in db.execute(
-                    "SELECT seq, at, kind, body FROM events WHERE stream=? AND seq>? "
-                    "ORDER BY seq LIMIT ?",
-                    (stream, after, limit),
-                )
-            ]
+            return self.events_in(db, workspace, category, stream, after=after, limit=limit)
+
+    def events_in(
+        self, db: sqlite3.Connection, workspace: str, category: str, stream: str, *,
+        after: int = 0, limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Read a scoped event page using the caller's journal transaction."""
+        if after < 0 or not 1 <= limit <= 500:
+            raise ValueError("Invalid journal cursor or page size")
+        if not db.execute(
+            "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
+            (workspace, category, stream),
+        ).fetchone():
+            raise ValueError("Unknown stream in this workspace")
+        return [
+            {
+                "seq": row["seq"],
+                "at": row["at"],
+                "kind": row["kind"],
+                "body": json.loads(row["body"]),
+            }
+            for row in db.execute(
+                "SELECT seq, at, kind, body FROM events WHERE stream=? AND seq>? "
+                "ORDER BY seq LIMIT ?",
+                (stream, after, limit),
+            )
+        ]
 
     def replay(self, workspace: str, category: str, stream: str) -> Iterator[dict[str, Any]]:
         """Read one ordered SQLite snapshot, also when the stream spans multiple pages."""
