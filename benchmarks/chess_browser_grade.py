@@ -46,6 +46,7 @@ _FAILURE_SNAPSHOT = """
     const webgl = canvas ? window.__wairuChessContexts?.(canvas) : null;
     return {
         active_game_id_present: !!game?.dataset.chessGame,
+        active_game_marker_visibility: game ? (game.getClientRects().length ? 'visible' : 'hidden') : 'missing',
         canvas_present: !!canvas,
         visible_canvas: !!canvas?.getClientRects().length,
         draw_calls: Number.isSafeInteger(draws) ? draws : null,
