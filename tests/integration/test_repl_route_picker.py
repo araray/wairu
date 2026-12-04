@@ -1891,6 +1891,8 @@ def picker_session(monkeypatch):
         get_available_providers=lambda: ["openrouter"], get_provider=lambda name: provider,
         get_chat_model_card=lambda provider, model: None, list_chat_model_cards=lambda provider: [],
     )
+    monkeypatch.setattr(credentials, "_load_provider_config",
+                        lambda session, **kwargs: getattr(client, "config", {}))
     session = REPLSession(provider="openrouter", model="fixture-override", enable_tui=False)
     session._llmcore = client
     return session
