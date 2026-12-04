@@ -635,6 +635,7 @@ class CodingReceipts(JournalWriter):
         self.headless_context_binding: dict[str, Any] | None = None
         self.rolling_cut: dict[str, Any] | None = None
         self.rolling_skip: dict[str, Any] | None = None
+        self.saved_command_refs: dict[str, int] = {}
         self.saved_text_pages: dict[str, dict[str, int]] = {}
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
@@ -1666,6 +1667,11 @@ class CodingReceipts(JournalWriter):
                         or (not worker and saved_commands_enabled(policy) and not valid_saved_command_roster(self, body))):
                     raise ValueError("Invalid rolling context compaction receipt")
                 self.rolling_cut = {**body, "sequence": sequence}
+                if not worker and saved_commands_enabled(policy):
+                    # Derived continuity bindings: selectors issued by earlier validated
+                    # cuts keep resolving while the same receipt stays in the current roster.
+                    self.saved_command_refs.update({entry["ref"]: entry["receipt"]
+                                                    for entry in body["saved_commands"]})
         elif kind == "feedback.offloaded":
             step, projected = body.get("step"), body.get("feedback")
             original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")

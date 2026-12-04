@@ -20,7 +20,7 @@ from wairu.sessions.tool_dispatch import format_tool_result_content
 
 def recorded_commands(commands):
     turn = SimpleNamespace(id="a" * 32, steps={}, results={}, result_sequences={}, compact_feedback={},
-                           offloaded_feedback={}, call_key=lambda step, call: (step, call),
+                           offloaded_feedback={}, saved_command_refs={}, call_key=lambda step, call: (step, call),
                            workspace="/recorded/checkout", opened={"required_check": commands[0]})
     messages = []
     for step, command in enumerate(commands):
@@ -115,3 +115,66 @@ async def test_saved_command_reads_exact_pages_and_rechecks_projection_and_secre
     known.clear()
     assert (await reader.read(current))["data"] == "make 'café'"
     assert not command_text_allowed("utility --password 'synthetic value'")
+
+
+async def test_saved_command_selector_continues_across_cuts_for_the_same_receipt():
+    turn, messages = recorded_commands(["make 'café'", "make unit", "make slow"])
+    prior = turn.rolling_cut = cut_for(turn, messages)
+    prior_refs = [entry["ref"] for entry in prior["saved_commands"]]
+    # A later cut keeps the same receipts but issues new selectors for its own digest.
+    current = cut_for(turn, messages, digest="sha256:" + "1" * 64)
+    current["sequence"] = prior["sequence"] + 1
+    turn.saved_command_refs = {entry["ref"]: entry["receipt"] for entry in prior["saved_commands"]}
+    turn.rolling_cut = current
+    enabled, known = True, set()
+    reader = SavedCommandReader(turn, lambda: enabled, lambda text: command_text_allowed(text, known))
+
+    # The attempt is still bound to the new cut, so the older selector resolves
+    # through the derived binding to the same receipt and echoes the requested ref.
+    turn.provider_attempt = {"rolling_cut_sequence": current["sequence"]}
+    page = await reader.read(prior_refs[0])
+    assert page["ref"] == prior_refs[0] and page["result_sequence"] == current["saved_commands"][0]["receipt"]
+    assert page["data"] == "make 'café'" and page["cwd"] == turn.workspace
+
+    # Without the derived bindings from replaying the validated rosters, a cold
+    # reader must not accept the stale selector.
+    turn.saved_command_refs = {}
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+    turn.saved_command_refs = {entry["ref"]: entry["receipt"] for entry in prior["saved_commands"]}
+
+    # An attempt bound to the earlier cut stays rejected.
+    turn.provider_attempt = {"rolling_cut_sequence": prior["sequence"]}
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+    turn.provider_attempt = {"rolling_cut_sequence": current["sequence"]}
+
+    # An unknown ref never resolves, even with bindings present.
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read("b" * 32)
+
+    # Once the bound receipt is evicted from the current roster, the prior
+    # selector stops resolving; current selectors only work for live receipts.
+    evicted = deepcopy(current)
+    evicted["saved_commands"] = current["saved_commands"][1:]
+    evicted["text"] = "\n".join(json.dumps({"source": entry["source"], "result_for": entry["call_id"],
+                                            "saved_command": entry["ref"]})
+                               for entry in evicted["saved_commands"])
+    turn.rolling_cut = evicted
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+
+    # Receipts that the current roster still carries keep resolving through their
+    # prior selectors even after another receipt was evicted.
+    feedback = await reader.read(prior_refs[1], part="feedback")
+    assert "stdout from build 1" in feedback["data"] and feedback["result_sequence"] == 51
+
+    # Denied grants and secret-bearing reads stay rejected for historical selectors.
+    turn.rolling_cut = current
+    enabled = False
+    with pytest.raises(ValueError, match="selector is unavailable"):
+        await reader.read(prior_refs[0])
+    enabled = True
+    known.add("café")
+    with pytest.raises(ValueError, match="secret handling"):
+        await reader.read(prior_refs[0], limit=1)

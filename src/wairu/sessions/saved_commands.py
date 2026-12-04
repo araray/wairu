@@ -173,7 +173,12 @@ class SavedCommandReader:
 
         cut = self.turn.rolling_cut or {}
         attempt = self.turn.provider_attempt or {}
-        entry = next((row for row in cut.get("saved_commands", ()) if row["ref"] == ref), None)
+        roster = cut.get("saved_commands", ())
+        entry = next((row for row in roster if row["ref"] == ref), None)
+        if entry is None and (receipt := getattr(self.turn, "saved_command_refs", {}).get(ref)) is not None:
+            # A prior validated cut may have issued a different selector for a receipt
+            # that this cut's bounded roster still carries.
+            entry = next((row for row in roster if row["receipt"] == receipt), None)
         if (entry is None or not self.allowed()
                 or attempt.get("rolling_cut_sequence", attempt.get("pressure_sequence")) != cut["sequence"]):
             raise ValueError("Saved shell command selector is unavailable")
