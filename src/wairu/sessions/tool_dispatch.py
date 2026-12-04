@@ -211,6 +211,7 @@ from wairu.sessions.tool_artifacts import (
 )
 from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
+    COMPILER_ERROR_LOCATIONS_POLICY,
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
@@ -229,7 +230,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
     TOOL_SCHEMA_FIELD_POLICIES,
-    TOOL_POLICY_BINDING_POLICY,
+    TOOL_POLICY_BINDING_POLICIES,
     TOOL_SCHEMA_POLICIES,
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
@@ -1176,7 +1177,7 @@ def _runtime_tool_contract(definitions: list[Any], *, host_validation_policy: in
         mcp_contract = getattr(getattr(td, "handler", None), "mcp_contract", None)
         if isinstance(mcp_contract, str):
             fields = (*fields, mcp_contract)
-        if host_validation_policy == TOOL_POLICY_BINDING_POLICY:
+        if host_validation_policy in TOOL_POLICY_BINDING_POLICIES:
             fields = (*fields, _tool_policy_digest(td))
         contracts.append(fields)
     return sorted(contracts, key=lambda item: item[0])
@@ -1994,6 +1995,12 @@ def _format_result_value(tool_name: str, result: Any) -> str:
             returncode = result.get("returncode", None)
             if returncode is not None:
                 lines.append(f"Exit code: {returncode}")
+            if tool_name == "run_command" and result.get("compiler_locations"):
+                from wairu.sessions.compiler_feedback import compiler_location_lines, valid_compiler_locations
+
+                rows = result["compiler_locations"]
+                if valid_compiler_locations(rows):
+                    lines.extend(compiler_location_lines(rows))
             if tool_name == "run_command" and "test_summary_conflicts" in result:
                 from wairu.sessions.test_output import shell_test_result_hint
 
@@ -6812,7 +6819,7 @@ class ToolDispatcher:
                 # any approval await so a policy change can be detected after
                 # the operator decides and before any tool effect runs.
                 if tool_source is None and receipts is not None and (
-                    receipts.opened.get("host_tool_validation") == TOOL_POLICY_BINDING_POLICY
+                    receipts.opened.get("host_tool_validation") in TOOL_POLICY_BINDING_POLICIES
                 ):
                     policy_digest = _tool_policy_digest(tool_def)
                 if batch is not None:
@@ -7562,6 +7569,33 @@ class ToolDispatcher:
             payload = annotate_shell_test_result(payload, arguments=arguments if policy in SHELL_TEST_RETRY_POLICIES else None)
         if workspace_matches and policy in SHELL_WORKSPACE_FEEDBACK_POLICIES:
             payload = shell_workspace_feedback(arguments["command"], payload, Path(receipts.workspace), shell.allowed_dirs)
+        if workspace_matches and policy == COMPILER_ERROR_LOCATIONS_POLICY:
+            from wairu.sessions.compiler_feedback import compiler_error_locations
+
+            if (type(payload.get("returncode")) is int and payload["returncode"] > 0
+                    and payload.get("timed_out") is False):
+                artifacts = payload.get("output_artifacts")
+                prefixes: dict[str, bytes] = {}
+                for stream in ("stderr", "stdout"):
+                    record = artifacts.get(stream) if isinstance(artifacts, dict) else None
+                    if not isinstance(record, dict) or not record.get("artifact_id"):
+                        continue
+                    size, offset = record.get("retained_bytes"), record.get("source_offset", 0)
+                    if (type(size) is not int or not 0 < size <= 262144
+                            or type(offset) is not int or offset != 0):
+                        continue
+                    try:
+                        prefix = read_artifact(receipts.output_directory, record, 0, min(size, 16384))
+                    except (OSError, ValueError):
+                        continue
+                    if prefix:
+                        prefixes[stream] = prefix
+                locations = compiler_error_locations(
+                    arguments["command"], payload, Path(receipts.workspace), shell.allowed_dirs,
+                    retained_prefixes=prefixes,
+                )
+                if locations:
+                    payload["compiler_locations"] = locations
         return payload
 
     async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, effect_at):

@@ -10433,6 +10433,11 @@ ACP editor turns. In AVUI, `/tools live` still shows running output and
 `/usage last` reports the recorded projection bytes. `wairu turn usage TURN`
 shows the same counts from the journal.
 
+In recorded Lite turns, a failed GCC or Clang build can retain the first
+workspace source locations before the shell preview. This gives the model
+a file and line to inspect even when `output_tail_lines` clips the error.
+Those locations stay in the settled tool result when you resume the turn.
+
 ### Review one tool call in a headless run
 
 Start with `--review-tools` to wait for an operator decision on gated calls

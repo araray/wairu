@@ -155,6 +155,7 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
+    COMPILER_ERROR_LOCATIONS_POLICY,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
@@ -2382,6 +2383,20 @@ class CodingReceipts(JournalWriter):
                     or not valid_captured_test_counts(payload["captured_test_counts"])
                 ):
                     raise ValueError("Captured test counts lack a settled native shell result")
+            if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)
+                    and "compiler_locations" in payload):
+                from wairu.sessions.compiler_feedback import valid_compiler_locations
+
+                if (
+                    self.opened.get("host_tool_validation") != COMPILER_ERROR_LOCATIONS_POLICY
+                    or key in self.results or body.get("executed") is not True or body.get("pending") is not None
+                    or result.get("success") is not True
+                    or ("shell_completion" not in body and (not foreground_job or payload.get("status") != "exited"))
+                    or payload.get("timed_out") is not False
+                    or type(payload.get("returncode")) is not int or payload["returncode"] <= 0
+                    or not valid_compiler_locations(payload["compiler_locations"])
+                ):
+                    raise ValueError("Compiler error locations lack a settled failed native shell result")
             if "local_shell_workspace" in body and (
                 body["local_shell_workspace"] != self.workspace or "shell_completion" not in body
                 or self.stream_category != "coding" or not saved_commands_enabled(self.coding_rolling_policy)

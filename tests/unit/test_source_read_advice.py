@@ -1,5 +1,6 @@
 import pytest
 
+from wairu.sessions.compiler_feedback import compiler_error_locations, valid_compiler_locations
 from wairu.sessions.source_read_advice import (
     CAT_ADVICE_VERSION,
     SED_GREP_ADVICE_VERSION,
@@ -112,3 +113,25 @@ def test_shell_feedback_matches_reported_operands_and_checks_the_workspace(tmp_p
     (workspace / "chess/engine").mkdir(parents=True)
     observed = shell_workspace_feedback(command, payload, workspace, [str(workspace)])
     assert observed["workspace_path_hints"] == [{"path": "chess/tests with spaces", "suggested_path": "tests with spaces"}]
+
+
+def test_compiler_feedback_keeps_only_complete_scoped_source_locations(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "engine.cpp").touch()
+    outside = tmp_path / "outside.cpp"
+    outside.touch()
+    (workspace / "link.cpp").symlink_to(outside)
+    failed = {"returncode": 1, "stderr": "preview only", "timed_out": False}
+    prefix = (f"link.cpp:3: error: outside\n{outside}:3: error: also outside\n"
+              "engine.cpp:5: warning: ignore\nengine.cpp:123456789: error: overflow\n"
+              "engine.cpp:7:4: error: repair\nengine.cpp:7:4: error: duplicate\n"
+              "engine.cpp:8: error: incomplete").encode()
+    expected = [{"path": "engine.cpp", "line": 7, "column": 4}]
+    retained = {"stderr": prefix}
+    command = "g++ -std=c++20 -fsyntax-only engine.cpp"
+    assert compiler_error_locations(command, failed, workspace, [str(workspace)], retained_prefixes=retained) == expected
+    assert compiler_error_locations(command + " >> output", failed, workspace, [str(workspace)],
+                                    retained_prefixes=retained) == []
+    assert valid_compiler_locations(expected)
+    assert not valid_compiler_locations([{**expected[0], "path": "subdir/./engine.cpp"}])

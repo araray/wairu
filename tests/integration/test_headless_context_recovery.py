@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -674,6 +675,97 @@ next_main()
         read = by_sequence[page["result_sequence"]]
         assert read["events"][0]["saved_text_page"] == page and "Historical bytes" in format_watch_record(read)
         assert all(private not in json.dumps([timeline, watched]) for private in ("source.txt", "ORIGINAL-MIDDLE", "CHANGED"))
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["direct", "foreground"])
+def test_compiler_location_survives_clipped_output_and_restart(tmp_path, managed):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    compiler = shutil.which("g++")
+    if not entry.is_file() or not compiler:
+        pytest.skip("Requires the installed Wairu NEXT entry point and g++")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "engine.cpp").write_text("int score() {\n    return unopened_position;\n}\n")
+    command = f"{shlex.quote(compiler)} -std=c++20 -fsyntax-only -fdiagnostics-color=never engine.cpp"
+    build = {"command": command, "output_tail_lines": 1}
+    verifier = f"{command} -Wall"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            request = len(self.requests)
+            if request == 1:
+                return "build", "run_command", build
+            if request == 2:
+                _, feedback = fixture.native_feedback(messages, "build")
+                header, preview = feedback[1].split("--- stderr ---", 1)
+                assert "Exit code: 1" in header
+                assert "engine.cpp:2:12" in header and "read_file_lines" in header
+                assert "engine.cpp:2:12" not in preview
+                return "inspect", "read_file_lines", {"path": "engine.cpp", "offset": 2, "limit": 1}
+            if request == 3:
+                _, feedback = fixture.native_feedback(messages, "inspect")
+                assert "return unopened_position;" in feedback[1]
+                return "edit", "edit_file", {
+                    "path": "engine.cpp", "edits": [{"old": "return unopened_position;", "new": "return 0;"}],
+                }
+            if request == 4:
+                return "verify", "run_command", {**build, "command": verifier}
+            assert request == 5
+            _, feedback = fixture.native_feedback(messages, "verify")
+            assert "Exit code: 0" in feedback[1] and "Compiler error locations" not in feedback[1]
+            return "The corrected source compiles."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and step == 0 and body.get('executed'):
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
+                           .replace('[providers.deepseek]', '[providers.openrouter]') +
+                           ("\n[wairu.plugins.shell]\nmanaged_foreground=true\n" if managed else ""))
+        common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--model", f"openrouter:{fixture.MODEL}",
+                  "--allowed-tools", "run_command,edit_file,read_file_lines"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "--require-check", verifier,
+                             "--check-tail-lines", "1", "-p", "Find and repair the compiler error."], env, workspace, 45,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (output, error, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        [record] = turn.results.values()
+        result = record["result"]
+        assert result["result"]["compiler_locations"] == [{"path": "engine.cpp", "line": 2, "column": 12}]
+        assert ("job_id" in result["result"]) is managed
+        artifact_id = result["output_artifacts"]["stderr"]["artifact_id"]
+        (turn.output_directory / (artifact_id.replace("-", "") + ".bin")).rename(tmp_path / artifact_id)
+        code, expired, output, error = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 60)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 5, (output, error, script.failures)
+        result = json.loads(output.splitlines()[-1])["result"]
+        assert result["required_check"]["status"] == "passed"
+        assert (workspace / "engine.cpp").read_text() == "int score() {\n    return 0;\n}\n"
 
 
 @pytest.mark.parametrize(("reopen", "reader"), [
