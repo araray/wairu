@@ -405,15 +405,14 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     task_found = opening or task_index != len(messages)
     eligible = task_found and len(ids) > len(old) and ids[:len(old)] == old
     emergency_cut = None
-    if not eligible:
-        minimum = policy.get("minimum_keep_recent") if worker and native_tokenizer and not opening else None
-        if minimum is not None and minimum < policy["keep_recent"] and task_found:
-            shorter, _, _ = _select_sources(selectable, minimum - 1)
-            shorter_ids = [message.id for message in shorter]
-            if len(shorter_ids) > len(old) and shorter_ids[:len(old)] == old:
-                emergency_cut = shorter, shorter_ids
-        if emergency_cut is None and not diagnose_skip:
-            return None
+    minimum = policy.get("minimum_keep_recent") if worker and native_tokenizer and not opening else None
+    if minimum is not None and minimum < policy["keep_recent"] and task_found:
+        shorter, _, _ = _select_sources(selectable, minimum - 1)
+        shorter_ids = [message.id for message in shorter]
+        if len(shorter_ids) > len(old) and shorter_ids[:len(old)] == old:
+            emergency_cut = shorter, shorter_ids
+    if not eligible and emergency_cut is None and not diagnose_skip:
+        return None
     projected = _project_replay(messages, prior_range, active)
     # The assistant declaration in extras repeats the last saved assistant message.
     extras = options.get("extra_messages") or ()

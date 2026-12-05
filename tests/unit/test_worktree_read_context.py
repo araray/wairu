@@ -126,7 +126,8 @@ async def test_worker_rolling_uses_provider_rendered_counts_and_preserves_pendin
 
 
 @pytest.mark.asyncio
-async def test_worker_reduces_recent_retention_only_when_the_native_window_is_full():
+@pytest.mark.parametrize("completed_rounds", [1, 4])
+async def test_worker_reduces_recent_retention_only_when_the_native_window_is_full(completed_rounds):
     task = "Inspect the draft."
 
     def declaration(call):
@@ -134,12 +135,17 @@ async def test_worker_reduces_recent_retention_only_when_the_native_window_is_fu
             "id": call, "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
         }])
 
-    settled = declaration("previous")
-    old_result = Message(role=Role.TOOL, content="Long historical page. " * 100, tool_call_id="previous")
+    history = []
+    for index in range(completed_rounds):
+        call_id = f"previous-{index}"
+        history.extend([
+            declaration(call_id),
+            Message(role=Role.TOOL, content="Long historical page. " * 100, tool_call_id=call_id),
+        ])
     pending = declaration("current")
     current_result = Message(role=Role.TOOL, content="Current exact page", tool_call_id="current")
     user = Message(role=Role.USER, content=task)
-    session = ChatSession(name="Early worker", messages=[user, settled, old_result, pending])
+    session = ChatSession(name="Active worker", messages=[user, *history, pending])
     settings = {"auto": "literal", "keep_recent": 4, "rolling_threshold_tokens": 7800,
                 "rolling_tokenizer": "provider", "minimum_keep_recent": 1}
     policy = worker_compaction_policy(settings)
@@ -148,17 +154,23 @@ async def test_worker_reduces_recent_retention_only_when_the_native_window_is_fu
 
     async def measure(messages):
         assert user in messages and messages.count(pending) == 1 and current_result in messages
-        tokens = current_tokens if old_result in messages else 11_200
+        visible = sum(message in messages for message in history)
+        tokens = {0: 11_200, len(history): current_tokens}.get(visible, 27_000)
         return SimpleNamespace(input_tokens=tokens, context_window=32_768)
 
     current_tokens = 30_426
-    assert await _prepare_cut(session, rolling, None, task, "Continue.", options,
-                              worker=True, native_tokenizer=measure) is None
+    ordinary = await _prepare_cut(session, rolling, None, task, "Continue.", options,
+                                  worker=True, native_tokenizer=measure)
+    if completed_rounds > 1:
+        assert ordinary["source_ids"] == [message.id for message in history[:4]]
+        assert ordinary["after_tokens"] == 27_000
+    else:
+        assert ordinary is None
     current_tokens = 32_976
     cut = await _prepare_cut(session, rolling, None, task, "Continue.", options,
                              worker=True, native_tokenizer=measure)
-    assert cut["source_ids"] == [settled.id, old_result.id]
-    assert cut["source_digest"] == history_handoff_digest([settled, old_result])
+    assert cut["source_ids"] == [message.id for message in history]
+    assert cut["source_digest"] == history_handoff_digest(history)
     assert cut["before_tokens"] == 32_976 and cut["after_tokens"] == 11_200
     assert valid_rolling_cut({**cut, "step": 2, "store": "a" * 64}, rolling, None, worker=True)
     assert await _prepare_cut(session, rolling, None, task, "Continue.", options, worker=True) is None
