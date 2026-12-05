@@ -756,6 +756,10 @@ enabled = true
 # Cap (bytes) on files this plugin reads / base64-encodes (default 20 MiB).
 # max_bytes = 20971520
 
+# Direct speech provider and model for transcription. The active provider's
+# speech default applies when this option is absent.
+# transcription_route = "speech:whisper-large-v3-turbo"
+
 # Keep a verified private copy of generated files in the workspace artifact catalog.
 # retain_artifacts = false
 

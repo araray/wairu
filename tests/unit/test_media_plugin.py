@@ -323,6 +323,55 @@ class TestOcrTranscribe:
         # A file *path* (str), not bytes, is handed to the provider.
         assert captured["audio"] == str(f)
 
+    async def test_transcribe_uses_configured_speech_route_and_keeps_provider_segments(self, tmp_path):
+        from llmcore.models_multimodal import TranscriptionResult, TranscriptionSegment, TranscriptionWord
+
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        audio = tmp_path / "fixture.wav"
+        audio.write_bytes(b"RIFF....")
+        calls, observations = [], []
+
+        class SpeechProvider(FakeProvider):
+            async def transcribe_audio(self, path, *, model):
+                calls.append((path, model))
+                return TranscriptionResult(
+                    text="Bay 62", model=model, duration_seconds=2, segments=[TranscriptionSegment(
+                        text="Bay 62", start=0, end=2, speaker="speaker-1", words=[TranscriptionWord(
+                            word="62", start=1, end=2, probability=0.7,
+                        )],
+                    )], metadata={"private": "provider data"},
+                )
+
+        class Client(FakeLLMCore):
+            def get_available_providers(self):
+                return ["text", "speech"]
+
+            def get_provider(self, name=None):
+                return self._provider if name == "speech" else FakeProvider()
+
+        llm = Client(SpeechProvider())
+        plugin = await _make_plugin(llm, {"transcription_route": "speech:owner/whisper"})
+        text_route = ToolRoute("text", "chat")
+        with provider_tool_scope(text_route, observe_usage=lambda name, usage: observations.append((name, usage))):
+            result = await plugin.transcribe(str(audio))
+        assert result["status"] == "success" and result["configured_instance"] == "speech"
+        assert result["model"] == "owner/whisper" and result["duration_seconds"] == 2
+        assert result["segments"][0]["speaker"] == "speaker-1"
+        assert result["segments"][0]["words"][0]["probability"] == 0.7
+        assert "metadata" not in result
+        [(name, usage)] = observations
+        assert name == "transcribe" and (usage.configured_instance, usage.model) == ("speech", "owner/whisper")
+
+        with provider_tool_scope(text_route, guarded=True):
+            denied = await plugin.transcribe(str(audio))
+        assert denied["status"] == "error" and "admission" in denied["error"]
+        invalid = await _make_plugin(llm, {"transcription_route": "speech"})
+        assert (await invalid.transcribe(str(audio)))["status"] == "error"
+        unavailable = await _make_plugin(llm, {"transcription_route": "missing:owner/whisper"})
+        assert (await unavailable.transcribe(str(audio)))["status"] == "error"
+        assert calls == [(str(audio), "owner/whisper")]
+
 
 # ---------------------------------------------------------------------------
 # Generation (write, approval-gated)

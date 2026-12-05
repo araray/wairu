@@ -107,8 +107,9 @@ def _current_route() -> ToolRoute | None:
     return selection.route if selection is not None else None
 
 
-def active_tool_provider(client):
-    route = _current_route()
+def active_tool_provider(client, *, configured_route: ToolRoute | None = None):
+    turn_route = _current_route()
+    route = configured_route or turn_route
     if route is None:
         provider = client.get_provider(None)
         return provider, getattr(provider, "default_model", None)
@@ -170,10 +171,11 @@ async def provider_tool_chat(
     return text
 
 
-def record_media_provider_call(tool: str, provider: str, result) -> None:
+def record_media_provider_call(tool: str, provider: str, result, *, configured_route: ToolRoute | None = None) -> None:
     """Record a completed media endpoint call whose units are provider-specific."""
     selection = _active.get()
     if selection is not None and selection.observe_usage is not None and selection.route is not None:
+        route = configured_route or selection.route
         selection.observe_usage(tool, SimpleNamespace(
-            provider=provider, configured_instance=selection.route.instance, model=getattr(result, "model", None),
+            provider=provider, configured_instance=route.instance, model=getattr(result, "model", None),
         ))

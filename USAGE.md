@@ -9967,6 +9967,23 @@ Shell execution uses the current workspace files and the usual process
 environment. A running command follows the existing cancellation and
 recovery controls.
 
+### Choose a transcription endpoint
+
+Set the exact provider instance and speech model in the Wairu profile when
+your chat model and speech recognizer use different endpoints.
+
+```toml
+[wairu.plugins.media]
+transcription_route = "speech:whisper-large-v3-turbo"
+```
+
+Ask the agent to transcribe a local audio file with `transcribe`. The tool
+uses the configured speech route, or the active provider's speech default
+when the setting is absent. Its result includes the recognized text and any
+timings, speaker labels, and word confidence supplied by the speech provider.
+Recorded usage attributes the call to that speech instance. Budgeted turns
+require separate admission for media calls.
+
 ### Attach images in AVUI
 
 In the owning terminal, use `/image "screen detail.png"` to stage a local

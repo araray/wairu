@@ -50,6 +50,7 @@ from typing import Any, ClassVar
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
 from wairu.sessions.tool_routes import (
+    ToolRoute,
     active_tool_provider,
     provider_tool_chat,
     provider_tool_problem,
@@ -211,11 +212,11 @@ class MediaPlugin(WairuPlugin):
     # Provider / model resolution
     # ------------------------------------------------------------------
 
-    def _active_route(self) -> tuple[Any | None, str | None]:
+    def _active_route(self, configured_route: ToolRoute | None = None) -> tuple[Any | None, str | None]:
         if self._llmcore is None:
             return None, None
         try:
-            return active_tool_provider(self._llmcore)
+            return active_tool_provider(self._llmcore, configured_route=configured_route)
         except Exception as exc:
             logger.debug("media: active provider unavailable: %s", exc)
             return None, None
@@ -386,9 +387,9 @@ class MediaPlugin(WairuPlugin):
 
     @tool(
         description=(
-            "Transcribe a local audio file to text using the active provider's "
-            "speech-to-text API. Returns the transcript. Reports 'unsupported' "
-            "cleanly when the provider has no transcription."
+            "Transcribe a local audio file using the configured speech route "
+            "or the active provider. Returns the transcript and any provider "
+            "timings or speaker labels."
         ),
         risk_level="low",
         idempotent=True,
@@ -397,8 +398,16 @@ class MediaPlugin(WairuPlugin):
     )
     async def transcribe(self, path: str) -> dict[str, Any]:
         """Transcribe a local audio file via the provider STT API."""
-        provider, _ = self._active_route()
+        configured_route = None
+        if (value := self.config.get("transcription_route")) is not None:
+            instance, _, model = value.partition(":") if isinstance(value, str) else (None, None, None)
+            configured_route = ToolRoute.from_receipt({"instance": instance, "model": model})
+            if configured_route is None:
+                return {"status": "error", "error": "Set media.transcription_route to INSTANCE:MODEL"}
+        provider, model = self._active_route(configured_route)
         if provider is None:
+            if configured_route is not None and provider_tool_problem() is None:
+                return {"status": "error", "error": "The configured transcription provider is unavailable"}
             return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "transcribe_audio"):
@@ -413,7 +422,9 @@ class MediaPlugin(WairuPlugin):
             return {"status": "error", "error": str(exc)}
 
         try:
-            result = await provider.transcribe_audio(audio_path)
+            result = await provider.transcribe_audio(
+                audio_path, **({"model": model} if configured_route is not None else {}),
+            )
         except NotImplementedError:
             return {
                 "status": "unsupported",
@@ -422,14 +433,25 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"transcription failed: {exc}"}
 
-        record_media_provider_call("transcribe", pname, result)
-        return {
+        record_media_provider_call("transcribe", pname, result, configured_route=configured_route)
+        report = {
             "status": "success",
             "path": str(path),
             "provider": pname,
             "text": str(getattr(result, "text", "") or ""),
             "language": getattr(result, "language", None),
         }
+        if configured_route is not None:
+            report["configured_instance"] = configured_route.instance
+        if model_used := getattr(result, "model", None):
+            report["model"] = model_used
+        if (duration := getattr(result, "duration_seconds", None)) is not None:
+            report["duration_seconds"] = duration
+        from llmcore.models_multimodal import TranscriptionResult
+
+        if isinstance(result, TranscriptionResult) and result.segments:
+            report["segments"] = [segment.model_dump(mode="json", exclude_none=True) for segment in result.segments]
+        return report
 
     # ------------------------------------------------------------------
     # Generation (write — approval-gated)
