@@ -5345,9 +5345,11 @@ class ToolDispatcher:
                         continue
                 if (worker_turn and completion and not (completion.get("stream") or completion.get("tool_stream"))
                         and receipts.recoverable_provider_attempt
-                        and (provider_failure_metadata(exc) or {}).get("kind") == "transport_timeout"):
+                        and (provider_failure_metadata(exc) or {}).get("kind") in {
+                            "transport_timeout", "transport_connection",
+                        }):
                     raise UnsettledTurn(
-                        "provider_outcome_unknown", "The buffered provider request timed out without a verified reply",
+                        "provider_outcome_unknown", "The buffered provider connection ended without a verified reply",
                     ) from exc
                 raise
 

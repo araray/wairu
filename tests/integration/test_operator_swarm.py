@@ -467,7 +467,8 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
-def test_buffered_provider_timeout_keeps_worker_feedback_for_an_authorized_retry(tmp_path):
+@pytest.mark.parametrize("failure", ["timeout", "disconnect"])
+def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retry(tmp_path, failure):
     from benchmarks import replacement
 
     workspace = tmp_path / "work"
@@ -486,6 +487,8 @@ def test_buffered_provider_timeout_keeps_worker_feedback_for_an_authorized_retry
             if not self.held.is_set():
                 def hold():
                     self.held.set()
+                    if failure == "disconnect":
+                        return None  # Close before sending response headers.
                     self.release.wait(30)
                     return "Reply arrived after timeout. GOAL_COMPLETE"
                 return hold
