@@ -10,13 +10,15 @@ import os
 import sqlite3
 import random
 import stat
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager  # closing still guards read-only opens
+from contextlib import closing, contextmanager, nullcontext  # closing still guards read-only opens
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from wairu.config import get_user_data_dir
 from wairu.sessions.conversation_index import install_conversation_index
@@ -24,6 +26,18 @@ from wairu.sessions.conversation_index import install_conversation_index
 _VERSION = 1
 _BUSY_CODES = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 _DEFAULT_WRITE_TIMEOUT = 5.0
+_writer_locks = WeakValueDictionary()
+_writer_locks_guard = threading.Lock()
+
+
+def _local_writer_lock(path: Path):
+    """Keep in-process writers from competing for SQLite's single writer slot."""
+    key = path.parent.resolve() / path.name
+    with _writer_locks_guard:
+        lock = _writer_locks.get(key)
+        if lock is None:
+            lock = _writer_locks[key] = threading.RLock()
+        return lock
 
 
 def _is_contention(exc: BaseException) -> bool:
@@ -115,14 +129,18 @@ class SessionJournal:
         if default_caller:
             timeout = _DEFAULT_WRITE_TIMEOUT
         if write:
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _create_private_database(self.path)
-            db = self._acquire_write_transaction(timeout, default_caller=default_caller)
-            try:
-                yield db
-                db.commit()
-            finally:
-                db.close()
+            # Start the SQLite contention deadline at the head of the local
+            # queue. Explicit timeouts still attempt SQLite within their own
+            # fixed acquisition window, including nonblocking observers.
+            with _local_writer_lock(self.path) if default_caller else nullcontext():
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                _create_private_database(self.path)
+                db = self._acquire_write_transaction(timeout, default_caller=default_caller)
+                try:
+                    yield db
+                    db.commit()
+                finally:
+                    db.close()
             return
         if not self.path.is_file():
             raise FileNotFoundError("No local session journal")

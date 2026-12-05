@@ -187,6 +187,26 @@ def test_durable_append_waits_out_a_bounded_write_lock_holder(tmp_path):
     assert [row["seq"] for row in journal.events("repo", "swarm", "batch")] == [1, 2]
 
 
+def test_twelve_local_writers_queue_before_starting_the_sqlite_timeout(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    append(SessionJournal(tmp_path))
+    monkeypatch.setattr(journal_module, "_DEFAULT_WRITE_TIMEOUT", 0.08)
+    start = Barrier(12, timeout=5)
+
+    def commit(index):
+        start.wait()
+        with SessionJournal(tmp_path).transaction(write=True) as db:
+            time.sleep(0.04)
+            db.execute("UPDATE streams SET tail=tail+1 WHERE id='batch'")
+
+    with ThreadPoolExecutor(max_workers=12) as workers:
+        list(workers.map(commit, range(12)))
+    with SessionJournal(tmp_path).transaction() as db:
+        assert db.execute("SELECT tail FROM streams WHERE id='batch'").fetchone()[0] == 13
+
+
 def test_reader_admission_retries_until_a_short_lock_holder_releases(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)
     append(journal)
