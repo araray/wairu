@@ -5472,6 +5472,13 @@ seat's prepared prompt and apportions the room between answer and reasoning.
 Workspace spending limits still cover the complete provider usage. Saved
 councils retain the admitted generation policy when continued.
 
+`--seat-timeout` bounds each Council seat per round. A provider transport
+has its own timeout. For a vLLM route that needs more time, set `timeout`
+under `[providers.INSTANCE]` in the selected profile as well as choosing
+the seat deadline. A seat deadline can produce `timed_out`. An earlier
+provider timeout can appear as a failed ballot with `transport_timeout`
+in its provider diagnostics. The recorded memo keeps both outcomes.
+
 Use `--structured-ballots` with direct voting routes that support JSON
 Schema in `response_format`. Set `[wairu.council] structured_ballots = true`
 to make it the profile default, or use `--prompt-ballots` to use prompt-only
