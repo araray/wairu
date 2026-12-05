@@ -3950,6 +3950,7 @@ class ToolDispatcher:
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         check_after_rejection = reserves_check and check_follows_rejected_proposal(receipts, check_step)
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
+        saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
         for _round in range(start, round_limit):
             input_changed = False
             checkpoint_round = check_reminder_enabled and _round in receipts.checkpoints
@@ -4649,12 +4650,18 @@ class ToolDispatcher:
                 llmcore_tools = None
             if limit_synthesis and _round + 1 == max_tool_rounds:
                 limit_reached = max_tool_rounds
+            # A settled successor already consumed this round's feedback.
+            # Later recorded edits may legitimately replace its file image.
+            historical_worktree_feedback = bool(
+                worker_turn and worker_turn.worker.checkout and cached and _round < saved_worker_step
+            )
             if worker_turn and worker_turn.worker.draft_check:
                 from wairu.sessions.swarm_draft_checks import with_draft_check
 
                 try:
                     round_results = await asyncio.to_thread(
                         with_draft_check, worker_turn, _round, tool_calls, round_results,
+                        historical=historical_worktree_feedback,
                     )
                 except StopBeforeDispatch:
                     raise asyncio.CancelledError(MEMBER_STOP) from None
@@ -4678,7 +4685,7 @@ class ToolDispatcher:
             )
             if feedback_messages is not None and self._context_window is not None:
                 feedback_messages[0] = self._windowed_tool_request(feedback_messages[0], raw_response, response_text)
-            if worker_turn and cached and not recovered:
+            if worker_turn and cached and not recovered and not historical_worktree_feedback:
                 if checkout := worker_turn.worker.checkout:
                     await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
                     from wairu.sessions.swarm_index import INDEX_READER

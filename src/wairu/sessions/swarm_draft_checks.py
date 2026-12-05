@@ -331,7 +331,7 @@ def verified_checkpoint(checkout, receipt, member, origin, source):
     raise ValueError("The current draft has no passing result for the selected check")
 
 
-def with_draft_check(turn, step, calls, results):
+def with_draft_check(turn, step, calls, results, *, historical=False):
     """Append bounded feedback to the last successful edit in this tool round."""
     edited = [index for index, result in enumerate(results)
               if result["tool_name"] in _EDITS and result["success"]
@@ -340,9 +340,10 @@ def with_draft_check(turn, step, calls, results):
         return results
     from wairu.sessions.swarm_reads import verify_worktree_feedback
 
-    verify_worktree_feedback(turn.worker.checkout, calls, results)
+    if not historical:
+        verify_worktree_feedback(turn.worker.checkout, calls, results)
     try:
-        check = _check_round(turn, step, [results[index]["call_id"] for index in edited])
+        check = _check_round(turn, step, [results[index]["call_id"] for index in edited], historical=historical)
     except (OSError, ValueError) as exc:
         raise UnsettledTurn("draft_check_unavailable", str(exc)) from exc
     index = edited[-1]
@@ -350,7 +351,7 @@ def with_draft_check(turn, step, calls, results):
     return [*results[:index], {**result, "result": {**result["result"], "draft_check": check}}, *results[index + 1:]]
 
 
-def _check_round(turn, step, calls):
+def _check_round(turn, step, calls, *, historical=False):
     worker = turn.worker
     checkout = worker.checkout
     manager, binding = checkout.worktrees, checkout.binding
@@ -378,14 +379,17 @@ def _check_round(turn, step, calls):
                     "SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category=?",
                     (run_id, worker.workspace, turn.id, _CATEGORY),
                 ).fetchone() else []
-            checkpoint = manager.worker_checkpoint(binding)
             if saved:
                 admitted = saved[0]["body"]
                 if (any(admitted[key] != value for key, value in request.items())
-                        or admitted["checkpoint"] != checkpoint or manager._ref(ref) != admitted["head"]):
+                        or manager._ref(ref) != admitted["head"]
+                        or (not historical and admitted["checkpoint"] != manager.worker_checkpoint(binding))):
                     raise ValueError("The admitted draft check differs from the writer's current files")
                 output = saved[1]["body"] if len(saved) == 2 else {"state": "unconfirmed", "exit_code": None}
                 return _feedback(source, run_id, admitted["head"], output, base=base)
+            if historical:
+                raise ValueError("The historical draft check could not be found")
+            checkpoint = manager.worker_checkpoint(binding)
             if base:
                 head = source["base"]
                 _check_committed_content(Path(binding["path"]), head)

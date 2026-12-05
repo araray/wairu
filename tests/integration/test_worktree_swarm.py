@@ -539,7 +539,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
-@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch"])
+@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch", "resume"])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
@@ -624,7 +624,19 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 self.failed = edit["draft_check"]
                 assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
                 assert self.failed["stdout"] == "Expected the text verified.\n"
+                if case == "resume":
+                    return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
+                                                    "new_string": "verified", "expected_revision": edit["revision"]}
                 return "Candidate ready. GOAL_COMPLETE"
+            if case == "resume":
+                first = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
+                last = json.loads(fixture.native_feedback(messages, "repair")[-1][1])
+                assert first["draft_check"] == self.failed and last["draft_check"]["state"] == "passed"
+                assert count.read_text().splitlines() == ["checked", "checked"]
+                if step == 3:
+                    return None
+                assert step == 4
+                return "Verified candidate. GOAL_COMPLETE"
             if step == 3 or (case == "follow" and step == 4):
                 prompt = messages[-1]["content"]
                 assert ("Recorded failed draft check" if limit == 1 else "still fails on the latest edited draft") in prompt
@@ -646,6 +658,10 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
+        if case == "resume":
+            config.write_text(config.read_text().replace(
+                '[providers.deepseek]\n', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\n',
+            ).replace('thinking="disabled"\n', ''))
         config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
                           f"\n[wairu.subagents]\nmax_iterations_per_child={limit}\n")
         cli = Path(sys.executable).with_name("wairu")
@@ -743,6 +759,13 @@ main()
             trace = run("swarm", "timeline", started["batch_id"])
             [entry] = [row for row in trace["worker_events"] if "base_check" in row]
             assert entry["base_check"]["run"] == script.base_check["run"] and entry["base_check"]["state"] == "failed"
+        elif case == "resume":
+            interrupted = run(*request)
+            [member] = interrupted["members"]
+            assert member["result"]["recovery_state"] == "provider_outcome_unknown"
+            assert len(script.requests) == 4
+            started = run("swarm", "resume", interrupted["batch_id"], "--generation", "1", "--member", "1",
+                          "--retry-unknown")
         else:
             started = run(*request)
         [member] = started["members"]
