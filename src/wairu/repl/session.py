@@ -673,6 +673,13 @@ class REPLSession:
                 if not draft:
                     retained_draft = ""
                     continue
+                if draft.startswith("@"):
+                    from wairu.repl.participants import participant_mention
+
+                    if mention := await participant_mention(self, draft):
+                        await self.process_input(mention)
+                        retained_draft = ""
+                        continue
                 if interactive and not draft.startswith(("/", "!")):
                     if await self._pending_recorded_turn():
                         retained_draft = user_input
@@ -750,10 +757,14 @@ class REPLSession:
 
         self._processing_input = True
         try:
+            from wairu.repl.participants import participant_mention
+
             if operator_shell and user_input.startswith("!"):
                 await self._handle_command(f"/shell {user_input[1:]}")
             elif user_input.startswith("/"):
                 await self._handle_command(user_input)
+            elif mention := await participant_mention(self, user_input):
+                await self._handle_command(mention)
             else:
                 await self._chat(user_input.rstrip())
         finally:

@@ -6064,6 +6064,29 @@ revision and role instructions alongside the explicitly chosen route.
 `/council roles --personas` lists the same choices in chat. A published
 edit or retirement blocks new admissions pinned to the earlier revision.
 
+### Invite a persona into the conversation
+
+Publish a Grimoire persona with a `conversation` mode. Its role uses the
+`wairu.participant.advice.v1` output contract, literal SYSTEM instructions,
+and an empty effect list. Use the same configured user pack as your Council
+or Swarm personas. A persona can bind a different role for each purpose.
+
+```text
+/participants personas
+/participants invite auditor persona:ID@SHA256 --route INSTANCE:MODEL --budget ID
+@auditor Which part of this migration needs a rollback test?
+/participants history @auditor
+/participants leave @auditor
+```
+
+An invitation binds a persona revision, a direct model route and a
+workspace budget. Its requests carry the question you send and the pinned
+role instructions. Wairu keeps attributed replies and usage in the
+conversation journal. Use `/participants list` to check who can answer
+and how many requests remain. The `[wairu.coordination.participants]`
+settings control membership lifetime, request count, deadlines and the
+limits for the question, reply and context preflight.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records

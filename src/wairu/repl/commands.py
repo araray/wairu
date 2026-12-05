@@ -2466,6 +2466,27 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "participants",
+        options=("ask", "history", "invite", "leave", "list", "personas"),
+        help=("Invite and address read-only personas in this conversation.\n"
+              "/participants personas    List conversation personas\n"
+              "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID\n"
+              "@NAME QUESTION    Ask an invited persona for advice\n"
+              "/participants history [@NAME]    Reopen attributed replies\n"
+              "/participants leave @NAME    Close an invitation"),
+    )
+    async def _cmd_participants(self, args: str) -> bool:
+        from wairu.repl.participants import participants_command
+
+        try:
+            response = await participants_command(self.session, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+        else:
+            console.print(Text(_escape_terminal_controls(response)))
+        return True
+
+    @command(
         "swarm",
         help=(
             "Review with parallel workers. In AVUI, /swarm opens the swarm list.\n"

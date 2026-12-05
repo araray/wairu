@@ -298,9 +298,14 @@ class WairuTuiApp(App):
             if text.startswith("/"):
                 await self._run_command(text)
             else:
-                self._begin_assistant_turn()
-                await self._session._chat(text)
-                self._flush_captured()
+                from wairu.repl.participants import participant_mention
+
+                if mention := await participant_mention(self._session, text):
+                    await self._run_command(mention)
+                else:
+                    self._begin_assistant_turn()
+                    await self._session._chat(text)
+                    self._flush_captured()
             self.refresh_status()
             await self.refresh_plan()
         except Exception as e:  # never let a turn wedge the UI

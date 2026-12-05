@@ -1,0 +1,216 @@
+"""Scoped invitations and attributed read-only advice in a Wairu conversation."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sqlite3
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from wairu.sessions.council import Seat, _ask
+from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest
+from wairu.sessions.session_redaction import redact_known_secrets
+from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+
+ADVICE = "wairu.participant.advice.v1"
+_CATEGORY = "conversation-participants"
+_ALIAS = re.compile(r"[a-z][a-z0-9_.-]{0,31}")
+
+
+def participant_alias(value):
+    name = value.removeprefix("@")
+    if not _ALIAS.fullmatch(name):
+        raise ValueError("Use a lowercase participant name with letters, digits, dots, hyphens or underscores.")
+    return name
+
+
+@dataclass
+class ParticipantState:
+    tail: int = 0
+    members: dict = field(default_factory=dict)
+    closed: set = field(default_factory=set)
+    requests: dict = field(default_factory=dict)
+    outcomes: dict = field(default_factory=dict)
+    calls: Counter = field(default_factory=Counter)
+
+    def active(self, alias, now):
+        member = self.members.get(alias)
+        if member and member["membership_id"] not in self.closed and now < member["expires_at"]:
+            return member
+        return None
+
+
+class ConversationParticipants:
+    """The journal is the source of actor, invitation, and response identity."""
+
+    def __init__(self, journal: SessionJournal, workspace: str, conversation: str, *, clock=time.time):
+        if not conversation:
+            raise ValueError("Participant commands require an open conversation.")
+        self.journal = journal
+        self.workspace = workspace
+        self.conversation = conversation
+        self.stream = contract_digest({"kind": _CATEGORY, "workspace": workspace, "conversation": conversation})[:32]
+        self.clock = clock
+
+    def _read(self, db) -> ParticipantState:
+        state = ParticipantState()
+        row = db.execute(
+            "SELECT parent, workspace, category FROM streams WHERE id=?", (self.stream,),
+        ).fetchone()
+        if row is None:
+            return state
+        if tuple(row) != (self.conversation, self.workspace, _CATEGORY):
+            raise ValueError("Participant journal belongs to a different conversation.")
+        for event in self.journal.replay_in(db, self.workspace, _CATEGORY, self.stream):
+            state.tail = event["seq"]
+            body = event["body"]
+            if event["kind"] == "participant.invited":
+                state.members[body["alias"]] = body
+            elif event["kind"] == "participant.left":
+                state.closed.add(body["membership_id"])
+            elif event["kind"] == "participant.asked":
+                state.requests[body["request_id"]] = body
+                state.calls[body["membership_id"]] += 1
+            elif event["kind"] == "participant.replied":
+                state.outcomes[body["request_id"]] = body
+        return state
+
+    def snapshot(self) -> ParticipantState:
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                return self._read(db)
+        except (FileNotFoundError, UninitializedJournal):
+            return ParticipantState()
+
+    def _append(self, db, state, command, kind, body):
+        return self.journal.append_in_transaction(
+            db, stream=self.stream, workspace=self.workspace, parent=self.conversation, category=_CATEGORY,
+            expected_tail=state.tail, command=command, kind=kind, body=body,
+        )
+
+    def invite(self, alias, persona, seat, budget, system, limits):
+        alias = participant_alias(alias)
+        with self.journal.transaction(write=True) as db:
+            state = self._read(db)
+            now = self.clock()
+            if state.active(alias, now):
+                raise ValueError(f"@{alias} is already invited. Use /participants leave @{alias} first.")
+            if sum(bool(state.active(name, now)) for name in state.members) >= limits["max_members"]:
+                raise ValueError("This conversation reached its participant limit.")
+            membership = {
+                "version": 1, "membership_id": uuid4().hex, "alias": alias,
+                "persona": persona, "seat": seat.record(), "budget": budget, "system": system,
+                "engine": "lite", "audience": "conversation", "input_scope": "explicit_question",
+                "expires_at": now + limits["ttl_seconds"], "limits": limits,
+            }
+            self._append(db, state, membership["membership_id"], "participant.invited", membership)
+            return membership
+
+    def leave(self, alias):
+        with self.journal.transaction(write=True) as db:
+            state = self._read(db)
+            member = state.active(alias, self.clock())
+            if member is None:
+                raise ValueError(f"@{alias} has no active invitation.")
+            identity = member["membership_id"]
+            self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity})
+
+    def start(self, member, question):
+        question = question.strip()
+        maximum = member["limits"]["question_chars"]
+        if not question or len(question) > maximum:
+            raise ValueError(f"Give the participant a question within {maximum} characters.")
+        if redact_known_secrets(question) != question:
+            raise ValueError("Remove credentials from the participant question.")
+        with self.journal.transaction(write=True) as db:
+            state = self._read(db)
+            self._current(state, member)
+            identity = member["membership_id"]
+            if any(row["membership_id"] == identity and key not in state.outcomes
+                   for key, row in state.requests.items()):
+                raise ValueError("This participant has an unsettled request. Inspect /participants history.")
+            if state.calls[identity] >= member["limits"]["calls"]:
+                raise ValueError("This participant used its admitted request allowance.")
+            call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
+                    "actor": "owner", "question": question, "audience": "conversation"}
+            self._append(db, state, call["request_id"], "participant.asked", call)
+            return call
+
+    def _current(self, state, member):
+        if state.active(member["alias"], self.clock()) != member:
+            raise ValueError(f"The invitation for @{member['alias']} has closed.")
+
+    def permit(self, db, member, call):
+        """Fence spend admission using the same SQLite transaction as reservation."""
+        state = self._read(db)
+        self._current(state, member)
+        key = call["request_id"]
+        if state.requests.get(key) != call or key in state.outcomes:
+            raise ValueError("The participant request is no longer current.")
+
+    def finish(self, member, call, record):
+        with self.journal.transaction(write=True) as db:
+            state = self._read(db)
+            key = call["request_id"]
+            if state.requests.get(key) != call or key in state.outcomes:
+                raise ValueError("The participant request already settled or was replaced.")
+            status = record.get("status", "failed")
+            reply, clipped = None, False
+            if state.active(member["alias"], self.clock()) != member:
+                status = "invitation_closed"
+            elif status == "returned":
+                text = record.get("response")
+                if not isinstance(text, str) or not text.strip():
+                    status = "empty_response"
+                else:
+                    safe = redact_known_secrets(text).strip()
+                    maximum = member["limits"]["response_chars"]
+                    reply, clipped = safe[:maximum], len(safe) > maximum
+            message = {
+                "request_id": key, "actor": "persona", "membership_id": member["membership_id"],
+                "persona": member["persona"], "alias": member["alias"], "audience": "conversation",
+                "status": status, "text": reply, "truncated": clipped,
+                **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
+            }
+            self._append(db, state, f"reply/{key}", "participant.replied", message)
+            return message
+
+    async def ask(self, client, member, question, *, check_persona):
+        require_guarded_chat(client)
+        ledger = BudgetLedger(self.journal, self.workspace)
+        await asyncio.to_thread(check_persona)
+        call = await asyncio.to_thread(self.start, member, question)
+
+        def admit(db):
+            self.permit(db, member, call)
+            check_persona()
+
+        try:
+            guard = await asyncio.to_thread(
+                ledger.bind, member["budget"], f"participant/{self.stream}/{call['request_id']}",
+                attempt_limit=1, check_admission=admit,
+            )
+            limits = member["limits"]
+            record = await _ask(
+                client, Seat.from_record(member["seat"]), call["question"], member["system"],
+                limits["timeout_seconds"], guard, output_limit=min(limits["output_tokens"], guard.output_limit),
+                generation_policy={key: limits[key] for key in (
+                    "context_preflight", "count_reasoning_tokens", "reasoning_tokens",
+                )},
+            )
+            if record["status"] == "returned":
+                try:
+                    await asyncio.to_thread(check_persona)
+                except ValueError:
+                    record = {**record, "status": "persona_unavailable"}
+        except asyncio.CancelledError:
+            await asyncio.to_thread(self.finish, member, call, {"status": "cancelled"})
+            raise
+        except (ValueError, OSError, sqlite3.Error):
+            await asyncio.to_thread(self.finish, member, call, {"status": "failed"})
+            raise
+        return await asyncio.to_thread(self.finish, member, call, record)

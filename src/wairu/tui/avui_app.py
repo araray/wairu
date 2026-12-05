@@ -1148,7 +1148,7 @@ class WairuAvui:
             action.add_done_callback(self.member_actions.discard)
         elif command and not command.startswith("/"):
             if ((self.turn is None or self.turn.done()) and not self._inspection_open() and not self._queue_busy()
-                    and (callable(getattr(self.session, "_pending_recorded_turn", None))
+                    and (command.startswith("@") or callable(getattr(self.session, "_pending_recorded_turn", None))
                          or self._staged_images()
                          or getattr(self.session, "needs_model_selection", False) is True)):
                 if self.inspection is not None and not self.inspection.done():
@@ -1234,6 +1234,20 @@ class WairuAvui:
 
         image_draft = skill_args is None and bool(self._staged_images())
         try:
+            if skill_args is None and draft.lstrip().startswith("@"):
+                from wairu.repl.participants import participant_mention
+
+                if mention := await participant_mention(self.session, draft.lstrip()):
+                    if image_draft:
+                        done(False, "Participant questions take text. Clear the staged images before sending.")
+                        return
+                    if self._closing or self.composer.value != draft or not self.composer.submission_pending:
+                        done(False, "The participant draft changed.")
+                        return
+                    self._append(TranscriptRole.USER, draft)
+                    self.turn = asyncio.create_task(self._process(mention))
+                    done(True, "")
+                    return
             check = getattr(self.session, "_pending_recorded_turn", None)
             pending = await check() if callable(check) else None
         except (OSError, ValueError, sqlite3.Error):

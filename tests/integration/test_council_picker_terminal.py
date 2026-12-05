@@ -1348,6 +1348,58 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     assert len(calls) == len(balance["attempts"]) == 2 and balance["held"] == 0
 
 
+def test_terminal_owner_addresses_a_persona_with_scoped_context_and_recorded_usage(tmp_path, council_http):
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.participants import ADVICE, ConversationParticipants
+
+    pack = tmp_path / "participants-pack"
+    pack.mkdir()
+    GrimoireRepo.load(pack).write_spell(Spell(
+        id="review/rollback", name="Rollback adviser", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Call out reversibility and evidence gaps.")],
+    ))
+    persona = Grimoire(pack).persona_catalog().publish_persona(PersonaDraft.model_validate({
+        "display_name": "Rollback adviser",
+        "modes": [{"purpose": "conversation", "role_id": "review/rollback", "output": ADVICE}],
+    }), operation_id="publish")
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+    budget = council_http.cli("budget", "create", "--usd", "1", "--max-output-tokens", "512")["budget_id"]
+    selector = f"persona:{persona.persona_id}@{persona.sha256}"
+    invitation = f"/participants invite auditor {selector} --route aa-kimi:moonshot-v1-8k --budget {budget}"
+    question = "Which part of the migration is hard to reverse?"
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"],
+        council_http.env,
+        [
+            (b"Enter sends", (invitation + "\r").encode()),
+            (b"Invited @auditor", ("@auditor " + question + "\r").encode()),
+            (b"Use incremental changes.", b"/participants leave @auditor\r"),
+            (b"left this conversation", b"@auditor Should this send again?\r"),
+            (b"no active invitation", b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(30, 120), line_input=False,
+    )
+    [(path, wire)] = council_http.calls
+    assert path == "/east/v1/chat/completions"
+    assert [row["role"] for row in wire["messages"]] == ["system", "user"]
+    assert "Call out reversibility and evidence gaps." in wire["messages"][0]["content"]
+    assert wire["messages"][1]["content"] == question and not wire.get("tools")
+    saved = ConversationParticipants(SessionJournal(tmp_path / ".local/share/wairu/journal"), str(tmp_path), "owner").snapshot()
+    [reply] = saved.outcomes.values()
+    assert reply["actor"] == "persona" and reply["persona"]["sha256"] == persona.sha256
+    assert reply["audience"] == "conversation" and reply["status"] == "returned"
+    settled = council_http.cli("budget", "show", budget, "--attempts")
+    assert len(settled["attempts"]) == 1 and settled["held"] == 0
+
+
 def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

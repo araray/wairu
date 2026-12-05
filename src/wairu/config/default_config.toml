@@ -404,6 +404,19 @@ council_tool_option_chars = 256
 council_tool_max_findings = 16
 council_tool_finding_chars = 512
 
+[wairu.coordination.participants]
+max_members = 8
+calls = 12
+ttl_seconds = 7200
+timeout_seconds = 120
+question_chars = 4096
+response_chars = 4096
+history_entries = 20
+output_tokens = 2048
+count_reasoning_tokens = false
+reasoning_tokens = 2048
+context_preflight = true
+
 # -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------

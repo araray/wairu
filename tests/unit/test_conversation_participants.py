@@ -1,0 +1,61 @@
+import pytest
+
+from wairu.sessions.council import Seat
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.participants import ConversationParticipants
+
+
+def test_participant_admission_and_reply_are_fenced_to_the_live_membership(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    now = 10
+    host = ConversationParticipants(journal, str(tmp_path), "owner", clock=lambda: now)
+    assert not host.snapshot().members and not journal.path.exists()
+    persona = {"id": "fixture-persona", "name": "Migration reviewer", "revision": 1}
+    seat = Seat.from_spec("reviewer=fixture:model")
+    limits = {"max_members": 1, "ttl_seconds": 50, "calls": 2, "question_chars": 60, "response_chars": 16}
+    first = host.invite("reviewer", persona, seat, "budget", "Read-only advice.", limits)
+    with pytest.raises(ValueError, match="participant limit"):
+        host.invite("another", persona, seat, "budget", "Read-only advice.", limits)
+    call = host.start(first, "Review the migration.")
+    assert call["actor"] == "owner"
+    with pytest.raises(ValueError, match="unsettled request"):
+        host.start(first, "One more question.")
+    with journal.transaction(write=True) as db:
+        host.permit(db, first, call)
+    host.leave("reviewer")
+    with journal.transaction(write=True) as db, pytest.raises(ValueError, match="invitation.*closed"):
+        host.permit(db, first, call)
+    withheld = host.finish(first, call, {"status": "returned", "response": "An answer from an expired scope."})
+    assert withheld["actor"] == "persona" and withheld["status"] == "invitation_closed" and withheld["text"] is None
+
+    second = host.invite("reviewer", {**persona, "revision": 2}, seat, "budget", "Updated advice.", limits)
+    replied = host.start(second, "Review the rollback.")
+    message = host.finish(second, replied, {"status": "returned", "response": "Read the rollback checks before proceeding."})
+    assert message["actor"] == "persona" and message["audience"] == "conversation"
+    assert message["persona"]["revision"] == 2 and message["membership_id"] != first["membership_id"]
+    assert message["text"] == "Read the rollbac" and message["truncated"]
+    resumed = ConversationParticipants(journal, str(tmp_path), "owner", clock=lambda: now)
+    assert resumed.snapshot().outcomes == {call["request_id"]: withheld, replied["request_id"]: message}
+    other = ConversationParticipants(journal, str(tmp_path), "another-conversation", clock=lambda: now)
+    assert not other.snapshot().members and not other.snapshot().outcomes
+    now += 50
+    with pytest.raises(ValueError, match="invitation.*closed"):
+        resumed.start(second, "What about a late question?")
+
+
+def test_participant_does_not_record_credentials_or_duplicate_reply(tmp_path):
+    host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    seat = Seat.from_spec("reviewer=fixture:model")
+    member = host.invite("reviewer", {"revision": 1}, seat, "budget", "Advice.", {
+        "max_members": 1, "ttl_seconds": 30, "calls": 1, "question_chars": 60, "response_chars": 80,
+    })
+    with pytest.raises(ValueError, match="credentials"):
+        host.start(member, "password=synthetic-credential")
+    assert not host.snapshot().requests
+    call = host.start(member, "Check the migration.")
+    record = {"status": "returned", "response": "token=synthetic-credential"}
+    assert host.finish(member, call, record)["text"] == "token=[REDACTED]"
+    with pytest.raises(ValueError, match="already settled"):
+        host.finish(member, call, record)
+    with pytest.raises(ValueError, match="request allowance"):
+        host.start(member, "A second question")
