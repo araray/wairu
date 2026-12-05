@@ -131,13 +131,15 @@ def test_structured_citation_lines_are_scoped_to_the_named_passage():
         assert check.is_valid({**ballot, "citations": [citation]}) is valid
 
 
-def test_line_constraints_are_canonical_only_when_admitted():
+def test_new_generation_options_are_canonical_only_when_admitted():
     legacy = council_generation_policy(structured_ballots=True, line_citations=True)
     new = council_generation_policy(structured_ballots=True, line_citations=True, settings={})
-    disabled = council_generation_policy(structured_ballots=True, line_citations=True,
-                                         settings={"constrain_line_citations": False})
-    assert new == {**legacy, "constrain_line_citations": True}
+    disabled = council_generation_policy(structured_ballots=True, line_citations=True, settings={
+        "constrain_line_citations": False, "reserve_output_context": False,
+    })
+    assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True}
     assert disabled == legacy
+    assert "reserve_output_context" not in council_generation_policy(context_preflight=False, settings={})
     assert council_generation_policy(**legacy) == legacy
     assert council_generation_policy(**new) == new
 

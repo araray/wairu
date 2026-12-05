@@ -398,6 +398,8 @@ max_output_tokens = 15000
 count_reasoning_tokens = false
 reasoning_tokens = 4096
 context_preflight = true
+# Reserve the fitted generation allowance in direct seat context preparation.
+reserve_output_context = true
 # Ask supported direct routes to decode votes against Wairu's ballot schema.
 structured_ballots = false
 # Let voters cite a numbered row from an admitted source passage.

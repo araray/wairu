@@ -5515,6 +5515,10 @@ the answer allowance for both kinds of tokens. The roster preview shows the
 mode and requested limits for each seat. When the configured vLLM endpoint
 exposes its tokenizer, Wairu sizes the generation to the room left by the
 seat's prepared prompt and apportions the room between answer and reasoning.
+For direct seats without a spending guard, Wairu uses the fitted total as
+llmcore's context reserve and keeps the complete persona instructions and
+brief together. Set `reserve_output_context = false` under `[wairu.council]`
+to use the ordinary llmcore reserve. The Python API accepts the same switch.
 Workspace spending limits still cover the complete provider usage. Saved
 councils retain the admitted generation policy when continued.
 

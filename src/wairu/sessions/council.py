@@ -267,7 +267,7 @@ def council_parallelism(value=None, *, settings=None):
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
-                              constrain_line_citations=None):
+                              constrain_line_citations=None, reserve_output_context=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -283,14 +283,18 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         # Journal replay also calls this function. An older admission without
         # the explicit setting must keep its original decoder schema.
         constrain = settings is not None and configured["constrain_line_citations"]
+    reserve = reserve_output_context
+    if reserve is None:
+        reserve = settings is not None and configured["reserve_output_context"]
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain)):
-        raise ValueError("Council reasoning, preflight, structured ballot and line citation switches must be boolean")
+    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve)):
+        raise ValueError("Council generation policy switches must be boolean")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
             "context_preflight": preflight, **({"structured_ballots": True} if structured else {}),
             **({"line_citations": True} if lines else {}),
-            **({"constrain_line_citations": True} if structured and lines and constrain else {})}
+            **({"constrain_line_citations": True} if structured and lines and constrain else {}),
+            **({"reserve_output_context": True} if preflight and reserve else {})}
 
 
 def _require_ballot_routes(llm, seats, generation_policy):
@@ -328,17 +332,25 @@ def _seat_generation(llm, seat, output_limit, policy, workspace_limit=None):
             "answer_token_allowance": total - reasoning}
 
 
-async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None):
+async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None, reserve_output=False):
     """Check the independently prepared brief and fit native generation to the remaining window."""
     from llmcore.exceptions import ContextLengthError, ProviderError
     from llmcore.models import Message, Role
 
     preview = getattr(llm, "preview_context_for_chat", None)
-    if seat.pool_name or not callable(preview) or "local_only" not in inspect.signature(preview).parameters:
+    if seat.pool_name or not callable(preview):
         return generation, None
+    preview_parameters = inspect.signature(preview).parameters
+    if "local_only" not in preview_parameters:
+        return generation, None
+    reserve_output = (reserve_output and "response_token_reserve" in preview_parameters
+                      and "response_token_reserve" in inspect.signature(llm.chat_with_usage).parameters)
     instance = seat.instance or seat.provider
+    # Measure intact instructions with only the minimum generation space.
+    # Use the same discoverable model window as dispatch, even on a cold route.
     prepared = await preview(brief, provider_name=instance, model_name=seat.model,
-                             system_message=system, local_only=True, enable_rag=False)
+                             system_message=system, local_only=not reserve_output, enable_rag=False,
+                             **({"response_token_reserve": 1} if reserve_output else {}))
     messages = [Message.model_validate(row) for row in prepared["prepared_messages"]]
     if ((system and not any(m.role == Role.SYSTEM and m.content == system for m in messages))
             or not any(m.role == Role.USER and m.content == brief for m in messages)):
@@ -363,13 +375,19 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
                             "context_window": exact.context_window}
     window = evidence["context_window"]
     input_tokens = evidence["input_tokens"]
-    remaining = window - input_tokens - (prepared.get("safety_margin_tokens") or 0)
+    margin = prepared.get("safety_margin_tokens") or 0
+    remaining = window - input_tokens - margin
+    if reserve_output:
+        # The request must also fit llmcore's mandatory-context packing.
+        remaining = min(remaining, prepared["max_tokens_for_model"] - prepared["final_token_count"] - margin)
     if remaining < 1:
         raise ContextLengthError(seat.model, limit=window, actual=input_tokens)
     total = min(remaining, generation["max_output_tokens"])
     if generation["reasoning"] == "separate":
         reasoning = generation["reasoning_tokens"] * total // generation["max_output_tokens"]
         generation = {**generation, "reasoning_tokens": reasoning, "answer_token_allowance": total - reasoning}
+    if reserve_output:
+        evidence["response_token_reserve"] = total
     return {**generation, "max_output_tokens": total}, evidence
 
 
@@ -833,7 +851,10 @@ async def _ask(
                                               guard.output_limit if guard is not None else None)
                 if generation_policy and generation_policy["context_preflight"]:
                     generation, context = await asyncio.wait_for(
-                        _size_seat_generation(llm, seat, brief, system, generation, response_format=response_format),
+                        _size_seat_generation(
+                            llm, seat, brief, system, generation, response_format=response_format,
+                            reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
+                        ),
                         timeout=seat_seconds,
                     )
                     if context is not None:
@@ -841,6 +862,8 @@ async def _ask(
                 if generation_policy:
                     record["generation"] = generation
                 output_options = {_output_cap_parameter(llm, seat): generation["max_output_tokens"]}
+                if reserve := record.get("request_context", {}).get("response_token_reserve"):
+                    output_options["response_token_reserve"] = reserve
                 if generation["reasoning"] == "separate":
                     output_options["thinking_token_budget"] = generation["reasoning_tokens"]
                 if response_format is not None:
@@ -1193,6 +1216,7 @@ async def deliberate(
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
     constrain_line_citations: bool | None = None,
+    reserve_output_context: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
 ) -> dict:
@@ -1291,14 +1315,15 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        constrain_line_citations,
+        constrain_line_citations, reserve_output_context,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
     generation_policy = (previous.opened.get("generation_policy") if previous else
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
-                                                   constrain_line_citations=constrain_line_citations)
+                                                   constrain_line_citations=constrain_line_citations,
+                                                   reserve_output_context=reserve_output_context)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
     if line_citations and source_packet:

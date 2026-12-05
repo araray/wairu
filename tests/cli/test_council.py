@@ -228,8 +228,9 @@ async def test_interactive_council_tool_uses_the_inspected_preset_budget_and_con
 
 @pytest.mark.parametrize("structured_ballots", [False, True])
 @pytest.mark.parametrize("rendered_tokenizer", [False, True])
+@pytest.mark.parametrize("reserve_output_context", [False, True])
 def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
-    tmp_path, monkeypatch, structured_ballots, rendered_tokenizer,
+    tmp_path, monkeypatch, structured_ballots, rendered_tokenizer, reserve_output_context,
 ):
     from llmcore.models import Message, Role
 
@@ -250,17 +251,27 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
         def get_provider(self, name):
             return NativeProvider()
 
-        async def preview_context_for_chat(self, brief, *, system_message, local_only, **options):
-            assert local_only and options["enable_rag"] is False
+        async def preview_context_for_chat(self, brief, *, system_message, local_only,
+                                           response_token_reserve=None, **options):
+            assert local_only == (not reserve_output_context) and options["enable_rag"] is False
+            assert response_token_reserve == (1 if reserve_output_context else None)
             count = 1500 if options["model_name"] == "m1" else 3000
             return {"prepared_messages": [Message(role=Role.SYSTEM, content=system_message).model_dump(),
                                           Message(role=Role.USER, content=brief).model_dump()],
                     "final_token_count": count, "max_tokens_for_model": 12000}
 
+        async def chat_with_usage(self, message, *, response_token_reserve=None, **kwargs):
+            if response_token_reserve is not None:
+                kwargs["response_token_reserve"] = response_token_reserve
+            return await super().chat_with_usage(message, **kwargs)
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     profile = tmp_path / "council.toml"
-    profile.write_text("[wairu.council]\nstructured_ballots = true\n")
+    profile.write_text(
+        "[wairu.council]\nstructured_ballots = true\n"
+        f"reserve_output_context = {str(reserve_output_context).lower()}\n"
+    )
     (tmp_path / "first.txt").write_text("Evidence for the first seat only.\n\nOne more observation.\n")
     (tmp_path / "second.txt").write_text("Evidence for the second seat only.\n")
     client = Client({"p:m1": ("A", "m1"), "q:m2": ("A", "m2")})
@@ -289,12 +300,21 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     assert [source["source"] for source in contexts["m2"]["source_passages"]] == ["second.txt"]
     limits = {target: (kwargs["max_tokens"], kwargs["thinking_token_budget"]) for _, target, kwargs in client.calls}
     if rendered_tokenizer:
-        assert limits == {"p:m1": (11000, 1833), "q:m2": (8000, 1333)}
+        assert limits == {"p:m1": (10500, 1750) if reserve_output_context else (11000, 1833),
+                          "q:m2": (8000, 1333)}
     else:
         assert limits == {"p:m1": (10500, 1750), "q:m2": (9000, 1500)}
     memo = json.loads(result.stdout)
     basis = "provider_tokenizer" if rendered_tokenizer else "local_estimate"
     assert [row["request_context"]["basis"] for row in memo["seats"]] == [basis, basis]
+    assert memo["generation_policy"].get("reserve_output_context", False) is reserve_output_context
+    for row in memo["seats"]:
+        target = row["requested"]
+        expected = limits[target][0] if reserve_output_context else None
+        assert row["request_context"].get("response_token_reserve") == expected
+    for _, target, kwargs in client.calls:
+        expected = limits[target][0] if reserve_output_context else None
+        assert kwargs.get("response_token_reserve") == expected
     assert memo["generation_policy"].get("structured_ballots", False) is structured_ballots
     assert memo["generation_policy"].get("constrain_line_citations", False) is numbered
     models = {"p:m1": "m1", "q:m2": "m2"}
