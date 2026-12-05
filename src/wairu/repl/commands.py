@@ -32,7 +32,15 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from wairu.repl.appearance import THEME_HELP, THEME_NAMES, THEME_OPTIONS, parse_theme_command, profile_theme, save_theme
+from wairu.repl.appearance import (
+    THEME_HELP,
+    THEME_NAMES,
+    THEME_OPTIONS,
+    avui_launch_command,
+    parse_theme_command,
+    profile_theme,
+    save_theme,
+)
 from wairu.repl.mcp_commands import MCP_HELP, MCP_OPTIONS
 from wairu.repl.schedule_commands import SCHEDULE_HELP, SCHEDULE_OPTIONS
 from wairu.repl.skill_actions import (
@@ -2911,7 +2919,8 @@ class REPLCommandHandler:
                 if action != "status":
                     text += "\nThemes · " + " · ".join(THEME_NAMES) + "\nUse /theme NAME --save to change the preference."
             else:
-                text = "Use an AVUI terminal for live selection or /theme NAME --save to store the preference."
+                text = "Use /theme NAME --save to store a theme for AVUI."
+            text += f"\nOpen AVUI to apply the palette.\n{avui_launch_command(path)}"
         except (OSError, ValueError) as exc:
             text = str(exc)
         console.print(Text(_escape_terminal_controls(text)), soft_wrap=True)

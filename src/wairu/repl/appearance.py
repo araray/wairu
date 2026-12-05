@@ -2,6 +2,7 @@
 
 from collections.abc import MutableMapping
 from pathlib import Path
+from shlex import quote
 
 from wairu.config import get_user_config_path
 from wairu.config.profile_write import update_profile
@@ -10,6 +11,11 @@ from wairu.config.resolver import read_toml
 THEME_NAMES = ("terminal", "dark", "light", "high-contrast")
 THEME_OPTIONS = (*THEME_NAMES, "auto", "list", "status", "--save")
 THEME_HELP = "Choose the AVUI palette. /theme [list|status|NAME [--save]]"
+
+
+def avui_launch_command(config_path):
+    profile = f" --config {quote(str(config_path))}" if config_path is not None else ""
+    return f"wairu{profile} run --tui-backend avui"
 
 
 def parse_theme_command(arguments):

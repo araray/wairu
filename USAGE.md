@@ -10376,6 +10376,23 @@ that is still queued.
 
 ### Choose a terminal theme
 
+Start the AVUI REPL from your Wairu environment.
+
+```sh
+wairu run --tui-backend avui
+```
+
+In the shared workspace, the launcher is
+`/av/venvs/wairu/bin/wairu`. Running `wairu-next` in a terminal also
+opens AVUI when its Python package is available. To make plain `wairu`
+open AVUI from your profile, set these interactive options.
+
+```toml
+[wairu.interactive]
+tui = true
+tui_backend = "avui"
+```
+
 In the owner or attached AVUI terminal, `/theme` opens the picker. Use the
 arrow keys to preview, Enter to apply for this terminal, S to save, and Esc
 to restore the previous palette.
@@ -10389,8 +10406,8 @@ to restore the previous palette.
 
 `auto` uses the terminal's own colors. Saved choices go to
 `[wairu.interactive].theme` in the active profile, including a profile passed
-with `--config`. The classic REPL can save the same preference for the next
-AVUI launch.
+with `--config`. In the classic REPL, `/theme NAME --save` prints the command
+to open AVUI with that profile.
 
 ### Other command forms
 
