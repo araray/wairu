@@ -7822,6 +7822,39 @@ document ingestion and grounded retrieval are controlled by `[wairu.research]`
 (see [config](#configuration-reference)). See
 [deep research below](#deep-research-details) for the research tools.
 
+`--retain-artifacts` keeps the cited Markdown report and its research evidence
+receipt in the private workspace catalog for 24 hours, subject to the shared
+artifact quota. Wairu prints the catalog ID when both snapshots are committed.
+When you also request `--output` or `--evidence-output`, those files receive
+the same bytes as the corresponding retained snapshots.
+
+From the same workspace, use the printed catalog ID to reopen the outputs.
+
+```bash
+wairu artifact list research CATALOG_ID
+wairu artifact list research CATALOG_ID --tui
+wairu artifact open research CATALOG_ID ARTIFACT_ID --expected SHA256 --offset 0 --limit 4096
+wairu artifact export research CATALOG_ID ARTIFACT_ID --expected SHA256 --output recovered.md
+```
+
+`artifact open` returns a verified byte range as base64 in JSON. Use
+`next_offset` to request the following range. `artifact export` verifies and
+recovers the whole retained byte stream to a new owner-only file. It accepts
+decision, media, research, workflow, and recorded turn artifacts. Give `--expected` the
+digest from your reviewed catalog row to pin that revision. The list, open,
+and export commands accept `--socket PATH` for a companion host in the same
+workspace. Whole-file export requires a host that supports artifact transfers.
+
+AVUI opens a formatted preview for retained Markdown reports up to 128 KiB.
+Select **View verified bytes** to inspect the source or find literal text.
+Larger reports open directly in the paged byte view.
+
+In the AVUI browser, open a retained PNG, JPEG, GIF, or WebP to see a verified
+still image. Previews use the first frame of an animation and fit the terminal.
+The preview accepts up to 20 MiB, with at most 24 million pixels and 8,192 pixels
+per side. **View verified bytes** opens the digest and byte ranges for the same
+artifact. Image previews use Pillow from the `tui` extra.
+
 #### Host-native research tools
 
 Configure a private state directory to use llmcore's host-native fetch
@@ -7872,39 +7905,6 @@ tool scope.
 [wairu.subagents]
 research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote"]
 ```
-
-`--retain-artifacts` keeps the cited Markdown report and its research evidence
-receipt in the private workspace catalog for 24 hours, subject to the shared
-artifact quota. Wairu prints the catalog ID when both snapshots are committed.
-When you also request `--output` or `--evidence-output`, those files receive
-the same bytes as the corresponding retained snapshots.
-
-From the same workspace, use the printed catalog ID to reopen the outputs.
-
-```bash
-wairu artifact list research CATALOG_ID
-wairu artifact list research CATALOG_ID --tui
-wairu artifact open research CATALOG_ID ARTIFACT_ID --expected SHA256 --offset 0 --limit 4096
-wairu artifact export research CATALOG_ID ARTIFACT_ID --expected SHA256 --output recovered.md
-```
-
-`artifact open` returns a verified byte range as base64 in JSON. Use
-`next_offset` to request the following range. `artifact export` verifies and
-recovers the whole retained byte stream to a new owner-only file. It accepts
-decision, media, research, workflow, and recorded turn artifacts. Give `--expected` the
-digest from your reviewed catalog row to pin that revision. The list, open,
-and export commands accept `--socket PATH` for a companion host in the same
-workspace. Whole-file export requires a host that supports artifact transfers.
-
-AVUI opens a formatted preview for retained Markdown reports up to 128 KiB.
-Select **View verified bytes** to inspect the source or find literal text.
-Larger reports open directly in the paged byte view.
-
-In the AVUI browser, open a retained PNG, JPEG, GIF, or WebP to see a verified
-still image. Previews use the first frame of an animation and fit the terminal.
-The preview accepts up to 20 MiB, with at most 24 million pixels and 8,192 pixels
-per side. **View verified bytes** opens the digest and byte ranges for the same
-artifact. Image previews use Pillow from the `tui` extra.
 
 ### goal
 
@@ -12333,7 +12333,7 @@ For schemas observed at the provider boundary, use the optional native trace.
 | **files** | `list_dir`, `glob`, `grep`, `read_file_lines`, `patch_file`, `edit_file` | Reads are safe; `patch_file`/`edit_file` mutate (snapshotted for `/undo`) |
 | **lsp** | `lsp` | [Configured local language servers](#navigate-code-with-a-language-server) provide live navigation and diagnostics |
 | **jobs** | `start_job`, `list_jobs`, `read_job`, `stop_job` | [Opt-in model tools](#run-commands-in-the-background) for persistent local commands |
-| **web** | `web_search`, `web_fetch` | Search routing via `[wairu.plugins.web] native_search` (`auto`/`on`/`off`) |
+| **web** | `web_search`, `web_fetch`, opted-in research tools | [Host-native research](#host-native-research-tools) or model-native routing via `[wairu.plugins.web] native_search`. |
 | **semantiscan** | `index_code`, `search_code`, `get_context` | Requires the `[rag]` extra / semantiscan installed |
 | **todos** | `todo_write`, `todo_read` | Session-scoped task list |
 | **memory** | `note_save`, `note_load`, `note_delete`, `memory_store`, `memory_recall` | `memory_store`/`memory_recall` appear only when [long-term memory](#long-term-memory) is enabled |
