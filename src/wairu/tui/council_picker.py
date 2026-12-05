@@ -43,7 +43,9 @@ from wairu.repl.route_picker import (
 from wairu.repl.startup_route import prepare_saved_worker_route, read_named_routes
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
-from wairu.sessions.council_decision import METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs
+from wairu.sessions.council_decision import (
+    MAX_COUNCIL_ROUNDS, METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs,
+)
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, require_citation_sources, scan_evidence_in_thread
@@ -390,7 +392,8 @@ class CouncilPicker:
     def choose_rounds(self):
         self.menu(
             "Number of rounds",
-            [(str(n), partial(self.set_rounds, n)) for n in (1, 2, 3)] + [("Back", self.custom)],
+            [(str(n), partial(self.set_rounds, n)) for n in range(1, MAX_COUNCIL_ROUNDS + 1)]
+            + [("Back", self.custom)],
         )
 
     def set_rounds(self, n):

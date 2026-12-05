@@ -91,6 +91,32 @@ def test_blind_council_keeps_dissent_and_unknown_usage(tmp_path, monkeypatch):
     assert provider.closed
 
 
+def test_twenty_seat_council_seals_and_reopens_five_rounds(tmp_path, monkeypatch):
+    from wairu.sessions.council_history import read_recorded_council_roster
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    seats = [f"reviewer{i}=p/m{i}" for i in range(20)]
+    outcomes = {f"p:m{i}": ("A" if i < 12 else "B", f"m{i}") for i in range(20)}
+
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, "--max-rounds", "5", "--record")
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    memo = json.loads(result.stdout)
+    assert len(memo["rounds"]) == 5 and memo["recommendation"] == "A"
+    for round_number, round_result in enumerate(memo["rounds"]):
+        assert round_result["votes"] == {"A": 12, "B": 8}
+        briefs = {call[0] for call in provider.calls[20 * round_number:20 * (round_number + 1)]}
+        brief, = briefs
+        assert len(json.loads(brief).get("previous_round", [])) == (20 if round_number else 0)
+    assert len(provider.calls) == 100
+
+    roster = read_recorded_council_roster(default_journal(), str(tmp_path), memo["council_id"])
+    assert roster.rounds == 5
+    assert [seat.name for seat in roster.seats] == [f"reviewer{i}" for i in range(20)]
+
+
 def test_unbudgeted_required_citations_keep_the_reviewed_vote_quorum(tmp_path, monkeypatch):
     from wairu.sessions.council_memo import read_council_memo
     from wairu.sessions.journal import default_journal
@@ -1106,7 +1132,7 @@ def test_invalid_moderation_discards_the_entire_agenda(tmp_path, monkeypatch, in
 
 @pytest.mark.parametrize("flags", [
     ["--facilitator", "p/mod"], ["--max-rounds", "2", "--facilitator", "missing-model"],
-    ["--question", "another question"], ["--max-rounds", "4", "--facilitator", "p/mod"],
+    ["--question", "another question"], ["--max-rounds", "9", "--facilitator", "p/mod"],
 ])
 def test_moderation_preflight_makes_no_request(tmp_path, monkeypatch, flags):
     run, provider = run_council(tmp_path, monkeypatch, SEATS, {}, *flags)

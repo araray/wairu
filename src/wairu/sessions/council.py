@@ -31,6 +31,7 @@ from wairu.sessions.council_blind import (
     validate_blind_swarm,
 )
 from wairu.sessions.council_decision import (
+    MAX_COUNCIL_ROUNDS,
     active_seats,
     council_quorum,
     decision_stage,
@@ -324,10 +325,12 @@ async def council_effort_catalogs(llm, seats, facilitator=None) -> dict:
 
 
 def council_order(value: str, facilitator: Seat | None, rounds: int) -> str:
+    if type(rounds) is not int or not 1 <= rounds <= MAX_COUNCIL_ROUNDS:
+        raise ValueError(f"Choose 1 to {MAX_COUNCIL_ROUNDS} council rounds")
     if value not in ("concurrent", "fixed", "facilitator"):
         raise ValueError("Choose concurrent, fixed or facilitator council order")
     if value == "facilitator" and (facilitator is None or rounds < 2):
-        raise ValueError("Facilitator voting order requires a facilitator and two or three rounds")
+        raise ValueError("Facilitator voting order requires a facilitator and at least two rounds")
     return value
 
 

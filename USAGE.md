@@ -5541,7 +5541,7 @@ voter can read another ballot only when it has access to all passages granted
 to that ballot's author. The private council timeline links the included or
 withheld outcome to the original return receipt.
 
-With two or three rounds and a configured facilitator, choose **Voting order →
+With two to eight rounds and a configured facilitator, choose **Voting order →
 facilitator** to let it order each follow-up. The CLI setting is `--order
 facilitator` and a preset uses `order = "facilitator"`. The first round uses the
 roster order. Later rounds use the facilitator's complete seat sequence or fall

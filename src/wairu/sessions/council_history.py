@@ -51,7 +51,7 @@ def council_preview_destinations(report):
 def read_recorded_council_roster(journal, workspace: str, source: dict | str, *, conversation=None) -> RecordedCouncilRoster:
     """Read the roster behind a closed council in the current workspace."""
     from wairu.sessions.council import Seat, council_knowledge, council_order, parse_seats
-    from wairu.sessions.council_decision import council_quorum, method_rounds
+    from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS, council_quorum, method_rounds
     from wairu.sessions.council_memo import closed_council_row_in
     from wairu.sessions.council_roles import seat_roles
     from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
@@ -85,7 +85,7 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
         facilitator = Seat.from_spec(f"facilitator={target}") if target else None
         rounds = data["round_limit"]
         method = data.get("decision_method")
-        if type(rounds) is not int or not 1 <= rounds <= 3:
+        if type(rounds) is not int or not 1 <= rounds <= MAX_COUNCIL_ROUNDS:
             raise ValueError("Invalid round count")
         if method is not None and method_rounds(method, len(seats), facilitator is not None) != rounds:
             raise ValueError("Round count does not match decision method")

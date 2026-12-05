@@ -16,7 +16,7 @@ from wairu.sessions.council import (
     council_order,
     parse_seats,
 )
-from wairu.sessions.council_decision import council_quorum
+from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS, council_quorum
 from wairu.sessions.council_roles import seat_roles
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 
@@ -198,8 +198,8 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
         raise ValueError("A council preset needs a positive integer revision")
     if not isinstance(specs, list) or not all(isinstance(s, str) for s in specs):
         raise ValueError("Preset seats must be ordered NAME=PROVIDER/MODEL or NAME=pool:NAME strings")
-    if type(rounds) is not int or not 1 <= rounds <= 3:
-        raise ValueError("A council preset runs one to three rounds")
+    if type(rounds) is not int or not 1 <= rounds <= MAX_COUNCIL_ROUNDS:
+        raise ValueError(f"A council preset runs 1 to {MAX_COUNCIL_ROUNDS} rounds")
     seats = tuple(parse_seats(specs))
     facilitator = None
     if "facilitator" in entry:

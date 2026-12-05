@@ -35,7 +35,9 @@ from wairu.sessions.council_blind import (
     freeze_blind_swarm,
     swarm_finding,
 )
-from wairu.sessions.council_decision import council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs
+from wairu.sessions.council_decision import (
+    MAX_COUNCIL_ROUNDS, council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs,
+)
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
@@ -1128,7 +1130,7 @@ async def consult_options(
             rounds = rounds if rounds is not None else 1
         if facilitator is not None:
             if rounds < 2:
-                raise ValueError("--facilitator requires --max-rounds 2 or 3")
+                raise ValueError("--facilitator requires at least two rounds")
             moderator = Seat.from_spec("facilitator=" + facilitator)
     order = selected.order if selected else council_order("concurrent" if order is None else order, moderator, rounds)
     knowledge = selected.knowledge if selected else council_knowledge(
@@ -1140,7 +1142,7 @@ async def consult_options(
     )
     pooled = any(s.pool_name for s in seats) or bool(moderator and moderator.pool_name)
     if review_between_rounds and rounds < 2:
-        raise ValueError("Review between rounds requires two or three rounds")
+        raise ValueError("Review between rounds requires at least two rounds")
     if cite_receipt and source_ref is not None:
         raise ValueError("Search receipts select verified working-tree bytes. Omit --source-ref.")
     file_passages = cite or cite_read or cite_required_reads or cite_json
@@ -2055,7 +2057,7 @@ def run(
         None,
         "--max-rounds",
         min=1,
-        max=3,
+        max=MAX_COUNCIL_ROUNDS,
         help="Later rounds see the preceding round's sealed ballots.",
     ),
     order: str | None = typer.Option(

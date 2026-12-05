@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import Counter
 
+MAX_COUNCIL_ROUNDS = 8
+
 
 def council_quorum(policy: dict, seats: list[str]) -> dict:
     """Validate a preset's quorum and freeze required seats in roster order."""
