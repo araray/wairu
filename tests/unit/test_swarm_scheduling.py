@@ -563,6 +563,36 @@ def test_group_only_schedule_releases_waiter_when_instance_leaves_group(tmp_path
         assert db.execute("SELECT state FROM swarm_slots WHERE id='waiting'").fetchone()[0] == "released"
 
 
+@pytest.mark.parametrize("track_dispatch", [False, True])
+def test_shared_only_route_without_capacity_respects_swarm_controls(tmp_path, track_dispatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch = JournalWriter(journal, "repo", "parent", "swarm")
+    journal.append(
+        workspace="repo", parent="parent", category="swarm", stream=batch.id, expected_tail=0,
+        command="1:open", kind="batch.opened",
+        body={"generation": 1, "member_control": 1, "items": ["first", "second"]},
+    )
+    scheduler.start_generation(batch.id, 1, dispatch_control=True)
+    set_dispatch_hold(journal, "repo", batch.id, 1, pause=True)
+    waiting = scheduler.bind(batch.id, 1, 1, 2000, shared_only=True)
+    waiting = replace(waiting, track_dispatch=track_dispatch)
+    assert scheduler.poll("held", waiting, "ungrouped", "chat") > 0
+    with journal.transaction() as db:
+        assert queued_before_dispatch(db, "repo", batch.id, 1)
+
+    set_dispatch_hold(journal, "repo", batch.id, 1, pause=False)
+    stopped = replace(waiting, member=2)
+    request_member_stop(journal, "repo", batch.id, 2, 1)
+    with pytest.raises(StopBeforeDispatch):
+        scheduler.poll("stopped", stopped, "ungrouped", "chat")
+
+    assert scheduler.poll("held", waiting, "ungrouped", "chat") == 0
+    with journal.transaction() as db:
+        ticket = db.execute("SELECT state,started_at FROM swarm_slots WHERE id='held'").fetchone()
+        assert tuple(ticket) == ("released", 1000 if track_dispatch else None)
+
+
 @pytest.mark.parametrize("first_route", [None, "primary", "unmapped"])
 @pytest.mark.parametrize("release", ["takeover", "cancelled"])
 def test_recorded_wait_proof_accounts_for_earlier_dispatch_on_any_route(tmp_path, first_route, release):

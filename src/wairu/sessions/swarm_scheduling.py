@@ -289,9 +289,16 @@ class RouteScheduler:
             if owner.check_admission is not None:
                 # Check the owner's fence in the same transaction as the grant.
                 owner.check_admission(db)
+            if db.execute(
+                """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
+                AND generation<=? LIMIT 1""",
+                (owner.batch, owner.member, owner.generation),
+            ).fetchone():
+                raise StopBeforeDispatch
+            held = dispatch_hold_in(db, owner.batch) is not None
             limits = capacity_limits(db, self.workspace, provider)
-            if owner.shared_only and not limits:
-                # A pool can select an instance outside the configured groups.
+            if owner.shared_only and not limits and not held:
+                # An ungrouped route can skip capacity limits after the dispatch fences pass.
                 if owner.track_dispatch:
                     # A request admitted without a limit still invalidates no-send proof.
                     db.execute(
@@ -308,18 +315,11 @@ class RouteScheduler:
                         (now, token),
                     )
                 return 0.0
-            if db.execute(
-                """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
-                AND generation<=? LIMIT 1""",
-                (owner.batch, owner.member, owner.generation),
-            ).fetchone():
-                raise StopBeforeDispatch
             db.execute(
                 """INSERT INTO swarm_routes(workspace,provider,model,capacity)
                 VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
                 (*key, _route_ceiling(db, key)),
             )
-            held = dispatch_hold_in(db, owner.batch) is not None
             db.execute(
                 """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at)
                 VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
