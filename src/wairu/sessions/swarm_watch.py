@@ -26,6 +26,7 @@ from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, r
 from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required_read_proofs_in
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.tool_outcomes import HOST_TOOL_REJECTION, valid_tool_proposal_issue
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running", "tool.result": "settled"}
@@ -66,20 +67,32 @@ def _tool_group(db, turn, boundary, *, through):
             "pending": pending[:_PENDING_LIMIT], "pending_total": len(pending)}
 
 
-def _previous_tool_group(db, turn_id, request_at, step):
+def _preceding_tool_activity(db, turn_id, request_at, step):
     if not step:
-        return None
+        return {}
     prior = db.execute("""
-        SELECT seq, json_extract(body,'$.step') AS step FROM events
+        SELECT seq, json_extract(body,'$.step') AS step,
+               json_extract(body,'$.tool_rejection.reason') AS reason,
+               json_type(body,'$.tool_rejection.repair') AS repair_type,
+               json_extract(body,'$.tool_rejection.issue.code') AS issue_code,
+               json_extract(body,'$.tool_rejection.issue.call') AS issue_call
+        FROM events
         WHERE stream=? AND seq<? AND kind IN ('attempt.settled','attempt.reconciled')
-          AND json_extract(body,'$.step')=? AND json_array_length(body,'$.calls')>0
+          AND json_extract(body,'$.step')=?
+          AND (json_array_length(body,'$.calls')>0 OR json_type(body,'$.tool_rejection')='object')
         ORDER BY seq DESC LIMIT 1
     """, (turn_id, request_at, step - 1)).fetchone()
     if prior is None:
-        return None
+        return {}
+    receipt = {"proposal_at": prior["seq"], "step": prior["step"]}
+    if prior["reason"] in ("malformed", "rejected", HOST_TOOL_REJECTION):
+        issue = {"code": prior["issue_code"], "call": prior["issue_call"]}
+        rejection = {**receipt, "reason": prior["reason"], "repair": prior["repair_type"] == "true"}
+        if valid_tool_proposal_issue(issue):
+            rejection["code"] = issue["code"]
+        return {"previous_tool_rejection": rejection}
     group = _tool_group(db, turn_id, prior, through=request_at - 1)
-    return {"proposal_at": prior["seq"], "step": prior["step"],
-            **{key: group[key] for key in ("calls", "settled", "saved_results")}}
+    return {"previous_tool_group": {**receipt, **{key: group[key] for key in ("calls", "settled", "saved_results")}}}
 
 
 def worker_activity_in(db, worker, check_source=None):
@@ -126,7 +139,7 @@ def worker_activity_in(db, worker, check_source=None):
     if kind == "attempt.started" and "step" in common:
         provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
-        previous = _previous_tool_group(db, turn_id, sequence, step)
+        previous = _preceding_tool_activity(db, turn_id, sequence, step)
         accounting = None
         if worker.budget:
             ledger = BudgetLedger(worker.journal, worker.workspace)
@@ -138,7 +151,7 @@ def worker_activity_in(db, worker, check_source=None):
                 **({"streaming": boundary["streaming"] == 1} if boundary["streaming"] in (0, 1) else {}),
                 **provider,
                 **({"openrouter_native_reply": accounting} if accounting is not None else {}),
-                **({"previous_tool_group": previous} if previous is not None else {}),
+                **previous,
                 **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
     if kind in ("attempt.settled", "attempt.reconciled") and "step" in common:
         return {**common, **_tool_group(db, turn_id, boundary, through=turn["tail"])}
@@ -327,6 +340,15 @@ def format_worker_activity(row):
         if previous := row.get("previous_tool_group"):
             details.append(f"{previous['settled']}/{previous['calls']} preceding tool results recorded")
             details.extend(f"{result['tool']} result #{result['at']}" for result in previous["saved_results"])
+        if rejection := row.get("previous_tool_rejection"):
+            label = (
+                "tool proposal reached its output limit"
+                if rejection.get("code") == "output_limit"
+                else "tool proposal rejected"
+            )
+            if rejection["repair"]:
+                details.append("correction requested")
+            details.append(f"{label} at journal #{rejection['proposal_at']}")
     elif "calls" in row:
         details.append(f"{row['settled']}/{row['calls']} tools settled")
         counts = Counter((call["tool"], call["stage"]) for call in row["pending"])

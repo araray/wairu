@@ -2740,7 +2740,9 @@ in each worker's detail. If the coordinator exits while the batch is open,
 the watch labels the last known activity and waits for a new observation.
 After the batch closes, `--once` still shows the last recorded activity for
 unfinished workers. A provider wait includes the preceding tool group's saved
-result cursors, when available. A worker left outside a selective retry keeps
+result cursors, when available. A correction request shows the preceding
+rejection receipt and identifies an output cutoff when the provider confirms it.
+A worker left outside a selective retry keeps
 its original generation and checkpoint. The saved results show what is in the
 journal. Use a recorded capture to inspect what arrived in the prepared input.
 

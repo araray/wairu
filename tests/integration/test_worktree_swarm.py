@@ -344,6 +344,8 @@ def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path,
 def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_path, monkeypatch, finish):
     import llmcore
     from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_watch import format_worker_activity, swarm_watch_snapshot
 
     origin = tmp_path / "origin"
     origin.mkdir()
@@ -375,6 +377,13 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
             self.requests, self.failures = [], []
             self.cutoff_sent = False
             self.repaired = False
+            self.read_snapshot = None
+            self.correction_snapshot = None
+
+        def watch(self):
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [stream] = list(journal.streams(str(origin), "swarm"))
+            return swarm_watch_snapshot(journal, str(origin), stream["id"])
 
         def answer(self, body):
             messages = body["messages"]
@@ -384,6 +393,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
                 revision = json.loads(pair[-1][1])["revision"]
                 if not self.cutoff_sent:
                     self.cutoff_sent = True
+                    self.read_snapshot = self.watch()
                     return cutoff_id, "patch_file", {
                         "path": "source.txt", "expected_revision": revision, "old_string": "original",
                         "new_string": "discarded edit",
@@ -392,6 +402,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
                 assert "output limit" in messages[-1]["content"]
                 assert "discarded edit" not in json.dumps(messages)
                 assert (writer / "source.txt").read_text() == "original\n"
+                self.correction_snapshot = self.watch()
                 self.repaired = True
                 return "valid-patch", "patch_file", {
                     "path": "source.txt", "expected_revision": revision, "old_string": "original",
@@ -425,6 +436,23 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
     assert member["result"]["worktree_writes"] == int(repaired)
     assert (writer / "source.txt").read_text() == ("edited\n" if repaired else "original\n")
     assert (origin / "source.txt").read_text() == "original\n"
+    [reading] = script.read_snapshot["members"]
+    read_group = reading["activity"]["previous_tool_group"]
+    assert read_group["step"] == 0 and read_group["settled"] == read_group["calls"] == 1
+    [saved_read] = read_group["saved_results"]
+    assert saved_read["tool"] == "read_file_lines" and saved_read["at"] > read_group["proposal_at"]
+    if repaired:
+        [observed] = script.correction_snapshot["members"]
+        activity = observed["activity"]
+        assert activity["phase"] == "model_request"
+        preceding = activity["previous_tool_rejection"]
+        assert preceding == {
+            "reason": "rejected", "repair": True, "code": "output_limit",
+            "step": 1, "proposal_at": preceding["proposal_at"],
+        }
+        assert preceding["proposal_at"] < activity["at"]
+        assert "tool proposal reached its output limit" in format_worker_activity(activity)[1]
+        assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
 @pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch"])
