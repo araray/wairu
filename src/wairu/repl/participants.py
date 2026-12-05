@@ -18,7 +18,7 @@ from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID\n"
-    "/participants ask @NAME QUESTION | leave @NAME"
+    "/participants ask @NAME [--reply-to REPLY_ID] QUESTION | leave @NAME"
 )
 
 
@@ -86,7 +86,8 @@ def _reply_text(result):
     if result["status"] != "returned":
         return f"{label} · {result['status'].replace('_', ' ')} · {result['request_id']}"
     suffix = "\n[Reply clipped at the admitted limit]" if result["truncated"] else ""
-    return f"{label}\n{result['text']}{suffix}"
+    relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
+    return f"{label}\nReply {result['request_id']}{relation}\n{result['text']}{suffix}"
 
 
 async def participants_command(session, arguments):
@@ -124,6 +125,12 @@ async def participants_command(session, arguments):
         return "\n\n".join(rows[-limit:]) or "No participant replies recorded."
     if verb == "ask":
         target, question = (rest.split(maxsplit=1) + ["", ""])[:2]
+        reply_to = None
+        if question.split(maxsplit=1)[:1] == ["--reply-to"]:
+            fields = question.split(maxsplit=2)
+            if len(fields) != 3:
+                raise ValueError("Use /participants ask @NAME --reply-to REPLY_ID QUESTION.")
+            _, reply_to, question = fields
         alias = participant_alias(target)
         member = state.active(alias, participants.clock())
         if member is None:
@@ -136,7 +143,9 @@ async def participants_command(session, arguments):
             if catalog.origin != member["persona"]["origin"] or current.retired:
                 raise ValueError(f"The persona for @{alias} is no longer available.")
 
-        return _reply_text(await participants.ask(_client(session), member, question, check_persona=check_persona))
+        return _reply_text(await participants.ask(
+            _client(session), member, question, check_persona=check_persona, reply_to=reply_to,
+        ))
     raise ValueError(_HELP)
 
 

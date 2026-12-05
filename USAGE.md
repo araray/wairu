@@ -6082,7 +6082,9 @@ or Swarm personas. A persona can bind a different role for each purpose.
 An invitation binds a persona revision, a direct model route and a
 workspace budget. Its requests carry the question you send and the pinned
 role instructions. Wairu keeps attributed replies and usage in the
-conversation journal. Use `/participants list` to check who can answer
+conversation journal. Use `@reviewer --reply-to REPLY_ID QUESTION` to ask
+one persona to respond to another's saved advice. The reply must come from
+this conversation. Use `/participants list` to check who can answer
 and how many requests remain. The `[wairu.coordination.participants]`
 settings control membership lifetime, request count, deadlines and the
 limits for the question, reply and context preflight.

@@ -2471,7 +2471,7 @@ class REPLCommandHandler:
         help=("Invite and address read-only personas in this conversation.\n"
               "/participants personas    List conversation personas\n"
               "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID\n"
-              "@NAME QUESTION    Ask an invited persona for advice\n"
+              "@NAME [--reply-to REPLY_ID] QUESTION    Ask an invited persona for advice\n"
               "/participants history [@NAME]    Reopen attributed replies\n"
               "/participants leave @NAME    Close an invitation"),
     )

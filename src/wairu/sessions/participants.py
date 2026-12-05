@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
 import time
@@ -119,7 +120,7 @@ class ConversationParticipants:
             identity = member["membership_id"]
             self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity})
 
-    def start(self, member, question):
+    def start(self, member, question, *, reply_to=None):
         question = question.strip()
         maximum = member["limits"]["question_chars"]
         if not question or len(question) > maximum:
@@ -137,8 +138,30 @@ class ConversationParticipants:
                 raise ValueError("This participant used its admitted request allowance.")
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
                     "actor": "owner", "question": question, "audience": "conversation"}
+            if reply_to is not None:
+                earlier = state.outcomes.get(reply_to)
+                if not earlier or earlier["status"] != "returned" or earlier["audience"] != call["audience"]:
+                    raise ValueError("Choose a published participant reply from this conversation.")
+                depth = earlier.get("reply_depth", 0) + 1
+                if depth > member["limits"]["max_reply_depth"]:
+                    raise ValueError("This reply chain reached the participant's admitted depth.")
+                call.update(reply_to=reply_to, reply_depth=depth, reply_sha256=contract_digest(earlier))
             self._append(db, state, call["request_id"], "participant.asked", call)
             return call
+
+    def _brief(self, call):
+        if "reply_to" not in call:
+            return call["question"]
+        earlier = self.snapshot().outcomes.get(call["reply_to"])
+        if earlier is None or contract_digest(earlier) != call["reply_sha256"]:
+            raise ValueError("The cited participant reply changed.")
+        return json.dumps({
+            "owner_question": call["question"],
+            "earlier_advice": {
+                "actor": earlier["actor"], "alias": earlier["alias"],
+                "request_id": earlier["request_id"], "text": earlier["text"],
+            },
+        }, ensure_ascii=False)
 
     def _current(self, state, member):
         if state.active(member["alias"], self.clock()) != member:
@@ -174,16 +197,17 @@ class ConversationParticipants:
                 "request_id": key, "actor": "persona", "membership_id": member["membership_id"],
                 "persona": member["persona"], "alias": member["alias"], "audience": "conversation",
                 "status": status, "text": reply, "truncated": clipped,
+                **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
             self._append(db, state, f"reply/{key}", "participant.replied", message)
             return message
 
-    async def ask(self, client, member, question, *, check_persona):
+    async def ask(self, client, member, question, *, check_persona, reply_to=None):
         require_guarded_chat(client)
         ledger = BudgetLedger(self.journal, self.workspace)
         await asyncio.to_thread(check_persona)
-        call = await asyncio.to_thread(self.start, member, question)
+        call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to)
 
         def admit(db):
             self.permit(db, member, call)
@@ -195,8 +219,9 @@ class ConversationParticipants:
                 attempt_limit=1, check_admission=admit,
             )
             limits = member["limits"]
+            brief = await asyncio.to_thread(self._brief, call)
             record = await _ask(
-                client, Seat.from_record(member["seat"]), call["question"], member["system"],
+                client, Seat.from_record(member["seat"]), brief, member["system"],
                 limits["timeout_seconds"], guard, output_limit=min(limits["output_tokens"], guard.output_limit),
                 generation_policy={key: limits[key] for key in (
                     "context_preflight", "count_reasoning_tokens", "reasoning_tokens",

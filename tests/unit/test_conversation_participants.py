@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from wairu.sessions.council import Seat
@@ -59,3 +61,28 @@ def test_participant_does_not_record_credentials_or_duplicate_reply(tmp_path):
         host.finish(member, call, record)
     with pytest.raises(ValueError, match="request allowance"):
         host.start(member, "A second question")
+
+
+def test_owner_can_direct_one_persona_to_answer_another_personas_recorded_advice(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    host = ConversationParticipants(journal, str(tmp_path), "owner")
+    limits = {"max_members": 2, "ttl_seconds": 30, "calls": 3, "question_chars": 80,
+              "response_chars": 100, "max_reply_depth": 1}
+    first = host.invite("reader", {"revision": 1}, Seat.from_spec("reader=fixture:model"), "budget", "Read.", limits)
+    second = host.invite("reviewer", {"revision": 2}, Seat.from_spec("reviewer=fixture:model"), "budget", "Review.", limits)
+    a = host.start(first, "What is the main risk?")
+    text = "The irreversible schema change needs verification."
+    reply = host.finish(first, a, {"status": "returned", "response": text})
+    b = host.start(second, "Challenge this advice.", reply_to=reply["request_id"])
+    assert json.loads(host._brief(b)) == {
+        "owner_question": "Challenge this advice.",
+        "earlier_advice": {"actor": "persona", "alias": "reader", "request_id": a["request_id"], "text": text},
+    }
+    later = host.finish(second, b, {"status": "returned", "response": "Verify the old reader against migrated data."})
+    assert later["reply_to"] == a["request_id"] and later["reply_depth"] == 1
+    with pytest.raises(ValueError, match="admitted depth"):
+        host.start(first, "One last response?", reply_to=later["request_id"])
+    other = ConversationParticipants(journal, str(tmp_path), "other")
+    outsider = other.invite("reader", {"revision": 1}, Seat.from_spec("reader=fixture:model"), "budget", "Read.", limits)
+    with pytest.raises(ValueError, match="from this conversation"):
+        other.start(outsider, "Can I see that advice?", reply_to=reply["request_id"])

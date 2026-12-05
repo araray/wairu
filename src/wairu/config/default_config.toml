@@ -412,6 +412,7 @@ timeout_seconds = 120
 question_chars = 4096
 response_chars = 4096
 history_entries = 20
+max_reply_depth = 4
 output_tokens = 2048
 count_reasoning_tokens = false
 reasoning_tokens = 2048
