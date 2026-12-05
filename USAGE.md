@@ -3302,7 +3302,9 @@ the model actually received. It can join pages from the same revision,
 including pages that split a long line. A worker that reports completion
 early gets the first missing position when another iteration is available.
 At the iteration limit it reports `required_read_evidence_missing` and keeps
-the partial finding. The roster and timeline show the coverage. The JSON
+the partial finding. `swarm watch`, `swarm status` and the AVUI roster show how
+many required ranges are confirmed. A range can appear as awaiting confirmation
+while the model request that carries its pages is still open. The sealed JSON
 result links the exact evidence IDs, which can be opened with
 `wairu swarm read BATCH READ_ID --member N`.
 

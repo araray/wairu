@@ -410,6 +410,22 @@ def required_read_proofs_in(db, worker):
     ]
 
 
+def pending_required_read_proofs_in(db, worker, feedback):
+    """Select unconfirmed pages linked to this worker's admitted request."""
+    if not feedback or not _read_table(db, "swarm_file_reads"):
+        return []
+    return [
+        _verified_row(row, worker.workspace, worker.batch)
+        for row in db.execute(
+            """SELECT seq,id,member,generation,body,confirmation FROM swarm_file_reads
+               WHERE batch=? AND member=? AND json_extract(body,'$.session')=? AND generation<=?
+               AND json_type(body,'$.end_position')='array' AND confirmation IS NULL
+               AND json_extract(body,'$.feedback') IN (SELECT value FROM json_each(?))""",
+            (worker.batch, worker.member, worker.session, worker.generation, feedback),
+        )
+    ]
+
+
 def inspect_read_page(journal, workspace, batch, *, member, before=None):
     if type(member) is not int or not 1 <= member <= 128 or (
         before is not None and (type(before) is not int or not 0 < before < 2**63)

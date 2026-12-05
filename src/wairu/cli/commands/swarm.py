@@ -599,6 +599,13 @@ def status(batch_id: str) -> None:
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         roster = read_swarm(journal, workspace, batch_id)
+        if any(member.get("required_reads") for member in roster["members"]):
+            from wairu.sessions.swarm_watch import observe_swarm_workers
+
+            coverage = observe_swarm_workers(journal, workspace, roster).get("read_coverage", {})
+            for member in roster["members"]:
+                if current := coverage.get(member["ordinal"]):
+                    member["read_coverage"] = current
         if receipts := batch_retries(journal, workspace, batch_id):
             roster["retry_requests"] = receipts
     except (OSError, ValueError, sqlite3.Error) as exc:

@@ -1664,9 +1664,10 @@ main()
         ]
 
 
-@pytest.mark.parametrize(("native", "interrupted"), [(False, False), (False, True), (True, False)],
-                         ids=["buffered-settled", "buffered-owner-killed", "native-settled"])
-def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native, interrupted):
+@pytest.mark.parametrize(("native", "interrupted", "with_reads"), [
+    (False, False, False), (False, True, False), (True, False, False), (False, False, True), (False, True, True),
+], ids=["buffered-settled", "buffered-owner-killed", "native-settled", "coverage-settled", "coverage-owner-killed"])
+def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native, interrupted, with_reads):
     from benchmarks import replacement
 
     entry = Path(sys.executable).with_name("wairu-next")
@@ -1675,7 +1676,16 @@ def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native
     workspace = tmp_path / "work"
     workspace.mkdir()
     entered, release = threading.Event(), threading.Event()
+    extra_entered, extra_release = threading.Event(), threading.Event()
     assignment, finding = "private buffered assignment", "private buffered finding"
+    if with_reads:
+        (workspace / "evidence.txt").write_text("private first row\nprivate second row\n")
+        manifest = tmp_path / "review.json"
+        manifest.write_text(json.dumps({
+            "description": assignment, "prompt_template": "Review {{item}}.", "items": ["two ranges"],
+            "model": f"deepseek:{replacement.MODEL}",
+            "member_required_reads": [[{"path": "evidence.txt", "start": line, "end": line} for line in (1, 2)]],
+        }))
 
     class Reviews:
         def __init__(self):
@@ -1683,17 +1693,37 @@ def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native
 
         def answer(self, body):
             assert bool(body.get("stream")) is native
+            if with_reads:
+                if replacement.native_feedback(body["messages"], "optional"):
+                    extra_entered.set()
+                    assert extra_release.wait(40)
+                    return f"{finding}. GOAL_COMPLETE"
+                feedback = replacement.native_feedback(body["messages"], "read")
+                if not feedback:
+                    return "read", "read_file_ranges", {"ranges": [
+                        {"path": "evidence.txt", "offset": line, "limit": 1} for line in (1, 2)
+                    ]}
+                result = json.loads(feedback[-1][1])
+                assert [page["lines"] for page in result["results"]] == [["1|private first row"], ["2|private second row"]]
             entered.set()
             assert release.wait(40)
+            if with_reads:
+                return "optional", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 1}
             return f"{finding}. GOAL_COMPLETE"
 
     capture = tmp_path / "watch.jsonl"
     with replacement.serve(script := Reviews()) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if with_reads:
+            with Path(flags[1]).open("a") as profile:
+                profile.write('\n[wairu.subagents]\nallow_tools=["read_file_lines","read_file_ranges"]\n'
+                              '[wairu.plugins.files]\nbatch_reads=true\n')
+            launch = ["--manifest", str(manifest)]
+        else:
+            launch = ["--task", assignment, "--model", f"deepseek:{replacement.MODEL}", "--role", ROLE]
         options = {"env": env, "cwd": workspace, "stderr": subprocess.PIPE, "start_new_session": True}
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        with subprocess.Popen([str(entry), *flags[:2], "swarm", "run", "--task", assignment,
-                               "--model", f"deepseek:{replacement.MODEL}", "--role", ROLE,
+        with subprocess.Popen([str(entry), *flags[:2], "swarm", "run", *launch,
                                *(["--stream"] if native else [])],
                               stdout=subprocess.PIPE, **options) as owner:
             try:
@@ -1721,6 +1751,16 @@ def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native
                         assert worker["activity"]["phase"] == "model_request"
                         assert worker["activity"]["streaming"] is native
                         assert worker["activity"]["instance"] == "deepseek"
+                        if with_reads:
+                            progress = {"confirmed": 0, "awaiting_confirmation": 2, "total": 2, "sealed": False}
+                            assert worker["read_coverage"] == progress
+                            code, expired, output, error = replacement.invoke(entry, ["swarm", "status", batch], env, workspace, 15)
+                            assert code == 0 and not expired, error
+                            assert json.loads(output)["members"][0]["read_coverage"] == progress
+                            from wairu.sessions.swarm_view import _read_detail, read_swarm_roster
+
+                            [inspected] = read_swarm_roster(journal, str(workspace), batch)["members"]
+                            assert "Required reads 0/2 confirmed · 2 awaiting confirmation" in _read_detail(batch, inspected, 1)
                         if interrupted:
                             owner.kill()
                             assert owner.wait(timeout=15) < 0
@@ -1734,6 +1774,16 @@ def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native
                             assert watcher.wait(timeout=10) == 130
                         else:
                             release.set()
+                            if with_reads:
+                                assert extra_entered.wait(15)
+                                code, expired, output, error = replacement.invoke(
+                                    entry, ["swarm", "watch", batch, "--once", "--json"], env, workspace, 15,
+                                )
+                                assert code == 0 and not expired, error
+                                [working] = json.loads(output)["members"]
+                                assert working["state"] == "started" and working["activity"]["phase"] == "model_request"
+                                assert working["read_coverage"] == {**progress, "confirmed": 2, "awaiting_confirmation": 0}
+                                extra_release.set()
                             assert owner.wait(timeout=20) == 0, owner.stderr.read()
                             assert watcher.wait(timeout=15) == 0, watcher.stderr.read()
                     finally:
@@ -1741,6 +1791,7 @@ def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native
                             watcher.kill()
             finally:
                 release.set()
+                extra_release.set()
                 if owner.poll() is None:
                     owner.kill()
     reported = capture.read_text()
@@ -1748,12 +1799,19 @@ def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native
     assert not final["coordinator_active"]
     if interrupted:
         assert final["state"] == "open"
-        assert final["members"] == [{key: value for key, value in worker.items() if key != "scheduling"}]
+        last = {key: value for key, value in worker.items() if key != "scheduling"}
+        if with_reads:
+            last["read_coverage"] = {**progress, "awaiting_confirmation": 0}
+        assert final["members"] == [last]
     else:
         assert final["state"] == "completed" and final["observation"] == "settled"
-        assert final["members"] == [{"member": 1, "generation": 1, "state": "completed"}]
+        completed = {"member": 1, "generation": 1, "state": "completed"}
+        if with_reads:
+            completed["read_coverage"] = {"confirmed": 2, "awaiting_confirmation": 0, "total": 2, "sealed": True}
+        assert final["members"] == [completed]
     assert assignment not in reported and finding not in reported
-    assert len(script.requests) == 1 and not script.failures
+    assert "private first row" not in reported and "evidence.txt" not in reported
+    assert len(script.requests) == (1 if not with_reads else 2 if interrupted else 3) and not script.failures
 
 
 @pytest.mark.parametrize("terminal", [True, False], ids=["reconcile-sealed", "authorize-incomplete"])

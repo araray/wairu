@@ -21,7 +21,9 @@ from wairu.sessions.recorded_provider import (
     read_first_stream_text_in,
 )
 from wairu.sessions.swarm_inbox import _stopped
+from wairu.sessions.swarm_evidence import check_required_reads, read_evidence_summary
 from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, roster_worker
+from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required_read_proofs_in
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -145,6 +147,29 @@ def worker_activity_in(db, worker, check_source=None):
     return {**common, "phase": "recovery"}
 
 
+def _worker_read_coverage(db, member, worker, activity, *, active):
+    required = member.get("required_reads")
+    if not required:
+        return None
+    if evidence := (member.get("result") or {}).get("read_evidence"):
+        return {"confirmed": read_evidence_summary(evidence)["covered"], "awaiting_confirmation": 0,
+                "total": len(required), "sealed": True}
+    proofs = required_read_proofs_in(db, worker) if worker is not None else []
+    confirmed = read_evidence_summary(check_required_reads(required, proofs))["covered"]
+    waiting = 0
+    if active and confirmed < len(required) and activity and activity["phase"] == "model_request":
+        request = db.execute("""
+            SELECT json_extract(body,'$.observe_results') FROM events
+            WHERE stream=? AND seq=? AND kind='attempt.started'
+              AND json_type(body,'$.observe_results')='array'
+        """, (activity["turn_id"], activity["at"])).fetchone()
+        pending = pending_required_read_proofs_in(db, worker, request[0]) if request else []
+        if pending:
+            observed = read_evidence_summary(check_required_reads(required, [*proofs, *pending]))
+            waiting = observed["covered"] - confirmed
+    return {"confirmed": confirmed, "awaiting_confirmation": waiting, "total": len(required), "sealed": False}
+
+
 def observe_swarm_workers(journal, workspace, roster, *, members=()):
     """Join current roster positions to generation-bound worker checkpoints."""
     batch, parent = roster["batch_id"], roster["session_id"]
@@ -163,16 +188,24 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
             if members and ordinal not in members:
                 continue
             historical = not open_batch or member.get("generation", 1) != roster["generation"]
-            if "stream_origin" not in member or member["state"] not in {"started", "stop_unconfirmed"}:
-                continue
-            if not historical and (member["state"] != "started" or _stopped(db, batch, ordinal, roster["generation"])):
-                continue
-            worker = roster_worker(journal, workspace, roster, member)
-            if activity := worker_activity_in(db, worker, member.get("draft_check")):
-                if historical:
-                    activity["historical"] = True
-                result["workers"][ordinal] = activity
+            worker, activity = None, None
+            if "stream_origin" in member:
+                visible = member["state"] in {"started", "stop_unconfirmed"} and (
+                    historical or (member["state"] == "started" and not _stopped(db, batch, ordinal, roster["generation"]))
+                )
+                needs_proofs = member.get("required_reads") and not (member.get("result") or {}).get("read_evidence")
+                if visible or needs_proofs:
+                    worker = roster_worker(journal, workspace, roster, member)
+                    if visible and (activity := worker_activity_in(db, worker, member.get("draft_check"))):
+                        if historical:
+                            activity["historical"] = True
+                        result["workers"][ordinal] = activity
+            if coverage := _worker_read_coverage(db, member, worker, activity, active=active and not historical):
+                result.setdefault("read_coverage", {})[ordinal] = coverage
     result["coordinator_active"] = active and coordinator.claimed()
+    if not result["coordinator_active"]:
+        for coverage in result.get("read_coverage", {}).values():
+            coverage["awaiting_confirmation"] = 0
     if not open_batch and result["workers"]:
         result["observation"] = "historical"
     return result
@@ -198,6 +231,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
             row["stop_requested_at"] = member["stop_requested_at"]
         if data := activity["workers"].get(ordinal):
             row["activity"] = data
+        if coverage := activity.get("read_coverage", {}).get(ordinal):
+            row["read_coverage"] = coverage
         if member.get("generation", 1) == roster["generation"] and ordinal in routing:
             phase, detail = routing[ordinal]
             row["scheduling"] = {"state": phase, "detail": detail}
@@ -301,6 +336,15 @@ def format_worker_activity(row):
     return phase, " · ".join(details)
 
 
+def format_read_coverage(coverage):
+    label = f"Required reads {coverage['confirmed']}/{coverage['total']} confirmed"
+    if waiting := coverage["awaiting_confirmation"]:
+        label += f" · {waiting} awaiting confirmation"
+    if coverage["sealed"]:
+        label += " · sealed"
+    return label
+
+
 def format_swarm_watch(snapshot):
     coordinator = "coordinator active" if snapshot["coordinator_active"] else "coordinator idle"
     lines = [f"Swarm {snapshot['batch_id'][:8]} · generation {snapshot['generation']} · "
@@ -311,6 +355,8 @@ def format_swarm_watch(snapshot):
         label = f"  Member {member['member']} · g{member['generation']} · {member['state']}"
         if member.get("output_truncated"):
             label += " · output limit reached"
+        if coverage := member.get("read_coverage"):
+            label += " · " + format_read_coverage(coverage)
         if member["state"] == "started" and snapshot["state"] != "open":
             label += " · result unconfirmed"
         if "stop_requested_at" in member:
