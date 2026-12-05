@@ -96,13 +96,15 @@ def worker_rolling_policy(opened, *, reactive=False):
     from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
 
     policy = opened.get("compaction") or {}
-    if reactive or "rolling_threshold_tokens" in policy:
+    watermarks = {f"threshold_{unit}": policy[key] for unit in _WATERMARK_UNITS
+                  if (key := f"rolling_threshold_{unit}") in policy}
+    if reactive or watermarks:
         preserve = (policy.get("rolling_read_evidence") == WORKTREE_ROLLING_READ_EVIDENCE
                     and opened.get("worker", {}).get("worktree"))
         coalesce = preserve and policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY
         return {
             "keep_recent": policy["keep_recent"],
-            **({"threshold_tokens": policy["rolling_threshold_tokens"]} if not reactive else {}),
+            **(watermarks if not reactive else {}),
             **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
@@ -490,8 +492,11 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         from wairu.sessions.required_check import required_check_annotation
 
         check_annotation = await asyncio.to_thread(required_check_annotation, receipts, commands)
-    line_formats = (True, False) if "rolling_read_evidence" in policy else (False,)
     byte_policy = "bytes" in watermarks
+    line_formats = (False,)
+    if "rolling_read_evidence" in policy:
+        # Byte pressure must keep the coordinates workers use to reopen large pages.
+        line_formats = (True,) if worker and byte_policy else (True, False)
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
     alias_repeats = not worker and byte_policy
 

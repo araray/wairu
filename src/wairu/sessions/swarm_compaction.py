@@ -11,21 +11,24 @@ from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
 HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
 STREAMING_CONTINUATION_TOKENS = 6000
+_ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 
 def _base_policy(settings):
     policy = compaction_policy(settings)
-    for setting in ("rolling_threshold_tokens", "continuation_threshold_tokens"):
+    for setting, unit in (("rolling_threshold_tokens", "token"), ("rolling_threshold_bytes", "byte"),
+                          ("continuation_threshold_tokens", "token")):
         if setting in settings:
             threshold = settings[setting]
             if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
-                raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive token threshold")
+                raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive {unit} threshold")
             policy[setting] = threshold
     if "rolling_tokenizer" in settings:
         tokenizer = settings["rolling_tokenizer"]
-        if (tokenizer not in ("local", "provider") or policy is None
-                or "rolling_threshold_tokens" not in policy):
-            raise ValueError("rolling_tokenizer must be 'local' or 'provider' with a Swarm rolling token threshold")
+        if tokenizer not in ("local", "provider") or policy is None or not _ROLLING_WATERMARKS & policy.keys():
+            raise ValueError("rolling_tokenizer needs a Swarm rolling threshold and must be 'local' or 'provider'")
+        if tokenizer == "provider" and "rolling_threshold_tokens" not in policy:
+            raise ValueError("Provider rolling tokenization needs a Swarm rolling token threshold")
         policy["rolling_tokenizer"] = tokenizer
     if "minimum_keep_recent" in settings:
         minimum = settings["minimum_keep_recent"]
@@ -45,7 +48,7 @@ def worker_compaction_policy(settings):
     policy = _base_policy(settings)
     if policy is None:
         return None
-    if "rolling_threshold_tokens" in policy or policy.get("reactive"):
+    if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
@@ -74,7 +77,7 @@ def validate_worker_compaction_policy(policy):
     if "rolling_read_evidence" in base:
         read_version = base.pop("rolling_read_evidence")
         if (type(read_version) is not int or read_version not in (ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE)
-                or ("rolling_threshold_tokens" not in base and not base.get("reactive"))):
+                or (not _ROLLING_WATERMARKS & base.keys() and not base.get("reactive"))):
             raise ValueError("Invalid recorded swarm rolling read policy")
     if type(version) is not int or version != HISTORICAL_EVIDENCE or _base_policy(base) != base:
         raise ValueError("Invalid recorded swarm compaction policy")

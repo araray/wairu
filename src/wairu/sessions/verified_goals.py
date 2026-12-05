@@ -601,9 +601,11 @@ def format_verified_goal(goal):
         if compaction := execution["authority"].get("compaction"):
             policy = compaction["policy"]
             details = [policy["auto"]]
-            for key, label in (("rolling_threshold_tokens", "rolling"), ("continuation_threshold_tokens", "continuation")):
+            for key, unit, label in (("rolling_threshold_tokens", "tokens", "rolling"),
+                                     ("rolling_threshold_bytes", "bytes", "rolling"),
+                                     ("continuation_threshold_tokens", "tokens", "continuation")):
                 if key in policy:
-                    details.append(f"{policy[key]:,} estimated tokens for {label}")
+                    details.append(f"{policy[key]:,} estimated {unit} for {label}")
             lines.append("Worker compaction · " + " · ".join(details))
         if stop := execution.get("stop"):
             lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")

@@ -3373,6 +3373,13 @@ worker's tool loop. The first request after a read still gets the exact
 result. Later requests can carry a shorter extract of that exchange while
 the saved tool receipt retains the full result.
 
+Set `rolling_threshold_bytes` to check an estimated serialized input size
+inside the same loop. Either configured threshold can initiate a cut. A cut
+must reduce every dimension over its threshold and keep the other configured
+dimensions below theirs. `swarm timeline` shows before and after byte
+estimates. `swarm compare ... --metrics` also shows measured peak HTTP bytes
+per model start and peak provider-reported prompt tokens when captured.
+
 Writable worktrees keep the full numbered pages for their owned files inside
 rolling handoffs. The page includes its saved revision. A recorded write or
 a read of a newer revision retires the older pages from that selection.

@@ -126,6 +126,36 @@ async def test_worker_rolling_uses_provider_rendered_counts_and_preserves_pendin
 
 
 @pytest.mark.asyncio
+async def test_worker_keeps_numbered_read_coordinates_above_byte_watermark():
+    task = "Inspect the source."
+    revision = "sha256:" + "a" * 64
+
+    def declaration(call):
+        return Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "id": call, "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
+        }])
+
+    result = Message(role=Role.TOOL, tool_call_id="old", content=json.dumps({
+        "path": "/repo/source.py", "revision": revision, "offset": 3, "total_lines": 20,
+        "truncated": False, "lines": ["3|" + "old evidence " * 400],
+    }))
+    pending = declaration("current")
+    current = Message(role=Role.TOOL, content="current exact lines", tool_call_id="current")
+    session = ChatSession(name="Recorded worker", messages=[Message(role=Role.USER, content=task),
+                                                            declaration("old"), result, pending])
+    policy = worker_compaction_policy({"auto": "literal", "keep_recent": 1, "rolling_threshold_bytes": 64})
+    rolling = worker_rolling_policy({"compaction": validate_worker_compaction_policy(policy)})
+    cut = await _prepare_cut(session, rolling, None, task, "Continue.",
+                             {"extra_messages": [pending, current]}, worker=True)
+    assert cut["before_bytes"] > cut["after_bytes"] > cut["watermark_bytes"] == 64
+    [read] = [row for line in cut["text"].splitlines() if line.startswith("{")
+              and (row := json.loads(line)).get("result_for") == "old"]
+    assert read["read_again"]["expected_revision"] == revision
+    assert read["read_again"]["offset"] == 3 and read["read_again"]["limit"] == 1
+    assert valid_rolling_cut({**cut, "step": 1, "store": "a" * 64}, rolling, None, worker=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("completed_rounds", [1, 4])
 async def test_worker_reduces_recent_retention_only_when_the_native_window_is_full(completed_rounds):
     task = "Inspect the draft."

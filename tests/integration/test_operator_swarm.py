@@ -1394,7 +1394,9 @@ main()
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
-def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded):
+@pytest.mark.parametrize(("unit", "low", "high"), [("tokens", 1500, 90000), ("bytes", 6000, 360000)],
+                         ids=["tokens", "bytes"])
+def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded, unit, low, high):
     from benchmarks import replacement
 
     from wairu.plugins.text_edits import file_revision
@@ -1475,7 +1477,7 @@ main()
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
         original = profile.read_text() + '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
-        profile.write_text(original + "rolling_threshold_tokens=1500\n")
+        profile.write_text(original + f"rolling_threshold_{unit}={low}\n")
         common = [*flags[:2], "swarm"]
         entry = Path(sys.executable).with_name("wairu")
         budget = []
@@ -1498,7 +1500,7 @@ main()
         [cut] = [row for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
                  if row["kind"] == WORKER_COMPACTION_EVENT]
         assert cut["body"]["step"] == 2 and not cut["body"]["retain_assignment"]
-        profile.write_text(original + "rolling_threshold_tokens=90000\n")
+        profile.write_text(original + f"rolling_threshold_{unit}={high}\n")
         trace_dir = tmp_path / "worker-traces"
         command = ["resume", batch["id"], "--generation", "1", "--member", "1", "--trace-dir", str(trace_dir)]
         code, expired, output, error = replacement.invoke(entry, [*common, *command], env, workspace, 40)
@@ -1506,7 +1508,7 @@ main()
         resumed = json.loads(output)
         assert resumed["state"] == "completed" and len(script.requests) == 3
         assert script.handoff == cut["body"]["text"] and not script.failures
-        assert cut["body"]["after_tokens"] < cut["body"]["watermark_tokens"] < cut["body"]["before_tokens"]
+        assert cut["body"][f"after_{unit}"] < cut["body"][f"watermark_{unit}"] < cut["body"][f"before_{unit}"]
         rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
         assert [row["seq"] for row in rows if row["kind"] == WORKER_COMPACTION_EVENT] == [cut["seq"]]
         assert [row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started"][-1] == cut["seq"]
@@ -1521,10 +1523,10 @@ main()
         assert code == 0 and not expired, error
         timeline = json.loads(output)["worker_events"]
         [projected] = [row for row in timeline if row["kind"] == WORKER_COMPACTION_EVENT]
-        assert projected["sequence"] == cut["seq"] and projected["after_tokens"] == cut["body"]["after_tokens"]
+        assert projected["sequence"] == cut["seq"] and projected[f"after_{unit}"] == cut["body"][f"after_{unit}"]
         assert script.handoff not in output.decode()
         script.following = True
-        profile.write_text(original + "threshold=0.001\nrolling_threshold_tokens=1500\n")
+        profile.write_text(original + f"threshold=0.001\nrolling_threshold_{unit}={low}\n")
         follow = ["follow", resumed["members"][0]["agent_id"], follow_task]
         code, expired, output, error = replacement.invoke(entry, [*common, *follow], env, workspace, 40)
         assert code == 0 and not expired, (error, script.failures)
@@ -1540,8 +1542,15 @@ main()
         assert left["host_requests"] == 3 and right["host_requests"] == 1
         assert right["worker"]["batch"] == batch["id"] and right["worker"]["generation"] == 2 and right["origin"] == 1
         assert all(row["provider_usage"]["prompt_tokens"] == 20 for side in (left, right) for row in side["requests"])
-        assert right["requests"][0]["rolling_cut"]["sequence"] == cut["seq"]
+        selected_cut = right["requests"][0]["rolling_cut"]
+        assert selected_cut["sequence"] == cut["seq"]
+        assert selected_cut[f"after_{unit}"] == cut["body"][f"after_{unit}"]
         assert metrics["deltas"]["provider_input_tokens"] == -40
+        assert metrics["deltas"]["peak_provider_input_tokens"] == 0
+        for side in (left, right):
+            wire = [row["request_bytes"] for row in side["requests"] if row["request_bytes"] is not None]
+            sample = side["measurements"]["peak_request_bytes"]
+            assert sample == {"value": max(wire) if wire else None, "measured": len(wire), "possible": side["host_requests"]}
 
 
 def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path):

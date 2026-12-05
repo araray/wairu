@@ -15,10 +15,12 @@ from wairu.sessions.usage import format_token_sources
 _REQUEST_LIMIT = 12
 _METRICS = (
     ("provider_input_tokens", "Provider input tokens"),
+    ("peak_provider_input_tokens", "Peak provider input tokens"),
     ("provider_output_tokens", "Provider output tokens"),
     ("provider_fees_usd", "Provider fees (USD)"),
     ("estimated_cost_usd", "Estimated cost (USD)"),
     ("request_bytes", "HTTP request bytes"),
+    ("peak_request_bytes", "Peak HTTP bytes per model start"),
     ("peak_estimated_input_tokens", "Peak estimated input tokens"),
     ("member_elapsed_us", "Member start to result"),
 )
@@ -57,7 +59,8 @@ def _request_row(event, observation, provider_usage, cut):
         "serving_route": {key: served[0][key] for key in ("instance", "model")} if len(served) == 1 else None,
         "provider_usage": {key: provider_usage[key] for key in ("prompt_tokens", "completion_tokens", "reported_cost_usd")
                            if key in provider_usage} if provider_usage else None,
-        "rolling_cut": {key: cut[key] for key in ("sequence", "before_tokens", "after_tokens")} if cut else None,
+        "rolling_cut": {key: cut[key] for key in ("sequence", "before_tokens", "after_tokens", "before_bytes",
+                                                 "after_bytes", "watermark_bytes") if key in cut} if cut else None,
     }
 
 
@@ -88,6 +91,8 @@ def _worker_metrics(db, journal, workspace, ref):
             cut = cuts.get((row["turn_id"], row.get("pressure_sequence")))
             requests.append(_request_row(row, routes.get(key, {}), usage_by_start.get(key), cut))
     observed = [row["provider_usage"] for row in selected if row.get("token_source") == "provider"]
+    prompt_tokens = [row["prompt_tokens"] for row in observed]
+    wire_bytes = [row["request_bytes"] for row in requests if row["request_bytes"] is not None]
     # Buffered usage entries correspond to host starts. Guarded entries can
     # also include failed routes in a pool. Include uncovered starts either way.
     possible = max(len(selected), len(requests))
@@ -99,14 +104,15 @@ def _worker_metrics(db, journal, workspace, ref):
         "usage": {key: totals[key] for key in ("input_tokens", "output_tokens", "usage_samples", "usage_entries",
                                               "token_sources", "settled", "held", "unconfirmed_hold")},
         "measurements": {
-            "provider_input_tokens": _sample([row["prompt_tokens"] for row in observed], possible),
+            "provider_input_tokens": _sample(prompt_tokens, possible),
+            "peak_provider_input_tokens": _sample(prompt_tokens, possible, total=max),
             "provider_output_tokens": _sample([row["completion_tokens"] for row in observed], possible),
             "provider_fees_usd": _sample([row["reported_cost_usd"] for row in observed if "reported_cost_usd" in row],
                                          possible, total=fsum),
             "estimated_cost_usd": _sample([row["estimated_cost_usd"] for row in selected if "estimated_cost_usd" in row],
                                           possible, total=fsum),
-            "request_bytes": _sample([row["request_bytes"] for row in requests if row["request_bytes"] is not None],
-                                     len(requests)),
+            "request_bytes": _sample(wire_bytes, len(requests)),
+            "peak_request_bytes": _sample(wire_bytes, len(requests), total=max),
             "peak_estimated_input_tokens": _sample(
                 [row["estimated_input_tokens"] for row in requests if row["estimated_input_tokens"] is not None],
                 len(requests), total=max,
@@ -176,6 +182,8 @@ def format_swarm_metrics_comparison(report):
             use = row["provider_usage"]
             observed = (f" · {use['prompt_tokens']:,} in / {use['completion_tokens']:,} out reported" if use else "")
             compacted = f" · rolling cut #{cut['sequence']}" if (cut := row["rolling_cut"]) else ""
+            if cut and "before_bytes" in cut:
+                compacted += f" ({cut['before_bytes']:,} → {cut['after_bytes']:,} estimated bytes)"
             lines.append(f"{label} · iteration {row['iteration'] + 1} · step {row['step'] + 1} "
                          f"· request #{row['sequence']}{route} · {wire} wire bytes · {estimate} estimated input tokens"
                          f"{observed}{compacted}")
