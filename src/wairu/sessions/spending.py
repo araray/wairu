@@ -598,6 +598,14 @@ class BudgetLedger:
             (budget, *attempts),
         ).fetchone() is not None
 
+    def has_owner_attempts(self, db, budget: str, owner_prefix: str) -> bool:
+        """Check for any prior attempt within the caller's transaction."""
+        self._budget(db, budget)
+        return db.execute(
+            "SELECT 1 FROM spend_attempts WHERE budget=? AND substr(owner,1,?)=? LIMIT 1",
+            (budget, len(owner_prefix), owner_prefix),
+        ).fetchone() is not None
+
     def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None):
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from threading import Lock
 from time import monotonic
@@ -81,12 +82,14 @@ class LocalCouncilConsult:
         consult: CouncilConsult | None,
         clock: Callable[[], float] = monotonic,
         recorded_consult: RecordedCouncilConsult | None = None,
+        recorded_launch: dict | None = None,
     ) -> None:
         self._session_id = session_id
         self._admission = admission
         self._consult = consult
         self._clock = clock
         self._recorded_consult = recorded_consult
+        self._recorded_launch = deepcopy(recorded_launch)
         self._recovery_only = False
         self._activation_id = uuid4().hex
         self._lock = Lock()
@@ -110,7 +113,8 @@ class LocalCouncilConsult:
                 return None
             scope = asdict(admission)
             scope.pop("expires_at")
-            return {"activation": self.activation_id, **scope}
+            return {"activation": self.activation_id, **scope,
+                    **({"launch": deepcopy(self._recorded_launch)} if self._recorded_launch is not None else {})}
 
     @classmethod
     def recovery_catalog(cls, scope):

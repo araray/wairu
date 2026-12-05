@@ -47,7 +47,7 @@ from wairu.sessions.council_memo import (
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import (
-    council_presets_for_profile, forget_council_preset, preset_names, resolve_preset, restore_preset,
+    CouncilPreset, council_presets_for_profile, forget_council_preset, preset_names, resolve_preset, restore_preset,
 )
 from wairu.sessions.council_review import (
     OWNER_VERSIONS,
@@ -93,7 +93,7 @@ from wairu.sessions.journal import (
     contract_digest,
     default_journal,
 )
-from wairu.sessions.private_council import PrivateCouncilCall, admit_owner_resume
+from wairu.sessions.private_council import PrivateCouncilCall, admit_owner_resume, unopened_private_council
 from wairu.sessions.recorded_provider import provider_diagnostic_lines
 from wairu.sessions.swarm_evidence import valid_read_evidence
 from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
@@ -1025,7 +1025,7 @@ async def consult_options(
     config: Path | None = None,
     grimoire: dict | None = None,
     session: REPLSession | None = None,
-    preset: str | None = None,
+    preset: str | CouncilPreset | None = None,
     council_config: dict | None = None,
     trace_file: Path | None = None,
     trace_context: bool = False,
@@ -1139,11 +1139,16 @@ async def consult_options(
             raise ValueError("--preset supplies seat roles as part of the roster")
         if seat or rounds is not None or facilitator is not None or order is not None or knowledge is not None:
             raise ValueError("--preset supplies the seats, rounds, facilitator, order and knowledge together")
-        profile = getattr(session, "config_path", None) if session is not None else config
-        section = await asyncio.to_thread(
-            council_presets_for_profile, profile, council_config if council_config is not None else {},
-        )
-        selected = resolve_preset(section, preset)
+        if isinstance(preset, CouncilPreset):
+            if private_call is None or private_call.resumed_parent_at is None:
+                raise ValueError("A frozen private preset requires an approved parent effect")
+            selected = preset
+        else:
+            profile = getattr(session, "config_path", None) if session is not None else config
+            section = await asyncio.to_thread(
+                council_presets_for_profile, profile, council_config if council_config is not None else {},
+            )
+            selected = resolve_preset(section, preset)
         seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
     else:
         seats = parse_seats(seat, minimum=1 if decision_method is not None else 2)
@@ -1329,7 +1334,7 @@ async def consult_options(
     )
     if private_call:
         effect = private_call.effect
-        if (private_call.authorize is None or session is None or effect["parent"] != session.session_id
+        if (private_call.resumed_from is not None or session is None or effect["parent"] != session.session_id
                 or not record or not expected_roster
                 or policy or preview_only):
             raise ValueError("A private Council invocation requires its recorded parent and pinned roster")
@@ -1359,8 +1364,9 @@ async def consult_options(
     )
     with writer.claim() if writer else nullcontext():
         if private_call and await asyncio.to_thread(_has_council, writer):
-            raise ValueError("The recorded private Council child already exists")
-        if not policy or not await asyncio.to_thread(_has_council, writer):
+            if private_call.resumed_parent_at is None:
+                raise ValueError("The recorded private Council child already exists")
+        elif not policy or not await asyncio.to_thread(_has_council, writer):
             return await _drive(
                 session, config, grimoire, seats, writer, trace_file,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies, **options_for_run,
@@ -1536,6 +1542,15 @@ async def resume_options(
     """Recover the already admitted round, preserving every sealed owner boundary."""
     if retry_request is not None and (retry_unknown_at is None or pause_seq is not None):
         raise ValueError("--retry-request requires --retry-unknown-at and a resume without --pause-seq")
+    if (owner := getattr(session, "session_id", None)) and (pending := await asyncio.to_thread(
+        unopened_private_council, default_journal(), str(Path.cwd().resolve()), owner, council_id,
+    )):
+        if retry_unknown_at is not None or pause_seq is not None:
+            raise ValueError("This Council has no seat or pause cursor yet. Resume it by ID.")
+        from wairu.repl.council_tool import resume_unopened_council
+
+        return await resume_unopened_council(session, pending, trace_file=trace_file, trace_context=trace_context,
+                                             trace_http=trace_http, trace_http_bodies=trace_http_bodies)
     control = pause_decision("continue", pause_seq, retry=retry_unknown_at) if pause_seq is not None else None
     return await _continue_council(
         council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
@@ -2848,6 +2863,12 @@ async def council_command(
                     )
             return "\n".join(lines)
         if verb == "show":
+            index = context.params["council_id"]
+            if (owner := getattr(session, "session_id", None)) and (pending := await asyncio.to_thread(
+                unopened_private_council, default_journal(), str(Path.cwd().resolve()), owner, index,
+            )):
+                state = "ready to open" if pending.launch else "opening data unavailable"
+                return f"Private Council {index} · {state}\nParent turn {pending.call.effect['turn']}"
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
         if verb == "usage":
             return format_council_usage(await asyncio.to_thread(_workspace_usage, **context.params))

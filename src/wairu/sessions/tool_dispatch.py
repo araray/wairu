@@ -6551,8 +6551,9 @@ class ToolDispatcher:
         if state == "withheld":
             return tool_failure("denied", "The private Council admission closed before delivery.")
         child = effect["child"]
+        can_resume = state == "open" or "launch" in receipts.opened["private_council_scope"]
         continuation = (f" Inspect with /council show {child}. Run /council resume {child}, then /resume-turn."
-                        if state == "open" else "")
+                        if can_resume else "")
         raise UnsettledTurn("outcome_unknown", f"Private Council {child} has no authorized sealed result.{continuation}")
 
     async def _recorded_swarm_call(self, source, receipts, call, effect, *, retry=None):

@@ -20,9 +20,10 @@ class PrivateCouncilCall:
     effect: dict
     authorize: Callable[[], bool] | None = None
     resumed_from: int | None = None
+    resumed_parent_at: int | None = None
 
     def __post_init__(self):
-        if (self.authorize is None) == (self.resumed_from is None):
+        if sum(value is not None for value in (self.authorize, self.resumed_from, self.resumed_parent_at)) != 1:
             raise ValueError("A private Council requires either a live grant or an owner resume cursor")
 
     def require_current(self, db, workspace):
@@ -33,7 +34,21 @@ class PrivateCouncilCall:
             raise CouncilDeliveryRevoked("The private Council admission closed")
 
     def with_owner_resume(self, body):
-        return body if self.resumed_from is None else {**body, "private_resumed_from": self.resumed_from}
+        if self.resumed_from is not None:
+            return {**body, "private_resumed_from": self.resumed_from}
+        if self.resumed_parent_at is not None:
+            return {**body, "private_resumed_parent_at": self.resumed_parent_at}
+        return body
+
+    def require_opening(self, db, writer, budget):
+        self.require_current(db, writer.workspace)
+        if self.resumed_parent_at is not None:
+            from wairu.sessions.council_usage import council_owner_prefix
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(writer.journal, writer.workspace)
+            if ledger.has_owner_attempts(db, budget, council_owner_prefix(writer.id)):
+                raise ValueError("The private Council already has spending receipts. Inspect the original attempts.")
 
     async def seal(self, writer, body, *, before_insert=None, deliver=True):
         def settle(db):
@@ -62,13 +77,20 @@ def admission_from_scope(scope):
         r"[0-9a-f]{32}", scope["activation"],
     ):
         raise ValueError("Invalid private Council scope")
-    fields = {k: v for k, v in scope.items() if k != "activation"}
+    fields = {k: v for k, v in scope.items() if k not in {"activation", "launch"}}
     try:
         admission = CouncilConsultAdmission(expires_at=0.0, **fields)
     except TypeError as exc:
         raise ValueError("Invalid private Council scope") from exc
     if fields != {k: v for k, v in asdict(admission).items() if k != "expires_at"}:
         raise ValueError("Incomplete private Council scope")
+    if "launch" in scope:
+        launch = scope["launch"]
+        if (not isinstance(launch, dict) or set(launch) != {"preset", "seat_seconds", "generation_policy"}
+                or type(launch["seat_seconds"]) is not int or launch["seat_seconds"] < 1
+                or not isinstance(launch["generation_policy"], dict) or not isinstance(launch["preset"], dict)
+                or launch["preset"].get("sha256") != admission.preset_sha256):
+            raise ValueError("Invalid private Council launch settings")
     return admission
 
 
@@ -141,6 +163,52 @@ def admit_owner_resume(writer, saved):
     if saved.active_question() != saved.opened["question"]:
         raise ValueError("A private Council uses its original question and evidence")
     return grant
+
+
+@dataclass(frozen=True)
+class UnopenedPrivateCouncil:
+    call: PrivateCouncilCall
+    admission: CouncilConsultAdmission
+    question: str
+    options: tuple[str, ...]
+    launch: dict | None
+
+
+def unopened_private_council(journal, workspace, owner, child):
+    """Find a pending recorded call whose child stream has never opened."""
+    from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+    from wairu.sessions.journal import UninitializedJournal
+
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM streams WHERE id=?", (child,)).fetchone() is not None:
+                return None
+            if not (parent := pending_interactive_in(db, workspace, owner)):
+                return None
+            if db.execute(
+                """SELECT 1 FROM events WHERE stream=? AND kind='effect.started'
+                   AND json_extract(body, '$.proof.private_council.child')=? LIMIT 1""",
+                (parent, child),
+            ).fetchone() is None:
+                return None
+            turn = CodingReceipts(journal, workspace, parent, parent=owner)
+            turn.load_in(db)
+            for key, receipt in turn.effects.items():
+                effect = (receipt.get("proof") or {}).get("private_council")
+                if key in turn.results or effect is None or effect["child"] != child:
+                    continue
+                step = effect["step"]
+                call = turn.steps[step]["calls"][effect["position"] - 1]
+                scope = turn.opened["private_council_scope"]
+                admission = admission_from_scope(scope)
+                question, options = _parse_arguments(call["arguments"], admission)
+                grant = PrivateCouncilCall(effect, resumed_parent_at=turn.effect_sequences[key])
+                grant.require_current(db, workspace)
+                return UnopenedPrivateCouncil(grant, admission, question, options, scope.get("launch"))
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    return None
 
 
 def recorded_council_result(turn, step, call, effect):

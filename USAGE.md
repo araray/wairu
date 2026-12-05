@@ -5487,6 +5487,11 @@ reused. Retrying a seat with an unconfirmed outcome requires authorization at
 its observed journal cursor. When the memo is ready, `/resume-turn` delivers
 it to the original tool call.
 
+If Wairu exited after recording the approved call and before opening its
+Council, `/council resume ID` uses the saved preset, token settings and seat
+timeout. It checks the original budget for prior attempts before opening the
+child. The conversation needs an explicit resume command for this case.
+
 To ask one model to facilitate the discussion, add a second round and give the
 facilitator an exact route. This also works from a running classic or AVUI session.
 

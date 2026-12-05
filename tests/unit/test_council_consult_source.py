@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from llmcore.routing.reservations import SpendQuote
 
 from wairu.plugins.council_consult import (
     COUNCIL_CONSULT_TOOL,
@@ -16,7 +17,10 @@ from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.sources import ToolSource
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
 from wairu.sessions.journal import JournalWriter, SessionJournal
-from wairu.sessions.private_council import CouncilDeliveryRevoked, admit_owner_resume, council_effect, require_parent_effect
+from wairu.sessions.private_council import (
+    CouncilDeliveryRevoked, admit_owner_resume, council_effect, require_parent_effect, unopened_private_council,
+)
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tool_dispatch import ToolDispatcher, _tool_policy_digest, tool_argument_schema
 from wairu.sessions.turn_cancellation import queue_cancel
 
@@ -63,6 +67,40 @@ async def unexpected_call(*_):
     pytest.fail("Admission was bypassed.")
 
 
+async def test_unopened_council_resume_checks_ownership_and_refuses_prior_spending(admission, tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    ledger = BudgetLedger(journal, workspace)
+    budget = ledger.create(10_000, 10)
+    admission = replace(admission, automatic=True, budget_id=budget)
+    preset = {"sha256": admission.preset_sha256, "name": "release"}
+    launch = {"preset": preset, "seat_seconds": 60, "generation_policy": {"context_preflight": True}}
+    source = LocalCouncilConsult(session_id=admission.session_id, admission=admission, consult=unexpected_call,
+                                recorded_consult=unexpected_call, clock=lambda: 5, recorded_launch=launch)
+    parent = CodingReceipts(journal, workspace, parent=admission.session_id)
+    await parent.open_interactive(llmcore_session_id=admission.session_id, private_council_scope=source.recorded_scope())
+    call = {"name": COUNCIL_CONSULT_TOOL, "id": "approved", "arguments": REQUEST}
+    await parent.add("attempt.settled", "0", step=0, calls=[call])
+    effect = council_effect(parent, 0, call)
+    assert unopened_private_council(journal, workspace, admission.session_id, effect["child"]) is None
+    await parent.add_call("effect.started", 0, call["id"], call_id=call["id"], proof={"private_council": effect})
+    assert unopened_private_council(journal, workspace, "somebody-else", effect["child"]) is None
+    pending = unopened_private_council(journal, workspace, admission.session_id, effect["child"])
+    assert pending.call.resumed_parent_at == parent.tail and pending.launch == launch
+    assert pending.question == REQUEST["question"] and pending.options == tuple(REQUEST["options"])
+    child = JournalWriter(journal, workspace, f"session/{parent.parent}", "council", effect["child"])
+    quote = SpendQuote("fixture", "text", "price", 10, 5, 2, 3, "direct")
+    ledger.reserve(budget, "council/unrelated/round/1/seat/reviewer", "unrelated", quote, dispatch=True)
+    with journal.transaction() as db:
+        pending.call.require_opening(db, child, budget)
+    ledger.reserve(budget, f"council/{child.id}/round/1/seat/reviewer", "original", quote, dispatch=True)
+    with pytest.raises(ValueError, match="already has spending receipts"):
+        await child.record("open", "council.opened", {},
+                           before_insert=lambda db: pending.call.require_opening(db, child, budget))
+    assert not journal.streams(workspace, "council")
+    assert [row["id"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["unrelated", "original"]
+
+
 @pytest.mark.parametrize("delivery", ["authorized", "withheld"])
 async def test_replays_only_the_bound_private_council_delivery(admission, tmp_path, delivery):
     admission = replace(admission, automatic=True)
@@ -100,6 +138,7 @@ async def test_replays_only_the_bound_private_council_delivery(admission, tmp_pa
     }
     await child.record("open", "council.opened", opening,
                        before_insert=lambda db: require_parent_effect(db, workspace, effect))
+    assert unopened_private_council(journal, workspace, admission.session_id, child.id) is None
     with pytest.raises(UnsettledTurn, match=effect["child"]):
         await runner._recorded_private_council_call(turn, step, call, effect)
 

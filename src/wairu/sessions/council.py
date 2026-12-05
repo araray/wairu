@@ -1620,10 +1620,12 @@ async def deliberate(
                     if agenda and managed:
                         check_managed_charge(db, agenda, facilitator)
                 before_insert = check_seal
-            if private_call and kind in {"council.opened", "seat.started", "facilitator.started"}:
+            if private_call and kind == "council.opened":
+                before_insert = partial(private_call.require_opening, writer=writer, budget=budget_id)
+                body = private_call.with_owner_resume({**body, "private_council": private_call.effect})
+            elif private_call and kind in {"seat.started", "facilitator.started"}:
                 before_insert = partial(private_call.require_current, workspace=writer.workspace)
-                body = ({**body, "private_council": private_call.effect} if kind == "council.opened"
-                        else private_call.with_owner_resume(body))
+                body = private_call.with_owner_resume(body)
             if private_call and kind == "council.closed":
                 sequence = await private_call.seal(writer, body, before_insert=before_insert)
             elif live and kind not in {"council.opened", "council.closed"}:
