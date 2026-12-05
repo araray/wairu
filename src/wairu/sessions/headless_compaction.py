@@ -107,6 +107,8 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
+            **({"minimum_keep_recent": policy["minimum_keep_recent"]}
+               if not reactive and "minimum_keep_recent" in policy else {}),
         }
     return None
 
@@ -396,22 +398,28 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     opening = reactive_step == 0
     start = base_range.start if base_range else (0 if opening else task_index + 1)
     retained = policy["keep_recent"] if opening else policy["keep_recent"] - 1
-    covered, _, _ = _select_sources(messages[start:] if opening else messages[start:-1], retained)
+    selectable = messages[start:] if opening else messages[start:-1]
+    covered, _, _ = _select_sources(selectable, retained)
     ids = [message.id for message in covered]
     old = current["source_ids"] if current else list(base.source_message_ids) if base else []
-    eligible = len(ids) > len(old) and ids[:len(old)] == old and (opening or task_index != len(messages))
-    if not eligible and not diagnose_skip:
-        return None
+    task_found = opening or task_index != len(messages)
+    eligible = task_found and len(ids) > len(old) and ids[:len(old)] == old
+    emergency_cut = None
+    if not eligible:
+        minimum = policy.get("minimum_keep_recent") if worker and native_tokenizer and not opening else None
+        if minimum is not None and minimum < policy["keep_recent"] and task_found:
+            shorter, _, _ = _select_sources(selectable, minimum - 1)
+            shorter_ids = [message.id for message in shorter]
+            if len(shorter_ids) > len(old) and shorter_ids[:len(old)] == old:
+                emergency_cut = shorter, shorter_ids
+        if emergency_cut is None and not diagnose_skip:
+            return None
     projected = _project_replay(messages, prior_range, active)
     # The assistant declaration in extras repeats the last saved assistant message.
     extras = options.get("extra_messages") or ()
     feedback = extras if opening else extras[1:]
     guidance = options.get("request_guidance")
-    retain_assignment = bool(worker and not opening and start <= task_index < start + len(covered))
     before_guidance = _assignment_guidance(guidance, task) if (current or {}).get("retain_assignment") else guidance
-    after_guidance = _assignment_guidance(guidance, task) if retain_assignment else guidance
-    if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
-        return None
     counter = LocalMessageCounter()
     watermarks = _rolling_watermarks(policy)
     tokenizer_window = None
@@ -439,13 +447,20 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     before = await measures(projected, before_guidance)
     if tokenizer_window is not None:
         watermarks["tokens"] = min(watermarks["tokens"], tokenizer_window)
+        if emergency_cut is not None and before["tokens"] >= tokenizer_window:
+            covered, ids = emergency_cut
+            eligible = True
     if reactive_step is None and not any(before[unit] >= bound for unit, bound in watermarks.items()):
         return None
     observation = {**{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
                    **{f"before_{unit}": count for unit, count in before.items()},
                    **({"tokenizer_window": tokenizer_window} if tokenizer_window is not None else {})}
     if not eligible:
-        return {"outcome": "no_eligible_cut", **observation}
+        return {"outcome": "no_eligible_cut", **observation} if diagnose_skip else None
+    retain_assignment = bool(worker and not opening and start <= task_index < start + len(covered))
+    after_guidance = _assignment_guidance(guidance, task) if retain_assignment else guidance
+    if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
+        return None
     prefix = base.text + "\n\n" if base else ""
     sources = covered[len(base.source_message_ids):] if base else covered
     coalesce = policy.get("coalesce_worktree_history", False)

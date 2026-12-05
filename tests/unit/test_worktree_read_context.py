@@ -125,6 +125,50 @@ async def test_worker_rolling_uses_provider_rendered_counts_and_preserves_pendin
     assert not valid_rolling_cut({**receipt, "tokenizer_window": 16_000}, rolling, None, worker=True)
 
 
+@pytest.mark.asyncio
+async def test_worker_reduces_recent_retention_only_when_the_native_window_is_full():
+    task = "Inspect the draft."
+
+    def declaration(call):
+        return Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "id": call, "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
+        }])
+
+    settled = declaration("previous")
+    old_result = Message(role=Role.TOOL, content="Long historical page. " * 100, tool_call_id="previous")
+    pending = declaration("current")
+    current_result = Message(role=Role.TOOL, content="Current exact page", tool_call_id="current")
+    user = Message(role=Role.USER, content=task)
+    session = ChatSession(name="Early worker", messages=[user, settled, old_result, pending])
+    settings = {"auto": "literal", "keep_recent": 4, "rolling_threshold_tokens": 7800,
+                "rolling_tokenizer": "provider", "minimum_keep_recent": 1}
+    policy = worker_compaction_policy(settings)
+    rolling = worker_rolling_policy({"compaction": validate_worker_compaction_policy(policy)})
+    options = {"extra_messages": [pending, current_result]}
+
+    async def measure(messages):
+        assert user in messages and messages.count(pending) == 1 and current_result in messages
+        tokens = current_tokens if old_result in messages else 11_200
+        return SimpleNamespace(input_tokens=tokens, context_window=32_768)
+
+    current_tokens = 30_426
+    assert await _prepare_cut(session, rolling, None, task, "Continue.", options,
+                              worker=True, native_tokenizer=measure) is None
+    current_tokens = 32_976
+    cut = await _prepare_cut(session, rolling, None, task, "Continue.", options,
+                             worker=True, native_tokenizer=measure)
+    assert cut["source_ids"] == [settled.id, old_result.id]
+    assert cut["source_digest"] == history_handoff_digest([settled, old_result])
+    assert cut["before_tokens"] == 32_976 and cut["after_tokens"] == 11_200
+    assert valid_rolling_cut({**cut, "step": 2, "store": "a" * 64}, rolling, None, worker=True)
+    assert await _prepare_cut(session, rolling, None, task, "Continue.", options, worker=True) is None
+
+    with pytest.raises(ValueError, match="minimum_keep_recent"):
+        worker_compaction_policy({**settings, "rolling_tokenizer": "local"})
+    with pytest.raises(ValueError, match="minimum_keep_recent"):
+        worker_compaction_policy({**settings, "minimum_keep_recent": 5})
+
+
 def test_new_worktree_policy_keeps_old_rolling_admissions_readable():
     current = worker_compaction_policy({"auto": "literal", "keep_recent": 2, "rolling_threshold_tokens": 2000})
     previous = {**current, "worktree_continuation_evidence": 1}

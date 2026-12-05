@@ -27,6 +27,12 @@ def _base_policy(settings):
                 or "rolling_threshold_tokens" not in policy):
             raise ValueError("rolling_tokenizer must be 'local' or 'provider' with a Swarm rolling token threshold")
         policy["rolling_tokenizer"] = tokenizer
+    if "minimum_keep_recent" in settings:
+        minimum = settings["minimum_keep_recent"]
+        if (policy is None or policy.get("rolling_tokenizer") != "provider"
+                or type(minimum) is not int or not 1 <= minimum <= policy["keep_recent"]):
+            raise ValueError("minimum_keep_recent needs a provider tokenizer and a value from 1 through keep_recent")
+        policy["minimum_keep_recent"] = minimum
     if policy and (policy.get("retry_target") or policy.get("feedback_retry")
                    or {"max_request_images", "max_encoded_image_bytes"} & policy.keys()):
         raise ValueError("Worker context retries use the recorded route and a literal history cut")
