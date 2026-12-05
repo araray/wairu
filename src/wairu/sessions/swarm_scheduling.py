@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from sqlite3 import SQLITE_BUSY, Connection, OperationalError
+from sqlite3 import Connection, OperationalError
+from threading import Lock
 from typing import Callable
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention
@@ -37,6 +39,7 @@ MAX_ROUTE_CALLS = 3
 RECOVERY_SECONDS = 180
 SHRINK_INTERVAL = 2
 POLL_SECONDS = 0.15
+logger = logging.getLogger(__name__)
 
 
 class ScheduleDeadline(ValueError):
@@ -92,6 +95,23 @@ class RouteScheduler:
         self.journal = journal
         self.workspace = workspace
         self.clock = clock
+        self._release_lock = Lock()
+        self._pending_releases: dict[str, tuple[str, float | None, bool]] = {}
+
+    def defer_release(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> None:
+        """Keep the active ticket counted until its terminal state is written."""
+        with self._release_lock:
+            self._pending_releases[token] = (state, hint, share_cooldown)
+        logger.warning("Swarm route ticket release deferred after journal contention")
+
+    def reconcile_releases(self) -> None:
+        """Resolve outstanding releases without re-entering any provider call."""
+        with self._release_lock:
+            pending = tuple(self._pending_releases.items())
+        for token, (state, hint, share_cooldown) in pending:
+            self.finish(token, state, hint, share_cooldown=share_cooldown)
+            with self._release_lock:
+                self._pending_releases.pop(token, None)
 
     def start_generation(
         self, batch: str, generation: int, *, recover_existing: bool = False, dispatch_control: bool = False,
@@ -231,6 +251,9 @@ class RouteScheduler:
         """Use a snapshot to defer an already queued, locally blocked ticket."""
         if owner.shared_only or self.clock() >= owner.deadline:
             return False
+        with self._release_lock:
+            if self._pending_releases:
+                return False
         try:
             with self.journal.transaction(timeout=0) as db:
                 blockers = db.execute(
@@ -257,6 +280,7 @@ class RouteScheduler:
 
     def poll(self, token, owner, provider, model) -> float | None:
         """Return the wait in seconds or zero after atomically claiming a slot."""
+        self.reconcile_releases()
         key = (self.workspace, provider, model)
         with self.journal.transaction(write=True) as db:
             now = self.clock()
@@ -453,7 +477,7 @@ async def _write(operation, *args, **kwargs):
         except OperationalError as exc:
             # The failed journal transaction is closed before we retry it.
             # The caller keeps the same ticket, and no provider work runs here.
-            if not retry or (getattr(exc, "sqlite_errorcode", 0) & 0xff) != SQLITE_BUSY:
+            if not retry or not _is_contention(exc):
                 raise
             await asyncio.sleep(POLL_SECONDS)
 
@@ -557,4 +581,11 @@ class MemberSchedule:
                 share_cooldown = getattr(provider_error, "rate_limit_scope", None) != "route"
             raise
         finally:
-            await _write(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)
+            try:
+                await _write(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)
+            except OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+                # Preserve the provider's reply or error. The lease still consumes
+                # capacity and a later poll can commit its release without resending.
+                self.scheduler.defer_release(token, state, hint, share_cooldown=share_cooldown)

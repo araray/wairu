@@ -2568,6 +2568,7 @@ class LocalSwarm:
     ) -> dict[str, Any]:
         state = "failed"
         parent_result = None
+        scheduler = None
         member_deadlines = {}
         if member_timeout_seconds is not None and recover_existing:
             roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
@@ -2853,6 +2854,11 @@ class LocalSwarm:
                 await receipt.record("close", "batch.closed", {
                     "state": state, **({"coding_result": parent_result} if parent_result is not None else {}),
                 })
+                if scheduler is not None:
+                    try:
+                        await asyncio.to_thread(scheduler.reconcile_releases)
+                    except (OSError, sqlite3.Error) as exc:
+                        logging.getLogger(__name__).warning("Swarm route release remains pending: %s", type(exc).__name__)
             finally:
                 self._active_peers = False
                 self._active_batch = None

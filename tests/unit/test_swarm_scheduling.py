@@ -211,6 +211,47 @@ async def test_slot_retries_busy_journal_admission_and_release_without_repeating
     assert [tuple(row) for row in rows] == [(token, "completed")]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED])
+async def test_committed_reply_survives_deferred_route_release(tmp_path, monkeypatch, code):
+    from llmcore.routing.scheduling import call_provider
+
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo")
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    scheduler.set_route_limit("primary", "chat", 1)
+    first = scheduler.bind(batch, 1, 1, scheduler.clock() + 20)
+    second = scheduler.bind(batch, 1, 2, scheduler.clock() + 20)
+    finish = scheduler.finish
+    release_attempts = []
+    requests = []
+
+    def delay_release(token, *args, **kwargs):
+        release_attempts.append(token)
+        if len(release_attempts) <= 2:
+            error = sqlite3.OperationalError("fixture journal is locked")
+            error.sqlite_errorcode = code
+            raise error
+        return finish(token, *args, **kwargs)
+
+    class Provider:
+        async def chat_completion(self, *, model):
+            requests.append(model)
+            return {"reply": len(requests)}
+
+    monkeypatch.setattr(scheduler, "finish", delay_release)
+    provider = Provider()
+    assert await call_provider(provider, schedule=first, model="chat", instance="primary") == {"reply": 1}
+    assert scheduler.snapshot(batch, 1)[0]["active"] == 1
+    assert await call_provider(provider, schedule=second, model="chat", instance="primary") == {"reply": 2}
+    assert requests == ["chat", "chat"]
+    assert len(set(release_attempts[:3])) == 1
+    with journal.transaction() as db:
+        states = [row[0] for row in db.execute("SELECT state FROM swarm_slots ORDER BY seq")]
+    assert states == ["completed", "completed"]
+
+
 def test_dispatch_pause_honors_inflight_requests_and_releases_fifo_and_account_capacity(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
