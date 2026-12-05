@@ -266,7 +266,8 @@ def council_parallelism(value=None, *, settings=None):
 
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
-                              context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None):
+                              context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
+                              constrain_line_citations=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -277,13 +278,19 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     preflight = configured["context_preflight"] if context_preflight is None else context_preflight
     structured = configured["structured_ballots"] if structured_ballots is None else structured_ballots
     lines = configured["line_citations"] if line_citations is None else line_citations
+    constrain = constrain_line_citations
+    if constrain is None:
+        # Journal replay also calls this function. An older admission without
+        # the explicit setting must keep its original decoder schema.
+        constrain = settings is not None and configured["constrain_line_citations"]
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if any(type(value) is not bool for value in (count, preflight, structured, lines)):
+    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain)):
         raise ValueError("Council reasoning, preflight, structured ballot and line citation switches must be boolean")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
             "context_preflight": preflight, **({"structured_ballots": True} if structured else {}),
-            **({"line_citations": True} if lines else {})}
+            **({"line_citations": True} if lines else {}),
+            **({"constrain_line_citations": True} if structured and lines and constrain else {})}
 
 
 def _require_ballot_routes(llm, seats, generation_policy):
@@ -649,7 +656,7 @@ def _ballot(
 
 
 def _ballot_response_format(options, source_ids, *, with_requests, can_assess, line_citations=False,
-                            require_citations=False):
+                            require_citations=False, line_entries=None):
     string = {"type": "string"}
 
     def object_schema(properties, required):
@@ -668,6 +675,21 @@ def _ballot_response_format(options, source_ids, *, with_requests, can_assess, l
             citation_fields.update(quote=string, offset={"type": "integer", "minimum": 0})
         citation = object_schema(citation_fields, ("field", "entry_id", "line" if line_citations else "quote"))
         properties["citations"] = {"type": "array", "items": citation, "maxItems": 12}
+        if line_citations and line_entries is not None:
+            choices = []
+            for entry_id in source_ids:
+                lines = [line for line, text in enumerate(line_entries[entry_id]["text"].splitlines(), 1)
+                         if text.strip()]
+                if lines:
+                    choices.append(object_schema({
+                        **citation_fields,
+                        "entry_id": {"type": "string", "enum": [entry_id]},
+                        "line": {"type": "integer", "enum": lines},
+                    }, citation["required"]))
+            if choices:
+                properties["citations"]["items"] = choices[0] if len(choices) == 1 else {"anyOf": choices}
+            else:
+                properties["citations"]["maxItems"] = 0
     if with_requests:
         request = object_schema({
             "kind": {"type": "string", "enum": ["source", "verification"]},
@@ -1170,6 +1192,7 @@ async def deliberate(
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
+    constrain_line_citations: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
 ) -> dict:
@@ -1268,12 +1291,14 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
+        constrain_line_citations,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
     generation_policy = (previous.opened.get("generation_policy") if previous else
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
-                                                   context_preflight, structured_ballots, line_citations)
+                                                   context_preflight, structured_ballots, line_citations,
+                                                   constrain_line_citations=constrain_line_citations)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
     if line_citations and source_packet:
@@ -1893,6 +1918,7 @@ async def deliberate(
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
             guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
             source_ids = source_packet["seats"][seat.name] if source_packet else []
+            admitted = {key: source_packet["entries"][key] for key in source_ids} if source_packet else None
             role = roles.get(seat.name)
             can_assess = bool(answer_request and answer_request["seat"] == seat.name)
             opening = {
@@ -1920,6 +1946,13 @@ async def deliberate(
                         )
                     except (AttributeError, KeyError, TypeError, ValueError):
                         pass  # Optional provenance leaves the admitted request unchanged.
+                response_format = None
+                if (generation_policy or {}).get("structured_ballots"):
+                    line_entries = admitted if generation_policy.get("constrain_line_citations") else None
+                    response_format = _ballot_response_format(
+                        options, source_ids, with_requests=evidence_requests, can_assess=can_assess,
+                        line_citations=line_citations, require_citations=require_citations, line_entries=line_entries,
+                    )
                 reply = await _ask(
                     llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
                     output_limit=output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy=generation_policy,
@@ -1927,18 +1960,12 @@ async def deliberate(
                     provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
                                       if writer else None),
                     started_at=started if writer else None,
-                    response_format=_ballot_response_format(options, source_ids, with_requests=evidence_requests,
-                                                            can_assess=can_assess, line_citations=line_citations,
-                                                            require_citations=require_citations)
-                    if (generation_policy or {}).get("structured_ballots") else None,
+                    response_format=response_format,
                     trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                                  "attempt": attempt, "seat": ordinals[seat.name]},
                 )
             if reply["status"] == "accounting_pending":
                 return None
-            admitted = (
-                {k: source_packet["entries"][k] for k in source_ids} if source_packet else None
-            )
             record = {"seat": seat.name, **_vote(
                 reply, options, admitted, with_requests=evidence_requests,
                 can_assess=can_assess,

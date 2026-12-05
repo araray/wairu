@@ -261,7 +261,7 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     profile = tmp_path / "council.toml"
     profile.write_text("[wairu.council]\nstructured_ballots = true\n")
-    (tmp_path / "first.txt").write_text("Evidence for the first seat only.\n")
+    (tmp_path / "first.txt").write_text("Evidence for the first seat only.\n\nOne more observation.\n")
     (tmp_path / "second.txt").write_text("Evidence for the second seat only.\n")
     client = Client({"p:m1": ("A", "m1"), "q:m2": ("A", "m2")})
 
@@ -273,12 +273,15 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
         "--config", str(profile), "council", "run", "--question", "Choose a release gate",
         "--option", "A", "--option", "B",
         "--seat", "first=p:m1", "--seat", "second=q:m2", "--source-workspace",
-        "--cite", "first=first.txt:1-1", "--cite", "second=second.txt:1-1",
+        "--cite", "first=first.txt:1-3", "--cite", "second=second.txt:1-1",
         "--max-output-tokens", "10000", "--reasoning-tokens", "2000",
         "--record",
     ]
     if not structured_ballots:
         command.append("--prompt-ballots")
+    numbered = structured_ballots and rendered_tokenizer
+    if numbered:
+        command.append("--line-citations")
     result = CliRunner().invoke(app, command)
 
     assert result.exit_code == 0, (result.stdout, result.exception)
@@ -293,6 +296,7 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     basis = "provider_tokenizer" if rendered_tokenizer else "local_estimate"
     assert [row["request_context"]["basis"] for row in memo["seats"]] == [basis, basis]
     assert memo["generation_policy"].get("structured_ballots", False) is structured_ballots
+    assert memo["generation_policy"].get("constrain_line_citations", False) is numbered
     models = {"p:m1": "m1", "q:m2": "m2"}
     for _, target, kwargs in client.calls:
         if structured_ballots:
@@ -302,8 +306,12 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
             assert schema["required"] == ["rationale", "strongest_objection", "verification", "choice"]
             assert schema["additionalProperties"] is False
             assert schema["properties"]["choice"]["enum"] == ["A", "B", None]
-            grants = schema["properties"]["citations"]["items"]["properties"]["entry_id"]["enum"]
-            assert grants == [source["entry_id"] for source in contexts[models[target]]["source_passages"]]
+            citation_fields = schema["properties"]["citations"]["items"]["properties"]
+            assert citation_fields["entry_id"]["enum"] == [
+                source["entry_id"] for source in contexts[models[target]]["source_passages"]
+            ]
+            if numbered:
+                assert citation_fields["line"]["enum"] == ([1, 3] if target == "p:m1" else [1])
         else:
             assert "response_format" not in kwargs
 

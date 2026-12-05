@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from wairu.sessions.council import _ballot_response_format, _vote
+from wairu.sessions.council import _ballot_response_format, _vote, council_generation_policy
 from wairu.sessions.council_memo import _voter, format_citation_rejection
 from wairu.sessions.council_sources import WORKSPACE_SCHEMA, scoped_material
 
@@ -109,6 +109,37 @@ def test_numbered_brief_and_schema_use_only_granted_rows():
     citation = schema["properties"]["citations"]["items"]
     assert citation["required"] == ["field", "entry_id", "line"]
     assert citation["properties"]["entry_id"]["enum"] == ["ok"]
+
+
+def test_structured_citation_lines_are_scoped_to_the_named_passage():
+    from jsonschema import Draft202012Validator
+
+    schema = _ballot_response_format(
+        ["Ship"], ["first", "second", "blank"], with_requests=False, can_assess=False, line_citations=True,
+        require_citations=True, line_entries={
+            "first": {"text": "alpha\r\n \r\nβ"}, "second": {"text": "z\nq"},
+            "blank": {"text": "\n\t"}, "foreign": {"text": "private"},
+        },
+    )["json_schema"]["schema"]
+    check = Draft202012Validator(schema)
+    ballot = {"choice": "Ship", "rationale": "Evidence", "strongest_objection": "Risk", "verification": "Check"}
+    for entry, line, valid in [
+        ("first", 3, True), ("second", 2, True), ("first", 2, False), ("second", 3, False),
+        ("blank", 1, False), ("foreign", 1, False), ("first", True, False),
+    ]:
+        citation = {"field": "rationale", "entry_id": entry, "line": line}
+        assert check.is_valid({**ballot, "citations": [citation]}) is valid
+
+
+def test_line_constraints_are_canonical_only_when_admitted():
+    legacy = council_generation_policy(structured_ballots=True, line_citations=True)
+    new = council_generation_policy(structured_ballots=True, line_citations=True, settings={})
+    disabled = council_generation_policy(structured_ballots=True, line_citations=True,
+                                         settings={"constrain_line_citations": False})
+    assert new == {**legacy, "constrain_line_citations": True}
+    assert disabled == legacy
+    assert council_generation_policy(**legacy) == legacy
+    assert council_generation_policy(**new) == new
 
 
 def test_private_memo_reports_citation_rejection_without_model_supplied_data():
