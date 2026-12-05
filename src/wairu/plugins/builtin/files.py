@@ -110,6 +110,8 @@ _SEARCH_PAGE_HELP = " Pass next_search to this tool for the next page when prese
 PRE_IGNORE_GLOB_DESCRIPTION = PRE_PAGE_GLOB_DESCRIPTION + _SEARCH_PAGE_HELP
 PRE_IGNORE_GREP_DESCRIPTION = PRE_PAGE_GREP_DESCRIPTION + _SEARCH_PAGE_HELP
 _IGNORE_HELP = " Set include_ignored to false to apply project ignore files."
+FILE_GLOB_DESCRIPTION = PRE_IGNORE_GLOB_DESCRIPTION + _IGNORE_HELP
+_GLOB_KIND_HELP = ' Set kind="directory" to find directories or kind="any" for files and directories.'
 FLAT_GREP_DESCRIPTION = PRE_IGNORE_GREP_DESCRIPTION + _IGNORE_HELP
 _GROUPED_GREP_HELP = (
     ' Use view="grouped" for multiple matches to share file paths and revisions.'
@@ -575,7 +577,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=PRE_IGNORE_GLOB_DESCRIPTION + _IGNORE_HELP,
+        description=FILE_GLOB_DESCRIPTION + _GLOB_KIND_HELP,
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -588,8 +590,9 @@ class FilesPlugin(WairuPlugin):
         cursor: str = "",
         include_ignored: bool = True,
         include_dependencies: bool = True,
+        kind: Literal["file", "directory", "any"] = "file",
     ) -> dict[str, Any]:
-        """Find files matching a glob pattern.
+        """Find paths matching a glob pattern.
 
         Args:
             pattern: Glob pattern (supports ``**`` for recursion).
@@ -598,14 +601,19 @@ class FilesPlugin(WairuPlugin):
             cursor: Continuation returned by a previous page.
             include_ignored: Search ignored paths as usual. False applies project ignore rules.
             include_dependencies: Include installed dependency and tool cache directories.
+            kind: Match regular files, directories, or either. Defaults to files.
 
         Returns:
             Dict with ``pattern``, ``path``, ``count`` and ``matches`` (list of paths).
         """
-        return await self._run_search(self._glob, pattern, path, max_results, cursor, include_ignored, include_dependencies)
+        if kind not in ("file", "directory", "any"):
+            return {"error": "Glob kind must be file, directory or any"}
+        return await self._run_search(
+            self._glob, pattern, path, max_results, cursor, include_ignored, include_dependencies, kind,
+        )
 
     def _glob(self, pattern: str, path: str, max_results: int, cursor: str, include_ignored: bool,
-              include_dependencies: bool, budget: SearchBudget) -> dict[str, Any]:
+              include_dependencies: bool, kind: str, budget: SearchBudget) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -626,13 +634,15 @@ class FilesPlugin(WairuPlugin):
             query["include_ignored"] = False
         if not include_dependencies:
             query["include_dependencies"] = False
+        if kind != "file":
+            query["kind"] = kind
         page = SearchPage("glob", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
         rules = None if include_ignored else self._ignore_rules(resolved, directory=True, budget=budget)
-        files = discover_files(
+        paths = discover_files(
             resolved, parsed, recursive=len(parsed.parts) == 1, budget=budget, skipped=skipped, rules=rules,
-            excluded_directories=frozenset() if include_dependencies else _DEPENDENCY_DIRS,
+            excluded_directories=frozenset() if include_dependencies else _DEPENDENCY_DIRS, kind=kind,
         ) if include_ignored or rules is not None else ()
-        for found in files:
+        for found in paths:
             if not self._search_path_current(found):
                 skipped["unavailable_file"] += 1
                 continue

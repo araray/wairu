@@ -658,6 +658,7 @@ def _catalog_before_search_pages(definitions: list[Any]) -> list[Any]:
 
 def _catalog_before_search_ignores(definitions: list[Any]) -> list[Any]:
     from wairu.plugins.builtin.files import (
+        FILE_GLOB_DESCRIPTION,
         FLAT_GREP_DESCRIPTION,
         PRE_IGNORE_GLOB_DESCRIPTION,
         PRE_IGNORE_GREP_DESCRIPTION,
@@ -665,7 +666,7 @@ def _catalog_before_search_ignores(definitions: list[Any]) -> list[Any]:
     )
 
     prior = {
-        "glob": (FilesPlugin.glob, FilesPlugin.glob._tool_definition.description, PRE_IGNORE_GLOB_DESCRIPTION),
+        "glob": (FilesPlugin.glob, FILE_GLOB_DESCRIPTION, PRE_IGNORE_GLOB_DESCRIPTION),
         "grep": (FilesPlugin.grep, FLAT_GREP_DESCRIPTION, PRE_IGNORE_GREP_DESCRIPTION),
     }
     catalog = []
@@ -986,11 +987,19 @@ def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
 
 
 def _historical_search_and_read_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
-    old_grep = _catalog_before_grep_context(definitions)
+    from wairu.plugins.builtin.files import FILE_GLOB_DESCRIPTION
+
+    old_glob = [
+        replace(td, description=FILE_GLOB_DESCRIPTION, parameters={
+            key: value for key, value in td.parameters.items() if key != "kind"
+        }) if td.name == "glob" and _is_builtin_lexical_search(td) and "kind" in td.parameters else td
+        for td in definitions
+    ]
+    old_grep = _catalog_before_grep_context(old_glob)
     search_catalogs = (
-        definitions, old_grep, _catalog_before_dependency_filter(old_grep),
-        _catalog_before_grouped_grep_default(definitions), _catalog_before_grouped_grep(definitions),
-        _catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions),
+        definitions, old_glob, old_grep, _catalog_before_dependency_filter(old_grep),
+        _catalog_before_grouped_grep_default(old_glob), _catalog_before_grouped_grep(old_glob),
+        _catalog_before_search_ignores(old_glob), _catalog_before_search_pages(old_glob),
     )
     for search_catalog in search_catalogs:
         if search_catalog is not definitions and all(

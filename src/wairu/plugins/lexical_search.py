@@ -182,8 +182,8 @@ def inherited_ignore_rules(scope: Path, target: Path, *, directory: bool, budget
 
 def discover_files(root: Path, pattern: Path, *, recursive: bool, budget: SearchBudget,
                    skipped: Counter[str], rules: IgnoreRules | None = None,
-                   excluded_directories: frozenset[str] = frozenset()) -> Iterator[Path]:
-    """Yield matched regular files in lexical order, pruning nonmatching branches."""
+                   excluded_directories: frozenset[str] = frozenset(), kind: str = "file") -> Iterator[Path]:
+    """Yield matched paths in lexical order, pruning nonmatching branches."""
     segments = (("**",) if recursive else ()) + pattern.parts
     parts = tuple(None if part == "**" else re.compile(fnmatch.translate(os.path.normcase(part))) for part in segments)
     last = len(parts)
@@ -195,6 +195,10 @@ def discover_files(root: Path, pattern: Path, *, recursive: bool, budget: Search
         path, positions, directory, inherited = pending.pop()
         if not directory:
             yield path
+            continue
+        if kind != "file" and path != root and last in positions:
+            yield path
+        if not any(index < last for index in positions):
             continue
         scoped = inherited.extend(path, budget) if inherited is not None else None
         try:
@@ -218,9 +222,10 @@ def discover_files(root: Path, pattern: Path, *, recursive: bool, budget: Search
                         directory = entry.is_dir(follow_symlinks=False)
                         if directory and name in excluded_directories:
                             continue
-                        eligible = any(index < last for index in states) if directory else (
-                            last in states and entry.is_file(follow_symlinks=False)
-                        )
+                        if directory:
+                            eligible = any(index < last for index in states) or (kind != "file" and last in states)
+                        else:
+                            eligible = (kind != "directory" and last in states and entry.is_file(follow_symlinks=False))
                         if eligible and (scoped is None or not scoped.excludes(child, directory=directory)):
                             children.append((child, states, directory, scoped))
         except (OSError, RuntimeError):

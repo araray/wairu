@@ -345,6 +345,29 @@ class TestGlob:
         assert result["count"] == 0
         assert result["matches"] == []
 
+    async def test_glob_discovers_directories_and_binds_the_kind_to_its_cursor(self, initialized_plugin, tmp_path):
+        root = tmp_path / "apps"
+        root.mkdir()
+        for name in ("desktop", "web", "ignored"):
+            (root / name).mkdir()
+        (root / "config.toml").touch()
+        (root / "alias").symlink_to(root / "desktop", target_is_directory=True)
+        (tmp_path / ".gitignore").write_text("apps/ignored/\n")
+
+        files = await initialized_plugin.glob("apps/*", str(tmp_path))
+        assert files["matches"] == [str(root / "config.toml")]
+        assert "kind" not in files
+        first = await initialized_plugin.glob("apps/*", str(tmp_path), kind="directory", max_results=1,
+                                              include_ignored=False)
+        assert first["matches"] == [str(root / "desktop")]
+        cursor = first["next_search"]
+        assert cursor["kind"] == "directory"
+        second = await initialized_plugin.glob(**cursor)
+        assert second["matches"] == [str(root / "web")] and not second["truncated"]
+        assert (await initialized_plugin.glob(**{**cursor, "kind": "any"}))["code"] == "invalid_search_cursor"
+        both = await initialized_plugin.glob("apps/*", str(tmp_path), kind="any", include_ignored=False)
+        assert both["matches"] == [str(root / name) for name in ("config.toml", "desktop", "web")]
+
     async def test_glob_prunes_links_and_vcs_directories_and_reports_exact_cap(self, plugin, tmp_path):
         plugin.config["max_glob_results"] = 2
         await plugin.initialize()
