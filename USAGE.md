@@ -5456,6 +5456,12 @@ source quotes before accepting a vote. The schema only includes passages
 admitted to that seat. Pool routes and managed provider quotes require
 prompt formatting. The facilitator keeps its separate reply format.
 
+For a Council with source grants, `--line-citations` displays numbered
+rows within each admitted passage. A seat cites the passage ID and row.
+Wairu resolves the original UTF-8 bytes and records their range and digest. The option
+works with either ballot format. Use `[wairu.council] line_citations = true`
+for a profile default, or `--quote-citations` to select quotes for a run.
+
 To let the primary assistant consult an existing preset during ordinary Lite
 chat, enter `/council tool on PRESET --budget ID`. Wairu previews and pins the
 roster before exposing `agent_council`. The assistant supplies a focused

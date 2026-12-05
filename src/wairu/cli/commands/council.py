@@ -955,7 +955,8 @@ async def preview_roster(
             llm, seats, moderator, workspace_limit, requested_limit=limit,
         )
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
-                         require_citations=require_citations)
+                         require_citations=require_citations,
+                         line_citations=(generation_policy or {}).get("line_citations", False))
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
     decision_prompts = None
@@ -1063,6 +1064,7 @@ async def consult_options(
     reasoning_tokens: int | None = None,
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
+    line_citations: bool | None = None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1263,9 +1265,14 @@ async def consult_options(
     # Worktree review uses the token assumptions in its already pinned roster.
     if policy is None:
         generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
-                                                      context_preflight, structured_ballots, settings=council_config)
+                                                      context_preflight, structured_ballots, line_citations,
+                                                      settings=council_config)
+        if source_packet and generation_policy.get("line_citations"):
+            from wairu.sessions.council_sources import require_display_windows
+
+            require_display_windows()
     elif any(value is not None for value in (
-        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots,
+        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its generation policy")
     if preview_only:
@@ -2099,6 +2106,10 @@ def run(
         None, "--structured-ballots/--prompt-ballots",
         help="Request native schema-constrained votes on supported direct routes, or use prompt formatting.",
     ),
+    line_citations: bool | None = typer.Option(
+        None, "--line-citations/--quote-citations",
+        help="Let seats cite displayed passage lines or copy exact quotes.",
+    ),
     budget: str | None = typer.Option(
         None,
         "--budget",
@@ -2629,6 +2640,7 @@ async def council_command(
             "and --guarded-stream for supported budgeted seats are available. Use --max-output-tokens, "
             "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
             "Use --structured-ballots on supported direct routes to constrain the ballot format. "
+            "Use --line-citations to cite numbered rows of the passages admitted to each seat. "
             "Use /council tool on PRESET --budget ID to let the assistant consult that Council in this conversation. "
             "Use /council tool to see remaining calls or /council tool off to disable it. "
             "Use /council show ID to get the active round and its pause command. "

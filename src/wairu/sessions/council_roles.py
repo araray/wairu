@@ -16,10 +16,18 @@ RATIONALE_CITATION_INSTRUCTIONS = (
     'from that passage. Include its relative byte "offset" if the quote occurs more than once. '
     "An abstention can omit the citation."
 )
+LINE_CITATION_INSTRUCTIONS = (
+    "Passages with a lines list use numbered references. For these passages use citations with "
+    '"field", "entry_id" and the exact displayed integer "line". Use one listed nonblank row per citation. '
+    'Supply a line number instead of a "quote" or "offset".'
+)
+RATIONALE_LINE_CITATION_INSTRUCTIONS = (
+    LINE_CITATION_INSTRUCTIONS + ' For every non-null choice include at least one line citation in the "rationale" field.'
+)
 
 
 def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None,
-                 require_citations: bool = False) -> str:
+                 require_citations: bool = False, line_citations: bool = False) -> str:
     base = runtime.render_system(BASE_SPELL)
     if knowledge == "latest":
         base += "\n\n" + runtime.render_system("wairu/council/earlier_ballots")
@@ -27,7 +35,9 @@ def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, de
         base += "\n\n" + runtime.render_system("wairu/council/request_evidence")
     if decision_method:
         base += "\n\n" + runtime.render_system("wairu/council/decision_method")
-    if require_citations:
+    if line_citations:
+        base += "\n\n" + (RATIONALE_LINE_CITATION_INSTRUCTIONS if require_citations else LINE_CITATION_INSTRUCTIONS)
+    elif require_citations:
         base += "\n\n" + RATIONALE_CITATION_INSTRUCTIONS
     return base
 

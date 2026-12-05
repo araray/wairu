@@ -252,7 +252,7 @@ _LEGACY_OUTPUT_TOKENS = 1200
 
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
-                              context_preflight=None, structured_ballots=None, *, settings=None):
+                              context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -262,12 +262,14 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     count = configured["count_reasoning_tokens"] if count_reasoning_tokens is None else count_reasoning_tokens
     preflight = configured["context_preflight"] if context_preflight is None else context_preflight
     structured = configured["structured_ballots"] if structured_ballots is None else structured_ballots
+    lines = configured["line_citations"] if line_citations is None else line_citations
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if any(type(value) is not bool for value in (count, preflight, structured)):
-        raise ValueError("Council count_reasoning_tokens, context_preflight and structured_ballots must be boolean")
+    if any(type(value) is not bool for value in (count, preflight, structured, lines)):
+        raise ValueError("Council reasoning, preflight, structured ballot and line citation switches must be boolean")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
-            "context_preflight": preflight, **({"structured_ballots": True} if structured else {})}
+            "context_preflight": preflight, **({"structured_ballots": True} if structured else {}),
+            **({"line_citations": True} if lines else {})}
 
 
 def _require_ballot_routes(llm, seats, generation_policy):
@@ -621,7 +623,8 @@ def _ballot(
     return ballot
 
 
-def _ballot_response_format(options, source_ids, *, with_requests, can_assess):
+def _ballot_response_format(options, source_ids, *, with_requests, can_assess, line_citations=False,
+                            require_citations=False):
     string = {"type": "string"}
 
     def object_schema(properties, required):
@@ -630,12 +633,15 @@ def _ballot_response_format(options, source_ids, *, with_requests, can_assess):
 
     properties = dict.fromkeys(_BALLOT_EXPLANATIONS, string)
     if source_ids:
-        citation = object_schema({
+        citation_fields = {
             "field": {"type": "string", "enum": list(_BALLOT_EXPLANATIONS)},
             "entry_id": {"type": "string", "enum": list(source_ids)},
-            "quote": string,
-            "offset": {"type": "integer", "minimum": 0},
-        }, ("field", "entry_id", "quote"))
+        }
+        if line_citations:
+            citation_fields["line"] = {"type": "integer", "minimum": 1}
+        else:
+            citation_fields.update(quote=string, offset={"type": "integer", "minimum": 0})
+        citation = object_schema(citation_fields, ("field", "entry_id", "line" if line_citations else "quote"))
         properties["citations"] = {"type": "array", "items": citation, "maxItems": 12}
     if with_requests:
         request = object_schema({
@@ -648,10 +654,15 @@ def _ballot_response_format(options, source_ids, *, with_requests, can_assess):
     # Backends that preserve schema order let the voter explain the evidence
     # before choosing an outcome.
     properties["choice"] = {"type": ["string", "null"], "enum": [*options, None]}
+    required = [*_BALLOT_EXPLANATIONS, "choice"]
+    if require_citations and source_ids and line_citations:
+        # Every cited run provides a place to answer its source requirement.
+        # The host still permits an abstention with an empty array.
+        required.insert(-1, "citations")
     return {"type": "json_schema", "json_schema": {
         "name": "wairu_council_ballot_v1",
         "strict": len(properties) == len(_BALLOT_EXPLANATIONS) + 1,
-        "schema": object_schema(properties, (*_BALLOT_EXPLANATIONS, "choice")),
+        "schema": object_schema(properties, required),
     }}
 
 
@@ -926,7 +937,7 @@ def _completion_issue(record):
 
 
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
-          require_citations=False, correct_citation_offsets=False) -> dict:
+          require_citations=False, correct_citation_offsets=False, line_citations=False) -> dict:
     if record["status"] != "returned":
         return record
     try:
@@ -942,12 +953,13 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
     corrections = [] if correct_citation_offsets else None
     try:
         citations = (
-            bind_citations(ballot.pop("citations", []), entries, offset_corrections=corrections)
+            bind_citations(ballot.pop("citations", []), entries, offset_corrections=corrections,
+                           line_citations=line_citations)
             if entries is not None else None
         )
     except (TypeError, ValueError, RecursionError) as exc:
         issue = _completion_issue(record)
-        if correct_citation_offsets and not issue:
+        if (correct_citation_offsets or line_citations) and not issue:
             issue = {"completion_issue": "invalid_citation"}
             if isinstance(exc, CitationRejection):
                 issue["citation_rejection"] = {"reason": exc.reason, "citation": exc.number}
@@ -1131,6 +1143,7 @@ async def deliberate(
     reasoning_tokens: int | None = None,
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
+    line_citations: bool | None = None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -1215,6 +1228,20 @@ async def deliberate(
     git_revisions = bool(source_packet and source_packet["schema"] == GIT_REVISIONS_SCHEMA)
     citation_offset_policy = (previous.opened.get("citation_offset_policy") if previous else
                               CITATION_OFFSET_POLICY if source_packet else None)
+    generation_requested = any(value is not None for value in (
+        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
+    ))
+    if previous and generation_requested:
+        raise ValueError("A continued council uses its saved generation policy")
+    generation_policy = (previous.opened.get("generation_policy") if previous else
+                         council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
+                                                   context_preflight, structured_ballots, line_citations)
+                         if generation_requested or not expected_roster else None)
+    line_citations = (generation_policy or {}).get("line_citations", False)
+    if line_citations and source_packet:
+        from wairu.sessions.council_sources import require_display_windows
+
+        require_display_windows()
     owner_review = (
         evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
@@ -1240,7 +1267,7 @@ async def deliberate(
         roles = previous.opened.get("voter_roles", {})
     else:
         system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
-                              require_citations=require_citations)
+                              require_citations=require_citations, line_citations=line_citations)
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
@@ -1274,15 +1301,6 @@ async def deliberate(
         material["review_evidence"] = evidence
     council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
     preview = previous.opened.get("roster_preview") if previous else None
-    generation_requested = any(value is not None for value in (
-        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots,
-    ))
-    if previous and generation_requested:
-        raise ValueError("A continued council uses its saved generation policy")
-    generation_policy = (previous.opened.get("generation_policy") if previous else
-                         council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
-                                                   context_preflight, structured_ballots)
-                         if generation_requested or not expected_roster else None)
     output_limit = (previous.opened.get("generation_output_limit") if previous and generation_policy else
                     preview["output_token_limit"] if preview else
                     generation_policy["max_output_tokens"] if generation_policy else None)
@@ -1860,7 +1878,8 @@ async def deliberate(
                                       if writer else None),
                     started_at=started if writer else None,
                     response_format=_ballot_response_format(options, source_ids, with_requests=evidence_requests,
-                                                            can_assess=can_assess)
+                                                            can_assess=can_assess, line_citations=line_citations,
+                                                            require_citations=require_citations)
                     if (generation_policy or {}).get("structured_ballots") else None,
                     trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                                  "attempt": attempt, "seat": ordinals[seat.name]},
@@ -1875,6 +1894,7 @@ async def deliberate(
                 can_assess=can_assess,
                 require_citations=require_citations,
                 correct_citation_offsets=citation_offset_policy == CITATION_OFFSET_POLICY,
+                line_citations=line_citations,
             )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {
@@ -1923,7 +1943,7 @@ async def deliberate(
             scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
             if source_packet:
                 allowed = source_packet["seats"][seat.name]
-                scoped = scoped_material(scoped, source_packet, allowed)
+                scoped = scoped_material(scoped, source_packet, allowed, line_citations=line_citations)
                 if blind_origins:
                     links = finding_source_links(blind_origins, source_packet, (seat.name,), allowed)
                     if links:

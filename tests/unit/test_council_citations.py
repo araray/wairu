@@ -5,11 +5,12 @@ import json
 
 import pytest
 
-from wairu.sessions.council import _vote
+from wairu.sessions.council import _ballot_response_format, _vote
 from wairu.sessions.council_memo import _voter, format_citation_rejection
+from wairu.sessions.council_sources import WORKSPACE_SCHEMA, scoped_material
 
 
-def _vote_with_citations(text, claims, *, correct=True):
+def _vote_with_citations(text, claims, *, correct=True, line_citations=False):
     start = 73
     pages = {"approved": {"source": "review.txt", "revision": "fixture", "start": start,
                           "end": start + len(text.encode()), "text": text}}
@@ -17,7 +18,7 @@ def _vote_with_citations(text, claims, *, correct=True):
                            "strongest_objection": "Recheck the source.", "verification": "Use the numbered review.",
                            "citations": claims})
     return _vote({"status": "returned", "response": response}, ["Ship", "Hold"], pages,
-                 require_citations=True, correct_citation_offsets=correct)
+                 require_citations=True, correct_citation_offsets=correct, line_citations=line_citations)
 
 
 def test_unique_unicode_quote_keeps_exact_byte_range_after_offset_correction():
@@ -63,6 +64,51 @@ def test_explicit_duplicate_match_and_canonical_duplicate_validation():
     duplicate = _vote_with_citations("word", [citation, {**citation, "offset": 0}])
     assert duplicate["status"] == "invalid_ballot" and "citation_offset_corrections" not in duplicate
     assert duplicate["citation_rejection"] == {"reason": "duplicate_citation", "citation": 2}
+
+
+def test_numbered_citation_binds_the_right_utf8_occurrence_without_the_separator():
+    pytest.importorskip("semantiscan.indexing.passages")
+    prefix, row = "é\r\n👋 check\u2028", "👋 check"
+    raw = prefix + row + "\r\n"
+    citation = {"field": "rationale", "entry_id": "approved", "line": 3}
+    record = _vote_with_citations(raw, [citation], line_citations=True)
+    assert record["status"] == "voted"
+    assert record["source_citations"] == [{
+        "entry_id": "approved", "field": "rationale", "start": 73 + len(prefix.encode()),
+        "end": 73 + len((prefix + row).encode()), "quote_sha256": hashlib.sha256(row.encode()).hexdigest(),
+    }]
+    assert _vote_with_citations(raw, [citation])["citation_rejection"]["reason"] == "invalid_fields"
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"line": True}, "invalid_line"), ({"line": 0}, "invalid_line"), ({"line": 2}, "invalid_line"),
+    ({"line": 3}, "invalid_line"), ({"entry_id": "withheld"}, "unavailable_passage"),
+    ({"quote": "word"}, "invalid_line_fields"),
+])
+def test_numbered_citations_reject_blank_foreign_and_invalid_rows(changes, reason):
+    pytest.importorskip("semantiscan.indexing.passages")
+    citation = {"field": "rationale", "entry_id": "approved", "line": 1, **changes}
+    record = _vote_with_citations("word\r\n \r\n", [citation], line_citations=True)
+    assert record["status"] == "invalid_ballot"
+    assert record["citation_rejection"] == {"reason": reason, "citation": 1}
+    assert format_citation_rejection(record).startswith("Citation 1 rejected.")
+
+
+def test_numbered_brief_and_schema_use_only_granted_rows():
+    packet = {"schema": WORKSPACE_SCHEMA,
+              "entries": {"ok": {"entry_id": "ok", "text": "é\r\nrow"}, "withheld": {"text": "private"}}}
+    material = scoped_material({}, packet, ["ok"], line_citations=True)
+    assert material["source_passages"] == [
+        {"entry_id": "ok", "lines": [{"line": 1, "text": "é"}, {"line": 2, "text": "row"}]},
+    ]
+    assert packet["entries"]["ok"]["text"] == "é\r\nrow"
+    output = _ballot_response_format(["Ship"], ["ok"], with_requests=False, can_assess=False,
+                                     line_citations=True, require_citations=True)
+    schema = output["json_schema"]["schema"]
+    assert "citations" in schema["required"]
+    citation = schema["properties"]["citations"]["items"]
+    assert citation["required"] == ["field", "entry_id", "line"]
+    assert citation["properties"]["entry_id"]["enum"] == ["ok"]
 
 
 def test_private_memo_reports_citation_rejection_without_model_supplied_data():

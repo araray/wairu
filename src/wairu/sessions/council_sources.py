@@ -76,6 +76,11 @@ def passage_type():
     return SourcePassage
 
 
+def require_display_windows():
+    if not callable(getattr(passage_type(), "from_display_window", None)):
+        raise ValueError("Line citations require Semantiscan with source display windows")
+
+
 def _git(*args: str) -> bytes:
     try:
         result = subprocess.run(
@@ -800,12 +805,16 @@ def scoped_ballots(ballots: list[dict], packet: dict, allowed: list[str]) -> lis
     ]
 
 
-def scoped_material(material: dict, packet: dict, allowed: list[str]) -> dict:
+def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_citations=False) -> dict:
     scoped = dict(material)
     if previous := material.get("previous_round"):
         scoped["previous_round"] = scoped_ballots(previous, packet, allowed)
     passages = [packet["entries"][key] for key in allowed]
-    scoped["source_passages"] = passages
+    scoped["source_passages"] = [
+        {**{key: value for key, value in passage.items() if key != "text"},
+         "lines": [{"line": number, "text": text} for number, text in enumerate(passage["text"].splitlines(), 1)]}
+        for passage in passages
+    ] if line_citations else passages
     scoped.update({f"source_{key}": value for key, value in granted_references(packet, passages).items()})
     return scoped
 
@@ -825,18 +834,28 @@ class CitationRejection(ValueError):
         self.number = number
 
 
-def bind_citations(items, entries, *, offset_corrections=None):
+def _resolve_line(passage, line):
+    rows = passage.text.splitlines()
+    if type(line) is not int or not 1 <= line <= len(rows) or not rows[line - 1].strip():
+        raise ValueError("Citation line must reference a nonblank row in the admitted passage")
+    return passage.from_display_window(
+        passage.source, passage.revision, passage.text.encode(), line, line, 0, len(rows[line - 1]),
+    )
+
+
+def bind_citations(items, entries, *, offset_corrections=None, line_citations=False):
     """Validate the model's claim references against this seat's actual input."""
     if not isinstance(items, list) or len(items) > 12:
         raise CitationRejection("invalid_list", "A ballot accepts up to twelve citations")
     validated = []
     corrections = []
+    fields = ({"field", "entry_id", "line"},) if line_citations else (
+        {"field", "entry_id", "quote"}, {"field", "entry_id", "quote", "offset"},
+    )
     for number, item in enumerate(items, 1):
-        if not isinstance(item, dict) or set(item) not in (
-            {"field", "entry_id", "quote"},
-            {"field", "entry_id", "quote", "offset"},
-        ):
-            raise CitationRejection("invalid_fields", "Invalid citation fields", number)
+        if not isinstance(item, dict) or set(item) not in fields:
+            raise CitationRejection("invalid_line_fields" if line_citations else "invalid_fields",
+                                    "Invalid citation fields", number)
         field, entry_id = item["field"], item["entry_id"]
         if field not in ("rationale", "strongest_objection", "verification"):
             raise CitationRejection("invalid_field", "Citation names an unavailable ballot field", number)
@@ -846,23 +865,31 @@ def bind_citations(items, entries, *, offset_corrections=None):
         if "offset" in item and (type(offset) is not int or offset < 0):
             raise CitationRejection("invalid_offset", "Citation offset must be a nonnegative integer", number)
         passage = _restore(entries[entry_id])
-        try:
-            excerpt = passage.locate_quote(item["quote"], offset=offset)
-        except ValueError as exc:
-            rejection = CitationRejection("unverified_quote", "Quote did not resolve in the admitted passage", number)
-            if offset_corrections is None or offset is None:
-                raise rejection from exc
+        if line_citations:
             try:
-                excerpt = passage.locate_quote(item["quote"])
-            except ValueError as retry_exc:
-                raise rejection from retry_exc
-            corrections.append({"citation": number, "supplied_offset": offset,
-                                "resolved_offset": excerpt.start - passage.start})
+                excerpt = _resolve_line(passage, item["line"])
+            except ValueError as exc:
+                raise CitationRejection("invalid_line", str(exc), number) from exc
+            start, end = passage.start + excerpt.start, passage.start + excerpt.end
+        else:
+            try:
+                excerpt = passage.locate_quote(item["quote"], offset=offset)
+            except ValueError as exc:
+                rejection = CitationRejection("unverified_quote", "Quote did not resolve in the admitted passage", number)
+                if offset_corrections is None or offset is None:
+                    raise rejection from exc
+                try:
+                    excerpt = passage.locate_quote(item["quote"])
+                except ValueError as retry_exc:
+                    raise rejection from retry_exc
+                corrections.append({"citation": number, "supplied_offset": offset,
+                                    "resolved_offset": excerpt.start - passage.start})
+            start, end = excerpt.start, excerpt.end
         receipt = {
             "field": field,
             "entry_id": entry_id,
-            "start": excerpt.start,
-            "end": excerpt.end,
+            "start": start,
+            "end": end,
             "quote_sha256": excerpt.content_sha256,
         }
         if receipt in validated:

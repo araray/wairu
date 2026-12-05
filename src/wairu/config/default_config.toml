@@ -392,6 +392,8 @@ reasoning_tokens = 4096
 context_preflight = true
 # Ask supported direct routes to decode votes against Wairu's ballot schema.
 structured_ballots = false
+# Let voters cite a numbered row from an admitted source passage.
+line_citations = false
 max_rounds = 50
 # Per committed file, in MiB. Trusted user config or an explicit profile can
 # select 1 through 64. Larger files need Semantiscan's streaming passage API.

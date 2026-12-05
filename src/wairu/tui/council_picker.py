@@ -1195,9 +1195,12 @@ class CouncilPicker:
             if quorum := report.get("quorum"):
                 lines.append(format_quorum(quorum))
             if self.require_citations:
-                lines.append("Rationale citations required · each vote needs a verified source quote")
+                kind = "reference" if report.get("generation_policy", {}).get("line_citations") else "quote"
+                lines.append(f"Rationale citations required · each vote needs a verified source {kind}")
             if report.get("generation_policy", {}).get("structured_ballots"):
                 lines.append("Structured ballots · the provider receives the schema for each vote")
+            if report.get("generation_policy", {}).get("line_citations"):
+                lines.append("Line citations · votes can refer to numbered rows in the granted passages")
             generation = report["generation_policy"]
             lines.append(f"Answer allowance · {generation['max_output_tokens']:,} tokens per request")
             if not generation["count_reasoning_tokens"]:

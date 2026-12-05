@@ -177,10 +177,6 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
-        if self.require_citations:
-            self._verify_citation_policy()
-        elif {"citation_policy", "citation_base_version"} & self.opened.keys():
-            raise ValueError("Recorded citation policy requires its council protocol")
         if generation := self.opened.get("generation_policy"):
             from wairu.sessions.council import council_generation_policy
 
@@ -188,11 +184,16 @@ class CouncilReview:
             roster = self.opened.get("roster_preview")
             if (not isinstance(generation, dict) or generation.keys() - {
                     "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight", "structured_ballots",
+                    "line_citations",
                 } or generation != council_generation_policy(**generation)
                 or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
                 or (roster is not None and (roster.get("generation_policy") != generation
                                             or roster.get("output_token_limit") != cap))):
                 raise ValueError("Recorded council generation limits differ from the admitted request")
+        if self.require_citations:
+            self._verify_citation_policy()
+        elif {"citation_policy", "citation_base_version"} & self.opened.keys():
+            raise ValueError("Recorded citation policy requires its council protocol")
         if "citation_offset_policy" in self.opened and (
             self.opened["citation_offset_policy"] != CITATION_OFFSET_POLICY or not self.opened.get("source_packet")
         ):
@@ -413,11 +414,13 @@ class CouncilReview:
         return self.opened["citation_base_version"] if self.require_citations else self.opened["version"]
 
     def _verify_citation_policy(self):
-        from wairu.sessions.council_roles import RATIONALE_CITATION_INSTRUCTIONS
+        from wairu.sessions.council_roles import RATIONALE_CITATION_INSTRUCTIONS, RATIONALE_LINE_CITATION_INSTRUCTIONS
 
         opened = self.opened
         roster = opened.get("roster_preview") or {}
         version = opened.get("citation_base_version")
+        line_citations = (opened.get("generation_policy") or {}).get("line_citations")
+        instructions = RATIONALE_LINE_CITATION_INSTRUCTIONS if line_citations else RATIONALE_CITATION_INSTRUCTIONS
         if (
             type(version) is not int or not LIVE_VERSION <= version < CITATION_COUNCIL_VERSION
             or opened.get("citation_policy") != RATIONALE_CITATION_POLICY
@@ -427,7 +430,7 @@ class CouncilReview:
             })
             or type(opened.get("pause_between_rounds")) is not bool
             or not isinstance(opened.get("voter_system"), str)
-            or not opened["voter_system"].endswith(RATIONALE_CITATION_INSTRUCTIONS)
+            or not opened["voter_system"].endswith(instructions)
         ):
             raise ValueError("Recorded citation policy differs from the admitted council roster")
         packet = packet_at(self.events, self.events[0]["seq"])

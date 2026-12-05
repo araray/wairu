@@ -38,9 +38,11 @@ COMPLETION_ISSUES = {
 _CITATION_REJECTIONS = {
     "invalid_list": "Use an array with at most twelve citations.",
     "invalid_fields": "Provide field, entry_id and quote. Include offset only when needed.",
+    "invalid_line_fields": "Provide field, entry_id and the displayed line number.",
     "invalid_field": "Cite the rationale, strongest objection or verification field.",
     "unavailable_passage": "Use an entry ID from the supplied passages.",
     "invalid_offset": "Use a nonnegative UTF-8 byte offset within the passage.",
+    "invalid_line": "Use the number of a nonblank row in this admitted passage.",
     "unverified_quote": "Copy exact text from the passage. Give a byte offset for repeated text.",
     "duplicate_citation": "Include each citation for this field only once.",
 }

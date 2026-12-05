@@ -292,6 +292,52 @@ def test_structured_ballot_rejects_an_unsupported_route_before_dispatch(tmp_path
     assert not provider.calls
 
 
+def test_numbered_citations_keep_their_scope_after_owner_review(tmp_path, monkeypatch):
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    sources = {"first.txt": "First reviewed line", "second.txt": "Second reviewed line"}
+    for path, line in sources.items():
+        (tmp_path / path).write_text("é\n" + line + "\n")
+
+    def vote(brief, target):
+        instance, model = target.split("#")[0].split(":")
+        [passage] = brief["source_passages"]
+        path = "first.txt" if model == "a" else "second.txt"
+        assert passage["source"] == path
+        assert passage["lines"] == [{"line": 1, "text": "é"}, {"line": 2, "text": sources[path]}]
+        reply = {"choice": "A", "rationale": "The row supports this choice", "strongest_objection": "None observed",
+                 "verification": "Check the row", "citations": [
+                     {"field": "rationale", "entry_id": passage["entry_id"], "line": 2},
+                 ]}
+        return json.dumps(reply), SimpleNamespace(provider=instance, configured_instance=instance, model=model,
+                                                   prompt_tokens=5, completion_tokens=5, total_tokens=10)
+
+    result, provider = run_council(
+        tmp_path, monkeypatch, ["first=p/a", "second=q/b"], {"p:a#p": vote, "q:b#q": vote},
+        "--source-workspace", "--require-citations", "--line-citations", "--review-between-rounds",
+        "--max-rounds", "2", "--cite", "first=first.txt:1-2", "--cite", "second=second.txt:1-2",
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    opened = json.loads(result.stdout)
+    assert opened["status"] == "awaiting_owner"
+    assert opened["generation_policy"]["line_citations"] is True
+    boundary = opened["boundary"]
+    again = CliRunner().invoke(app, [
+        "council", "review", opened["council_id"], "pass", "--seal", str(boundary["seal_seq"]),
+        "--revision", str(boundary["brief_revision"]),
+    ])
+    assert again.exit_code == 0, (again.output, again.exception)
+    memo = json.loads(again.stdout)
+    assert len(memo["rounds"]) == 2 and len(provider.calls) == 4
+    for round_ in memo["rounds"]:
+        assert [row["status"] for row in round_["seats"]] == ["voted", "voted"]
+        for row, line in zip(round_["seats"], sources.values(), strict=True):
+            [citation] = row["source_citations"]
+            assert citation["start"] == len("é\n".encode())
+            assert citation["quote_sha256"] == hashlib.sha256(line.encode()).hexdigest()
+
+
 def test_twenty_seat_council_seals_and_reopens_five_rounds(tmp_path, monkeypatch):
     from wairu.sessions.council_history import read_recorded_council_roster
     from wairu.sessions.journal import default_journal
