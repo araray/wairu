@@ -2090,7 +2090,8 @@ class REPLCommandHandler:
         "council",
         options=("ask", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets", "rank",
-                 "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage", "watch",
+                 "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline",
+                 "tool", "tool off", "tool on", "tool status", "usage", "watch",
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
               "In AVUI, press F3 to use the chat draft as the question.\n"
@@ -2107,6 +2108,8 @@ class REPLCommandHandler:
               "/council ballots ID [SEAT] [--round N]    Inspect a sealed round's ballots\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"
               "/council rank ID    Review and rank independent first-round ballots\n"
+              "/council tool on PRESET --budget ID    Let the Lite assistant consult a named Council\n"
+              "/council tool [status|off]    Read or revoke the current admission\n"
               "/council watch ID    Read current seat and provider activity"),
     )
     async def _cmd_council(self, args: str) -> bool:
