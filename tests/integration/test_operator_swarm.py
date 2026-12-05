@@ -742,7 +742,7 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 feedback = RecordedWorkerTurn.feedback
 def interrupt_delivery(self, *args, **options):
     messages, pending = feedback(self, *args, **options)
-    if any('committed_source' in receipt for receipt in pending.values()):
+    if any('committed_source' in receipt for pages in pending.values() for receipt in pages):
         os.killpg(os.getpid(), signal.SIGKILL)
     return messages, pending
 
