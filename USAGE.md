@@ -3,6 +3,26 @@
 Complete reference for wairu's commands, REPL slash commands, tools, headless
 mode, execution engines, and configuration.
 
+## Find what you need
+
+This file is the long-form reference. For a task, start with a shorter page:
+
+| I want to… | Read |
+|---|---|
+| Install, connect a provider, run a first task | [Getting started](docs/guides/getting-started.md) |
+| Understand how Wairu works | [Manual](docs/MANUAL.md) |
+| Look up a command, flag or exit code quickly | [Cheat sheet](docs/CHEATSHEET.md), [CLI reference](docs/reference/cli.md) |
+| Script Wairu or parse its output | [Automate Wairu](docs/guides/headless-automation.md), [headless output and exit codes](docs/reference/headless-output.md) |
+| Supervise Wairu from another agent | [AI agent operating guide](docs/AGENT_GUIDE.md) |
+| Resume, approve, steer or pause recorded work | [Recover a turn](docs/guides/recover-a-turn.md) |
+| Run reviewer swarms or a model council | [Swarm and Council](docs/guides/swarm-and-council.md) |
+| See context, usage and traces | [Inspect context and traces](docs/guides/inspect-context-and-traces.md) |
+| Configure profiles, keys and integrations | [Configuration](docs/reference/configuration.md), [Providers and secrets](docs/guides/providers-and-secrets.md), [Python API](docs/reference/python-api.md) |
+
+All guides and references are listed in the [documentation index](docs/README.md).
+When this file and `wairu-next COMMAND --help` disagree, the installed help is
+authoritative.
+
 ## Table of Contents
 
 1. [Getting Started](#getting-started)
@@ -37,7 +57,7 @@ enable them per run, per session, or in `~/.config/wairu/config.toml`.
 ### Prerequisites
 
 1. Python 3.11 or later.
-2. `llmcore >= 0.49.14` (installed with wairu).
+2. `llmcore >= 0.52.0` (installed with wairu).
 3. A configured LLM provider and any credentials it requires.
 
 ### Provider configuration
@@ -77,10 +97,14 @@ Enter again to send the preserved draft.
 ### First run
 
 ```bash
-wairu status                                  # verify config + providers
-wairu -p "hello" --provider deepseek --model deepseek-chat   # one-shot smoke test
-wairu run --provider deepseek --model deepseek-chat          # interactive
+wairu status                                         # read-only: config + providers, no model call
+wairu -p "hello" --model deepseek:deepseek-chat      # one-shot smoke test
+wairu run --model deepseek:deepseek-chat             # interactive
 ```
+
+`--model INSTANCE:MODEL` selects the configured provider instance and the
+exact model in one value. `wairu-next` accepts the same commands with the NEXT
+default profile (see [CLI reference](docs/reference/cli.md#entry-points)).
 
 ### Dependent tool calls and local review swarms
 
@@ -5436,13 +5460,18 @@ preserves earlier arguments in the draft.
 
 ### Consult a model council
 
-Supply a question file, alternatives and named seats. Replace the example route
-names with exact provider and model names configured in your llmcore installation.
+Supply a question file, alternatives and named seats. Each seat is
+`NAME=INSTANCE:MODEL`, optionally with `?effort=LEVEL`, or `NAME=pool:NAME`.
+Replace the example routes with provider instances and exact model IDs
+configured in your llmcore installation. Model IDs can contain slashes.
 
 ```sh
 wairu council run --question-file migration.md --option expand-first --option cutover \
-    --seat analyst=providerA/modelA --seat reviewer=providerB/modelB
+    --seat analyst=INSTANCE_A:MODEL_A --seat reviewer=INSTANCE_B:MODEL_B
 ```
+
+Later examples use the older `INSTANCE/MODEL` seat spelling, which still works
+for configured instances.
 
 Each seat gets the same brief in an independent ephemeral conversation. The JSON
 memo retains every seat, rationale, objection, verification proposal and available
@@ -10843,7 +10872,11 @@ interruption. Diagnostics appear on stderr.
 Recorded Lite includes durable model and tool progress. Join a tool by
 `(turn_id, step, call_id)`. The `at` value is a journal sequence and
 `replayed: true` identifies a receipt from before this invocation. Referring
-to that receipt again does not execute its effect again. Resume in the
+to that receipt again does not execute its effect again. This includes
+`model.started`. After `--resume-turn`, a `model.started` frame with
+`replayed: true` reports a model call that was already recorded. It is not a
+new model call and does not add provider charges. Count a live model start
+only when `replayed` is false. Resume in the
 original workspace with the original approval flags and configuration.
 Unrecorded Lite exposes live text where supported and reports local
 tool activity. Darwin returns its final structured result.
@@ -12015,16 +12048,23 @@ approved" tool result and still produces a final answer.
 
 ### Exit codes
 
-| Code | Meaning |
-|------|---------|
-| 0 | Success |
-| 1 | Fatal error (bad flags, empty prompt, turn failure) |
-| 3 | Provider / llmcore unavailable |
-| 6 | Coding loop stopped on identical failures, repeated failures with unchanged reads, or unchanged read rounds |
-| 7 | Coding loop stopped on an invalid native tool proposal |
-| 8 | The saved response is incomplete after reaching an output limit or returning blank at the tool round limit |
-| 9 | A required local shell check lacks a qualifying successful exit |
-| 130 | Interrupted (Ctrl-C) |
+| Code | JSONL `status` | Meaning |
+|------|----------------|---------|
+| 0 | `ok` | Success |
+| 1 | `error` or `unsettled` | Runtime validation error, empty prompt, turn failure, or an unsettled recorded turn |
+| 2 | (no frames) | CLI usage error before the run, such as an unknown option or a rejected flag combination |
+| 3 | `provider_unavailable` | Provider / llmcore unavailable, including missing credentials |
+| 4 | `invalid_response` | The answer failed `--response-schema` after one correction |
+| 5 | `approval_required` | A recorded coding program needs a workflow approval |
+| 6 | `stalled` | Coding loop stopped on identical failures, repeated failures with unchanged reads, or unchanged read rounds |
+| 7 | `invalid_tool_proposal` | Coding loop stopped on an invalid native tool proposal |
+| 8 | `incomplete` | The saved response is incomplete after reaching an output limit or returning blank at the tool round limit |
+| 9 | `required_check_failed` | A required local shell check lacks a qualifying successful exit |
+| 10 | `paused` | A recorded headless turn paused; continue with `--resume-turn TURN_ID` |
+| 130 | `interrupted` or `cancelled` | Interrupted (Ctrl-C) or cancelled with `wairu turn cancel` |
+
+The [headless output reference](docs/reference/headless-output.md#exit-codes)
+lists the typical next step for each code.
 
 ```bash
 # CI: fail the job only on real errors
