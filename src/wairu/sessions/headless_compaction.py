@@ -109,6 +109,8 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
             **({"reopen_worker_reads": True} if not reactive and policy.get("rolling_reopen_text_reads") else {}),
+            **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
+               if not reactive and "required_read_excerpt_bytes" in policy else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
             **({"minimum_keep_recent": policy["minimum_keep_recent"]}
                if not reactive and "minimum_keep_recent" in policy else {}),
@@ -132,6 +134,8 @@ def describe_rolling_compaction(decision):
             parts.append(f"{size} {basis} {unit}")
     if saved := decision.get("saved_commands"):
         parts.append(f"{len(saved)} saved shell commands")
+    if rows := decision.get("required_read_rows"):
+        parts.append(f"{rows:,} retained required rows")
     return " · ".join(parts)
 
 
@@ -173,6 +177,17 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         if (type(body.get("retain_assignment")) is not bool
                 or ((previous or {}).get("retain_assignment") and not body["retain_assignment"])):
             return False
+        if "required_read_excerpt_bytes" in policy:
+            from wairu.sessions.swarm_evidence import required_excerpt_size
+
+            fields.add("required_read_rows")
+            try:
+                count, size = required_excerpt_size(body["text"])
+            except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
+                return False
+            if (type(body.get("required_read_rows")) is not int or body["required_read_rows"] != count
+                    or size > policy["required_read_excerpt_bytes"]):
+                return False
     if "tokenizer_window" in body:
         window = body["tokenizer_window"]
         if not (worker and policy.get("native_tokenizer") and type(window) is int and 0 < window < 2**53):
@@ -362,7 +377,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     from llmcore.models import Message, Role
     from llmcore.tokens import LocalMessageCounter
 
-    from wairu.sessions.coding_handoff import _archive_extract, _handoff, _literal_extract, _select_sources
+    from wairu.sessions.coding_handoff import HandoffSizeExceeded, _archive_extract, _handoff, _literal_extract, _select_sources
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -475,6 +490,14 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             active_worktree_read_pages, checkout, [*(messages if opening else messages[:-1]), *extras], set(ids),
         )
         exact_pages = {m.id: covered_pages[m.id] for m in sources if m.id in covered_pages}
+    protected_reads = None
+    if worker and receipts is not None and (excerpt_limit := policy.get("required_read_excerpt_bytes")):
+        from wairu.sessions.swarm_reads import required_read_excerpts
+
+        try:
+            protected_reads = await asyncio.to_thread(required_read_excerpts, receipts.worker, covered, excerpt_limit)
+        except HandoffSizeExceeded:
+            return None
     text_policy = saved_text_reads_enabled(policy)
     matched_reads = {}
     retained_pages = frozenset()
@@ -523,6 +546,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     budget if budget is not None else MAX_HANDOFF_BYTES - len(earlier_text.encode()),
                     head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
                     worktree_read_pages=pages,
+                    required_read_excerpts=protected_reads,
                     coalesce_worktree_history=coalesce, prior_sources=earlier_sources,
                     alias_repeated_user_text=alias_repeated_user_text,
                     omit_tool_roles=omit_tool_roles,
@@ -536,6 +560,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     cut["retain_assignment"] = retain_assignment
                 if pages is not None:
                     cut["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
+                if "required_read_excerpt_bytes" in policy:
+                    from wairu.sessions.swarm_evidence import required_excerpt_size
+
+                    count, size = required_excerpt_size(cut["text"])
+                    if size > policy["required_read_excerpt_bytes"]:
+                        return None, "compaction_unavailable"
+                    cut["required_read_rows"] = count
                 if text_policy:
                     cut["saved_text_reads"] = text_roster
                 if commands is not None:

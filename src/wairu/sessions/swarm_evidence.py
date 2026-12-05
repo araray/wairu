@@ -7,12 +7,13 @@ import re
 from pathlib import Path
 from threading import Event
 
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.swarm_source import REVIEW_FILE_READER, valid_committed_source
 
 MAX_RANGES = 16
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _RANGE_FIELDS = {"path", "start", "end"}
+_WORKSPACE_RANGE = re.compile(r"(.+):([1-9][0-9]{0,9})-([1-9][0-9]{0,9})")
 _COMMITTED_RANGE = re.compile(r"(base|head):(.+):([1-9][0-9]{0,9})-([1-9][0-9]{0,9})")
 
 
@@ -61,6 +62,37 @@ def parse_committed_read_ranges(specs):
         except ValueError as exc:
             raise ValueError(f"Use --require-read for up to {MAX_RANGES} distinct committed file ranges with valid paths and lines.") from exc
     return ranges
+
+
+def parse_workspace_read_ranges(specs):
+    ranges = []
+    for spec in specs:
+        match = _WORKSPACE_RANGE.fullmatch(spec)
+        if not match:
+            raise ValueError("Use --require-workspace-read PATH:FIRST-LAST with inclusive line numbers.")
+        path, first, last = match.groups()
+        ranges.append({"path": path, "start": int(first), "end": int(last)})
+    if ranges:
+        validate_required_reads([ranges], 1)
+    return ranges
+
+
+def required_excerpt_size(text):
+    """Measure the required rows actually rendered in a history replacement."""
+    count = size = 0
+    for line in text.split("\n"):
+        if not line.startswith("{"):
+            continue
+        quote = json.loads(line)
+        if not isinstance(quote, dict):
+            raise ValueError("Invalid worker handoff quote")
+        for excerpt in quote.get("required_read_excerpts", ()):
+            lines = excerpt.get("lines") if isinstance(excerpt, dict) else None
+            if not isinstance(lines, list) or not lines or not all(isinstance(row, str) for row in lines):
+                raise ValueError("Invalid required read excerpt")
+            count += len(lines)
+            size += len(contract_bytes(excerpt))
+    return count, size
 
 
 def bind_required_reads(workspace, raw, roots, packets, worktrees):

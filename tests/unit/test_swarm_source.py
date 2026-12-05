@@ -1,7 +1,17 @@
 """Review exact Git objects without consulting the live file contents."""
 
+import json
+from contextlib import nullcontext
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+from llmcore.models import Message
+
 from benchmarks.replacement import git
-from wairu.sessions.swarm_evidence import check_required_reads
+from wairu.sessions.coding_handoff import HandoffSizeExceeded
+from wairu.sessions.swarm_evidence import check_required_reads, parse_workspace_read_ranges
+from wairu.sessions.swarm_reads import _read_page_receipt, required_read_excerpts
 from wairu.sessions.swarm_source import ReviewFileReader
 
 
@@ -53,3 +63,36 @@ def test_identical_bytes_from_head_or_the_checkout_cannot_cover_the_base():
     assert check_required_reads(required, [live, other_side])["ranges"] == [{"receipts": [], "missing": [2, 0]}]
     result = check_required_reads(required, [live, other_side, correct])
     assert result["verified"] and result["ranges"] == [{"receipts": [correct["id"]]}]
+
+
+def test_required_excerpt_keeps_only_confirmed_side_and_column_window(monkeypatch):
+    base = {"side": "base", "commit": "a" * 40, "blob": "b" * 40}
+    head = {**base, "side": "head", "commit": "c" * 40}
+    revision = "sha256:" + "d" * 64
+    wanted = {"path": "engine.txt", "start": 8, "end": 8, "revision": revision, "committed_source": base}
+    db = SimpleNamespace(execute=lambda _query: None)
+    worker = SimpleNamespace(required_reads=(wanted,), journal=SimpleNamespace(transaction=lambda: nullcontext(db)))
+    messages, proofs = [], []
+    for number, side in enumerate((head, base, base), 1):
+        payload = {**side, "path": "engine.txt", "revision": revision, "offset": 7,
+                   "lines": ["7|outside", "8|wanted"], "next_read": {"offset": 8, "column_offset": 6}}
+        content = json.dumps(payload)
+        message = Message(role="tool", tool_call_id=str(number), content=content)
+        feedback = {"feedback": message.id, "feedback_sha256": sha256(content.encode()).hexdigest()}
+        proofs.append({**_read_page_receipt(worker, payload, feedback, committed=True), "sequence": number})
+        messages.append(message)
+    monkeypatch.setattr("wairu.sessions.swarm_reads.required_read_proofs_in", lambda *_args, **_kwargs: proofs)
+
+    assert required_read_excerpts(worker, messages, 2048) == {messages[1].id: [{
+        "path": "engine.txt", "revision": revision, "read_receipt": proofs[1]["id"],
+        "start": [8, 0], "end": [8, 6], "lines": ["8|wanted"], "committed_source": base,
+    }]}
+    with pytest.raises(HandoffSizeExceeded):
+        required_read_excerpts(worker, messages, 32)
+
+
+def test_workspace_range_parsing_accepts_canonical_relative_paths_only():
+    assert parse_workspace_read_ranges(["src/with spaces.py:8-11"]) == [{"path": "src/with spaces.py", "start": 8, "end": 11}]
+    for invalid in ("../outside.py:8-11", "/work/x.py:8-11", "src/x.py:11-8", "src/x.py:0-1"):
+        with pytest.raises(ValueError):
+            parse_workspace_read_ranges([invalid])

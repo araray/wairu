@@ -1553,9 +1553,10 @@ main()
             assert sample == {"value": max(wire) if wire else None, "measured": len(wire), "possible": side["host_requests"]}
 
 
-@pytest.mark.parametrize(("managed", "guarded"), [(False, False), (True, False), (False, True)],
-                         ids=["reviewer", "worktree", "guarded"])
-def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded):
+@pytest.mark.parametrize(("managed", "guarded", "protected"), [
+    (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+], ids=["reviewer", "worktree", "guarded", "required-excerpt"])
+def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected):
     from benchmarks import replacement
 
     from wairu.plugins.text_edits import file_revision
@@ -1572,10 +1573,17 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
             subprocess.run(["git", *args], cwd=workspace, check=True, capture_output=True)
 
     class Review(DirectReviews):
+        awaiting_continuation = False
+
         def answer(self, body):
             messages = body["messages"]
             tools = {item["function"]["name"]: item["function"]["parameters"] for item in body["tools"]}
             assert "line" in tools["read_saved_text"]["properties"]
+            if protected and self.awaiting_continuation:
+                text = "\n".join(message["content"] or "" for message in messages if message["role"] == "assistant")
+                assert '"required_read_excerpts"' in text and '"71|original answer 42"' in text
+                assert "changed answer 99" not in text
+                return "Verified the required line in the next iteration. GOAL_COMPLETE"
             if feedback := replacement.native_feedback(messages, "opened-archive"):
                 page = json.loads(feedback[-1][1])
                 assert page["lines"] == ["71|original answer 42"]
@@ -1585,10 +1593,17 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
             if feedback := replacement.native_feedback(messages, "current"):
                 assert json.loads(feedback[-1][1])["lines"] == ["1|current evidence"]
                 assert not replacement.native_feedback(messages, "archive")
-                [ref] = [quote["saved_text"] for message in messages if message["role"] == "assistant"
-                         for line in (message["content"] or "").splitlines() if line.startswith("{")
-                         and (quote := json.loads(line)).get("result_for") == "archive"]
-                return "opened-archive", "read_saved_text", {"ref": ref, "match": "ORIGINAL ANSWER", "limit": 27}
+                [archive] = [quote for message in messages if message["role"] == "assistant"
+                             for line in (message["content"] or "").splitlines() if line.startswith("{")
+                             and (quote := json.loads(line)).get("result_for") == "archive"]
+                if protected:
+                    [excerpt] = archive["required_read_excerpts"]
+                    assert excerpt["lines"] == ["71|original answer 42"]
+                    assert excerpt["start"] == [71, 0] and excerpt["end"] == [72, 0]
+                    assert excerpt["revision"] == revision
+                    self.awaiting_continuation = True
+                    return "The required line survived the cut. Continue to verify the saved evidence."
+                return "opened-archive", "read_saved_text", {"ref": archive["saved_text"], "match": "ORIGINAL ANSWER", "limit": 27}
             if replacement.native_feedback(messages, "archive"):
                 return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
             return "archive", "read_file_lines", {"path": "archive.txt", "limit": 141}
@@ -1613,10 +1628,11 @@ main()
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
         original = profile.read_text()
-        if managed:
+        if managed or protected:
             original += f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
         profile.write_text(original + '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
-                           'rolling_threshold_bytes=1850\nrolling_reopen_text_reads=true\n')
+                           'rolling_threshold_bytes=1850\nrolling_reopen_text_reads=true\n'
+                           + ("required_read_excerpt_bytes=1000\ncontinuation_threshold_tokens=400\n" if protected else ""))
         common = [*flags[:2], "swarm"]
         entry = Path(sys.executable).with_name("wairu")
         assignment_args = []
@@ -1634,6 +1650,8 @@ main()
             )
             assert code == 0 and not expired, error
             assignment_args = ["--budget", json.loads(output)["budget_id"]]
+        if protected:
+            assignment_args = ["--require-workspace-read", "archive.txt:71-71"]
         launched = replacement.invoke(
             sys.executable, ["-B", "-c", crash, *common, "run", "--task", "Read and reopen the original answer.",
                              "--model", f"deepseek:{replacement.MODEL}", *assignment_args], env, workspace, 70,
@@ -1653,14 +1671,23 @@ main()
             env, workspace, 70,
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), script.failures)
-        assert json.loads(output)["state"] == "completed" and len(script.requests) == 4
+        result = json.loads(output)
+        assert result["state"] == "completed" and len(script.requests) == 4
         code, expired, output, error = replacement.invoke(
             entry, [*common, "timeline", batch["id"]], env, workspace, 70,
         )
         assert code == 0 and not expired, error
-        [link] = [row["saved_text_page"] for row in json.loads(output)["worker_events"] if "saved_text_page" in row]
-        assert link["first_line"] == link["last_line"] == 71
-        assert link["source_result_sequence"] == source["receipt"] and link["context_cut_sequence"] == cut["seq"]
+        events = json.loads(output)["worker_events"]
+        if protected:
+            [decision] = [row for row in events if row["kind"] == "context.worker_compacted"]
+            assert decision["sequence"] == cut["seq"] and decision["required_read_rows"] == 1
+            [continuation] = [row for row in events if row["kind"] == "context.pressure" and row["iteration"] == 1]
+            assert continuation["outcome"] == "compacted" and continuation["required_read_rows"] == 1
+            assert result["members"][0]["result"]["read_evidence"]["verified"]
+        else:
+            [link] = [row["saved_text_page"] for row in events if "saved_text_page" in row]
+            assert link["first_line"] == link["last_line"] == 71
+            assert link["source_result_sequence"] == source["receipt"] and link["context_cut_sequence"] == cut["seq"]
 
 
 def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path):

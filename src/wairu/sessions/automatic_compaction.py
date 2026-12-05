@@ -370,11 +370,17 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             exact_pages = await asyncio.to_thread(
                 active_worktree_read_pages, worker.checkout, session.messages, {message.id for message in covered},
             )
+        protected_reads = None
+        if worker is not None and (excerpt_limit := policy.get("required_read_excerpt_bytes")):
+            from wairu.sessions.swarm_reads import required_read_excerpts
+
+            protected_reads = await asyncio.to_thread(required_read_excerpts, worker, covered, excerpt_limit)
         body, excerpts = await _literal_proposal(
             session, covered, review, coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
             compact_worker_reads=compact_worker_reads or exact_pages is not None, worktree_read_pages=exact_pages,
             coalesce_worktree_history=(exact_pages is not None and
                                       policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY),
+            required_read_excerpts=protected_reads,
         )
     except JournalConflict:
         raise
@@ -407,6 +413,13 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         return {"outcome": outcome, **result}
     if exact_pages is not None:
         result["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
+    if protected_reads is not None:
+        from wairu.sessions.swarm_evidence import required_excerpt_size
+
+        count, size = required_excerpt_size(body["text"])
+        if size > policy["required_read_excerpt_bytes"]:
+            return {"outcome": "projection_limit_exceeded", **measure}
+        result["required_read_rows"] = count
     if (
         storage_binding(client) != store
         or history_handoff_digest((await client.get_session(source)).messages) != review["reviewed_history"]

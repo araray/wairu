@@ -28,6 +28,14 @@ def _base_policy(settings):
         raise ValueError("rolling_reopen_text_reads requires a boolean and an enabled Swarm rolling threshold")
     if reopen:
         policy["rolling_reopen_text_reads"] = True
+    if "required_read_excerpt_bytes" in settings:
+        from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+        limit = settings["required_read_excerpt_bytes"]
+        if (policy is None or policy["auto"] != "literal" or type(limit) is not int
+                or not 0 < limit <= MAX_HANDOFF_BYTES):
+            raise ValueError("required_read_excerpt_bytes needs literal Swarm compaction and a positive handoff byte limit")
+        policy["required_read_excerpt_bytes"] = limit
     if "rolling_tokenizer" in settings:
         tokenizer = settings["rolling_tokenizer"]
         if tokenizer not in ("local", "provider") or policy is None or not _ROLLING_WATERMARKS & policy.keys():

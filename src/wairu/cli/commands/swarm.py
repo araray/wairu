@@ -320,6 +320,8 @@ def run_swarm(
                                             help="Attach a recorded check for the exact committed comparison."),
     require_read: list[str] = typer.Option([], "--require-read", metavar="SIDE:PATH:FIRST-LAST",
                                             help="Require each reviewer to read this range at the captured base or head."),
+    require_workspace_read: list[str] = typer.Option([], "--require-workspace-read", metavar="PATH:FIRST-LAST",
+                                                    help="Require each inline reviewer to read this live workspace range."),
     together: bool = typer.Option(False, "--together", help="Review the selected Git patch as one cross-file change."),
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
@@ -348,13 +350,16 @@ def run_swarm(
 ) -> None:
     """Run literal or templated assignments, a JSON manifest, or tracked Git reviews."""
     from wairu.sessions.swarm_changes import capture_git_review, git_review_selector
-    from wairu.sessions.swarm_evidence import parse_committed_read_ranges
+    from wairu.sessions.swarm_evidence import parse_committed_read_ranges, parse_workspace_read_ranges
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         changes = git_review_selector(changes, staged=staged, unstaged=unstaged, verifications=verification,
                                       required_reads=require_read)
-        required_ranges = parse_committed_read_ranges(require_read)
+        if require_workspace_read and (changes is not None or manifest is not None or worktree or not (task or item)):
+            raise ValueError("Use --require-workspace-read with fresh read-only --task or --item assignments.")
+        required_ranges = (parse_workspace_read_ranges(require_workspace_read) if require_workspace_read
+                           else parse_committed_read_ranges(require_read))
         if sum((manifest is not None, changes is not None, bool(task), template is not None)) > 1:
             raise ValueError("Choose --task, --template with --item, --manifest or --changes.")
         if bool(item) != (template is not None):

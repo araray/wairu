@@ -3388,6 +3388,15 @@ window, or `match` to find a case-insensitive literal in those lines. The
 result identifies the historical revision. It requires the current
 reader grant, and the timeline links it to the source receipt and cut.
 
+Use `swarm run --task ... --require-workspace-read PATH:FIRST-LAST` to
+require native evidence from a live workspace range. Repeat the option
+for additional ranges. Wairu pins their revisions at admission and
+verifies their delivery before accepting a completion. For literal
+compaction, set `required_read_excerpt_bytes` to preserve the exact
+required rows already delivered to the worker through rolling and
+continuation cuts. Each excerpt carries its read receipt and revision.
+A cut that would exceed the excerpt budget keeps the current projection.
+
 Writable worktrees keep the full numbered pages for their owned files inside
 rolling handoffs. The page includes its saved revision. A recorded write or
 a read of a newer revision retires the older pages from that selection.

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from wairu.plugins.text_edits import file_revision
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_receipts import UnsettledTurn
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.swarm_inbox import WorkerInbox, _scope
 from wairu.sessions.swarm_source import REVIEW_FILE_READER, reviewed_commits, valid_committed_source
 
@@ -412,10 +412,11 @@ def _verified_row(row, workspace, batch):
     return receipt
 
 
-def required_read_proofs_in(db, worker):
+def required_read_proofs_in(db, worker, *, feedback=None):
     """Select confirmed native pages for this exact worker transcript."""
     if not _read_table(db, "swarm_file_reads"):
         return []
+    selected = json.dumps(list(feedback)) if feedback is not None else None
     return [
         _verified_row(row, worker.workspace, worker.batch)
         for row in db.execute(
@@ -423,10 +424,65 @@ def required_read_proofs_in(db, worker):
                WHERE batch=? AND member=? AND json_extract(body,'$.session')=?
                AND json_type(body,'$.end_position')='array'
                AND json_extract(confirmation,'$.boundary')=?
-               AND coalesce(json_extract(confirmation,'$.confirmed_generation'),generation)<=?""",
-            (worker.batch, worker.member, worker.session, _PAIR_BOUNDARY, worker.generation),
+               AND coalesce(json_extract(confirmation,'$.confirmed_generation'),generation)<=?
+               AND (? IS NULL OR json_extract(body,'$.feedback') IN (SELECT value FROM json_each(?)))
+               ORDER BY seq""",
+            (worker.batch, worker.member, worker.session, _PAIR_BOUNDARY, worker.generation, selected, selected),
         )
     ]
+
+
+def required_read_excerpts(worker, covered, byte_limit):
+    """Keep the required spans of verified native pages that a cut would replace."""
+    from wairu.sessions.coding_handoff import HandoffSizeExceeded
+
+    messages = {message.id: message for message in covered if message.role == "tool"}
+    if not messages or not worker.required_reads:
+        return {}
+    selected, seen = defaultdict(list), set()
+    with worker.journal.transaction() as db:
+        db.execute("BEGIN")
+        proofs = required_read_proofs_in(db, worker, feedback=messages)
+    for receipt in proofs:
+        message = messages.get(receipt["feedback"])
+        if message is None:
+            continue
+        source = receipt.get("committed_source")
+        matches = sorted(
+            (max(row["start"], receipt["first"]), min(row["end"], receipt["last"]))
+            for row in worker.required_reads
+            if (row["path"], row["revision"], row.get("committed_source"))
+            == (receipt["source"], receipt["revision"], source)
+            and row["start"] <= receipt["last"] and row["end"] >= receipt["first"]
+        )
+        if not matches:
+            continue
+        windows = []
+        for first, last in matches:
+            if windows and first <= windows[-1][1] + 1:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], last))
+            else:
+                windows.append((first, last))
+        lines = _verify_feedback(receipt, message.content.encode())
+        for first, last in windows:
+            column = receipt["first_column"] if first == receipt["first"] else 0
+            end = receipt["end_position"] if last == receipt["last"] else [last + 1, 0]
+            span = (receipt["source"], receipt["revision"], source and source["side"], first, column, tuple(end))
+            if span in seen:
+                continue
+            rows = lines[first - receipt["first"]:last - receipt["first"] + 1]
+            if len(rows) != last - first + 1 or any(not row.startswith(f"{n}|") for n, row in enumerate(rows, first)):
+                raise ValueError("Required excerpt differs from the verified numbered result")
+            excerpt = {"path": receipt["source"], "revision": receipt["revision"], "read_receipt": receipt["id"],
+                       "start": [first, column], "end": end, "lines": rows}
+            if source:
+                excerpt["committed_source"] = source
+            byte_limit -= len(contract_bytes(excerpt))
+            if byte_limit < 0:
+                raise HandoffSizeExceeded()
+            selected[message.id].append(excerpt)
+            seen.add(span)
+    return dict(selected)
 
 
 def pending_required_read_proofs_in(db, worker, feedback):

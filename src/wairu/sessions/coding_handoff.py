@@ -160,7 +160,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
                      required_check=None, alias_repeated_user_text=False, omit_tool_roles=False,
-                     archived_notes=(), exact_tool_feedback=frozenset()):
+                     archived_notes=(), exact_tool_feedback=frozenset(), required_read_excerpts=None):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -169,6 +169,9 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         lines.append(WORKER_EVIDENCE)
     if worktree_read_pages:
         lines.append(WORKTREE_PAGE_NOTICE)
+    if required_read_excerpts:
+        lines.append("required_read_excerpts quotes confirmed source rows from the operator's required ranges. "
+                     "The revision, columns and read_receipt identify the original observation.")
     alias_user_text = alias_repeated_user_text or coalesce_worktree_history
     covered_by, user_text_sources = {}, {}
     if alias_user_text:
@@ -236,6 +239,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             quote["read_again"] = (read_page or line_page_handoff(content))["read_again"]
         elif worktree_read_pages and message.id in worktree_read_pages:
             quote["numbered_read"] = worktree_read_pages[message.id]
+        elif required_read_excerpts and message.id in required_read_excerpts:
+            quote["required_read_excerpts"] = required_read_excerpts[message.id]
         elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
             quote.update(read_page)
             included_read = True
@@ -794,7 +799,8 @@ async def _model_proposal(
 
 
 async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
-                            compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False):
+                            compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False,
+                            required_read_excerpts=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
@@ -807,7 +813,8 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
         excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
     literal, excerpts = await asyncio.to_thread(
         _bounded_literal_extract, covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence,
-        worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history, **excerpt_limits,
+        worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history,
+        required_read_excerpts=required_read_excerpts, **excerpt_limits,
     )
     literal += suffix
     estimate = await _local_estimate(covered, literal, images=len(images))
