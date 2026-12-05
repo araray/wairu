@@ -1396,8 +1396,9 @@ def test_terminal_owner_addresses_a_persona_with_scoped_context_and_recorded_usa
     [reply] = saved.outcomes.values()
     assert reply["actor"] == "persona" and reply["persona"]["sha256"] == persona.sha256
     assert reply["audience"] == "conversation" and reply["status"] == "returned"
-    settled = council_http.cli("budget", "show", budget, "--attempts")
+    settled = council_http.cli("budget", "show", budget, "--attempts", "--by-workload")
     assert len(settled["attempts"]) == 1 and settled["held"] == 0
+    assert settled["workloads"]["participant"]["attempts"] == 1
 
 
 def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):

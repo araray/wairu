@@ -36,6 +36,7 @@ SPEND_WORKLOAD_LABELS = {
     "coding": "Coding turns",
     "swarm": "Swarm workers",
     "council": "Councils",
+    "participant": "Conversation participants",
     "handoff": "Compaction",
     "btw": "Side questions",
     "prompt-prediction": "Prompt predictions",
