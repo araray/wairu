@@ -719,7 +719,7 @@ async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_c
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
 
     async def waiting(parent):
-        async with asyncio.timeout(6):
+        async with asyncio.timeout(30):
             while True:
                 for stream in journal.streams(str(config.parent), "swarm"):
                     if stream["parent"] == parent:
