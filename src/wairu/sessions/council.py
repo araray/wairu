@@ -267,7 +267,8 @@ def council_parallelism(value=None, *, settings=None):
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
-                              constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None):
+                              constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
+                              include_prior_ballot_tally=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -289,9 +290,12 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     prior_bytes = prior_ballot_field_bytes
     if prior_bytes is None:
         prior_bytes = configured["prior_ballot_field_bytes"] if settings is not None else 0
+    tally = include_prior_ballot_tally
+    if tally is None:
+        tally = settings is not None and configured["include_prior_ballot_tally"]
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve)):
+    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve, tally)):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
         raise ValueError("Council prior_ballot_field_bytes must be a non-negative integer")
@@ -300,7 +304,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
-            **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {})}
+            **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
+            **({"include_prior_ballot_tally": True} if tally else {})}
 
 
 def _require_ballot_routes(llm, seats, generation_policy):
@@ -1224,6 +1229,7 @@ async def deliberate(
     constrain_line_citations: bool | None = None,
     reserve_output_context: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
+    include_prior_ballot_tally: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
 ) -> dict:
@@ -1322,7 +1328,7 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        constrain_line_citations, reserve_output_context, prior_ballot_field_bytes,
+        constrain_line_citations, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1331,7 +1337,8 @@ async def deliberate(
                                                    context_preflight, structured_ballots, line_citations,
                                                    constrain_line_citations=constrain_line_citations,
                                                    reserve_output_context=reserve_output_context,
-                                                   prior_ballot_field_bytes=prior_ballot_field_bytes)
+                                                   prior_ballot_field_bytes=prior_ballot_field_bytes,
+                                                   include_prior_ballot_tally=include_prior_ballot_tally)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
     if line_citations and source_packet:
@@ -2044,6 +2051,7 @@ async def deliberate(
 
     seats_by_name = {seat.name: seat for seat in seats}
     prior_ballot_bytes = (generation_policy or {}).get("prior_ballot_field_bytes", 0)
+    include_prior_tally = (generation_policy or {}).get("include_prior_ballot_tally", False)
     for number in range(first_round, rounds + 1):
         current_seats = active_seats(decision_method, number, seats)
         if decision_method:
@@ -2083,8 +2091,12 @@ async def deliberate(
                     scoped["previous_round"] = scoped_linked_ballots(
                         previous_records, blind_origins, allowed, scoped, legacy_refresh=legacy_refresh,
                     )
-            if prior_ballot_bytes and scoped.get("previous_round"):
-                scoped = {**scoped, "previous_round": _excerpt_ballots(scoped["previous_round"], prior_ballot_bytes)}
+            if (prior_ballot_bytes or include_prior_tally) and (visible_prior := scoped.get("previous_round")):
+                scoped = dict(scoped)
+                if include_prior_tally:
+                    scoped["visible_prior_round_tally"] = _visible_ballot_tally(visible_prior)
+                if prior_ballot_bytes:
+                    scoped["previous_round"] = _excerpt_ballots(visible_prior, prior_ballot_bytes)
             seat_material[seat.name] = scoped
         if answer_request:
             name = answer_request["seat"]
@@ -2096,7 +2108,7 @@ async def deliberate(
                 value["removed_source_outcomes"] = source_refresh["removed"][name]
         briefs = {
             name: json.dumps(value, ensure_ascii=False, sort_keys=sort_brief_keys)
-            if source_packet or blind_swarm is not None or prior_ballot_bytes
+            if source_packet or blind_swarm is not None or prior_ballot_bytes or include_prior_tally
             else brief
             for name, value in seat_material.items()
         }
@@ -2350,6 +2362,12 @@ async def deliberate(
 
 def ballot_projection(records: list[dict]) -> list[dict]:
     return [{"seat": r["seat"], "status": r["status"], "ballot": r.get("ballot")} for r in records]
+
+
+def _visible_ballot_tally(ballots: list[dict]) -> dict:
+    votes = Counter(row["ballot"]["choice"] for row in ballots if row["status"] == "voted")
+    non_votes = Counter(row["status"] for row in ballots if row["status"] != "voted")
+    return {"votes": dict(votes), "non_votes": dict(non_votes)}
 
 
 def _excerpt_ballots(ballots: list[dict], field_bytes: int) -> list[dict]:

@@ -5530,6 +5530,10 @@ many bytes were omitted. The full votes remain in the saved memo and the
 facilitator receives the full explanations within its grants. Use zero
 to deliver the full eligible text, which is the default.
 
+Voters also receive the recorded count of choices and non-vote outcomes
+in their visible prior ballots. Set `include_prior_ballot_tally = false`
+under `[wairu.council]` to disable those counts for new Councils.
+
 `--seat-timeout` bounds each Council seat per round. A provider transport
 has its own timeout. For a vLLM route that needs more time, set `timeout`
 under `[providers.INSTANCE]` in the selected profile as well as choosing

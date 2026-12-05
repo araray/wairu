@@ -408,6 +408,8 @@ line_citations = false
 constrain_line_citations = true
 # UTF-8 bytes per explanation in a prior ballot delivered to a voter. Zero keeps full text.
 prior_ballot_field_bytes = 0
+# Give voters the verified tally for the previous ballots they may see.
+include_prior_ballot_tally = true
 max_rounds = 50
 # Per committed file, in MiB. Trusted user config or an explicit profile can
 # select 1 through 64. Larger files need Semantiscan's streaming passage API.

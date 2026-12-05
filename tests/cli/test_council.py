@@ -1024,6 +1024,7 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch, fie
             assert brief["earlier_ballots"] == withheld and brief["source_passages"] == []
             if "previous_round" in brief:
                 assert brief["previous_round"][:2] == withheld
+                assert brief["visible_prior_round_tally"] == {"votes": {"B": 1}, "non_votes": {"withheld": 2}}
     trace = CliRunner().invoke(app, ["trace", "timeline", str(capture)])
     assert trace.exit_code == 0 and secret not in trace.stdout, (trace.output, trace.exception)
     third_starts = [row for row in json.loads(trace.stdout)["events"]
@@ -1055,10 +1056,12 @@ def test_previous_ballot_excerpts_keep_the_admitted_limit_after_owner_review(tmp
     assert outcome.exit_code == 0, (outcome.output, outcome.exception)
     memo = json.loads(outcome.stdout)
     assert memo["rounds"][0]["seats"][0]["ballot"]["rationale"] == rationale
-    assert len(provider.calls) == 2 and "previous_round" not in json.loads(provider.calls[0][0])
+    first_brief = json.loads(provider.calls[0][0])
+    assert len(provider.calls) == 2 and "previous_round" not in first_brief
+    assert "visible_prior_round_tally" not in first_brief
 
     profile = tmp_path / "changed.toml"
-    profile.write_text("[wairu.council]\nprior_ballot_field_bytes = 1\n")
+    profile.write_text("[wairu.council]\nprior_ballot_field_bytes = 1\ninclude_prior_ballot_tally = false\n")
     outcome = CliRunner().invoke(app, [
         "--config", str(profile), "council", "review", memo["council_id"], "pass",
         "--seal", str(memo["boundary"]["seal_seq"]), "--revision", "1",
@@ -1066,10 +1069,13 @@ def test_previous_ballot_excerpts_keep_the_admitted_limit_after_owner_review(tmp
     assert outcome.exit_code == 0, (outcome.output, outcome.exception)
     final = json.loads(outcome.stdout)
     assert final["generation_policy"]["prior_ballot_field_bytes"] == 8
+    assert final["generation_policy"]["include_prior_ballot_tally"] is True
     assert final["rounds"][0]["seats"][0]["ballot"]["rationale"] == rationale
     assert len(provider.calls) == 4
     for wire, _, _ in provider.calls[2:]:
-        majority, dissent = json.loads(wire)["previous_round"]
+        brief = json.loads(wire)
+        assert brief["visible_prior_round_tally"] == {"votes": {"A": 1, "B": 1}, "non_votes": {}}
+        majority, dissent = brief["previous_round"]
         assert majority["seat"] == "first" and majority["ballot"]["rationale"] == "α€"
         assert majority["omitted_narrative_bytes"] == {"rationale": len(rationale.encode()) - 5}
         assert dissent["seat"] == "second" and dissent["ballot"]["choice"] == "B"
