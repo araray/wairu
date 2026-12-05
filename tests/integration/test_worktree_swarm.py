@@ -196,16 +196,17 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
-@pytest.mark.parametrize(("repair", "missing_anchor"), [(True, False), (False, False), (True, True)],
-                         ids=["creation-repaired", "false-creation-claim", "missing-anchor"])
-def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, missing_anchor):
+@pytest.mark.parametrize(("repair", "failure"), [(True, "create"), (False, "create"), (True, "anchor"),
+                                                (True, "unchanged")],
+                         ids=["creation-repaired", "false-creation-claim", "missing-anchor", "unchanged"])
+def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, failure):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "existing.txt").write_text("base\n")
-    target = "existing.txt" if missing_anchor else "new.txt"
+    target = "new.txt" if failure == "create" else "existing.txt"
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -222,7 +223,19 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, mi
             messages = body["messages"]
             if fixture.native_feedback(messages, "fixed-create"):
                 return "Edited the assigned file. GOAL_COMPLETE"
-            if missing_anchor:
+            if failure == "unchanged":
+                if pair := fixture.native_feedback(messages, "unchanged-edit"):
+                    assert "identical file bytes" in pair[-1][1]
+                    assert (checkout / target).read_bytes() == b"base\n"
+                    return "fixed-create", "edit_file", {
+                        "path": target, "edits": [{"old": "base\n", "new": "worker result\n"}],
+                        "expected_revision": byte_revision(b"base\n"), "atomic": True,
+                    }
+                return "unchanged-edit", "patch_file", {
+                    "path": target, "old_string": "base\n", "new_string": "base\n",
+                    "expected_revision": byte_revision(b"base\n"),
+                }
+            if failure == "anchor":
                 if pair := fixture.native_feedback(messages, "fresh-read"):
                     return "fixed-create", "patch_file", {
                         "path": target, "old_string": "base\n", "new_string": "worker result\n",

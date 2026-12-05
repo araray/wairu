@@ -7114,17 +7114,24 @@ class ToolDispatcher:
                         })
                         continue
                     expected_post = preview.proposed_revision
-                if preview is not None and preview.rejected_batch and tool_source is None and local_edit(tool_def):
+                unchanged_edit = (expected_post is not None and preview is not None
+                                  and expected_post == preview.revision)
+                if (preview is not None and (preview.rejected_batch or unchanged_edit)
+                        and tool_source is None and local_edit(tool_def)):
                     key = receipts.call_key(step, call["id"]) if receipts else None
                     if not receipts or (key not in receipts.requests and key not in receipts.approvals):
+                        if unchanged_edit and not preview.rejected_batch:
+                            message = "The proposed edit produces identical file bytes. No change was made."
+                        else:
+                            message = self._edit_rejection(
+                                preview, tool_def, call["arguments"], tool_entries, advertised_names, receipts,
+                            )
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
                         await self._emit_tool_activity(call["name"], call["arguments"], "error")
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"],
-                            **tool_failure("invalid_args", self._edit_rejection(
-                                preview, tool_def, call["arguments"], tool_entries, advertised_names, receipts,
-                            )),
+                            **tool_failure("invalid_args", message),
                         })
                         continue
                 if recorder:
