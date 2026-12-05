@@ -53,8 +53,19 @@ def retains_whole_file_source(turn):
     return file_feedback_policy(turn.opened) is not None or saved_text_reads_enabled(turn.coding_rolling_policy)
 
 
+def worker_saved_text_enabled(turn):
+    opened = getattr(turn, "opened", {})
+    return "worker" in opened and (opened.get("compaction") or {}).get("rolling_reopen_text_reads") is True
+
+
+def saved_text_root(turn):
+    worktree = getattr(turn, "opened", {}).get("worker", {}).get("worktree")
+    return worktree["path"] if worktree else turn.workspace
+
+
 def saved_text_reads_enabled(policy):
-    return (policy or {}).get("rolling_read_evidence") in (
+    policy = policy or {}
+    return policy.get("reopen_worker_reads") is True or policy.get("rolling_read_evidence") in (
         SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY,
     )
 
@@ -85,7 +96,7 @@ def _verified_result(turn, step, call_id):
     name = execution.get("tool_name")
     whole = name == "read_file" and execution.get("local_text_read") is True
     numbered = (name == "read_file_lines" and execution.get("file_page") is True
-                and saved_numbered_reads_enabled(turn.coding_rolling_policy))
+                and (worker_saved_text_enabled(turn) or saved_numbered_reads_enabled(turn.coding_rolling_policy)))
     batch = (name == "read_file_ranges" and execution.get("compact_range_feedback") is True
              and saved_batch_reads_enabled(turn.coding_rolling_policy))
     if saved.get("executed") is True and (whole or numbered or batch) and _source_paths(turn, execution):
@@ -181,7 +192,8 @@ def match_saved_text_reads(turn, covered):
 
 def retained_saved_text_pages(turn, covered):
     """Carry a bounded set of exact, settled historical pages through later cuts."""
-    if ((turn.coding_rolling_policy or {}).get("rolling_read_evidence") != RETAIN_SAVED_TEXT_PAGES_POLICY
+    if (not (worker_saved_text_enabled(turn)
+             or (turn.coding_rolling_policy or {}).get("rolling_read_evidence") == RETAIN_SAVED_TEXT_PAGES_POLICY)
             or not turn.saved_text_pages):
         return frozenset()
     candidates = list(covered_tool_results(turn, covered, SAVED_TEXT_READ_TOOL))
@@ -192,7 +204,7 @@ def retained_saved_text_pages(turn, covered):
         page = turn.saved_text_pages.get(key)
         if page is None or message.content != _saved_feedback(turn.results[key]["result"]):
             continue
-        span = (page["source_result_sequence"], page["start"], page["end"])
+        span = (page["source_result_sequence"], page["start"], page["end"], "first_line" in page)
         # Price the extra escaping when the stored native JSON becomes a quote.
         size = len(json.dumps(message.content, ensure_ascii=False).encode())
         if span in seen or size > remaining:
@@ -351,10 +363,60 @@ def _saved_text_match_page(text, offset, limit, match):
             "match_start": start, "match_end": start + len(needle)}
 
 
-def _text_page(execution, entry, offset, limit, match=None, searchable=False):
+def _numbered_window(execution, line, limit, match):
+    page = execution["result"]
+    if (execution["tool_name"] != "read_file_lines" or type(limit) is not int
+            or not 1 <= limit <= MODEL_RANGE_LIMIT):
+        raise ValueError("Invalid saved numbered byte limit")
+    first, rows = page.get("offset"), page.get("lines", [])
+    if (type(first) is not int or not rows
+            or any(not isinstance(row, str) or not row.startswith(f"{number}|")
+                   for number, row in enumerate(rows, first))):
+        raise ValueError("Invalid saved numbered page")
+    last = first + len(rows) - 1
+    bounds = {"saved_first_line": first, "saved_last_line": last}
+    if match is not None:
+        if not _valid_saved_text_match(match):
+            raise ValueError("Invalid saved text match")
+        needle = match.casefold()
+        line = next((n for n, row in enumerate(rows, first) if needle in row.split("|", 1)[1].casefold()), None)
+        if line is None:
+            return {"error": "Literal not found in this saved page", **bounds}
+    if type(line) is not int or not first <= line <= last:
+        return {"error": "Pass an absolute file line inside the saved page", **bounds}
+    index = line - first
+    selected = []
+    remaining = limit - 2  # JSON array brackets.
+    for row in rows[index:]:
+        size = len(json.dumps(row, ensure_ascii=False).encode()) + bool(selected)
+        if size > remaining:
+            break
+        selected.append(row)
+        remaining -= size
+    if not selected:
+        return {"error": "The saved line exceeds the byte limit. Increase limit or use byte paging.", **bounds}
+    row_sizes = [len(row.encode()) + 1 for row in rows]
+    stop = index + len(selected)
+    return {
+        "path": page["path"], "revision": page["revision"], "lines": selected,
+        "first_line": line, "last_line": line + len(selected) - 1,
+        "next_line": first + stop if stop < len(rows) else None,
+        "column_offset": page.get("column_offset", 0) if index == 0 else 0,
+        "source_page_truncated": page.get("truncated", False),
+        "start": sum(row_sizes[:index]), "end": sum(row_sizes[:stop]), "available_bytes": sum(row_sizes),
+    }
+
+
+def _text_page(execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False):
     text = _saved_feedback(execution).encode()
     if sha256(text).hexdigest() != entry["sha256"]:
         raise ValueError("Saved text differs from its recorded feedback")
+    if worker and (line is not None or match is not None):
+        if offset != 0 or (line is not None and match is not None):
+            raise ValueError("Choose line or match without a byte offset for a saved numbered page")
+        return {"ref": entry["ref"], "scope": "historical numbered lines", **_numbered_window(execution, line, limit, match)}
+    if line is not None:
+        raise ValueError("Line selection is not admitted")
     if match is not None:
         if not searchable:
             raise ValueError("Saved text match is not admitted")
@@ -382,17 +444,19 @@ def observe_saved_text_page(turn, body, sequence):
     if found is None:
         return None
     entry, source, origin = found
+    worker = worker_saved_text_enabled(turn)
     try:
         page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024),
-                          match=arguments.get("match"),
-                          searchable=searchable_file_feedback(file_feedback_policy(turn.opened)))
+                          match=arguments.get("match"), line=arguments.get("line"), worker=worker,
+                          searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)))
     except ValueError:
         return None
-    if execution.get("result") != page:
+    if page.get("error") or execution.get("result") != page:
         return None
     return {**origin, "source_result_sequence": entry["receipt"],
             "result_sequence": sequence, "start": page["start"], "end": page["end"],
-            "available_bytes": page["available_bytes"]}
+            "available_bytes": page["available_bytes"],
+            **({key: page[key] for key in ("first_line", "last_line")} if "first_line" in page else {})}
 
 
 def _projected_cut(attempt):
@@ -402,8 +466,9 @@ def _projected_cut(attempt):
 def format_saved_text_range(page):
     origin = (f"cut #{page['context_cut_sequence']}" if "context_cut_sequence" in page
               else f"offload #{page['feedback_offload_sequence']}")
-    return (f"Historical bytes {page['start']:,}–{page['end']:,} · "
-            f"source #{page['source_result_sequence']} · {origin}")
+    span = (f"lines {page['first_line']:,}–{page['last_line']:,}" if "first_line" in page
+            else f"bytes {page['start']:,}–{page['end']:,}")
+    return f"Historical {span} · source #{page['source_result_sequence']} · {origin}"
 
 
 def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
@@ -418,8 +483,11 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
     return {page["result_sequence"]: page for page in turn.saved_text_pages.values()}
 
 
-def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False):
-    if batches:
+def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False,
+                               worker=False):
+    if worker:
+        source = "read_file_lines"
+    elif batches:
         source = "read_file, read_file_lines or read_file_ranges"
     elif numbered:
         source = "read_file or read_file_lines"
@@ -428,7 +496,8 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
     selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"
     description = f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}."
     if searchable:
-        description += " Pass match to seek the first literal occurrence in the saved feedback."
+        description += (" Pass match for a case-insensitive literal search of the saved lines." if worker else
+                        " Pass match to seek the first literal occurrence in the saved feedback.")
     properties = {
         "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
         "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -439,6 +508,9 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
             "type": "string", "minLength": 1, "maxLength": MAX_SAVED_TEXT_MATCH_CHARS,
             "pattern": "^[^\\u0000-\\u001f]*$",
         }
+    if worker:
+        description += " Pass line for an absolute file line. Limit is an encoded byte count."
+        properties["line"] = {"type": "integer", "minimum": 1, "description": "Absolute file line inside the saved page."}
     return ToolDefinition(
         name=SAVED_TEXT_READ_TOOL,
         description=description,
@@ -454,14 +526,16 @@ class SavedTextReader:
         self.allowed = allowed
 
     def definition(self):
+        worker = worker_saved_text_enabled(self.turn)
         return saved_text_tool_definition(
             self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
             batches=saved_batch_reads_enabled(self.turn.coding_rolling_policy),
             file_feedback=file_feedback_policy(self.turn.opened) is not None,
-            searchable=searchable_file_feedback(file_feedback_policy(self.turn.opened)),
+            searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
         )
 
-    async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None):
+    async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None,
+                   line: int | None = None):
         found = _saved_text_source(self.turn, ref)
         if found is None:
             raise ValueError("Saved text selector is unavailable")
@@ -476,8 +550,9 @@ class SavedTextReader:
 
         if not sources or not await asyncio.to_thread(allowed):
             raise ValueError("Saved text access was withdrawn")
-        page = _text_page(execution, entry, offset, limit, match=match,
-                          searchable=searchable_file_feedback(file_feedback_policy(self.turn.opened)))
+        worker = worker_saved_text_enabled(self.turn)
+        page = _text_page(execution, entry, offset, limit, match=match, line=line, worker=worker,
+                          searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)))
         if not await asyncio.to_thread(allowed) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
             raise ValueError("Saved text access was withdrawn")
         return page

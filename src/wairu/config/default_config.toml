@@ -381,6 +381,7 @@ warn_usd = 0.0
 # keep_recent = 8
 # rolling_threshold_tokens = 12000  # also compact settled exchanges within a recorded worker turn
 # rolling_threshold_bytes = 48000   # optional estimated serialized history threshold
+# rolling_reopen_text_reads = true  # reopen exact numbered results from the active worker turn
 # rolling_tokenizer = "provider"  # measure on a pinned route that supports native chat tokenization
 # summary_route = "review-deepseek:deepseek-chat"
 # summary_budget = "<workspace-budget-id>"

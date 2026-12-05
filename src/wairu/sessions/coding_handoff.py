@@ -186,7 +186,10 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
     if omit_tool_roles:
         lines.append("Native tool-result rows with result_for imply the tool role.")
     if saved_text_refs:
-        lines.append("Use read_saved_text with a saved_text selector to reopen historical feedback from this turn.")
+        notice = "Use read_saved_text with a saved_text selector to reopen historical feedback from this turn."
+        if worker_evidence:
+            notice += " Give match to find a literal in the saved lines or line to start at an absolute file line."
+        lines.append(notice)
     if saved_command_refs:
         lines.append("Use read_saved_command with a saved_command selector to read an earlier shell command or result.")
     if required_check is not None:

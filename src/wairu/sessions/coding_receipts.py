@@ -44,6 +44,7 @@ from wairu.sessions.headless_compaction import (
 from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS, file_feedback_policy, observe_saved_text_page, offloaded_file_feedback,
     retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled,
+    saved_text_root, worker_saved_text_enabled,
     valid_saved_text_roster, valid_saved_text_source,
 )
 from wairu.sessions.saved_commands import saved_commands_enabled, valid_saved_command_roster
@@ -2245,17 +2246,19 @@ class CodingReceipts(JournalWriter):
             if "local_text_source" in result:
                 source = result["local_text_source"]
                 policy = self.coding_rolling_policy
-                if not retains_whole_file_source(self) or not valid_saved_text_source(source):
+                worker_source = self.stream_category == "swarm-turn" and worker_saved_text_enabled(self)
+                if not (worker_source or retains_whole_file_source(self)) or not valid_saved_text_source(source):
                     raise ValueError("Invalid saved text read source")
                 if result.get("local_text_read") is not True:
                     page = result.get("result")
                     if (
-                        not saved_numbered_reads_enabled(policy) or self.stream_category != "coding" or not self.step_scoped
-                        or key not in self.effects or key in self.results or proof not in ({}, {"local_read": True})
+                        not (worker_source or (self.stream_category == "coding" and saved_numbered_reads_enabled(policy)))
+                        or not self.step_scoped or key in self.results or proof not in ({}, {"local_read": True})
+                        or (key not in self.effects and not (worker_source and self.opened["worker"].get("worktree")))
                         or body.get("executed") is not True or body.get("pending") is not None
                         or result.get("success") is not True or result.get("file_page") is not True
                         or result.get("tool_name") != "read_file_lines" or "recovery" in result
-                        or not isinstance(page, dict) or page.get("path") != str(Path(self.workspace) / source)
+                        or not isinstance(page, dict) or page.get("path") != str(Path(saved_text_root(self)) / source)
                         or not isinstance(revision := page.get("revision"), str)
                         or re.fullmatch(r"sha256:[0-9a-f]{64}", revision) is None
                         or not isinstance(page.get("lines"), list)
@@ -2948,7 +2951,7 @@ class CodingReceipts(JournalWriter):
         if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
                 or (interactive and (not prior.get("history") or body["history"] != prior["history"]
                                      or body["task_id"] in body["source_ids"]))
-                or (not worker and saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))
+                or (saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))
                 or (not worker and saved_commands_enabled(policy) and not valid_saved_command_roster(self, body))):
             return "Invalid rolling context compaction receipt"
         return None

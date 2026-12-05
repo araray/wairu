@@ -23,6 +23,11 @@ def _base_policy(settings):
             if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
                 raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive {unit} threshold")
             policy[setting] = threshold
+    reopen = settings.get("rolling_reopen_text_reads", False)
+    if type(reopen) is not bool or (reopen and (policy is None or not _ROLLING_WATERMARKS & policy.keys())):
+        raise ValueError("rolling_reopen_text_reads requires a boolean and an enabled Swarm rolling threshold")
+    if reopen:
+        policy["rolling_reopen_text_reads"] = True
     if "rolling_tokenizer" in settings:
         tokenizer = settings["rolling_tokenizer"]
         if tokenizer not in ("local", "provider") or policy is None or not _ROLLING_WATERMARKS & policy.keys():

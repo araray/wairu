@@ -548,6 +548,24 @@ def test_saved_file_seek_uses_utf8_offsets_and_returns_terminal_misses():
         _saved_text_match_page(text, 0, 6, "hélice")
 
 
+def test_saved_numbered_windows_use_absolute_lines_and_byte_limits():
+    from wairu.sessions.saved_text_reads import _numbered_window
+
+    evidence = {"tool_name": "read_file_lines", "result": {
+        "path": "/work/source.py", "revision": "sha256:" + "a" * 64, "offset": 40,
+        "column_offset": 2, "lines": ["40|α", "41|TokenHeader", "42|last"], "truncated": True,
+    }}
+    first = _numbered_window(evidence, 40, 10, None)
+    assert first["lines"] == ["40|α"] and first["next_line"] == 41 and first["column_offset"] == 2
+    match = _numbered_window(evidence, None, 18, "TOKENHEADER")
+    assert match["lines"] == ["41|TokenHeader"] and match["next_line"] == 42
+    assert match["first_line"] == 41 and match["column_offset"] == 0 and match["source_page_truncated"]
+    outside = _numbered_window(evidence, 1, 10, None)
+    assert outside["saved_first_line"] == 40 and outside["saved_last_line"] == 42 and "error" in outside
+    assert "error" in _numbered_window(evidence, None, 16, "missing")
+    assert "error" in _numbered_window(evidence, 40, 8, None)
+
+
 @pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
 def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
     from benchmarks import replacement as fixture

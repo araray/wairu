@@ -489,10 +489,14 @@ def _valid_saved_text_page(row, proposal):
         return False
     origin = "context_cut_sequence" if "context_cut_sequence" in page else "feedback_offload_sequence"
     fields = {origin, "source_result_sequence", "result_sequence", "start", "end", "available_bytes"}
+    numbered = "first_line" in page
+    if numbered:
+        fields.update(("first_line", "last_line"))
     return (row["tool"] == SAVED_TEXT_READ_TOOL and row["state"] == "succeeded" and row.get("executed") is True
             and page.keys() == fields and all(type(value) is int for value in page.values())
             and page["result_sequence"] == row["receipts"].get("result")
             and 0 < page["source_result_sequence"] < page[origin] < proposal
+            and (not numbered or 1 <= page["first_line"] <= page["last_line"] < 2**53)
             and 0 <= page["start"] <= page["end"] <= page["available_bytes"] < 2**63
             and page["end"] - page["start"] <= MODEL_RANGE_LIMIT)
 

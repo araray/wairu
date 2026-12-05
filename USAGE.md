@@ -3380,6 +3380,14 @@ dimensions below theirs. `swarm timeline` shows before and after byte
 estimates. `swarm compare ... --metrics` also shows measured peak HTTP bytes
 per model start and peak provider-reported prompt tokens when captured.
 
+Set `rolling_reopen_text_reads = true` with either rolling threshold to
+let a worker reopen a compacted `read_file_lines` result. The handoff
+gives the model a `saved_text` selector for that exact observation.
+`read_saved_text` accepts `line` and a byte `limit` for a native numbered
+window, or `match` to find a case-insensitive literal in those lines. The
+result identifies the historical revision. It requires the current
+reader grant, and the timeline links it to the source receipt and cut.
+
 Writable worktrees keep the full numbered pages for their owned files inside
 rolling handoffs. The page includes its saved revision. A recorded write or
 a read of a newer revision retires the older pages from that selection.

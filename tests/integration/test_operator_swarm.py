@@ -1553,6 +1553,116 @@ main()
             assert sample == {"value": max(wire) if wire else None, "measured": len(wire), "possible": side["host_requests"]}
 
 
+@pytest.mark.parametrize(("managed", "guarded"), [(False, False), (True, False), (False, True)],
+                         ids=["reviewer", "worktree", "guarded"])
+def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded):
+    from benchmarks import replacement
+
+    from wairu.plugins.text_edits import file_revision
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    old = workspace / "archive.txt"
+    old.write_text("background line\n" * 70 + "original answer 42\n" + "other background\n" * 70)
+    revision = file_revision(old)
+    (workspace / "current.txt").write_text("current evidence\n")
+    if managed:
+        for args in (("init", "-b", "fixture-base"), ("add", "."), ("-c", "user.name=Test", "-c",
+                     "user.email=test@example.invalid", "commit", "-m", "Seed sources")):
+            subprocess.run(["git", *args], cwd=workspace, check=True, capture_output=True)
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            messages = body["messages"]
+            tools = {item["function"]["name"]: item["function"]["parameters"] for item in body["tools"]}
+            assert "line" in tools["read_saved_text"]["properties"]
+            if feedback := replacement.native_feedback(messages, "opened-archive"):
+                page = json.loads(feedback[-1][1])
+                assert page["lines"] == ["71|original answer 42"]
+                assert page["first_line"] == page["last_line"] == 71
+                assert page["revision"] == revision and "changed answer" not in feedback[-1][1]
+                return "Reopened original line 71. GOAL_COMPLETE"
+            if feedback := replacement.native_feedback(messages, "current"):
+                assert json.loads(feedback[-1][1])["lines"] == ["1|current evidence"]
+                assert not replacement.native_feedback(messages, "archive")
+                [ref] = [quote["saved_text"] for message in messages if message["role"] == "assistant"
+                         for line in (message["content"] or "").splitlines() if line.startswith("{")
+                         and (quote := json.loads(line)).get("result_for") == "archive"]
+                return "opened-archive", "read_saved_text", {"ref": ref, "match": "ORIGINAL ANSWER", "limit": 27}
+            if replacement.native_feedback(messages, "archive"):
+                return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            return "archive", "read_file_lines", {"path": "archive.txt", "limit": 141}
+
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_cut(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == WORKER_COMPACTION_EVENT:
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_cut
+main()
+"""
+    script = Review(False)
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        original = profile.read_text()
+        if managed:
+            original += f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+        profile.write_text(original + '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
+                           'rolling_threshold_bytes=1850\nrolling_reopen_text_reads=true\n')
+        common = [*flags[:2], "swarm"]
+        entry = Path(sys.executable).with_name("wairu")
+        assignment_args = []
+        if managed:
+            code, expired, output, error = replacement.invoke(
+                entry, [*flags[:2], "worktree", "create", str(tmp_path / "writer"), "--target", "fixture-base",
+                        "--owns", "report.md"],
+                env, workspace, 70,
+            )
+            assert code == 0 and not expired, error
+            assignment_args = ["--worktree", "1=" + json.loads(output)["assignment"]]
+        if guarded:
+            code, expired, output, error = replacement.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "320"], env, workspace, 70,
+            )
+            assert code == 0 and not expired, error
+            assignment_args = ["--budget", json.loads(output)["budget_id"]]
+        launched = replacement.invoke(
+            sys.executable, ["-B", "-c", crash, *common, "run", "--task", "Read and reopen the original answer.",
+                             "--model", f"deepseek:{replacement.MODEL}", *assignment_args], env, workspace, 70,
+        )
+        assert launched[:2] == (74, False), (launched[3], script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        [cut] = [row for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
+                 if row["kind"] == "context.worker_compacted"]
+        [source] = cut["body"]["saved_text_reads"]
+        if not managed:
+            old.write_text("changed answer 99\n")
+        profile.write_text(original)
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
+            env, workspace, 70,
+        )
+        assert code == 0 and not expired and not script.failures, (error.decode(), script.failures)
+        assert json.loads(output)["state"] == "completed" and len(script.requests) == 4
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "timeline", batch["id"]], env, workspace, 70,
+        )
+        assert code == 0 and not expired, error
+        [link] = [row["saved_text_page"] for row in json.loads(output)["worker_events"] if "saved_text_page" in row]
+        assert link["first_line"] == link["last_line"] == 71
+        assert link["source_result_sequence"] == source["receipt"] and link["context_cut_sequence"] == cut["seq"]
+
+
 def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path):
     from benchmarks import replacement
 

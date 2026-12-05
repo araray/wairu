@@ -108,6 +108,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
+            **({"reopen_worker_reads": True} if not reactive and policy.get("rolling_reopen_text_reads") else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
             **({"minimum_keep_recent": policy["minimum_keep_recent"]}
                if not reactive and "minimum_keep_recent" in policy else {}),
@@ -182,7 +183,7 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         fields.add("exact_read_pages")
         if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
             return False
-    if not worker and saved_text_reads_enabled(policy):
+    if saved_text_reads_enabled(policy):
         fields.add("saved_text_reads")
     if not worker and saved_commands_enabled(policy):
         fields.add("saved_commands")
@@ -474,7 +475,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             active_worktree_read_pages, checkout, [*(messages if opening else messages[:-1]), *extras], set(ids),
         )
         exact_pages = {m.id: covered_pages[m.id] for m in sources if m.id in covered_pages}
-    text_policy = not worker and saved_text_reads_enabled(policy)
+    text_policy = saved_text_reads_enabled(policy)
     matched_reads = {}
     retained_pages = frozenset()
     if text_policy and receipts is not None:
@@ -512,7 +513,10 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         # once instead of repeating equivalent archive candidates.
         for (head_chars, tail_chars), line_evidence in product(sizes or excerpt_sizes, line_formats):
             text_roster = [matched_reads[msg.id] for msg in selected
-                           if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
+                           if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars]
+            if worker and pages:
+                text_roster = [entry for entry in text_roster if entry["source"] not in pages]
+            text_roster = text_roster[-MAX_SAVED_TEXT_READS:]
             try:
                 text, excerpts = await asyncio.to_thread(
                     _archive_extract if archive else _literal_extract, selected,

@@ -111,6 +111,7 @@ from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SavedTextReader,
     offloaded_file_feedback, searchable_file_feedback,
     retains_whole_file_source, saved_batch_reads_enabled, saved_numbered_reads_enabled, saved_text_reads_enabled,
+    saved_text_root, worker_saved_text_enabled,
     saved_text_tool_definition,
 )
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
@@ -1259,6 +1260,18 @@ def _is_builtin_file_reader(tool) -> bool:
         type(getattr(handler, "__self__", None)) is FilesPlugin
         and getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
     )
+
+
+def _direct_numbered_reader(tool, source, *, worker):
+    if not _is_builtin_file_reader(tool) or tool.execution_target == "remote" or tool.requires_approval:
+        return False
+    if source is None:
+        return True
+    if not worker:
+        return False
+    from wairu.subagents import ScopedToolSource
+
+    return type(source) is ScopedToolSource and source.direct_handler(tool.name) is tool.handler
 
 
 def _is_builtin_range_reader(tool) -> bool:
@@ -2796,40 +2809,49 @@ class ToolDispatcher:
 
     def _saved_text_reader(self, receipts, entries):
         policy = receipts.coding_rolling_policy if receipts else None
-        if not receipts or not retains_whole_file_source(receipts):
+        worker = isinstance(receipts, RecordedWorkerTurn) and worker_saved_text_enabled(receipts)
+        if not receipts or not (worker or retains_whole_file_source(receipts)):
             return None
         from wairu.plugins.workspace import resolve_workspace_path
 
         if not self._can_bind_saved_text_reader(entries):
-            if saved_text_reads_enabled(policy):
+            if worker or saved_text_reads_enabled(policy):
                 raise UnsettledTurn("saved_text_reader_unavailable", "Saved text requires the direct native file reader without hooks")
             return None
-        reader_types = {"read_file": _is_builtin_whole_file_reader}
-        if saved_numbered_reads_enabled(policy):
+        reader_types = {} if worker else {"read_file": _is_builtin_whole_file_reader}
+        if worker or saved_numbered_reads_enabled(policy):
             reader_types["read_file_lines"] = _is_builtin_file_reader
         if saved_batch_reads_enabled(policy):
             reader_types["read_file_ranges"] = _is_builtin_range_reader
         readers = {}
         for name, is_direct in reader_types.items():
             reader, source = self._resolve_tool(name, entries)
-            if source is None and reader is not None and is_direct(reader) and reader.execution_target != "remote":
-                readers[name] = reader
-        session, workspace = self._session_id, Path(receipts.workspace)
+            direct = (_direct_numbered_reader(reader, source, worker=True) if worker else
+                      source is None and reader is not None and is_direct(reader) and reader.execution_target != "remote")
+            if direct:
+                readers[name] = (reader, source)
+        session, root = self._session_id, Path(saved_text_root(receipts))
+        checkout = receipts.worker.checkout if worker else None
 
         def allowed(name, path):
-            reader = readers.get(name)
+            reader, source = readers.get(name, (None, None))
             if (reader is None or self._session_id != session or not self._is_tool_allowed(name)
                     or not self._is_tool_allowed(SAVED_TEXT_READ_TOOL) or reader.execution_target == "remote"
-                    or next((tool for tool in self._tools if tool.name == name), None) is not reader
+                    or (source is None and next((tool for tool in self._tools if tool.name == name), None) is not reader)
+                    or (source is not None and (source not in self._sources or source.direct_handler(name) is not reader.handler))
                     or not reader_types[name](reader)
                     or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
                 return False
+            owner = reader.handler.__self__
+            if worker and getattr(owner, "worker_checkout", None) is not checkout:
+                return False
             if path is None:
                 return True
-            target = workspace / path
+            target = root / path
             try:
-                return (Path.cwd().resolve() == workspace
-                        and resolve_workspace_path(str(target), reader.handler.__self__.allowed_dirs) == target)
+                if checkout is not None:
+                    return checkout.resolve(str(target), owner.allowed_dirs) == target
+                return Path.cwd().resolve() == root and resolve_workspace_path(str(target), owner.allowed_dirs) == target
             except (OSError, RuntimeError, ValueError):
                 return False
 
@@ -4640,11 +4662,15 @@ class ToolDispatcher:
                     from wairu.sessions.swarm_index import INDEX_READER
                     from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
 
-                    edits = WORKTREE_EDITS | {PATCH_FILES}
-                    if (any(call["name"] in WORKTREE_SEARCHES | {INDEX_READER} for call in tool_calls)
-                            and not any(call["name"] in edits for call in tool_calls)):
+                    recheck = {SAVED_TEXT_READ_TOOL}
+                    if not any(call["name"] in WORKTREE_EDITS | {PATCH_FILES} for call in tool_calls):
+                        recheck |= WORKTREE_SEARCHES | {INDEX_READER}
+                    reads = [(call, result) for call, result in zip(tool_calls, round_results, strict=True)
+                             if call["name"] in recheck]
+                    if reads:
+                        read_calls, read_results = zip(*reads)
                         await self._verify_worker_read_feedback(
-                            worker_turn, _round, tool_entries, tool_calls, round_results, guarded=guarded_worker,
+                            worker_turn, _round, tool_entries, read_calls, read_results, guarded=guarded_worker,
                             checkout=checkout,
                         )
                 else:
@@ -5758,6 +5784,18 @@ class ToolDispatcher:
         for call, result in zip(calls, results, strict=True):
             key = turn.call_key(step, call["id"])
             name = call["name"]
+            if name == SAVED_TEXT_READ_TOOL and worker_saved_text_enabled(turn):
+                if not result["success"]:
+                    continue
+                definition, source = self._resolve_tool(name, entries)
+                reader = getattr(getattr(definition, "handler", None), "__self__", None)
+                if (source is not None or type(reader) is not SavedTextReader or reader.turn is not turn
+                        or not self._is_tool_allowed(name)):
+                    raise UnsettledTurn("contract_changed", "The historical worker reader grant changed")
+                current = await execute_tool(definition, call["arguments"])
+                if not current["success"] or current["result"] != result["result"]:
+                    raise UnsettledTurn("worker_source_changed", "Historical worker read feedback cannot be revalidated")
+                continue
             if checkout is not None and name not in WORKTREE_SEARCHES | {INDEX_READER}:
                 continue
             local = turn.effects.get(key, {}).get("proof") == {"local_read": True}
@@ -7611,20 +7649,24 @@ class ToolDispatcher:
             if exec_result.get("error_code") == "outcome_unknown":
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 raise _unconfirmed_mcp_tool(call["name"])
+            saved_worker_reads = receipts is not None and worker_saved_text_enabled(receipts)
+            numbered = call["name"] == "read_file_lines" and (
+                (tool_source is None and _is_builtin_file_reader(tool_def))
+                or (saved_worker_reads and _direct_numbered_reader(tool_def, tool_source, worker=True))
+            )
+            editor_page = tool_source is None and call["name"] == READ_EDITOR_TOOL and is_editor_line_reader(tool_def)
             if (
-                receipts and tool_source is None and (
-                    (call["name"] == "read_file_lines" and _is_builtin_file_reader(tool_def))
-                    or (call["name"] == READ_EDITOR_TOOL and is_editor_line_reader(tool_def))
-                )
+                receipts and (numbered or editor_page)
                 and exec_result["success"] and exec_result["result"].get("revision")
             ):
                 exec_result["file_page"] = True
                 source_path = exec_result["result"].get("path")
-                if (call["name"] == "read_file_lines" and not (has_tool_hooks or planning_read)
-                        and receipts.stream_category == "coding" and receipts.step_scoped
+                if (numbered and not (has_tool_hooks or planning_read) and receipts.step_scoped
                         and tool_def.execution_target != "remote" and isinstance(source_path, str)
-                        and saved_numbered_reads_enabled(receipts.coding_rolling_policy)):
-                    workspace, path = Path(receipts.workspace), Path(source_path)
+                        and (saved_worker_reads or (
+                            receipts.stream_category == "coding" and saved_numbered_reads_enabled(receipts.coding_rolling_policy)
+                        ))):
+                    workspace, path = Path(saved_text_root(receipts)), Path(source_path)
                     if path != workspace and path.is_relative_to(workspace):
                         exec_result["local_text_source"] = path.relative_to(workspace).as_posix()
             if (

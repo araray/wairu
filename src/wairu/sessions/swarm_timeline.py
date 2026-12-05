@@ -345,6 +345,26 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             yield row
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
+    if manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads"):
+        from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
+
+        targets = [entry for entry in entries.values() if entry["kind"] == "tool.result"
+                   and entry.get("tool") == SAVED_TEXT_READ_TOOL and entry.get("outcome") == "succeeded"]
+        if targets:
+            generation = max(g for (ordinal, g), start in starts.items()
+                             if ordinal == worker.member and start["origin"] == worker.origin)
+            replayed = replay_worker_turn(worker, worker_turn.iteration, manifest, generation)
+            try:
+                replayed.load_in(db, through=tail)
+            except ValueError:
+                pages = {}
+            else:
+                pages = {page["result_sequence"]: page for page in replayed.saved_text_pages.values()}
+            for entry in targets:
+                if page := pages.get(entry["sequence"]):
+                    entry["saved_text_page"] = page
+                else:
+                    entry["saved_text_page_unavailable"] = True
     diagnostics = provider_outcomes_for_turn_in(db, turn)
     for sequence, start in observed.items():
         entries[sequence].update(generation=start["generation"], batch_start_sequence=start["sequence"])
