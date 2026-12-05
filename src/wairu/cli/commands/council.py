@@ -93,6 +93,7 @@ from wairu.sessions.journal import (
     contract_digest,
     default_journal,
 )
+from wairu.sessions.private_council import PrivateCouncilCall, admit_owner_resume
 from wairu.sessions.recorded_provider import provider_diagnostic_lines
 from wairu.sessions.swarm_evidence import valid_read_evidence
 from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
@@ -1065,7 +1066,7 @@ async def consult_options(
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
-    private_call=None,
+    private_call: PrivateCouncilCall | None = None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1327,8 +1328,9 @@ async def consult_options(
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if private_call:
-        effect, _ = private_call
-        if (session is None or effect["parent"] != session.session_id or not record or not expected_roster
+        effect = private_call.effect
+        if (private_call.authorize is None or session is None or effect["parent"] != session.session_id
+                or not record or not expected_roster
                 or policy or preview_only):
             raise ValueError("A private Council invocation requires its recorded parent and pinned roster")
         writer = JournalWriter(default_journal(), str(Path.cwd().resolve()), f"session/{session.session_id}",
@@ -1544,6 +1546,7 @@ async def resume_options(
 
 async def _close_council(
     writer, report, trace_file, *, trace_context=False, trace_http=False, trace_http_bodies=None, managed_budget=None,
+    private_call: PrivateCouncilCall | None = None, deliver=True,
 ):
     trace = TraceRecorder(
         trace_file, council_id=writer.id, provider_attempts=True,
@@ -1562,7 +1565,10 @@ async def _close_council(
 
             def before_insert(db):
                 ledger.discard_council_completions(db, managed_budget, council_owner_prefix(writer.id), by_prefix=True)
-        await writer.record("memo", "council.closed", report, **({"before_insert": before_insert} if before_insert else {}))
+        if private_call:
+            await private_call.seal(writer, report, before_insert=before_insert, deliver=deliver)
+        else:
+            await writer.record("memo", "council.closed", report, **({"before_insert": before_insert} if before_insert else {}))
         code = council_exit_code(report)
         if trace:
             trace.council_event(
@@ -1594,7 +1600,14 @@ async def _continue_council(
     )
     # Read and validate the stream before creating a lease for this identifier.
     initial = await asyncio.to_thread(CouncilReview.read, writer)
-    if (initial.profiled_worktree or initial.finding_owned) and writer.parent != "local-cli":
+    private_effect = initial.opened.get("private_council")
+    if private_effect:
+        if getattr(session, "session_id", None) != private_effect["parent"]:
+            raise ValueError("Resume the private Council from its original conversation")
+        parent = f"session/{session.session_id}"
+        if writer.parent != parent:
+            writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
+    elif (initial.profiled_worktree or initial.finding_owned) and writer.parent != "local-cli":
         parent = "local-cli"
         writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
     initial.require_owner(parent)
@@ -1619,6 +1632,9 @@ async def _continue_council(
         with writer.claim():
             saved = await asyncio.to_thread(CouncilReview.read, writer)
             writer.tail = saved.events[-1]["seq"]
+            if private_effect and saved.events[-1]["kind"] == "council.closed":
+                return saved.inspect()
+            private_call = await asyncio.to_thread(admit_owner_resume, writer, saved) if private_effect else None
             managed_budget = saved.opened["budget_id"] if saved.managed_openrouter else None
             continuing_pause = bool(
                 control and control["action"] == "continue" and saved.pause
@@ -1654,6 +1670,7 @@ async def _continue_council(
                             writer, replay, trace_file,
                             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
                             managed_budget=managed_budget,
+                            private_call=private_call, deliver=False,
                         )
                     return replay
                 accepted = next(
@@ -1673,6 +1690,7 @@ async def _continue_council(
                     writer, report, trace_file, trace_context=trace_context,
                     trace_http=trace_http, trace_http_bodies=trace_http_bodies,
                     managed_budget=managed_budget,
+                    private_call=private_call, deliver=not ending,
                 )
             unconfirmed = saved.unconfirmed()
             if review_unknown and (unconfirmed or saved.undispatched_retry):
@@ -1754,7 +1772,9 @@ async def _continue_council(
                 intent=intent,
                 retry_unknown_at=retry_unknown_at,
                 retry_request=retry_request,
-                expected_roster=opened["roster_preview"]["sha256"] if saved.profiled_worktree or saved.finding_owned else None,
+                expected_roster=(opened["roster_preview"]["sha256"]
+                                 if saved.profiled_worktree or saved.finding_owned or private_call else None),
+                **({"private_call": private_call} if private_call else {}),
             )
     except CoordinatorBusy:
         if control:

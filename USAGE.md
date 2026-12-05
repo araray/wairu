@@ -5480,8 +5480,12 @@ The tool returns a bounded decision memo. Open the recorded details with
 In recorded Lite turns without tool hooks, `wairu run --resume-turn TURN_ID`
 can deliver a memo that the Council sealed before Wairu exited. The resumed
 turn uses the same Council ID and model attempts. For an unfinished Council,
-Wairu reports the child ID and waits. `wairu council show ID` displays saved
-seat receipts from the same workspace.
+Wairu reports the child ID and waits. Use `/council show ID` to see the saved
+seat receipts. In the original conversation, `/council resume ID` finishes the
+admitted brief using the same roster and budget. Seats with saved ballots are
+reused. Retrying a seat with an unconfirmed outcome requires authorization at
+its observed journal cursor. When the memo is ready, `/resume-turn` delivers
+it to the original tool call.
 
 To ask one model to facilitate the discussion, add a second round and give the
 facilitator an exact route. This also works from a running classic or AVUI session.

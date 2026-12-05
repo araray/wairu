@@ -31,6 +31,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     from wairu.config import load_default_config
     from wairu.plugins.council_consult import CouncilConsultAdmission, LocalCouncilConsult
     from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
+    from wairu.sessions.private_council import PrivateCouncilCall
 
     dispatcher = session._tool_dispatcher
     client = session._llmcore
@@ -86,7 +87,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             raise ValueError("The private Council admission belongs to a different session or workspace.")
         return await consult_options(
             **run_options(question, options), expected_roster=grant.roster_sha256,
-            **({"private_call": (effect, authorize)} if effect is not None else {}),
+            **({"private_call": PrivateCouncilCall(effect, authorize)} if effect is not None else {}),
         )
 
     source = LocalCouncilConsult(session_id=source_session, admission=admission, consult=consult, recorded_consult=consult)

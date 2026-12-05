@@ -6550,10 +6550,10 @@ class ToolDispatcher:
             return {"success": True, "result": payload}
         if state == "withheld":
             return tool_failure("denied", "The private Council admission closed before delivery.")
-        raise UnsettledTurn(
-            "outcome_unknown", f"Private Council {effect['child']} has no authorized sealed result. "
-            f"Inspect with wairu council show {effect['child']}.",
-        )
+        child = effect["child"]
+        continuation = (f" Inspect with /council show {child}. Run /council resume {child}, then /resume-turn."
+                        if state == "open" else "")
+        raise UnsettledTurn("outcome_unknown", f"Private Council {child} has no authorized sealed result.{continuation}")
 
     async def _recorded_swarm_call(self, source, receipts, call, effect, *, retry=None):
         if (source.recorded_scope() != receipts.opened["swarm_scope"] or source.journal.path != receipts.journal.path

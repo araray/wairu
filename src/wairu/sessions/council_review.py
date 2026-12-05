@@ -506,7 +506,7 @@ class CouncilReview:
         return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
             (self.pooled or self.managed_openrouter or self.ordered or self.require_citations
              or "evidence_requests" in self.opened or "blind_swarm" in self.opened
-             or "quorum" in self.opened)
+             or "quorum" in self.opened or "private_council" in self.opened)
             and not self.opened["pause_between_rounds"]
         )
 
@@ -588,6 +588,8 @@ class CouncilReview:
     async def resolve_pause(self, writer, request):
         """Consume an observed pause under the coordinator lease."""
         self.require_owner(writer.parent)
+        if "private_council" in self.opened and request["action"] == "redirect":
+            raise ValueError("A private Council uses its original question and evidence")
         if self.profiled_worktree and request["action"] == "redirect":
             raise ValueError("The pinned worktree review question and round policy are fixed")
         if self.finding_owned and request["action"] == "redirect":
@@ -798,6 +800,8 @@ class CouncilReview:
     def admit(self, intent: dict | None, parent: str) -> dict | None:
         """Return the original result on replay, or validate the boundary for further execution."""
         self.require_owner(parent)
+        if "private_council" in self.opened and intent is not None and intent["action"] in {"redirect", "refresh"}:
+            raise ValueError("A private Council uses its original question and evidence")
         if self.profiled_worktree and intent is not None:
             raise ValueError("The pinned worktree review question and round policy are fixed")
         if self.finding_owned and intent is not None:
@@ -807,7 +811,10 @@ class CouncilReview:
         if self.decision_method and intent is not None:
             raise ValueError("The selected decision method uses fixed stages. Use resume to finish it.")
         if intent is None:
-            if self.automatic or (self.pooled and self.seals and self.seals[-1]["body"]["round"] == self.opened["round_limit"]):
+            last = self.seals[-1]["body"] if self.seals else None
+            if self.automatic or (self.pooled and last and last["round"] == self.opened["round_limit"]) or (
+                "private_council" in self.opened and last and terminal_seal(last, self.opened["round_limit"])
+            ):
                 return None
             return self.report(self.seals[:1], awaiting=True) if self.seals else None
         accepted = self.command_event(intent["operation"])

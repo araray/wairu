@@ -2,6 +2,8 @@
 
 import asyncio
 from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -14,8 +16,9 @@ from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.sources import ToolSource
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
 from wairu.sessions.journal import JournalWriter, SessionJournal
-from wairu.sessions.private_council import council_effect, require_parent_effect
+from wairu.sessions.private_council import CouncilDeliveryRevoked, admit_owner_resume, council_effect, require_parent_effect
 from wairu.sessions.tool_dispatch import ToolDispatcher, _tool_policy_digest, tool_argument_schema
+from wairu.sessions.turn_cancellation import queue_cancel
 
 
 REQUEST = {"question": "Choose a storage format", "options": ["SQLite", "JSON"]}
@@ -91,15 +94,29 @@ async def test_replays_only_the_bound_private_council_delivery(admission, tmp_pa
         await runner._recorded_private_council_call(turn, step, call, effect)
 
     child = JournalWriter(journal, workspace, f"session/{parent.parent}", "council", effect["child"])
-    await child.record("open", "council.opened", {
+    opening = {
         "private_council": effect, **REQUEST, "budget_id": admission.budget_id,
         "preset": {"sha256": admission.preset_sha256}, "roster_preview": {"sha256": admission.roster_sha256},
-    }, before_insert=lambda db: require_parent_effect(db, workspace, effect))
+    }
+    await child.record("open", "council.opened", opening,
+                       before_insert=lambda db: require_parent_effect(db, workspace, effect))
     with pytest.raises(UnsettledTurn, match=effect["child"]):
         await runner._recorded_private_council_call(turn, step, call, effect)
 
-    await child.record("close", "council.closed", {**decision(REQUEST["options"]),
-                                                  "council_id": child.id, "private_delivery": delivery})
+    saved = SimpleNamespace(opened=opening, events=[{"seq": child.tail}], active_question=lambda: opening["question"])
+    wrong_owner = JournalWriter(journal, workspace, "session/someone-else", "council", child.id)
+    with pytest.raises(ValueError, match="original conversation"):
+        admit_owner_resume(wrong_owner, saved)
+    changed = SimpleNamespace(**{**vars(saved), "active_question": lambda: "A different question"})
+    with pytest.raises(ValueError, match="original question"):
+        admit_owner_resume(child, changed)
+    grant = admit_owner_resume(child, saved)
+    assert grant.resumed_from == child.tail
+    if delivery == "withheld":
+        queue_cancel(journal, workspace, turn.id, uuid4().hex, turn.tail)
+        with pytest.raises(CouncilDeliveryRevoked):
+            admit_owner_resume(child, saved)
+    await grant.seal(child, {**decision(REQUEST["options"]), "council_id": child.id})
     source.revoke()
     result = await runner._recorded_private_council_call(turn, step, call, effect)
     assert result["success"] is (delivery == "authorized")

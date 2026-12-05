@@ -1247,13 +1247,14 @@ async def deliberate(
         evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
-        or (git_revisions and writer is not None)
+        or (git_revisions and writer is not None) or private_call is not None
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (
             previous.pooled or previous.managed_openrouter or previous.ordered
             or evidence_requests or require_citations or blind_swarm is not None or quorum is not None or git_revisions
+            or private_call is not None
         )
         else review_between_rounds
     )
@@ -1395,7 +1396,8 @@ async def deliberate(
             if previous and (pinned != seats or moderator != facilitator):
                 raise ValueError("Configured council routes changed since this roster was admitted")
             seats, facilitator = pinned, moderator
-    _require_ballot_routes(llm, seats, generation_policy)
+    if not replay_only:
+        _require_ballot_routes(llm, seats, generation_policy)
     revision = 1
     first_round = 1
     returned = {}
@@ -1618,34 +1620,12 @@ async def deliberate(
                     if agenda and managed:
                         check_managed_charge(db, agenda, facilitator)
                 before_insert = check_seal
-            if private_call and kind in {"council.opened", "council.closed"}:
-                from wairu.sessions.private_council import (
-                    CouncilDeliveryRevoked, parent_accepts_delivery, require_parent_effect,
-                )
-
-                effect, authorize = private_call
-                settle = before_insert
-
-                def check_parent(db):
-                    require_parent_effect(db, writer.workspace, effect)
-                    if settle:
-                        settle(db)
-
-                def check_grant(db):
-                    if not authorize() or not parent_accepts_delivery(db, writer.workspace, effect):
-                        raise CouncilDeliveryRevoked("The private Council admission closed")
-                    check_parent(db)
-
-                if kind == "council.opened":
-                    body = {**body, "private_council": effect}
-                    sequence = await writer.record(command, kind, body, before_insert=check_grant)
-                else:
-                    try:
-                        sequence = await writer.record(command, kind, {**body, "private_delivery": "authorized"},
-                                                       before_insert=check_grant)
-                    except CouncilDeliveryRevoked:
-                        sequence = await writer.record(command, kind, {**body, "private_delivery": "withheld"},
-                                                       before_insert=check_parent)
+            if private_call and kind in {"council.opened", "seat.started", "facilitator.started"}:
+                before_insert = partial(private_call.require_current, workspace=writer.workspace)
+                body = ({**body, "private_council": private_call.effect} if kind == "council.opened"
+                        else private_call.with_owner_resume(body))
+            if private_call and kind == "council.closed":
+                sequence = await private_call.seal(writer, body, before_insert=before_insert)
             elif live and kind not in {"council.opened", "council.closed"}:
                 async with publication:
                     while True:
@@ -1775,7 +1755,7 @@ async def deliberate(
                         "pinned_facilitator": facilitator.record() if facilitator else None,
                         **({"pause_between_rounds": pause_between_rounds}
                            if managed or pooled or ordered or evidence_requests or require_citations
-                           or blind_swarm is not None or quorum or git_revisions else {}),
+                           or blind_swarm is not None or quorum or git_revisions or private_call else {}),
                     }
                     if owner_review
                     else {}

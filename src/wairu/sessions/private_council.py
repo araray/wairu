@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 
 from wairu.plugins.council_consult import CouncilConsultAdmission, _consultation_result, _parse_arguments
 from wairu.sessions.journal import contract_digest
@@ -12,6 +13,48 @@ from wairu.sessions.journal import contract_digest
 
 class CouncilDeliveryRevoked(ValueError):
     """The live grant closed before the parent delivery was authorized."""
+
+
+@dataclass(frozen=True)
+class PrivateCouncilCall:
+    effect: dict
+    authorize: Callable[[], bool] | None = None
+    resumed_from: int | None = None
+
+    def __post_init__(self):
+        if (self.authorize is None) == (self.resumed_from is None):
+            raise ValueError("A private Council requires either a live grant or an owner resume cursor")
+
+    def require_current(self, db, workspace):
+        require_parent_effect(db, workspace, self.effect)
+        if not parent_accepts_delivery(db, workspace, self.effect) or (
+            self.authorize is not None and not self.authorize()
+        ):
+            raise CouncilDeliveryRevoked("The private Council admission closed")
+
+    def with_owner_resume(self, body):
+        return body if self.resumed_from is None else {**body, "private_resumed_from": self.resumed_from}
+
+    async def seal(self, writer, body, *, before_insert=None, deliver=True):
+        def settle(db):
+            require_parent_effect(db, writer.workspace, self.effect)
+            if before_insert:
+                before_insert(db)
+
+        def authorize_delivery(db):
+            self.require_current(db, writer.workspace)
+            if before_insert:
+                before_insert(db)
+
+        body = self.with_owner_resume(body)
+        if deliver:
+            try:
+                return await writer.record("memo", "council.closed", {**body, "private_delivery": "authorized"},
+                                           before_insert=authorize_delivery)
+            except CouncilDeliveryRevoked:
+                pass
+        return await writer.record("memo", "council.closed", {**body, "private_delivery": "withheld"},
+                                   before_insert=settle)
 
 
 def admission_from_scope(scope):
@@ -56,19 +99,54 @@ def parent_accepts_delivery(db, workspace, effect):
     from wairu.sessions.turn_cancellation import cancellation_requested_in
 
     return not cancellation_requested_in(db, workspace, effect["turn"]) and db.execute(
-        """SELECT 1 FROM events WHERE stream=?
-           AND kind IN ('turn.closed', 'turn.cancelled', 'archive.requested', 'turn.archived') LIMIT 1""",
-        (effect["turn"],),
+        """SELECT 1 FROM events WHERE stream=? AND (
+             kind IN ('turn.closed', 'turn.cancelled', 'archive.requested', 'turn.archived')
+             OR (kind='tool.result' AND json_extract(body, '$.step')=?
+                 AND json_extract(body, '$.result.call_id')=?)
+           ) LIMIT 1""",
+        (effect["turn"], effect["step"], effect["call_id"]),
     ).fetchone() is None
+
+
+def _check_opening(turn, call, effect, opened):
+    admission = admission_from_scope(turn.opened["private_council_scope"])
+    question, options = _parse_arguments(call["arguments"], admission)
+    if (opened.get("private_council") != effect
+            or opened.get("question") != question or opened.get("options") != list(options)
+            or opened.get("budget_id") != admission.budget_id
+            or (opened.get("preset") or {}).get("sha256") != admission.preset_sha256
+            or (opened.get("roster_preview") or {}).get("sha256") != admission.roster_sha256):
+        raise ValueError("The saved private Council opening differs from its parent admission")
+    return admission, options
+
+
+def admit_owner_resume(writer, saved):
+    """Join an explicit owner command to the still-pending parent and pinned brief."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    effect = saved.opened["private_council"]
+    if effect["child"] != writer.id or writer.parent != f"session/{effect['parent']}":
+        raise ValueError("Resume the private Council from its original conversation")
+    turn = CodingReceipts(writer.journal, writer.workspace, effect["turn"], parent=effect["parent"])
+    grant = PrivateCouncilCall(effect, resumed_from=saved.events[-1]["seq"])
+    with writer.journal.transaction() as db:
+        db.execute("BEGIN")
+        grant.require_current(db, writer.workspace)
+        turn.load_in(db)
+    step = effect["step"]
+    call = next((row for row in turn.steps[step]["calls"] if row["id"] == effect["call_id"]), None)
+    if call is None or effect != council_effect(turn, step, call):
+        raise ValueError("The saved private Council invocation changed")
+    _check_opening(turn, call, effect, saved.opened)
+    if saved.active_question() != saved.opened["question"]:
+        raise ValueError("A private Council uses its original question and evidence")
+    return grant
 
 
 def recorded_council_result(turn, step, call, effect):
     """Return the exact authorized memo projection, or an explicit incomplete state."""
     if effect != council_effect(turn, step, call):
         raise ValueError("The saved private Council invocation changed")
-    scope = turn.opened["private_council_scope"]
-    admission = admission_from_scope(scope)
-    question, options = _parse_arguments(call["arguments"], admission)
     with turn.journal.transaction() as db:
         db.execute("BEGIN")
         require_parent_effect(db, turn.workspace, effect)
@@ -79,13 +157,9 @@ def recorded_council_result(turn, step, call, effect):
             raise ValueError("The private Council stream belongs to a different workspace or session")
         first = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq LIMIT 1", (effect["child"],)).fetchone()
         last = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (effect["child"],)).fetchone()
-    opened = json.loads(first["body"]) if first is not None else {}
-    if (first is None or first["kind"] != "council.opened" or opened.get("private_council") != effect
-            or opened.get("question") != question or opened.get("options") != list(options)
-            or opened.get("budget_id") != admission.budget_id
-            or (opened.get("preset") or {}).get("sha256") != admission.preset_sha256
-            or (opened.get("roster_preview") or {}).get("sha256") != admission.roster_sha256):
-        raise ValueError("The saved private Council opening differs from its parent admission")
+    if first is None or first["kind"] != "council.opened":
+        raise ValueError("The private Council has no opening")
+    admission, options = _check_opening(turn, call, effect, json.loads(first["body"]))
     if last["kind"] != "council.closed":
         return "open", None
     memo = json.loads(last["body"])
