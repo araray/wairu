@@ -1589,6 +1589,7 @@ async def resume_options(
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
     pause_seq: int | None = None,
+    reuse_late_ballots: bool = False,
     retry_request: int | None = None,
     review_unknown: bool = False,
     session=None,
@@ -1597,6 +1598,8 @@ async def resume_options(
     """Recover the already admitted round, preserving every sealed owner boundary."""
     if retry_request is not None and (retry_unknown_at is None or pause_seq is not None):
         raise ValueError("--retry-request requires --retry-unknown-at and a resume without --pause-seq")
+    if reuse_late_ballots and pause_seq is None:
+        raise ValueError("--reuse-late-ballots requires the observed --pause-seq")
     if (owner := getattr(session, "session_id", None)) and (pending := await asyncio.to_thread(
         unopened_private_council, default_journal(), str(Path.cwd().resolve()), owner, council_id,
     )):
@@ -1606,7 +1609,9 @@ async def resume_options(
 
         return await resume_unopened_council(session, pending, trace_file=trace_file, trace_context=trace_context,
                                              trace_http=trace_http, trace_http_bodies=trace_http_bodies)
-    control = pause_decision("continue", pause_seq, retry=retry_unknown_at) if pause_seq is not None else None
+    control = None if pause_seq is None else pause_decision(
+        "continue", pause_seq, retry=retry_unknown_at, reuse_late_ballots=reuse_late_ballots,
+    )
     return await _continue_council(
         council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
         trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
@@ -1923,6 +1928,8 @@ def resume(
     ),
     pause_seq: int | None = typer.Option(None, "--pause-seq", min=1,
                                         help="Continue the brief interrupted by this pause."),
+    reuse_late_ballots: bool = typer.Option(False, "--reuse-late-ballots",
+                                          help="Keep valid ballots that settled during this pause for the same brief."),
 ) -> None:
     """Finish an interrupted owner-reviewed round or display its existing decision boundary."""
     try:
@@ -2444,6 +2451,8 @@ def format_memo(report: dict) -> str:
                 request = body["request"]
                 for item in body["requests"]:
                     pending.pop((item["role"], body["round"], item["seat"] or ""), None)
+                if sequences := body.get("reused_ballot_sequences"):
+                    lines.append("Reused late ballots · " + ", ".join(f"#{seq}" for seq in sequences))
                 if request["action"] == "redirect":
                     lines.extend((f"Revised question · {request['question']}", f"Reason · {request['reason']}"))
         saved_replies = {row["started_seq"] for row in report.get("unconfirmed", []) if row.get("completion_saved")}

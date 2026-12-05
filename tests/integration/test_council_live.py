@@ -218,6 +218,73 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
     assert f"/council ballots {identifier} --round 1" in council.format_memo(result)
 
 
+@pytest.mark.parametrize("restart_after_acceptance", [False, True])
+async def test_live_resume_reuses_only_valid_ballots_for_the_observed_pause(workspace, monkeypatch, restart_after_acceptance):
+    create, _ = install_provider(workspace)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def make_client(*args):
+        client = await create(*args)
+        generate = client.chat_with_usage
+
+        async def controlled(message, *, target, **kwargs):
+            role = target.split("#")[0].partition(":")[2]
+            calls.append(role)
+            if len(calls) <= 3:
+                if len(calls) == 3:
+                    entered.set()
+                await release.wait()
+                if role == "three":
+                    raise RuntimeError("injected failed seat")
+            return await generate(message, target=target, **kwargs)
+
+        client.chat_with_usage = controlled
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", make_client)
+    seats = [f"{name}=alpha/{name}" for name in ["one", "two", "three", "four"]]
+    first_trace, resumed_trace = (workspace / f"retain-late-{n}.jsonl" for n in (1, 2))
+    runner = asyncio.create_task(consult(seats, first_trace, max_parallel=3))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        [stream] = council.recorded_councils()
+        identifier = stream["id"]
+        pause = await second_terminal("pause", identifier, "--round", "1", "--revision", "1", "--seal", "0")
+    finally:
+        release.set()
+        first = await runner
+    assert first["status"] == "paused" and len(calls) == 3
+    accepted = {
+        e["seq"] for e in first["events"] if e["kind"] == "seat.returned"
+        and e["body"].get("late_at") == pause["pause_seq"] and e["body"]["record"]["status"] == "voted"
+    }
+    assert len(accepted) == 2
+    resume = ["council", "resume", identifier, "--pause-seq", str(pause["pause_seq"]), "--reuse-late-ballots"]
+    if restart_after_acceptance:
+        def stop_after_acceptance():
+            with stopped_command(workspace, resume, "owner.pause_resolved"):
+                assert set(sent(workspace)) == {"one", "two"}
+
+        await asyncio.to_thread(stop_after_acceptance)
+    result = await asyncio.to_thread(invoke, [*resume, "--trace-file", str(resumed_trace)])
+    assert result["status"] == "awaiting_owner"
+    assert {row["seat"]: row["attempt"] for row in result["seats"]} == {"one": 1, "two": 1, "three": 2, "four": 1}
+    assert sorted(calls) == ["four", "one", "three", "three", "two"]
+    assert (await asyncio.to_thread(invoke, resume))["boundary"] == result["boundary"]
+    assert len(calls) == 5
+
+    timeline = invoke(["trace", "timeline", str(first_trace), str(resumed_trace)])
+    [control] = [row for row in timeline["events"] if row["kind"] == "owner.pause_resolved"]
+    [seal] = [row for row in timeline["events"] if row["kind"] == "round.sealed"]
+    assert set(control["reused_ballot_sequences"]) == accepted
+    assert accepted <= set(seal["sealed_seat_sequences"])
+    ballots = await second_terminal("ballots", identifier, "--json")
+    assert {row["receipt"]["sequence"] for row in ballots["seats"] if row["label"] in ("one", "two")} == accepted
+    watch = await second_terminal("watch", identifier, "--once", "--json")
+    assert [seat.get("reused_after_pause", False) for seat in watch["seats"]] == [True, True, False, False]
+
+
 @pytest.mark.parametrize("recorded_captures", [False, True])
 async def test_watch_follows_an_ordinary_recorded_council_to_close(workspace, monkeypatch, recorded_captures):
     create, _ = install_provider(workspace)

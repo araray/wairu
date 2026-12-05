@@ -1595,10 +1595,13 @@ async def deliberate(
                 journal_seq=writer.tail,
             )
         attempts = previous.attempt_numbers()
+        reused = previous.reused_late_ballots()
         for event in previous.eligible_events():
             if event["kind"] in {"seat.returned", "seat.carried"}:
                 row = event["body"]["record"]
                 returned[row["seat"]] = row
+                if start := reused.get(event["seq"]):
+                    previous_starts[row["seat"]] = start
                 if latest and event["kind"] == "seat.returned":
                     return_sequences[row["seat"]] = event["seq"]
             elif (latest or choose_order or blind_swarm is not None) and event["kind"] == "seat.started":

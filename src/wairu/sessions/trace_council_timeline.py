@@ -54,6 +54,7 @@ class CouncilTimeline:
         self.managed_seats = set()
         self.managed_facilitator = False
         self.results = {}
+        self.late_results = {}
         self.owner_boundaries = {}
         self.retries = {}
 
@@ -150,6 +151,8 @@ class CouncilTimeline:
             pause = self._prior(body["late_at"], "owner.paused")
             if pause and (pause.get("round"), pause.get("brief_revision")) == scope[:2]:
                 entry["late_at"] = pause["sequence"]
+                if role == "seat" and "ordinal" in entry:
+                    self.late_results[sequence] = (sequence, contract_digest(record))
             return
         if role == "facilitator" and isinstance(plan := body.get("voting_order"), dict):
             names = plan.get("seats")
@@ -213,6 +216,16 @@ class CouncilTimeline:
                 entry["brief_revision"] = seal["brief_revision"] + int(action == "redirect")
         if pause := self._prior(request.get("pause_seq"), "owner.paused"):
             entry["pause_sequence"] = pause["sequence"]
+            if kind == "owner.pause_resolved" and request.get("reuse_late_ballots") is True and action == "continue":
+                reused = []
+                for cursor in body.get("reused_ballot_sequences", ()):
+                    vote = self._prior(cursor, "seat.returned")
+                    if (vote and cursor in self.late_results and vote.get("late_at") == pause["sequence"]
+                            and _scope(vote)[:2] == _scope(entry)[:2]
+                            and vote.get("outcome") in {"voted", "abstained"}):
+                        reused.append(cursor)
+                        self.results[_scope(vote)[:4]] = self.late_results[cursor]
+                entry["reused_ballot_sequences"] = reused
         if resolution := self._prior(body.get("resume_seq"), "owner.pause_resolved"):
             entry["previous_resolution_sequence"] = resolution["sequence"]
         if kind in {"owner.decided", "owner.pause_resolved"}:

@@ -153,7 +153,7 @@ def pause_council(writer, number, revision, seal, after=0, operation=None):
             return council.pause_receipt({"seq": seq, "body": request})
 
 
-def pause_decision(action, pause_seq, operation=None, question=None, reason=None, retry=None):
+def pause_decision(action, pause_seq, operation=None, question=None, reason=None, retry=None, *, reuse_late_ballots=False):
     if action not in {"continue", "redirect", "end"}:
         raise ValueError("Choose redirect or end for review of a live pause")
     if action == "redirect":
@@ -162,6 +162,10 @@ def pause_decision(action, pause_seq, operation=None, question=None, reason=None
     elif question is not None or reason is not None:
         raise ValueError("A new question and reason belong to a redirect")
     request = {"action": action, "pause_seq": pause_seq}
+    if reuse_late_ballots:
+        if action != "continue":
+            raise ValueError("Reuse late ballots only when continuing the paused brief")
+        request["reuse_late_ballots"] = True
     if action == "redirect":
         request.update(question=question.strip(), reason=reason.strip())
     if retry is not None:
@@ -665,16 +669,64 @@ class CouncilReview:
                 raise ValueError("A redirect must change the question")
             boundary["brief_revision"] += 1
         body = {**boundary, "request": request, "requests": pending}
+        if request.get("reuse_late_ballots"):
+            if action != "continue" or self.knowledge == "latest":
+                raise ValueError("Reuse requires the same brief and independent or previous-round voting")
+            body["reused_ballot_sequences"] = list(self._late_ballots(pause, writer.tail + 1))
         await writer.record(f"resolve-pause-{request['operation']}", "owner.pause_resolved", body)
         self.events.append({"kind": "owner.pause_resolved", "body": body, "seq": writer.tail})
         return None
 
+    def _late_ballots(self, pause, before):
+        """Match settled valid votes to the exact starts that preceded this fence."""
+        boundary = (pause["body"]["round"], pause["body"]["brief_revision"])
+        starts, matches = {}, {}
+        for event in self.pending_events():
+            sequence, body = event["seq"], event["body"]
+            if sequence >= before:
+                break
+            if (body.get("round"), body.get("brief_revision")) != boundary:
+                continue
+            if event["kind"] == "seat.started" and sequence < pause["seq"]:
+                starts[(body["seat"], body["attempt"])] = body
+            if event["kind"] == "seat.returned" and body.get("late_at") == pause["seq"]:
+                record = body["record"]
+                start = starts.get((record["seat"], body["attempt"]))
+                if (start and record["status"] in {"voted", "abstained"}
+                        and record.get("attempt") == body["attempt"]):
+                    matches[sequence] = start
+        return matches
+
+    def reused_late_ballots(self) -> dict:
+        """Recover the original request descriptors for explicitly adopted returns."""
+        pauses, accepted = {}, {}
+        for event in self.pending_events():
+            kind, body = event["kind"], event["body"]
+            if kind == "owner.paused":
+                pauses[event["seq"]] = event
+            if kind != "owner.pause_resolved":
+                continue
+            request = body["request"]
+            if "reused_ballot_sequences" not in body and not request.get("reuse_late_ballots"):
+                continue
+            pause = pauses.get(request.get("pause_seq"))
+            if (not pause or request.get("reuse_late_ballots") is not True or request.get("action") != "continue"
+                    or self.knowledge == "latest"
+                    or any(body[key] != pause["body"][key] for key in ("round", "brief_revision", "seal_seq"))):
+                raise ValueError("Recorded late ballots do not match the continued pause")
+            valid = self._late_ballots(pause, event["seq"])
+            if body.get("reused_ballot_sequences") != list(valid):
+                raise ValueError("Recorded late ballots differ from the accepted returns")
+            accepted.update(valid)
+        return accepted
+
     def eligible_events(self) -> list[dict]:
         redirect = self.live_redirect if self.live else None
         floor = redirect["seq"] if redirect else 0
+        reused = self.reused_late_ballots()
         return [
             e for e in self.pending_events()
-            if e["seq"] > floor and "late_at" not in e["body"]
+            if e["seq"] > floor and ("late_at" not in e["body"] or e["seq"] in reused)
         ]
 
     def paused_slots(self) -> dict:
@@ -684,10 +736,10 @@ class CouncilReview:
             kind, body = event["kind"], event["body"]
             if kind not in {"seat.returned", "seat.carried", "facilitator.returned"}:
                 continue
-            if "late_at" in body:
-                group = "late"
-            elif event["seq"] in eligible:
+            if event["seq"] in eligible:
                 group = "settled"
+            elif "late_at" in body:
+                group = "late"
             else:
                 continue
             record = body.get("record", body)

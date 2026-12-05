@@ -6495,6 +6495,14 @@ include its current `--retry-unknown-at` cursor to authorize a fresh attempt.
 Wait for the original coordinator to finish its in-flight work or exit
 before starting a continuation.
 
+To keep valid ballots that finished during the observed pause, add
+`--reuse-late-ballots` to that resume command. Wairu keeps their original
+request and return receipts and sends fresh requests only for remaining
+seats. The option applies to the unchanged brief with independent or
+previous-round voting. A failed late return still needs a new attempt.
+Unconfirmed requests still require their own retry authorization. Repeat
+the same command after an interruption to recover the saved decision.
+
 To change the decision, use `wairu council review "$id" redirect --pause-seq
 "$pause" --question 'New question?' --reason 'What changed'`. To close at the
 pause, use `wairu council review "$id" end --pause-seq "$pause"`. The memo keeps

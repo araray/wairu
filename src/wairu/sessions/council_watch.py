@@ -43,6 +43,7 @@ def _boundary(rows, opened, projected, review, active):
 
 def _participant_activity(entries, providers, times, number, revision, active):
     participants = {}
+    reused = {seq for entry in entries.values() for seq in entry.get("reused_ballot_sequences", ())}
     for entry in entries.values():
         role, kind = entry.get("participant"), entry["kind"]
         ordinal = entry.get("ordinal")
@@ -55,10 +56,12 @@ def _participant_activity(entries, providers, times, number, revision, active):
             row["state"] = "in_progress" if active else "unconfirmed"
             row.update(start_sequence=sequence, started_at=times[sequence])
         elif kind.endswith(".returned"):
-            row["state"] = "late_return" if "late_at" in entry else "returned"
+            row["state"] = "late_return" if "late_at" in entry and sequence not in reused else "returned"
             row["returned_at"] = times[sequence]
             if "late_at" in entry:
                 row["pause_sequence"] = entry["late_at"]
+                if sequence in reused:
+                    row["reused_after_pause"] = True
             if (start := entry.get("start_sequence")) is not None:
                 row.update(start_sequence=start, started_at=times[start])
         else:
@@ -163,6 +166,8 @@ def format_council_watch(snapshot):
         participants.insert(0, ("Facilitator", snapshot["facilitator"]))
     for label, row in participants:
         details = [label, row["state"].replace("_", " ")]
+        if row.get("reused_after_pause"):
+            details.append(f"reused after pause #{row['pause_sequence']}")
         if "attempt" in row:
             details.append(f"attempt {row['attempt']}")
         if "sequence" in row:
