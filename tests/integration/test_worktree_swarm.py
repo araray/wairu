@@ -195,6 +195,59 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
+def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_path):
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "existing.txt").write_text("base\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.native_feedback(messages, "fixed-create"):
+                return "Created the assigned file. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "reversed-create"):
+                assert 'old_string=""' in pair[-1][1]
+                assert 'expected_revision="absent"' in pair[-1][1]
+                return "fixed-create", "patch_file", {
+                    "path": "new.txt", "old_string": "", "new_string": "worker result\n", "expected_revision": "absent",
+                }
+            return "reversed-create", "patch_file", {
+                "path": "new.txt", "old_string": "worker result\n", "new_string": "",
+            }
+
+    with fixture.serve(Script()) as base:
+        env, _ = fixture.configure("wairu", tmp_path, base)
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+
+        def command(args):
+            exit_code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, 45)
+            assert exit_code == 0 and not expired, (out + err).decode(errors="replace")
+            return json.loads(out)
+
+        assignment = command(["worktree", "create", str(checkout), "--target", "main", "--owns", "new.txt"])
+        roster = command([
+            "swarm", "run", "--task", "Create the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
+            "--worktree", f"1={assignment['assignment']}", "--member-role", "1=wairu/subagents/roles/worktree-coder",
+        ])
+        assert roster["members"][0]["state"] == "completed"
+        assert (checkout / "new.txt").read_text() == "worker result\n"
+        assert not (origin / "new.txt").exists()
+
+
 @pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch"])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture

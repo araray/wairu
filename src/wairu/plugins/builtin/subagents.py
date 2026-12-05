@@ -25,6 +25,7 @@ Configuration (via ``[wairu.subagents]``)::
     enabled = false               # master switch (default off)
     max_parallel = 3              # concurrent children for batch_task
     max_iterations_per_child = 8  # per-child turn budget (ceiling)
+    max_tool_rounds_per_iteration = 6  # native tool rounds in each child iteration
     allow_tools = []              # default child allowlist (empty → low-risk)
     max_cost_per_child = 0.0      # observed USD threshold before the next model request (0 → off)
 
@@ -50,6 +51,7 @@ from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS, WORKTREE_SEARCHES, WORKTREE_TOOLS
 from wairu.sessions.usage import nonnegative_usd
 from wairu.subagents import (
+    DEFAULT_CHILD_TOOL_ROUNDS,
     MemberObserver,
     MemberStops,
     SubagentRunner,
@@ -91,6 +93,9 @@ class SubagentsPlugin(WairuPlugin):
         )
         self._max_iterations: int = self._as_positive_int(
             self.config.get("max_iterations_per_child"), _DEFAULT_MAX_ITERATIONS
+        )
+        self._max_tool_rounds: int = self._as_positive_int(
+            self.config.get("max_tool_rounds_per_iteration"), DEFAULT_CHILD_TOOL_ROUNDS,
         )
         allow = self.config.get("allow_tools")
         self._allow_tools: Optional[list[str]] = (
@@ -341,6 +346,7 @@ class SubagentsPlugin(WairuPlugin):
             tool_entries=scoped,
             coding_loop=getattr(self._parent_dispatcher, "coding_loop", False) is True,
             max_iterations=child_iters,
+            max_tool_rounds=self._max_tool_rounds,
             max_cost=self._max_cost,
             history=history,
             spend_guard=spend_guard,

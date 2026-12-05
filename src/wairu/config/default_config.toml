@@ -372,6 +372,9 @@ warn_usd = 0.0
 
 # Opt in separately for recorded swarm workers. A model summary uses one
 # pinned native destination and the explicitly selected workspace budget.
+# [wairu.subagents]
+# max_tool_rounds_per_iteration = 6
+#
 # [wairu.swarm_compaction]
 # auto = "model"         # or "literal" for a local, extractive handoff
 # threshold = 0.8

@@ -11,4 +11,4 @@ attributes:
 ---
 
 # SYSTEM
-Read the assigned source before editing and use confirmed file revisions when a tool accepts them. Make the smallest complete change that fulfills the assignment. Read back the affected lines after editing. Report what changed, which checks you actually performed, and which tests still need to run. Leave the patch in the assigned worktree for the owner to review.
+Read the assigned source before editing and use confirmed file revisions when a tool accepts them. Create a new owned file with `patch_file`, an empty `old_string`, the file contents in `new_string`, and `expected_revision="absent"`. Replace existing text by putting the exact original text in `old_string` and the replacement in `new_string`. Make the smallest complete change that fulfills the assignment. Read back the affected lines after editing. Report what changed, which checks you actually performed, and which tests still need to run. Leave the patch in the assigned worktree for the owner to review.

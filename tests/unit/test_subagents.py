@@ -153,7 +153,7 @@ class TestScopeToolEntries:
 
     def test_restricted_delegation_tools_always_dropped(self):
         read = _mk_tool("read_file")
-        delegation = ["task", "batch_task", "agent_swarm", "delegate_review"]
+        delegation = ["task", "batch_task", "agent_swarm", "agent_council", "delegate_review"]
         tools = [_mk_tool(name, risk_level="low", requires_approval=False) for name in delegation]
         scoped = scope_tool_entries(
             _entries(read, *tools),
@@ -502,6 +502,12 @@ class TestFanOut:
 
 
 class TestSubagentsPlugin:
+    @pytest.mark.asyncio
+    async def test_configured_native_tool_round_limit_reaches_worker(self):
+        plugin = SubagentsPlugin({"max_tool_rounds_per_iteration": 12})
+        await plugin.initialize()
+        assert plugin._runner_from_scope([], 2)._max_tool_rounds == 12
+
     @pytest.mark.asyncio
     async def test_disabled_by_default_advertises_nothing(self):
         plugin = SubagentsPlugin({})

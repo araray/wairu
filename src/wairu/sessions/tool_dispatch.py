@@ -7043,9 +7043,18 @@ class ToolDispatcher:
                                               **({"denial_reason": reason} if reason is not None else {})})
                         continue
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
+                        error = "Worktree edit denied by the assigned path or revision policy"
+                        if (
+                            call["name"] == "patch_file" and preview and preview.revision == "absent"
+                            and receipts.worker.checkout.owns(Path(preview.path))
+                        ):
+                            error = (
+                                'To create this assigned file, use patch_file with old_string="", '
+                                'the file contents in new_string, and expected_revision="absent".'
+                            )
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"],
-                            **tool_failure("denied", "Worktree edit denied by the assigned path or revision policy"),
+                            **tool_failure("denied", error),
                         })
                         continue
                     pending = {

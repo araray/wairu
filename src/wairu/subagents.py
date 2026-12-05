@@ -73,6 +73,7 @@ from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
 from wairu.sessions.tool_outcomes import CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE
 
 logger = logging.getLogger(__name__)
+DEFAULT_CHILD_TOOL_ROUNDS = 6
 
 __all__ = [
     "RESTRICTED_TOOL_NAMES",
@@ -409,7 +410,7 @@ class SubagentRunner:
         escalation_manager: Optional[Any] = None,
         parent_usage_tally: Optional[Any] = None,
         on_activity: Optional[ChildActivityCallback] = None,
-        max_tool_rounds: int = 6,
+        max_tool_rounds: int = DEFAULT_CHILD_TOOL_ROUNDS,
         coding_loop: bool = False,
         history: dict[str, Any] | None = None,
         spend_guard: BudgetGuard | None = None,
