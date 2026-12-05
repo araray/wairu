@@ -101,6 +101,37 @@ def write_route_trace(path, *, run, rows):
     }) + "\n" for index, (time, kind, fields) in enumerate(rows, 1)))
 
 
+def test_metrics_distinguish_buffered_adapter_from_schedule_release(tmp_path):
+    finished, pending = (tmp_path / name for name in ("finished", "pending"))
+    route = {
+        "provider_request": "e" * 32, "provider_attempt": "f" * 32, "route_ordinal": 1,
+        "attempt": 1, "streaming": False, "dropped_before": 0,
+    }
+    rows = [
+        (0, "run.started", {}),
+        (1, "attempt.started", {"attempt": 1}),
+        (2, "provider.observation", {**route, "observation_sequence": 1, "observed_ns": 0,
+                                     "phase": "resolved"}),
+        (4, "provider.observation", {**route, "observation_sequence": 2, "observed_ns": 2 * MS,
+                                     "phase": "adapter_entered"}),
+        (14, "provider.observation", {**route, "observation_sequence": 3, "observed_ns": 12 * MS,
+                                      "phase": "schedule_releasing"}),
+    ]
+    write_route_trace(pending, run="1", rows=rows)
+    write_route_trace(finished, run="2", rows=[*rows,
+        (18, "provider.observation", {**route, "observation_sequence": 4, "observed_ns": 16 * MS,
+                                      "phase": "finished", "outcome": "returned"}),
+        (20, "attempt.returned", {"attempt": 1}),
+        (25, "run.closed", {"dropped": 0}),
+    ])
+
+    timing = inspect_trace_metrics([finished, pending])["timing"]
+    assert timing["provider_adapter"]["sum_ns"] == 14 * MS
+    assert timing["scheduled_adapter"]["sum_ns"] == 20 * MS
+    assert timing["schedule_release"]["sum_ns"] == 4 * MS
+    assert timing["schedule_release"]["unmeasured"] == 1
+
+
 def test_metrics_route_first_stream_text_requires_streaming_evidence(tmp_path):
     delivered, buffered, ambiguous, gapped = (tmp_path / name for name in ("d", "b", "a", "g"))
     revision = "c" * 64

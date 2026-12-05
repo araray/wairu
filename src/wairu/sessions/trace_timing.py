@@ -15,7 +15,9 @@ _HOST_ATTEMPT = {"attempt.started", *_HOST_ENDINGS}
 _LABELS = {
     "model_request": "Host model requests",
     "first_stream_text": "First streamed text",
-    "provider_adapter": "Provider adapter windows",
+    "provider_adapter": "Provider attempts from adapter entry",
+    "scheduled_adapter": "Scheduled buffered adapter windows",
+    "schedule_release": "Provider schedule releases",
     "approval_wait": "Approval waits",
     "tool_invocation": "Tool invocations",
     "accounting_lookup": "OpenRouter accounting lookups",
@@ -117,8 +119,17 @@ class TraceTiming:
         if not groups["first_stream_text"]:
             del groups["first_stream_text"]
         for number, row in enumerate(self.provider.values(), 1):
+            reference = f"Provider attempt {number}"
             interval = _closed_window(row, "adapter_entered", ("finished",))
-            groups["provider_adapter"].append((f"Provider attempt {number}", interval))
+            groups["provider_adapter"].append((reference, interval))
+            if "schedule_releasing" in row:
+                adapter = _closed_window(row, "adapter_entered", ("schedule_releasing",))
+                release = _closed_window(row, "schedule_releasing", ("finished",))
+                groups["scheduled_adapter"].append((reference, adapter))
+                groups["schedule_release"].append((reference, release))
+        if not groups["schedule_release"]:
+            del groups["scheduled_adapter"]
+            del groups["schedule_release"]
         for call in self.tools.values():
             windows = call.intervals()
             reference = f"Tool call {call.call} · {call.tool}"

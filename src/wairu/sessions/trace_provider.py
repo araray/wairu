@@ -29,7 +29,7 @@ _DESTINATION = "destination_revision"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _PHASE_ORDER = {
     "resolved": 0, "adapter_entered": 1, "stream_opened": 2, "stream_consumed": 3,
-    "budget_denied": 4, "sdk_entered": 4, "sdk_returned": 5, "finished": 6,
+    "budget_denied": 4, "sdk_entered": 4, "sdk_returned": 5, "schedule_releasing": 6, "finished": 7,
 }
 _OUTCOMES = frozenset({
     "returned", "failed", "cancelled", "closed", "schedule_denied", "schedule_release_failed",
@@ -142,7 +142,7 @@ def _validate_provider_fields(row):
     if (row["phase"].startswith("stream_") and not row["streaming"]) or (
         row["phase"] in {"sdk_entered", "sdk_returned", "budget_denied"} and row["streaming"]
         and row.get("reservation_id") is None
-    ):
+    ) or (row["phase"] == "schedule_releasing" and row["streaming"]):
         raise ValueError("Invalid provider stream boundary")
     status = row.get("status_code")
     if status is not None and (type(status) is not int or not 100 <= status <= 599):
