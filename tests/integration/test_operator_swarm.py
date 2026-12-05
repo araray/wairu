@@ -2400,6 +2400,7 @@ def test_native_operator_stream_recovers_without_replaying_an_unknown_request(tm
     class Review(DirectReviews):
         def answer(self, body):
             assert body["stream"] is True
+            assert body["max_tokens"] == 480
             if pair := replacement.native_feedback(body["messages"], "inspect"):
                 assert json.loads(pair[-1][1])["lines"] == ["1|Known evidence."]
                 return "Completed the read. GOAL_COMPLETE"
@@ -2432,6 +2433,9 @@ main()
     entrypoint = Path(sys.executable).with_name("wairu")
     with replacement.serve(script) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write("max_output_tokens=480\n")
 
         def cli(*args, lose_owner=False):
             command = [*flags[:2], "swarm", *args]
@@ -2448,6 +2452,7 @@ main()
         code, _, error = cli(*launch, "--stream", lose_owner=terminal)
         assert code == (74 if terminal else 0), error
         assert len(script.requests) == 1
+        profile.write_text(profile.read_text().replace("max_output_tokens=480", "max_output_tokens=960"))
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
         code, _, error = cli(*launch)
@@ -2465,8 +2470,10 @@ main()
             read = json.loads(output)
         assert read["members"][0]["state"] == "completed"
         assert len(script.requests) == (2 if terminal else 3)
-        receipts = [row["kind"] for stream in journal.streams(str(workspace), "swarm-turn")
-                    for row in journal.replay(str(workspace), "swarm-turn", stream["id"])]
+        events = [row for stream in journal.streams(str(workspace), "swarm-turn")
+                  for row in journal.replay(str(workspace), "swarm-turn", stream["id"])]
+        assert [row["body"]["max_output_tokens"] for row in events if row["kind"] == "turn.opened"] == [480]
+        receipts = [row["kind"] for row in events]
         assert receipts.count("tool.result") == 1
         assert ("attempt.reconciled" in receipts) is terminal
         assert ("attempt.owner_retry" in receipts) is (not terminal)

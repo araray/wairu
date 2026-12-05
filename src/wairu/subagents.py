@@ -74,7 +74,9 @@ from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedW
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
-from wairu.sessions.tool_outcomes import CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE
+from wairu.sessions.tool_outcomes import (
+    CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, max_output_tokens_from_config,
+)
 
 logger = logging.getLogger(__name__)
 DEFAULT_CHILD_TOOL_ROUNDS = 6
@@ -714,6 +716,7 @@ class SubagentRunner:
                 if self._recorded_worker:
                     turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
+                        protocol=protocol,
                     )
                     repair_input = None
                 else:
@@ -914,7 +917,7 @@ class SubagentRunner:
         return session_id, instruction, prefix
 
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
-                                        repair_input=None):
+                                        repair_input=None, protocol=None):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -964,9 +967,13 @@ class SubagentRunner:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 if previous_output is not None and pin != previous_output:
                     raise UnsettledTurn("history_changed", "The recorded worker history changed between turns")
+                route = self._recorded_worker.route
+                output_limit = (max_output_tokens_from_config(protocol) if isinstance(route, MemberRoute)
+                                and not self._recorded_worker.guarded and route.openrouter_quote is None else None)
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
-                }, send_system=pin["digest"] is None, can_continue=iteration + 1 < self._max_iterations)
+                }, send_system=pin["digest"] is None, can_continue=iteration + 1 < self._max_iterations,
+                    output_limit=output_limit)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:

@@ -1096,7 +1096,8 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded tool round limit")
             if "max_output_tokens" in body:
-                if self.stream_category != "coding" or version == 1 or "budget_id" in body or "plan_policy" in body:
+                if (self.stream_category not in {"coding", "swarm-turn"} or version == 1
+                        or {"budget_id", "plan_policy", "pool_name"} & body.keys()):
                     raise ValueError("Invalid recorded output-token limit")
                 max_output_tokens_from_config(body)
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body

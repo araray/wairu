@@ -3316,7 +3316,13 @@ class ToolDispatcher:
         limit_reached = receipts.tool_round_limit_reached if receipts and limit_synthesis else None
         output_limit = receipts.opened.get("max_output_tokens") if receipts else None
         route_options: dict[str, Any] = {}
-        if manual_route or output_limit is not None:
+        output_instance, output_model = None, None
+        if output_limit is not None and receipts.stream_category == "swarm-turn":
+            route = self._member_route
+            if route is None or self._spend_guard or route.openrouter_quote:
+                raise UnsettledTurn("contract_changed", "The recorded worker output limit requires a direct route")
+            output_instance, output_model = route.instance or route.provider, route.model
+        elif manual_route or output_limit is not None:
             from wairu.repl.route_picker import route_request
 
             if output_limit is not None and not manual_route:
@@ -3330,13 +3336,14 @@ class ToolDispatcher:
             if not self._supports_chat_field("target") or (effort and not _accepts_kwarg(self._llmcore.chat, "effort")):
                 raise UnsettledTurn("contract_changed", "This llmcore client cannot pin the selected model and effort")
             route_options = route_request(self._llmcore, provider, model, effort, listed_effort=listed_effort)
-            if output_limit is not None:
-                supported = self._llmcore.get_provider(provider).get_supported_parameters(model)
-                option = next((key for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
-                               if key in supported), None)
-                if option is None:
-                    raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
-                route_options[option] = output_limit
+            output_instance, output_model = provider, model
+        if output_limit is not None:
+            supported = self._llmcore.get_provider(output_instance).get_supported_parameters(output_model)
+            option = next((key for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                           if key in supported), None)
+            if option is None:
+                raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
+            route_options[option] = output_limit
         if response_schema and not response_repair_instruction:
             raise ValueError("Structured output requires a correction instruction")
         if receipts and (
