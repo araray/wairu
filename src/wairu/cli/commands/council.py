@@ -41,8 +41,8 @@ from wairu.sessions.council_decision import (
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
-    COMPLETION_ISSUES, format_citation_offset_corrections, format_council_discussion, format_council_memo,
-    read_council_memo,
+    COMPLETION_ISSUES, format_citation_offset_corrections, format_citation_rejection,
+    format_council_discussion, format_council_memo, read_council_memo,
 )
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
@@ -2229,6 +2229,8 @@ def _serving_route_lines(record: dict) -> list[str]:
     if reported and reported != resolved.partition(":")[2]:
         lines.append(f"  Provider-reported model · {reported}")
     if message := COMPLETION_ISSUES.get(record.get("completion_issue")):
+        lines.append(f"  {message}")
+    if message := format_citation_rejection(record):
         lines.append(f"  {message}")
     lines.extend(f"  {message}" for message in format_citation_offset_corrections(record))
     return lines

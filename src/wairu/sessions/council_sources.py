@@ -816,10 +816,19 @@ def _restore(row):
     )
 
 
+class CitationRejection(ValueError):
+    """A ballot citation failed validation without disclosing source text."""
+
+    def __init__(self, reason: str, message: str, number: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.number = number
+
+
 def bind_citations(items, entries, *, offset_corrections=None):
     """Validate the model's claim references against this seat's actual input."""
     if not isinstance(items, list) or len(items) > 12:
-        raise ValueError("A ballot accepts up to twelve citations")
+        raise CitationRejection("invalid_list", "A ballot accepts up to twelve citations")
     validated = []
     corrections = []
     for number, item in enumerate(items, 1):
@@ -827,24 +836,26 @@ def bind_citations(items, entries, *, offset_corrections=None):
             {"field", "entry_id", "quote"},
             {"field", "entry_id", "quote", "offset"},
         ):
-            raise ValueError("Invalid citation fields")
+            raise CitationRejection("invalid_fields", "Invalid citation fields", number)
         field, entry_id = item["field"], item["entry_id"]
-        if (
-            field not in ("rationale", "strongest_objection", "verification")
-            or not isinstance(entry_id, str)
-            or entry_id not in entries
-        ):
-            raise ValueError("Citation names an unavailable field or source passage")
+        if field not in ("rationale", "strongest_objection", "verification"):
+            raise CitationRejection("invalid_field", "Citation names an unavailable ballot field", number)
+        if not isinstance(entry_id, str) or entry_id not in entries:
+            raise CitationRejection("unavailable_passage", "Citation names an unavailable source passage", number)
         offset = item.get("offset")
-        if "offset" in item and type(offset) is not int:
-            raise ValueError("Citation offset must be an integer")
+        if "offset" in item and (type(offset) is not int or offset < 0):
+            raise CitationRejection("invalid_offset", "Citation offset must be a nonnegative integer", number)
         passage = _restore(entries[entry_id])
         try:
             excerpt = passage.locate_quote(item["quote"], offset=offset)
-        except ValueError:
-            if offset_corrections is None or offset is None or offset < 0:
-                raise
-            excerpt = passage.locate_quote(item["quote"])
+        except ValueError as exc:
+            rejection = CitationRejection("unverified_quote", "Quote did not resolve in the admitted passage", number)
+            if offset_corrections is None or offset is None:
+                raise rejection from exc
+            try:
+                excerpt = passage.locate_quote(item["quote"])
+            except ValueError as retry_exc:
+                raise rejection from retry_exc
             corrections.append({"citation": number, "supplied_offset": offset,
                                 "resolved_offset": excerpt.start - passage.start})
         receipt = {
@@ -855,7 +866,7 @@ def bind_citations(items, entries, *, offset_corrections=None):
             "quote_sha256": excerpt.content_sha256,
         }
         if receipt in validated:
-            raise ValueError("Duplicate citation")
+            raise CitationRejection("duplicate_citation", "Duplicate citation", number)
         validated.append(receipt)
     if offset_corrections is not None:
         offset_corrections.extend(corrections)

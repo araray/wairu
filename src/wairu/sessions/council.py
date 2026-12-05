@@ -70,7 +70,8 @@ from wairu.sessions.council_roles import voter_roles, voter_system
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY,
-    WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references, mixed_sources, passage_commits, passage_type,
+    WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, CitationRejection, bind_citations, granted_references, mixed_sources,
+    passage_commits, passage_type,
     rationale_citations, require_citation_sources, scoped_ballots, scoped_material,
     source_origin, verify_rationale_citations,
 )
@@ -881,17 +882,20 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
             raise ValueError("Invalid evidence assessment")
         assessment = ballot.pop("evidence_assessment", None)
     except (TypeError, ValueError, RecursionError):
-        return {**record, "status": "invalid_ballot", **_completion_issue(record)}
+        issue = _completion_issue(record) or {"completion_issue": "invalid_ballot_format"}
+        return {**record, "status": "invalid_ballot", **issue}
     corrections = [] if correct_citation_offsets else None
     try:
         citations = (
             bind_citations(ballot.pop("citations", []), entries, offset_corrections=corrections)
             if entries is not None else None
         )
-    except (TypeError, ValueError, RecursionError):
+    except (TypeError, ValueError, RecursionError) as exc:
         issue = _completion_issue(record)
         if correct_citation_offsets and not issue:
             issue = {"completion_issue": "invalid_citation"}
+            if isinstance(exc, CitationRejection):
+                issue["citation_rejection"] = {"reason": exc.reason, "citation": exc.number}
         return {**record, "status": "invalid_ballot", **issue}
     if require_citations and ballot["choice"] is not None and not rationale_citations(citations or ()):
         return {**record, "status": "invalid_ballot", "completion_issue": "citation_required"}

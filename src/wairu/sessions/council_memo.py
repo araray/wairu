@@ -33,7 +33,35 @@ COMPLETION_ISSUES = {
     "empty_response": "Provider returned no response text",
     "citation_required": "Vote omitted a required verified rationale citation",
     "invalid_citation": "Vote included an invalid source citation",
+    "invalid_ballot_format": "Reply could not be read as a ballot with the requested fields and choice",
 }
+_CITATION_REJECTIONS = {
+    "invalid_list": "Use an array with at most twelve citations.",
+    "invalid_fields": "Provide field, entry_id and quote. Include offset only when needed.",
+    "invalid_field": "Cite the rationale, strongest objection or verification field.",
+    "unavailable_passage": "Use an entry ID from the supplied passages.",
+    "invalid_offset": "Use a nonnegative UTF-8 byte offset within the passage.",
+    "unverified_quote": "Copy exact text from the passage. Give a byte offset for repeated text.",
+    "duplicate_citation": "Include each citation for this field only once.",
+}
+
+
+def recorded_citation_rejection(record):
+    value = record.get("citation_rejection")
+    if not isinstance(value, dict) or value.keys() != {"reason", "citation"}:
+        return None
+    reason, number = value["reason"], value["citation"]
+    if not isinstance(reason, str) or reason not in _CITATION_REJECTIONS:
+        return None
+    if reason == "invalid_list":
+        return value if number is None else None
+    return value if type(number) is int and 1 <= number <= 12 else None
+
+
+def format_citation_rejection(record):
+    if issue := recorded_citation_rejection(record):
+        hint = _CITATION_REJECTIONS[issue["reason"]]
+        return f"Citation {issue['citation']} rejected. {hint}" if issue["citation"] else hint
 
 
 def recorded_citation_offset_corrections(record):
@@ -453,6 +481,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["provider_failure"] = failure
         if (issue := row.get("completion_issue")) in COMPLETION_ISSUES:
             vote["completion_issue"] = issue
+        if rejection := recorded_citation_rejection(row):
+            vote["citation_rejection"] = rejection
         if corrections := recorded_citation_offset_corrections(row):
             vote["citation_offset_corrections"] = corrections
         if (finish := row.get("finish_reason")) in ("stop", "length"):
@@ -573,6 +603,8 @@ def format_council_memo(report: dict) -> str:
             if failure := vote.get("provider_failure"):
                 lines.append(f"  - {format_provider_failure(failure)}")
             if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
+                lines.append(f"  - {message}")
+            if message := format_citation_rejection(vote):
                 lines.append(f"  - {message}")
             lines.extend(f"  - {message}" for message in format_citation_offset_corrections(vote))
             if ballot := vote.get("ballot"):
