@@ -809,8 +809,13 @@ class RecordedWorkerTurn(CodingReceipts):
                      "configured_instance", "adapter_provider", "assistant_message_id")
 
     @classmethod
-    def usage_record(cls, usage):
-        return {field: getattr(usage, field) for field in cls._USAGE_FIELDS}
+    def usage_record(cls, usage, model_usage=None):
+        record = {field: getattr(usage, field) for field in cls._USAGE_FIELDS}
+        if model_usage and model_usage["source"] == "provider-reported":
+            fields = model_usage["fields"]
+            prompt, completion = fields["prompt_tokens"], fields["completion_tokens"]
+            record.update(prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion)
+        return record
 
     def delivery(self, completion, spend, observations, *, recovered, session=None):
         attempt = self.provider_attempt

@@ -4371,7 +4371,7 @@ class ToolDispatcher:
                 if tool_calls:
                     binding["tool_route"] = tool_route.receipt() if tool_route else None
                 if worker_turn and not guarded_worker:
-                    binding["worker_usage"] = worker_turn.usage_record(reply.usage)
+                    binding["worker_usage"] = worker_turn.usage_record(reply.usage, binding.get("model_usage"))
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif (tool_calls or tool_rejection or steering_enabled or response_schema or redraft or needs_check

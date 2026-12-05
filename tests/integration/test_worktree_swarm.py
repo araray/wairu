@@ -433,8 +433,20 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
             "SELECT body FROM events WHERE kind='tool.result' AND json_extract(body,'$.result.tool_name')=?",
             ("read_file_ranges",),
         ).fetchall()
+        metered = journal.execute(
+            "SELECT body FROM events WHERE kind='attempt.settled' AND json_extract(body,'$.model_usage.source')=?",
+            ("provider-reported",),
+        ).fetchall()
     receipt = json.loads(row[0])["result"]
     assert receipt["compact_range_feedback"] and receipt["classify_source_ranges"]
+    assert len(metered) == 3
+    for raw, in metered:
+        settled = json.loads(raw)
+        native = settled["model_usage"]["fields"]
+        measured = settled["worker_usage"]
+        assert native["completion_tokens"] == measured["completion_tokens"] == 5
+        assert native["prompt_tokens"] == measured["prompt_tokens"] == 20
+        assert measured["total_tokens"] == 25
 
 
 @pytest.mark.parametrize("finish", ["length", "content_filter"])
