@@ -135,8 +135,12 @@ def test_worker_feedback_retries_the_same_read_receipt_after_sqlite_contention(t
     assert len(calls) == 2 and calls[0] == calls[1]
 
 
-@pytest.mark.parametrize("kind", ["attempt.settled", "attempt.reconciled", "attempt.started"])
-async def test_worker_reply_retries_only_the_saved_receipt_append(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize(
+    ("kind", "retry"),
+    [("attempt.settled", True), ("attempt.reconciled", True), ("tool.result", True),
+     ("attempt.started", False), ("effect.started", False)],
+)
+async def test_worker_retries_only_the_saved_receipt_append(tmp_path, monkeypatch, kind, retry):
     worker = RecordedWorker(SessionJournal(tmp_path), str(tmp_path), "parent", "a" * 32, 1, 1, 1, None, None)
     turn = worker.turn(0)
     body = {"step": 1, "text": "saved reply"}
@@ -156,7 +160,7 @@ async def test_worker_reply_retries_only_the_saved_receipt_append(tmp_path, monk
 
     monkeypatch.setattr(JournalWriter, "record", append)
     command = f"{kind}/1"
-    if kind == "attempt.started":
+    if not retry:
         with pytest.raises(sqlite3.OperationalError):
             await turn.record(command, kind, body, before_insert=fence)
         assert calls == [(command, kind, body, fence)]

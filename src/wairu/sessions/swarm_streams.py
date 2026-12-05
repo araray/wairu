@@ -505,10 +505,10 @@ class RecordedWorkerTurn(CodingReceipts):
         try:
             return await super().record(command, kind, body, before_insert=before_insert)
         except sqlite3.OperationalError as exc:
-            if kind not in ("attempt.settled", "attempt.reconciled") or not _is_contention(exc):
+            if kind not in ("attempt.settled", "attempt.reconciled", "tool.result") or not _is_contention(exc):
                 raise
         # A receipt append and its write fence share one SQLite transaction.
-        # Reuse the command after that failed transaction has closed.
+        # Reuse the command and captured result after that transaction closes.
         return await super().record(command, kind, body, before_insert=before_insert)
 
     async def add(self, kind, key, *, before_insert=None, **body):
