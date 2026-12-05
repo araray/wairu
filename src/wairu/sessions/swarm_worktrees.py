@@ -36,7 +36,7 @@ ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 WORKTREE_READS = frozenset({"read_file_lines"})
 WORKTREE_SEARCHES = frozenset({"glob", "grep"})
 WORKTREE_EDITS = frozenset({"patch_file", "edit_file"})
-WORKTREE_TOOLS = WORKTREE_READS | WORKTREE_SEARCHES | WORKTREE_EDITS
+WORKTREE_TOOLS = WORKTREE_READS | WORKTREE_SEARCHES | WORKTREE_EDITS | {"read_file_ranges"}
 
 
 def assigned_worktrees(db) -> set[str]:

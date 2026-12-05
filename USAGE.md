@@ -9128,7 +9128,11 @@ member read-only. Review and approve the proposal before it launches. The
 checkout and allowed paths bind to the original worker for recovery.
 
 The worker can read lines in its own checkout and apply revision-checked
-edits within the owned paths. With `edit_file` and `patch_files` permitted,
+edits within the owned paths. Enable `batch_reads` in `[wairu.plugins.files]`
+to let a writer read up to four source ranges per call. Include
+`read_file_ranges` alongside `read_file_lines` when the worker or persona
+uses a tool allowlist. Each returned page retains its own path, revision
+and error status across recovery. With `edit_file` and `patch_files` permitted,
 it can also group edits, creations, deletions and moves in one patch. Both
 ends of a move must belong to that worker. Configured Files roots and tool
 allowlists still apply. Writers leave changes in their worktrees for review.

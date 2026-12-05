@@ -540,7 +540,7 @@ class SubagentsPlugin(WairuPlugin):
         return scoped, policy
 
     def worktree_scope(self, *, admitted=None, admitted_digest=None) -> tuple[list, list[dict]]:
-        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.plugins.builtin.files import READ_FILE_RANGES, FilesPlugin
         from wairu.sessions.batch_patch import PATCH_FILES, BatchPatch
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.swarm_roles import freeze_readers, reader_catalog
@@ -577,8 +577,9 @@ class SubagentsPlugin(WairuPlugin):
         def recorded_scope():
             if admitted is None and admitted_digest is None:
                 return None
-            for scope in (list(zip(entries, catalog, strict=True)),
-                          [pair for pair in zip(entries, catalog, strict=True) if pair[0][0].name not in WORKTREE_SEARCHES]):
+            pairs = list(zip(entries, catalog, strict=True))
+            for excluded in ((), WORKTREE_SEARCHES, (READ_FILE_RANGES,), WORKTREE_SEARCHES | {READ_FILE_RANGES}):
+                scope = [(entry, row) for entry, row in pairs if entry[0].name not in excluded]
                 schemas = [row for _, row in scope]
                 if (admitted is None or admitted == schemas) and (admitted_digest is None or contract_digest(schemas) == admitted_digest):
                     return [entry for entry, _ in scope], schemas

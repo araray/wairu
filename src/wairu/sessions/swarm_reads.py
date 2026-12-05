@@ -208,6 +208,7 @@ def verify_buffered_feedback(worker, calls, results):
 
 def verify_worktree_feedback(checkout, calls, results):
     """Validate the last recorded file image per path before resending a round."""
+    from wairu.plugins.builtin.files import READ_FILE_RANGES
     from wairu.plugins.patch_files import PATCH_FILES, inspect_patch_files
     from wairu.sessions.swarm_index import INDEX_READER
     from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES, WORKTREE_TOOLS
@@ -232,6 +233,24 @@ def verify_worktree_feedback(checkout, calls, results):
             if not isinstance(page, dict):
                 raise ValueError
             if page.get("error"):
+                continue
+            if name == READ_FILE_RANGES:
+                ranges, pages = call["arguments"]["ranges"], page["results"]
+                if not isinstance(ranges, list) or not isinstance(pages, list):
+                    raise ValueError
+                revisions = {}
+                for request, observation in zip(ranges, pages, strict=True):
+                    if not isinstance(request, dict) or not isinstance(observation, dict):
+                        raise ValueError
+                    if observation.get("error"):
+                        continue
+                    resolved = checkout.resolve(request["path"], [])
+                    revision = observation.get("revision")
+                    if (str(resolved) != observation.get("path") or not revision
+                            or (resolved in revisions and revisions[resolved] != revision)):
+                        raise ValueError
+                    revisions[resolved] = revision
+                latest.update(revisions)
                 continue
             if name == INDEX_READER:
                 if page.get("worktree") != checkout.binding["assignment"]:

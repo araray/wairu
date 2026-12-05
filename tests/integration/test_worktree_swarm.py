@@ -340,6 +340,90 @@ def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path,
     assert (origin / "source.txt").read_text() == "original\n"
 
 
+def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
+    from benchmarks import replacement as fixture
+
+    origin, writer = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\ntwo\nthree\nfour\nfive\n")
+    (tmp_path / "outside.txt").write_text("outside the assignment\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    cli = Path(sys.executable).with_name("wairu-next")
+    if not cli.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    profile = tmp_path / "checks.toml"
+    checker = "from pathlib import Path; assert Path('source.txt').read_text().splitlines()[0] == 'verified'"
+    profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
+                       f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if pair := fixture.native_feedback(messages, "edit"):
+                assert json.loads(pair[-1][1])["draft_check"]["state"] == "passed"
+                return "Verified the assigned edit. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "ranges"):
+                first, denied, middle, last = json.loads(pair[-1][1])["results"]
+                assert [page["lines"] for page in (first, middle, last)] == [
+                    ["1|original"], ["3|three"], ["5|five"],
+                ]
+                assert "error" in denied and "outside the assignment" not in json.dumps(denied)
+                assert first["revision"] == middle["revision"] == last["revision"]
+                assert all(page["path"] == str(writer / "source.txt") for page in (first, middle, last))
+                return "edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "verified",
+                    "expected_revision": first["revision"],
+                }
+            assert "read_file_ranges" in {tool["function"]["name"] for tool in body["tools"]}
+            return "ranges", "read_file_ranges", {"ranges": [
+                {"path": "source.txt", "offset": 1, "limit": 1},
+                {"path": "../outside.txt", "offset": 1, "limit": 1},
+                {"path": "./source.txt", "offset": 3, "limit": 1},
+                {"path": "source.txt", "offset": 5, "limit": 1},
+            ]}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                         '\nbatch_reads=true\n[wairu.subagents]\n'
+                         'allow_tools=["read_file_lines", "read_file_ranges", "patch_file"]\n')
+
+        def run(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 70)
+            assert not expired and code == 0 and not script.failures, (output, error, script.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(writer), "--target", "main", "--owns", "source.txt",
+                         "--verifier-profile", str(profile))["assignment"]
+        roster = run("swarm", "run", "--task", "Batch the reads and fix the first line.", "--model",
+                     f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--draft-check", "1=candidate")
+
+    [member] = roster["members"]
+    assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
+    assert member["result"]["verified_draft"]["state"] == "passed"
+    assert len(script.requests) == 3
+    assert (origin / "source.txt").read_text().startswith("original\n")
+    assert (writer / "source.txt").read_text().startswith("verified\n")
+    database = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
+    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as journal:
+        [row] = journal.execute(
+            "SELECT body FROM events WHERE kind='tool.result' AND json_extract(body,'$.result.tool_name')=?",
+            ("read_file_ranges",),
+        ).fetchall()
+    receipt = json.loads(row[0])["result"]
+    assert receipt["compact_range_feedback"] and receipt["classify_source_ranges"]
+
+
 @pytest.mark.parametrize("finish", ["length", "content_filter"])
 def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_path, monkeypatch, finish):
     import llmcore

@@ -2142,9 +2142,10 @@ class CodingReceipts(JournalWriter):
                 step = body.get("step")
                 readers = LOCAL_FILE_READS if self.stream_category == "coding" else WORKER_REPEATABLE_READS
                 if (
-                    not self.repeatable_file_reads or key in self.effects
+                    key in self.effects
                     or set(proof) != {"local_read"} or proof["local_read"] is not True
                     or not any(call["id"] == body["call_id"] and call["name"] in readers
+                               and self.repeatable_local_read(call["name"])
                                and (call["name"] != READ_EDITOR_TOOL or self.opened.get("editor_reader") == EDITOR_READER_VERSION)
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
@@ -3316,6 +3317,12 @@ class CodingReceipts(JournalWriter):
         return self.step_scoped and not self.planning and (
             self.stream_category == "coding"
             or (self.stream_category == "swarm-turn" and "worktree" not in self.opened.get("worker", {}))
+        )
+
+    def repeatable_local_read(self, name: str) -> bool:
+        return self.repeatable_file_reads or (
+            self.step_scoped and not self.planning and name == "read_file_ranges" and self.stream_category == "swarm-turn"
+            and "worktree" in self.opened.get("worker", {})
         )
 
     def is_response_repair(self, step: int | None) -> bool:

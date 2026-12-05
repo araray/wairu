@@ -5792,12 +5792,22 @@ class ToolDispatcher:
         from wairu.sessions.swarm_source import is_review_file_reader
 
         worker = isinstance(receipts, RecordedWorkerTurn)
+        mounted_range = False
         if worker:
             from wairu.subagents import ScopedToolSource
 
+            if definition is None or not receipts.repeatable_local_read(definition.name):
+                return False
+            checkout = receipts.worker.checkout
+            mounted_range = (
+                checkout is not None and source is None and _is_builtin_range_reader(definition)
+                and getattr(definition.handler.__self__, "worker_checkout", None) is checkout
+                and not definition.requires_approval and definition.execution_target != "remote"
+            )
             if (
-                not receipts.repeatable_file_reads or definition is None or definition.name not in WORKER_REPEATABLE_READS
-                or type(source) is not ScopedToolSource or source.direct_handler(definition.name) is not definition.handler
+                definition.name not in WORKER_REPEATABLE_READS
+                or (not mounted_range and (type(source) is not ScopedToolSource
+                    or source.direct_handler(definition.name) is not definition.handler))
             ):
                 return False
         elif source is not None:
@@ -5806,7 +5816,7 @@ class ToolDispatcher:
             definition is not None and definition.idempotent is True
             and definition.risk_level == "low" and getattr(definition, "exclusive", False) is not True
             and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
-            and (trusted_plan_read(definition) or (worker and (
+            and (mounted_range or trusted_plan_read(definition) or (worker and (
                 is_review_index_reader(definition)
                 or is_review_file_reader(definition)
                 or (definition.name == "read_file" and _is_builtin_whole_file_reader(definition))
@@ -7199,7 +7209,7 @@ class ToolDispatcher:
             )
             pure_worker_read = False
             repeatable_file_read = (
-                receipts and receipts.repeatable_file_reads and self.coding_loop
+                receipts and self.coding_loop and receipts.repeatable_local_read(tool_def.name)
                 and self._local_read_eligible(tool_def, tool_source, receipts)
             )
             if (isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded
