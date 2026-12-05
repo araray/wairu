@@ -82,8 +82,11 @@ def finding_prompt(policy, ranges, review=None):
         lines.extend((
             "The preceding report did not satisfy the checks. Correct the failed findings and keep the accepted ones.",
             "Saved checks: " + _dump(review["findings"]),
-            "Verified source excerpts are quoted evidence: " + _dump(review["excerpts"]),
         ))
+        if any(isinstance(row, dict) and "correction" in row for row in review["findings"]):
+            lines.append("Each correction names a rejected field and its problem. allowed_ranges lists the range"
+                         " numbers that finding may cite; lines are the absolute first and last line of a range.")
+        lines.append("Verified source excerpts are quoted evidence: " + _dump(review["excerpts"]))
     return "\n".join(lines)
 
 
@@ -157,20 +160,94 @@ def _complete_row(pieces):
     return None
 
 
+_FINDING_KEYS = ("citation", "claim", "id", "value")
+_CITATION_KEYS = ("byte_offset", "line", "quote", "range")
+# Every string a correction may carry; corrections never repeat submitted text.
+_CORRECTION_WORDS = frozenset({
+    "field", "problem", "allowed", "allowed_ranges", "range", "lines", "max_chars",
+    "finding", "claim", "citation", "citation.range", "citation.line", "citation.quote", "citation.byte_offset",
+    "missing", "unexpected_field", "not_object", "not_integer", "not_nonnegative_integer", "invalid_text",
+    "out_of_scope", "out_of_range", *_FINDING_KEYS, *_CITATION_KEYS,
+})
+
+
+def _corrections(finding, check, ranges):
+    """Describe each rejected field with closed vocabulary and policy-derived bounds only."""
+    notes = []
+
+    def note(field, problem, **detail):
+        notes.append({"field": field, "problem": problem, **detail})
+
+    def text(field, value):
+        if not _text(value, MAX_QUOTE):
+            note(field, "invalid_text", max_chars=MAX_QUOTE)
+
+    scope = [{"range": index, "lines": [ranges[index - 1]["start"], ranges[index - 1]["end"]]}
+             for index in check["ranges"]]
+    if finding.keys() - set(_FINDING_KEYS):
+        note("finding", "unexpected_field", allowed=list(_FINDING_KEYS))
+    if "claim" not in finding:
+        note("claim", "missing")
+    else:
+        text("claim", finding["claim"])
+    if "citation" not in finding:
+        note("citation", "missing", allowed_ranges=scope)
+        return notes
+    if not isinstance(cite := finding["citation"], dict):
+        note("citation", "not_object", allowed=list(_CITATION_KEYS), allowed_ranges=scope)
+        return notes
+    if cite.keys() - set(_CITATION_KEYS):
+        note("citation", "unexpected_field", allowed=list(_CITATION_KEYS))
+    for key in ("range", "line", "quote"):
+        if key not in cite:
+            note("citation." + key, "missing", **({"allowed_ranges": scope} if key != "quote" else {}))
+    index = cite.get("range")
+    if "range" in cite:
+        if type(index) is not int:
+            note("citation.range", "not_integer", allowed_ranges=scope)
+        elif index not in check["ranges"]:
+            note("citation.range", "out_of_scope", allowed_ranges=scope)
+    if "line" in cite:
+        line = cite["line"]
+        if type(line) is not int:
+            note("citation.line", "not_integer", allowed_ranges=scope)
+        elif type(index) is int and index in check["ranges"]:
+            row = ranges[index - 1]
+            if not row["start"] <= line <= row["end"]:
+                note("citation.line", "out_of_range", range=index, lines=[row["start"], row["end"]])
+    if "quote" in cite:
+        text("citation.quote", cite["quote"])
+    if "byte_offset" in cite and (type(cite["byte_offset"]) is not int or cite["byte_offset"] < 0):
+        note("citation.byte_offset", "not_nonnegative_integer")
+    return notes
+
+
+def _closed(value):
+    if isinstance(value, dict):
+        return all(key in _CORRECTION_WORDS and _closed(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(_closed(item) for item in value)
+    return type(value) is int or (isinstance(value, str) and value in _CORRECTION_WORDS)
+
+
+def _valid_correction(row):
+    """Admit only archived corrections that cannot carry free text into a later prompt."""
+    notes = row["correction"]
+    return (row.get("issue") == "invalid_finding_or_scope" and isinstance(notes, list) and bool(notes)
+            and all(isinstance(item, dict) and isinstance(item.get("field"), str)
+                    and isinstance(item.get("problem"), str) for item in notes)
+            and _closed(notes))
+
+
 def _binding(source_type, finding, check, ranges, available):
     base = {"id": check["id"]}
     if finding is None:
         return {**base, "issue": "missing_finding"}
-    if (finding.keys() - {"value"} != {"id", "claim", "citation"}
-            or not _text(finding["claim"], MAX_QUOTE)
-            or not isinstance(cite := finding["citation"], dict) or cite.keys() - {"byte_offset"} != {"range", "line", "quote"}
-            or type(index := cite["range"]) is not int or index not in check["ranges"]
-            or type(line := cite["line"]) is not int or not _text(cite["quote"], MAX_QUOTE)
-            or ("byte_offset" in cite and (type(cite["byte_offset"]) is not int or cite["byte_offset"] < 0))):
-        return {**base, "issue": "invalid_finding_or_scope"}
+    if notes := _corrections(finding, check, ranges):
+        return {**base, "issue": "invalid_finding_or_scope", "correction": notes}
+    cite = finding["citation"]
+    index, line = cite["range"], cite["line"]
     row = ranges[index - 1]
-    if not row["start"] <= line <= row["end"]:
-        return {**base, "issue": "invalid_finding_or_scope"}
     source = available.get((index, line))
     if source is None:
         return {**base, "issue": "source_unavailable"}
@@ -254,4 +331,5 @@ def valid_finding_report(report, policy, response=None):
     return ([row.get("id") if isinstance(row, dict) else None for row in report["findings"]]
             == [check["id"] for check in policy["checks"]]
             and all("issue" in row or ("citation" in row and "read_receipts" in row) for row in report["findings"])
+            and all("correction" not in row or _valid_correction(row) for row in report["findings"])
             and sum(len(contract_bytes(item)) for item in report["excerpts"]) <= policy["correction_excerpt_bytes"])
