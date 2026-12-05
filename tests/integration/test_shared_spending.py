@@ -700,11 +700,19 @@ async def make_guarded_swarm(
     return result
 
 
-async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_completes(routes):
+async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_completes(routes, monkeypatch):
     from llmcore.api import LLMCore
+    from wairu.sessions.swarm_scheduling import RouteScheduler
 
     if "request_schedule" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore per-route scheduling")
+    scheduler_time = time.time() + 60
+    initialize = RouteScheduler.__init__
+
+    def with_test_clock(self, journal, workspace, **_):
+        initialize(self, journal, workspace, clock=lambda: scheduler_time)
+
+    monkeypatch.setattr(RouteScheduler, "__init__", with_test_clock)
     config, calls = routes
     budget = create("0.0001")
     journal = default_journal()
@@ -750,12 +758,13 @@ async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_c
         retry = asyncio.create_task(recovered.resume(before["batch_id"], retry_unknown=True))
         tasks.append(retry)
         assert (await healthy.run("review", "Check {{item}}", ["healthy-one", "healthy-two"]))["ok"]
-        assert time.time() < limit["blocked_until"]
+        assert scheduler_time < limit["blocked_until"]
         assert [body["model"] for _, body in calls] == [
             "deepseek-fixture",
             "kimi-fixture",
             "kimi-fixture",
         ]
+        scheduler_time = limit["blocked_until"]
         assert (await peer)["ok"] and (await retry)["ok"]
         roster = cli(["swarm", "status", before["batch_id"]])
         assert roster["generation"] == 2 and roster["state"] == "completed"
