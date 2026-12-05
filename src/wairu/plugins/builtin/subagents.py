@@ -496,6 +496,8 @@ class SubagentsPlugin(WairuPlugin):
         parent = self._parent_dispatcher
         entries = parent.list_tool_entries()
         readers = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
+        if self._allow_tools and "read_file_ranges" in self._allow_tools:
+            readers.add("read_file_ranges")
         scoped = scope_tool_entries(
             [
                 (td, source)

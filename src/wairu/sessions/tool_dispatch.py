@@ -3825,18 +3825,20 @@ class ToolDispatcher:
                 handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
 
         pending_reads = {}
-        observe_reads = False
+        observe_reads = set()
         if (worker_turn or isinstance(worker_inbox, WorkerInbox)) and verify_owner and _accepts_kwarg(
             getattr(self._llmcore, "chat_with_usage", None), "observe_tool_results"
         ):
             from wairu.plugins.builtin.files import FilesPlugin
             from wairu.subagents import ScopedToolSource
 
-            reader, source = self._resolve_tool("read_file_lines", tool_entries)
-            handler = source.direct_handler("read_file_lines") if type(source) is ScopedToolSource else (
-                getattr(reader, "handler", None) if source is None else None
-            )
-            observe_reads = getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
+            for name in ("read_file_lines", "read_file_ranges"):
+                reader, source = self._resolve_tool(name, tool_entries)
+                handler = source.direct_handler(name) if type(source) is ScopedToolSource else (
+                    getattr(reader, "handler", None) if source is None else None
+                )
+                if getattr(handler, "__func__", None) is getattr(FilesPlugin, name):
+                    observe_reads.add(name)
         peers = worker_inbox.peers if worker_inbox else None
         if guarded_peers and peers is None:
             raise UnsettledTurn("contract_changed", "The guarded worker's peer scope is unavailable")
@@ -4181,7 +4183,7 @@ class ToolDispatcher:
                                     raise ValueError("duplicate tool call ID without a distinct assistant request")
                             for wire_id in ids:
                                 call_owners.setdefault(wire_id, set()).add(request_id)
-                    elif observe_reads and not cached and any(c["name"] == "read_file_lines" for c in tool_calls):
+                    elif observe_reads and not cached and any(c["name"] in observe_reads for c in tool_calls):
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response)
                     _validate_exclusive_group(tool_calls, exclusive)
@@ -4629,7 +4631,8 @@ class ToolDispatcher:
                 )
             elif observe_reads and request_id and feedback_messages and not cached:
                 pending_reads = await asyncio.to_thread(
-                    prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
+                    prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:],
+                    reader_tools=observe_reads,
                 )
             continuation = self._continuation
             if _round + 1 == check_step:
@@ -7500,7 +7503,8 @@ class ToolDispatcher:
                     if path != workspace and path.is_relative_to(workspace):
                         exec_result["local_text_source"] = path.relative_to(workspace).as_posix()
             if (
-                tool_source is None and _is_builtin_range_reader(tool_def) and exec_result["success"]
+                _is_builtin_range_reader(tool_def) and exec_result["success"]
+                and (tool_source is None or isinstance(receipts, RecordedWorkerTurn))
                 and isinstance(exec_result.get("result"), dict) and "results" in exec_result["result"]
             ):
                 if receipts is None:

@@ -6122,6 +6122,11 @@ range can span pages confirmed before and after recovery. The preview
 shows the exact byte spans for each voter. Use `--cite-read` to grant a
 complete page explicitly.
 
+Recorded Lite reviewers can use a single `read_file_ranges` call for up to
+four pinned ranges. Enable `batch_reads` in `[wairu.plugins.files]` and add
+`read_file_ranges` to `[wairu.subagents] allow_tools` alongside
+`read_file_lines`. Each confirmed page has its own receipt for council grants.
+
 ```sh
 finding="$batch:1@2"
 wairu council run --preview-roster --blind-swarm --finding "$finding" \

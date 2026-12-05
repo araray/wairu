@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,65 +28,71 @@ WORKER_READ_PAGE = "wairu.swarm.read-page.v1"
 READ_PAGE_SIZE = 12
 
 
-def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: str, results, messages, *, guarded=False) -> dict:
-    """Bind successful local read results to the freshly constructed native tool messages."""
-    pending = {}
-    archived = {}
-    committed_feedback = []
-    for result, message in zip(results, messages, strict=True):
-        page = result.get("result")
-        committed = guarded and result["tool_name"] == REVIEW_FILE_READER
-        if (
-            not (committed or result["tool_name"] == "read_file_lines")
-            or not result["success"]
-            or not isinstance(page, dict)
-        ):
-            continue
-        rows = page.get("lines")
-        if not rows or not page.get("revision") or not page.get("path"):
-            continue
-        if committed:
-            from llmcore.agents.sandbox.managed_workspace import workspace_path
+def _read_page_receipt(inbox, page, feedback, *, committed):
+    rows = page.get("lines") if isinstance(page, dict) and "error" not in page else None
+    if not rows or not page.get("revision") or not page.get("path"):
+        return None
+    if committed:
+        from llmcore.agents.sandbox.managed_workspace import workspace_path
 
-            source = workspace_path(page["path"])
+        source = workspace_path(page["path"])
+    else:
+        try:
+            source = Path(page["path"]).relative_to(inbox.workspace).as_posix()
+        except ValueError:
+            return None
+    first, column = page["offset"], page.get("column_offset", 0)
+    last = first + len(rows) - 1
+    body = {
+        **feedback, "source": source, "revision": page["revision"], "first": first, "last": last,
+        "first_column": column,
+        "end_column": len(rows[-1].partition("|")[2]) + (column if first == last else 0),
+        "rows_sha256": contract_digest({"lines": rows}),
+    }
+    if committed:
+        body["committed_source"] = {key: page[key] for key in ("side", "commit", "blob")}
+    if getattr(inbox, "required_reads", ()):
+        next_read = page.get("next_read") or {}
+        body["end_position"] = (
+            [last, next_read["column_offset"]] if next_read.get("offset") == last else [last + 1, 0]
+        )
+    return {**body, "id": contract_digest(body)}
+
+
+def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: str, results, messages,
+                  *, guarded=False, reader_tools=None) -> dict:
+    """Bind each readable page to the exact native message that carried it."""
+    pending, archived, committed_feedback = {}, {}, []
+    for result, message in zip(results, messages, strict=True):
+        payload, name = result.get("result"), result["tool_name"]
+        if not result["success"] or not isinstance(payload, dict):
+            continue
+        committed = guarded and name == REVIEW_FILE_READER
+        if reader_tools is not None and ("read_file_lines" if committed else name) not in reader_tools:
+            continue
+        if committed or name == "read_file_lines":
+            pages = ((None, payload),)
+        elif name == "read_file_ranges" and result.get("classify_source_ranges") is True:
+            pages = enumerate(payload["results"])
         else:
-            try:
-                source = Path(page["path"]).relative_to(inbox.workspace).as_posix()
-            except ValueError:
-                continue
-        first, column = page["offset"], page.get("column_offset", 0)
-        last = first + len(rows) - 1
+            continue
         content = message.content.encode()
-        body = {
-            "schema": "wairu.swarm.line-read.v1",
-            "workspace": inbox.workspace,
-            "batch": inbox.batch,
-            "generation": inbox.generation,
-            "member": inbox.member,
-            "session": session,
-            "request": request,
-            "call": result["call_id"],
-            "feedback": message.id,
-            "source": source,
-            "revision": page["revision"],
-            "first": first,
-            "last": last,
-            "first_column": column,
-            "end_column": len(rows[-1].partition("|")[2]) + (column if first == last else 0),
-            "rows_sha256": contract_digest({"lines": rows}),
-            "feedback_sha256": hashlib.sha256(content).hexdigest(),
+        feedback = {
+            "schema": "wairu.swarm.line-read.v1", "workspace": inbox.workspace, "batch": inbox.batch,
+            "generation": inbox.generation, "member": inbox.member, "session": session, "request": request,
+            "call": result["call_id"], "feedback": message.id, "feedback_sha256": hashlib.sha256(content).hexdigest(),
         }
-        if committed:
-            body["committed_source"] = {key: page[key] for key in ("side", "commit", "blob")}
-            committed_feedback.append(message.id)
-        if getattr(inbox, "required_reads", ()):
-            next_read = page.get("next_read") or {}
-            body["end_position"] = (
-                [last, next_read["column_offset"]] if next_read.get("offset") == last else [last + 1, 0]
-            )
-        pending[message.id] = {**body, "id": contract_digest(body)}
-        if len(content) <= MAX_ARCHIVED_READ_BYTES:
-            archived[message.id] = content
+        records = []
+        for index, page in pages:
+            position = {} if index is None else {"range_index": index}
+            if record := _read_page_receipt(inbox, page, {**feedback, **position}, committed=committed):
+                records.append(record)
+        if records:
+            pending[message.id] = records
+            if committed:
+                committed_feedback.append(message.id)
+            if len(content) <= MAX_ARCHIVED_READ_BYTES:
+                archived[message.id] = content
     if not pending:
         return pending
     with inbox.journal.transaction(write=True) as db:
@@ -107,7 +114,7 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
                 if "review_source_receipts" not in opening:
                     pending.pop(feedback)
                     archived.pop(feedback, None)
-                elif not valid_committed_source(pending[feedback]["committed_source"], commits):
+                elif not valid_committed_source(pending[feedback][0]["committed_source"], commits):
                     raise ValueError("The worker read differs from the admitted Git source")
             if not pending:
                 return {}
@@ -122,26 +129,28 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
         db.execute("""CREATE TABLE IF NOT EXISTS swarm_read_feedback (
             id TEXT PRIMARY KEY REFERENCES swarm_file_reads(id), content BLOB NOT NULL
         )""")
-        for feedback, record in pending.items():
+        for feedback, records in pending.items():
             if guarded:
-                previous = db.execute(
+                previous = [json.loads(row["body"]) for row in db.execute(
                     """SELECT body FROM swarm_file_reads WHERE batch=? AND member=?
-                    AND json_extract(body,'$.feedback')=? ORDER BY seq LIMIT 1""",
+                    AND json_extract(body,'$.feedback')=? ORDER BY seq""",
                     (inbox.batch, inbox.member, feedback),
-                ).fetchone()
+                )]
                 if previous:
-                    original = json.loads(previous["body"])
-                    if {**record, "id": original["id"], "generation": original["generation"]} != original:
+                    if len(previous) != len(records) or any(
+                        {**record, "id": original["id"], "generation": original["generation"]} != original
+                        for record, original in zip(records, previous, strict=True)
+                    ):
                         raise ValueError("The replayed worker read differs from its original receipt")
-                    pending[feedback] = original
-                    record = original
-            db.execute(
-                "INSERT INTO swarm_file_reads(id,batch,member,generation,body) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                (record["id"], inbox.batch, inbox.member, record["generation"], json.dumps(record)),
-            )
-            if feedback in archived:
-                db.execute("INSERT INTO swarm_read_feedback VALUES(?,?) ON CONFLICT(id) DO NOTHING",
-                           (record["id"], archived[feedback]))
+                    pending[feedback] = records = previous
+            for record in records:
+                db.execute(
+                    "INSERT INTO swarm_file_reads(id,batch,member,generation,body) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                    (record["id"], inbox.batch, inbox.member, record["generation"], json.dumps(record)),
+                )
+                if feedback in archived:
+                    db.execute("INSERT INTO swarm_read_feedback VALUES(?,?) ON CONFLICT(id) DO NOTHING",
+                               (record["id"], archived[feedback]))
     return pending
 
 
@@ -150,8 +159,8 @@ def _matching_reads(pending, observations):
     return [
         record
         for observed in observations
-        if (record := pending.get(observed.message_id)) is not None
-        and record["request"] == getattr(observed, "request_id", None)
+        for record in pending.get(observed.message_id, ())
+        if record["request"] == getattr(observed, "request_id", None)
         and (record["call"], record["feedback_sha256"])
         == (observed.call_id, observed.content_sha256)
     ]
@@ -270,15 +279,14 @@ def confirm_recorded_reads(
     observed = completion.usage.tool_results or observations
     if not feedback_ids or not observed:
         return
-    pending = {}
-    for key in feedback_ids:
-        row = db.execute(
-            """SELECT body FROM swarm_file_reads WHERE batch=? AND member=?
-            AND json_extract(body,'$.feedback')=? ORDER BY seq LIMIT 1""",
-            (worker.batch, worker.member, key),
-        ).fetchone()
-        if row:
-            pending[key] = json.loads(row["body"])
+    pending = defaultdict(list)
+    for row in db.execute(
+        """SELECT body FROM swarm_file_reads WHERE batch=? AND member=?
+        AND json_extract(body,'$.feedback') IN (SELECT value FROM json_each(?)) ORDER BY seq""",
+        (worker.batch, worker.member, json.dumps(feedback_ids)),
+    ):
+        record = json.loads(row["body"])
+        pending[record["feedback"]].append(record)
     matched = _matching_reads(pending, observed)
     _commit_confirmed_reads(db, worker, matched, completion.assistant.id, {
         "provider": completion.usage.adapter_provider,
@@ -459,6 +467,16 @@ def _verify_feedback(receipt, content):
             or hashlib.sha256(content).hexdigest() != receipt["feedback_sha256"]):
         raise ValueError("Archived worker feedback fails its receipt digest")
     page = json.loads(content)
+    if "range_index" in receipt:
+        pages = page.get("results") if isinstance(page, dict) else None
+        index = receipt["range_index"]
+        if not isinstance(pages, list) or type(index) is not int or not 0 <= index < len(pages) <= 4:
+            raise ValueError("Archived worker feedback lacks its recorded range")
+        page = pages[index]
+        if (not isinstance(page, dict) or "error" in page or page.get("revision") != receipt["revision"]
+                or page.get("path") != str(Path(receipt["workspace"]) / receipt["source"])
+                or page.get("offset") != receipt["first"] or page.get("column_offset", 0) != receipt["first_column"]):
+            raise ValueError("Archived worker range differs from its receipt")
     if not isinstance(page, dict) or not isinstance(page.get("lines"), list):
         raise ValueError("Archived worker feedback is not a line read")
     if source := receipt.get("committed_source"):

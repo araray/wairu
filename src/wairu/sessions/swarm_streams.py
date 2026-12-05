@@ -791,5 +791,6 @@ class RecordedWorkerTurn(CodingReceipts):
             message.model_copy(update={"id": uuid5(NAMESPACE_URL, f"wairu:{self.id}:{step}:{message.tool_call_id}").hex})
             for message in messages[1:]
         ]
-        pending = prepare_reads(self.worker, self.worker.session, request, results, feedback, guarded=True) if observe else {}
+        pending = prepare_reads(self.worker, self.worker.session, request, results, feedback,
+                                guarded=True, reader_tools=observe) if observe else {}
         return [messages[0], *feedback], pending

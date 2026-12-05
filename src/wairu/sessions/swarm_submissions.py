@@ -43,7 +43,7 @@ _FIELDS = {
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
-_READERS = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
+_READERS = {"list_dir", "glob", "grep", "read_file_lines", "read_file", "read_file_ranges"}
 
 
 def require_operator_profile(path: Path | str | None) -> None:

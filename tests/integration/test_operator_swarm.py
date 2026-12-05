@@ -1054,13 +1054,14 @@ main()
         assert len(script.requests) == 6 and not script.failures
 
 
-@pytest.mark.parametrize(("recover", "transport"), [
-    (False, "buffered"), (True, "buffered"), (True, "guarded"), (True, "native"),
-], ids=["refuse-incomplete", "recover-buffered", "recover-guarded", "recover-native"])
-def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, transport):
+@pytest.mark.parametrize(("recover", "transport", "batch_reads"), [
+    (False, "buffered", False), (True, "buffered", False), (True, "guarded", False), (True, "native", False),
+    (True, "buffered", True), (True, "guarded", True),
+], ids=["refuse-incomplete", "recover-buffered", "recover-guarded", "recover-native", "batch-buffered", "batch-guarded"])
+def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, transport, batch_reads):
     from benchmarks import replacement
 
-    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
     from wairu.sessions.swarm_retry import SAVED_READ_CHECK
     from wairu.sessions.swarm_streams import OPERATOR_WORKER_STREAM
 
@@ -1108,9 +1109,13 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, tran
                 return "Finished the review. GOAL_COMPLETE"
             if step == 2:
                 assert "Required evidence is still missing" in query
-                return "read-rest", "read_file_lines", {
-                    **self.continuation, "path": "evidence.txt", "max_chars": 80,
-                }
+                rest = {**self.continuation, "path": "evidence.txt", "max_chars": 80}
+                if batch_reads:
+                    assert "read_file_ranges" in query
+                    return "read-rest", "read_file_ranges", {"ranges": [
+                        rest, {"path": "missing.txt"}, {"path": "evidence.txt", "offset": 2, "limit": 1},
+                    ]}
+                return "read-rest", "read_file_lines", rest
             assert step == 3 and adjacent in replacement.native_feedback(messages, "read-rest")[-1][1]
             return "Verified the required first line. GOAL_COMPLETE"
 
@@ -1151,6 +1156,8 @@ main()
         profile = Path(flags[1])
         with profile.open("a") as config:
             config.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if recover else 1}\n")
+            if batch_reads:
+                config.write('allow_tools=["read_file_lines", "read_file_ranges"]\n[wairu.plugins.files]\nbatch_reads=true\n')
         manifest.write_text(json.dumps(spec))
         common = [*flags[:2], "swarm"]
         budget = []
@@ -1200,7 +1207,15 @@ main()
         assert evidence["verified"] is recover
         receipts = read_receipts(journal, str(workspace), batch["id"], member=1)
         assert all(row["confirmation"] is not None for row in receipts)
-        assert evidence["ranges"][0]["receipts"] == [row["id"] for row in receipts]
+        if batch_reads:
+            first, rest, extra = receipts
+            assert "range_index" not in first and (rest["range_index"], extra["range_index"]) == (0, 2)
+            assert rest["id"] != extra["id"] and rest["feedback"] == extra["feedback"]
+            assert rest["confirmation"] == extra["confirmation"]
+            report = inspect_read_evidence(journal, str(workspace), batch["id"], extra["id"])
+            assert report["status"] == "verified" and report["lines"] == [f"2|{adjacent}"]
+        required_receipts = [row["id"] for row in (receipts[:-1] if batch_reads else receipts)]
+        assert evidence["ranges"][0]["receipts"] == required_receipts
         if recover:
             assert member["state"] == "completed" and member["result"]["iterations"] == 2
         else:
@@ -1216,7 +1231,7 @@ main()
         if recover and transport == "buffered":
             pytest.importorskip("semantiscan.indexing.passages")
             (workspace / "evidence.txt").write_text(content)
-            assert [row["confirmation"]["confirmed_generation"] for row in receipts] == [1, 2]
+            assert [row["confirmation"]["confirmed_generation"] for row in receipts] == ([1, 2, 2] if batch_reads else [1, 2])
             selected_reads = read_receipts(journal, str(workspace), batch["id"], member=1, confirmed_for=2)
             assert selected_reads == receipts[1:]
             selected_reads = read_receipts(
@@ -1243,7 +1258,7 @@ main()
             selected = preview["sources"]["seats"]["reader"]
             assert len(selected) == 2 and preview["sources"]["seats"]["skeptic"] == []
             origin = preview["swarm"]["members"][0]
-            assert origin["required_read_receipts"] == [row["id"] for row in receipts]
+            assert origin["required_read_receipts"] == required_receipts
             [clipped] = preview["sources"]["worker_reads"]["reader"][selected[1]]
             assert clipped["id"] == receipts[1]["id"] and clipped["excerpt"] == [1, 1]
             explicit = [*args[:-2], "--cite-read", f"reader={batch['id']}/{receipts[1]['id']}"]

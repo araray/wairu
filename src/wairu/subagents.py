@@ -580,10 +580,11 @@ class SubagentRunner:
         breaker = _make_circuit_breaker(self._max_iterations)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
         required_reads = self._recorded_worker.required_reads if self._recorded_worker else ()
+        batch_reads = any(td.name == "read_file_ranges" for td, _ in self._tool_entries)
         if required_reads and not checkpoint:
             from wairu.sessions.swarm_evidence import required_read_prompt
 
-            message = f"{message}\n\n{required_read_prompt(required_reads)}"
+            message = f"{message}\n\n{required_read_prompt(required_reads, batch_reads=batch_reads)}"
         if self._inbox and self._inbox.peers and not checkpoint:
             from wairu.integrations.grimoire_runtime import bundled_runtime
 
@@ -728,7 +729,7 @@ class SubagentRunner:
                     if turns >= self._max_iterations:
                         result.error = "required_read_evidence_missing"
                         break
-                    message = required_read_prompt(required_reads, review=result.read_evidence)
+                    message = required_read_prompt(required_reads, review=result.read_evidence, batch_reads=batch_reads)
                     continue
             if turn.draft_repair:
                 from wairu.sessions.swarm_draft_checks import draft_repair_prompt

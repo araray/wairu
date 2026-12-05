@@ -115,13 +115,15 @@ async def bind_committed_required_reads(raw, reader, packets):
     return bound
 
 
-def required_read_prompt(rows, *, review=None):
+def required_read_prompt(rows, *, review=None, batch_reads=False):
     reader = REVIEW_FILE_READER if rows and rows[0].get("committed_source") else "read_file_lines"
     heading = (f"Required evidence. Use {reader} to inspect each complete range at its pinned revision."
                if review is None else
                "Required evidence is still missing. Continue the original assignment and read these ranges.")
     if review is not None and reader == REVIEW_FILE_READER:
         heading += f" Use {reader} with the listed side."
+    if batch_reads and reader == "read_file_lines":
+        heading += " You can group up to four numbered requests in one read_file_ranges call."
     lines = []
     for index, row in enumerate(rows):
         missing = (row["start"], 0) if review is None else review["ranges"][index].get("missing")
@@ -130,6 +132,8 @@ def required_read_prompt(rows, *, review=None):
             cursor = ""
             if source := row.get("committed_source"):
                 cursor = f"side {source['side']}, limit {min(200, row['end'] - line + 1)}, "
+            elif batch_reads:
+                cursor = f"limit {row['end'] - line + 1}, "
             lines.append(f"- {row['path']}:{row['start']}-{row['end']} "
                          f"({cursor}offset {line}, column_offset {column}, expected_revision {row['revision']})")
     return "\n".join([heading, *lines, "Use GOAL_COMPLETE after the required evidence has been read."])

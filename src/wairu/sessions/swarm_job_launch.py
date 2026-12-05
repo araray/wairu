@@ -239,7 +239,9 @@ def _reader_grants(workspace, entries, config):
         handler = getattr(tool, "handler", None)
         owner = getattr(handler, "__self__", None)
         if (type(owner) not in (FilesPlugin, ShellPlugin) or tool.requires_approval
-                or tool.execution_target == "remote" or tool.name not in {"list_dir", "glob", "grep", "read_file", "read_file_lines"}
+                or tool.execution_target == "remote"
+                or tool.name not in {"list_dir", "glob", "grep", "read_file", "read_file_lines", "read_file_ranges"}
+                or (tool.name == "read_file_ranges" and not (allowed and tool.name in allowed))
                 or (allowed and tool.name not in allowed)
                 or getattr(handler, "__func__", None) is not getattr(type(owner), tool.name, None)):
             continue
