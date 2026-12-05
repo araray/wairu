@@ -237,7 +237,8 @@ tool_loop = "coding"
 # reasoning, text, tool-call or usage chunks. After this many seconds of
 # no model progress, a stalled recorded stream is closed and the turn
 # stays provider_outcome_unknown for explicit provider-retry
-# authorization. 0 disables the deadline. Values below 2 seconds are
+# authorization. Applies to headless, interactive and native Swarm
+# streaming. 0 disables the deadline. Values below 2 seconds are
 # rejected because llmcore batches stream activity samples at up to one
 # second.
 # stream_idle_seconds = 90

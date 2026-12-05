@@ -63,6 +63,7 @@ from wairu.sessions.signals import (
     worker_escalation,
 )
 from wairu.sessions.spending import BudgetGuard
+from wairu.sessions.stream_idle import stream_idle_seconds_from_config
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_findings import finding_prompt, finding_summary, findings_pass
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
@@ -615,6 +616,7 @@ class SubagentRunner:
         source = ScopedToolSource(self._tool_entries)
         route = self._recorded_worker.route if self._recorded_worker else None
         pool = route if isinstance(route, CodingPool) else None
+        protocol = (getattr(self._llmcore, "config", {}) or {}).get("wairu", {}).get("protocol", {})
         dispatcher = ToolDispatcher(
             self._llmcore,
             child_session_id,
@@ -637,6 +639,7 @@ class SubagentRunner:
             member_route=self._member_route,
             coding_pool=pool,
             hooks=self._hooks,
+            stream_idle_seconds=stream_idle_seconds_from_config(protocol),
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=self._approve_worktree_edit if self._checkout else None,

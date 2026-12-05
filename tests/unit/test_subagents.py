@@ -602,6 +602,30 @@ class TestSubagentsPlugin:
         assert "not wired" in result["error"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("configured", "expected"), [(185, 185.0), (0, None)])
+    async def test_child_dispatcher_uses_the_profile_stream_deadline(self, monkeypatch, configured, expected):
+        mock = MockLLMCore()
+        mock.config = {"wairu": {"protocol": {"stream_idle_seconds": configured}}}
+        deadlines = []
+
+        def dispatcher(client, session, **options):
+            deadlines.append(options["stream_idle_seconds"])
+            return ToolDispatcher(client, session, **options)
+
+        monkeypatch.setattr("wairu.subagents.ToolDispatcher", dispatcher)
+        read = _mk_tool("read_file")
+        parent = ToolDispatcher(mock, "parent-sess", tools=[read])
+        plugin = SubagentsPlugin({"enabled": True})
+        await plugin.initialize()
+        plugin.set_llmcore(mock)
+        plugin.configure_parent(dispatcher=parent)
+
+        result = await plugin.task(description="Inspect the workspace")
+
+        assert result["ok"] is True
+        assert deadlines == [expected]
+
+    @pytest.mark.asyncio
     async def test_task_spawns_scoped_worker_end_to_end(self):
         read = _mk_tool("read_file")
         task_td = _mk_tool("task", risk_level="high", requires_approval=True)
