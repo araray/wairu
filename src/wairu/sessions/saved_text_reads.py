@@ -15,12 +15,15 @@ SAVED_TEXT_READ_TOOL = "read_saved_text"
 SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
 SAVED_BATCH_READ_POLICY = 5
+RETAIN_SAVED_TEXT_PAGES_POLICY = 6
 SEARCHABLE_FILE_FEEDBACK_POLICY = 2
 COMPACT_FILE_FEEDBACK_POLICY = 3
 FILE_FEEDBACK_REPEAT_WINDOW = 8
 MAX_SAVED_TEXT_READS = 32
 MAX_SAVED_TEXT_MATCH_CHARS = 128
 MAX_SAVED_TEXT_MATCH_BYTES = 4 * MAX_SAVED_TEXT_MATCH_CHARS
+RETAINED_SAVED_PAGE_BYTES = 4096
+RETAINED_SAVED_PAGES = 8
 FILE_FEEDBACK_MIN_BYTES = 4096
 FILE_FEEDBACK_EXCERPT_CHARS = 300
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -52,16 +55,16 @@ def retains_whole_file_source(turn):
 
 def saved_text_reads_enabled(policy):
     return (policy or {}).get("rolling_read_evidence") in (
-        SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY,
+        SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY,
     )
 
 
 def saved_numbered_reads_enabled(policy):
-    return (policy or {}).get("rolling_read_evidence") in (SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY)
+    return (policy or {}).get("rolling_read_evidence") == SAVED_NUMBERED_READ_POLICY or saved_batch_reads_enabled(policy)
 
 
 def saved_batch_reads_enabled(policy):
-    return (policy or {}).get("rolling_read_evidence") == SAVED_BATCH_READ_POLICY
+    return (policy or {}).get("rolling_read_evidence") in (SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY)
 
 
 def valid_saved_text_source(source):
@@ -174,6 +177,32 @@ def match_saved_text_reads(turn, covered):
             "sha256": sha256(full.encode()).hexdigest(),
         }
     return matched
+
+
+def retained_saved_text_pages(turn, covered):
+    """Carry a bounded set of exact, settled historical pages through later cuts."""
+    if ((turn.coding_rolling_policy or {}).get("rolling_read_evidence") != RETAIN_SAVED_TEXT_PAGES_POLICY
+            or not turn.saved_text_pages):
+        return frozenset()
+    candidates = list(covered_tool_results(turn, covered, SAVED_TEXT_READ_TOOL))
+    selected, seen = set(), set()
+    remaining = RETAINED_SAVED_PAGE_BYTES
+    for message, _, step, call in reversed(candidates):
+        key = turn.call_key(step, call["id"])
+        page = turn.saved_text_pages.get(key)
+        if page is None or message.content != _saved_feedback(turn.results[key]["result"]):
+            continue
+        span = (page["source_result_sequence"], page["start"], page["end"])
+        # Price the extra escaping when the stored native JSON becomes a quote.
+        size = len(json.dumps(message.content, ensure_ascii=False).encode())
+        if span in seen or size > remaining:
+            continue
+        selected.add(message.id)
+        seen.add(span)
+        remaining -= size
+        if len(selected) == RETAINED_SAVED_PAGES:
+            break
+    return frozenset(selected)
 
 
 def offloaded_file_feedback(turn, step, call_id):

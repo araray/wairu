@@ -12,11 +12,13 @@ from wairu.sessions.saved_commands import (
 )
 from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS,
+    RETAIN_SAVED_TEXT_PAGES_POLICY,
     SAVED_BATCH_READ_POLICY,
     SAVED_NUMBERED_READ_POLICY,
     SAVED_TEXT_READ_POLICY,
     SAVED_TEXT_READ_TOOL,
     match_saved_text_reads,
+    retained_saved_text_pages,
     saved_text_reads_enabled,
 )
 
@@ -63,7 +65,7 @@ def _coding_compaction_policy(settings, scope):
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
 
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
-              "rolling_read_evidence": SAVED_BATCH_READ_POLICY if reopen else ROLLING_READ_EVIDENCE,
+              "rolling_read_evidence": RETAIN_SAVED_TEXT_PAGES_POLICY if reopen else ROLLING_READ_EVIDENCE,
               **({"reopen_shell_commands": True} if shell else {})}
     if not valid_headless_compaction_policy(policy):
         raise ValueError(f"{scope.capitalize()} compaction watermarks and keep_recent must be positive integers")
@@ -80,6 +82,7 @@ def valid_headless_compaction_policy(policy):
     thresholds = base.keys() - {"keep_recent"}
     return (type(version) is int and version in (
                 ROLLING_READ_EVIDENCE, SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY,
+                RETAIN_SAVED_TEXT_PAGES_POLICY,
             )
             and "keep_recent" in base and bool(thresholds) and thresholds <= {"threshold_tokens", "threshold_bytes"}
             and all(type(value) is int and 0 < value < 2**53 for value in base.values()))
@@ -397,8 +400,11 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         )
     text_policy = not worker and saved_text_reads_enabled(policy)
     matched_reads = {}
-    if text_policy and receipts is not None and any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()):
-        matched_reads = await asyncio.to_thread(match_saved_text_reads, receipts, sources)
+    retained_pages = frozenset()
+    if text_policy and receipts is not None:
+        retained_pages = await asyncio.to_thread(retained_saved_text_pages, receipts, sources)
+        if any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()):
+            matched_reads = await asyncio.to_thread(match_saved_text_reads, receipts, sources)
     digest = history_handoff_digest(covered)
     commands = None
     if not worker and saved_commands_enabled(policy):
@@ -433,6 +439,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     alias_repeated_user_text=alias_repeated_user_text,
                     omit_tool_roles=omit_tool_roles,
                     saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
+                    exact_tool_feedback=retained_pages,
                     saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
                     required_check=check_annotation,
                 )

@@ -160,7 +160,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
                      required_check=None, alias_repeated_user_text=False, omit_tool_roles=False,
-                     archived_notes=()):
+                     archived_notes=(), exact_tool_feedback=frozenset()):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -236,7 +236,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
             quote.update(read_page)
             included_read = True
-        elif message.role != "user" and len(content) > head_chars + tail_chars:
+        elif message.id not in exact_tool_feedback and message.role != "user" and len(content) > head_chars + tail_chars:
             if head_chars:
                 quote["head"] = content[:head_chars]
             if tail_chars:
@@ -371,6 +371,10 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **o
         if message.role == "user":
             first_user.setdefault(message.content, message.id)
     reserved = set(first_user.values())
+    exact_tool_feedback = options.get("exact_tool_feedback", ())
+    for span in spans:
+        if any(message.id in exact_tool_feedback for message in span):
+            reserved.update(message.id for message in span)
 
     def fit(remaining):
         selected = set(reserved)

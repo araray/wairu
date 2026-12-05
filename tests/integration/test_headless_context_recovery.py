@@ -484,6 +484,53 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
     assert match_saved_text_reads(turn, covered) == (matched if reader == "read_file" else {})
 
 
+@pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])
+def test_a_later_cut_keeps_verified_historical_pages_exact(archive):
+    from types import SimpleNamespace
+
+    from llmcore.models import Message
+
+    from wairu.sessions.coding_handoff import _archive_extract, _literal_extract
+    from wairu.sessions.journal import contract_bytes
+    from wairu.sessions.saved_text_reads import (
+        RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_READ_POLICY, retained_saved_text_pages,
+    )
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    name = "read_saved_text"
+    turn = SimpleNamespace(
+        steps={}, results={}, saved_text_pages={}, call_key=lambda step, call: (step, call),
+        coding_rolling_policy={"rolling_read_evidence": RETAIN_SAVED_TEXT_PAGES_POLICY},
+    )
+    messages, results = [], []
+    specs = [(0, "A" * 90), (90, "B" * 90), (90, "B" * 90), (180, "unverified"), (270, "C" * 5000)]
+    for step, (offset, data) in enumerate(specs):
+        args = {"ref": "a" * 32, "offset": offset}
+        call = {"id": "reused", "name": name, "arguments": args}
+        declaration = {"id": call["id"], "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        assistant = Message(role="assistant", content="", tool_calls=[declaration])
+        execution = {"tool_name": name, "success": True, "result": {"data": data, "start": offset}}
+        feedback = format_tool_result_content(json.loads(contract_bytes(execution)))
+        result = Message(role="tool", tool_call_id=call["id"], content=feedback)
+        messages.extend((assistant, result))
+        results.append(result)
+        turn.steps[step] = {"request_id": assistant.id, "calls": [call]}
+        if data != "unverified":
+            turn.results[step, call["id"]] = {"result": execution}
+            turn.saved_text_pages[step, call["id"]] = {"source_result_sequence": 8, "start": offset, "end": offset + len(data)}
+
+    protected = retained_saved_text_pages(turn, messages)
+    assert protected == {results[0].id, results[2].id}
+    render = _archive_extract if archive else _literal_extract
+    byte_limit = 1400 if archive else 2400
+    _, rows = render(messages, byte_limit, native_calls=True, head_chars=10, tail_chars=10, exact_tool_feedback=protected)
+    by_source = {row["source"]: row for row in rows}
+    for result in (results[0], results[2]):
+        assert by_source[result.id]["text"] == result.content
+    turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_BATCH_READ_POLICY
+    assert not retained_saved_text_pages(turn, messages)
+
+
 def test_saved_file_seek_uses_utf8_offsets_and_returns_terminal_misses():
     from wairu.sessions.saved_text_reads import _saved_text_match_page
 
