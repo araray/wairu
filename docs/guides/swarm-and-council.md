@@ -47,6 +47,47 @@ required lines in the worker's context under an explicit byte budget. The
 host pins those lines to the source revision and read receipt, so a later
 file edit leaves the saved evidence intact.
 
+### Require an evidence-backed answer
+
+Use `--findings FILE` with exact required read ranges. For example, save
+this contract as `findings.json` for a review of a pagination limit.
+
+```json
+{
+  "correction_excerpt_bytes": 2048,
+  "checks": [
+    {
+      "id": "page-limit",
+      "question": "What is the default page limit? Return its decimal value.",
+      "ranges": [1],
+      "literal": "100"
+    }
+  ]
+}
+```
+
+```sh
+wairu-next swarm run --task "Review the pagination default." \
+  --model INSTANCE:MODEL --require-workspace-read src/api.py:40-45 \
+  --findings findings.json
+```
+
+Range numbers are one-based in the order you passed the required reads.
+Use `--require-read` for base or head ranges in a committed Git review.
+The worker cites an exact quotation on an absolute source line within a
+permitted range. For a repeated quotation it can supply the zero-based
+UTF-8 `byte_offset` on that line. An optional `literal` fixes the required
+value. Without a literal, the checked citation supports an advisory claim.
+
+Wairu checks the answer using the same Semantiscan passage verifier as
+Council. The worker can send a JSON object or a final JSON code block.
+Wairu publishes the checked findings as its summary. When a check fails,
+the next eligible iteration receives the failed checks and approved
+excerpts from recorded reads. `correction_excerpt_bytes` controls those
+excerpts. The worker keeps its original iteration limit, deadline and
+budget. Read `finding_evidence` in the member result or inspect the counts
+with `wairu-next swarm timeline BATCH_ID --member 1`.
+
 The command prints a JSON report including `batch_id`. Follow and read it:
 
 ```sh

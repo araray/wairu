@@ -327,6 +327,10 @@ class HeadlessJsonl:
                 from wairu.sessions.swarm_evidence import read_evidence_summary
 
                 self.emit("swarm.reads.checked", **origin, **read_evidence_summary(evidence))
+            if findings := body.get("finding_evidence"):
+                from wairu.sessions.swarm_findings import finding_counts
+
+                self.emit("swarm.findings.checked", **origin, **finding_counts(findings))
             closure = {key: body[key] for key in ("tool_round_limit_reached", "output_truncated", "tool_stop") if key in body}
             if "tool_round_limit_reached" in closure or "output_truncated" in closure:
                 self.emit("swarm.turn.closed", **origin, **closure)

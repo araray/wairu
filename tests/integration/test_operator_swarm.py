@@ -1134,6 +1134,134 @@ main()
         assert len(script.requests) == 6 and not script.failures
 
 
+@pytest.mark.parametrize("mode", ["reject-inaccurate", "recover-correction", "budget-exhausted"])
+def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode):
+    from benchmarks import replacement
+    from wairu.sessions.swarm_findings import finding_counts
+    from wairu.sessions.swarm_retry import SAVED_FINDING_CHECK
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    recover = mode != "reject-inaccurate"
+    guarded = mode == "budget-exhausted"
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    source = workspace / "api.txt"
+    source.write_text('limit = min(500, int(request.get("limit", 100)))\nverify_digests=False\n'
+                      "outside the required ranges\n")
+    contract = tmp_path / "findings.json"
+    contract.write_text(json.dumps({
+        "correction_excerpt_bytes": 1024,
+        "checks": [
+            {"id": "default", "question": "What is the default limit?", "ranges": [1], "literal": "100"},
+            {"id": "ceiling", "question": "What is the largest limit?", "ranges": [1], "literal": "500"},
+            {"id": "digest", "question": "How is the verifier called?", "ranges": [2], "literal": "verify_digests=False"},
+        ],
+    }))
+
+    def finding(identifier, value, index, line, quote):
+        return {"id": identifier, "claim": f"The value is {value}", "value": value,
+                "citation": {"range": index, "line": line, "quote": quote}}
+
+    ceiling = finding("ceiling", "500", 1, 1, "min(500,")
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            step = len(self.requests)
+            messages = body["messages"]
+            query = messages[-1]["content"]
+            if step == 1:
+                assert "Required findings for this assignment" in query and "What is the default limit?" in query
+                assert '"literal":"100"' not in query
+                return "read-source", "read_file_lines", {"path": "api.txt", "offset": 1, "limit": 3}
+            if step == 2:
+                assert replacement.native_feedback(messages, "read-source")
+                result = [finding("default", "50", 1, 1, ', 100)'), ceiling,
+                          finding("digest", "verify_digests=False", 1, 1, ', 100)')]
+            else:
+                assert step == 3 and "Correct the failed findings" in query
+                assert "literal_not_verified" in query and "invalid_finding_or_scope" in query
+                assert "Verified source excerpts" in query and "verify_digests=False" in query
+                assert "outside the required ranges" not in query and "replacement source" not in query
+                result = [finding("default", "100", 1, 1, ', 100)'), ceiling,
+                          finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
+            report = json.dumps({"findings": result})
+            if step == 3:
+                return "The stale note says 50.\n```json\n" + report + "\n```\nGOAL_COMPLETE"
+            return report + "\nGOAL_COMPLETE"
+
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+record = RecordedWorkerTurn.add
+async def stop_after_check(self, kind, *args, **body):
+    await record(self, kind, *args, **body)
+    if kind == "turn.closed" and "finding_evidence" in body:
+        os._exit(74)
+RecordedWorkerTurn.add = stop_after_check
+main()
+"""
+    cli = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        with Path(flags[1]).open("a") as profile:
+            profile.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if recover else 1}\n")
+        common = [*flags[:2], "swarm"]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        budget = []
+        if guarded:
+            from llmcore.routing.reservations import SpendQuote
+
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(journal, str(workspace))
+            budget_id = ledger.create(1_000_000_000, 320)
+            budget = ["--budget", budget_id]
+        launch = [*common, "run", "--task", "Check the viewer's reported defaults", "--model",
+                  f"deepseek:{replacement.MODEL}", "--findings", str(contract),
+                  "--require-workspace-read", "api.txt:1-1", "--require-workspace-read", "api.txt:2-2", *budget]
+        args = ["-B", "-c", crash, *launch] if recover else launch
+        code, expired, output, error = replacement.invoke(sys.executable if recover else cli,
+                                                           args, env, workspace, 45)
+        assert code == (74 if recover else 0) and not expired, (output, error, script.failures)
+        assert len(script.requests) == 2
+        [batch] = journal.streams(str(workspace), "swarm")
+        batch_id = batch["id"]
+        if recover:
+            [member] = read_swarm(journal, str(workspace), batch_id)["members"]
+            if not guarded:
+                assert member["dispatch_state"] == SAVED_FINDING_CHECK
+            else:
+                available = ledger.status(budget_id)["available"]
+                ledger.reserve(budget_id, "fixture/hold", "fixture/hold",
+                               SpendQuote("fixture", "fixture", "fixture", available, 1, 1, 0))
+            source.write_text("replacement source\n")
+            contract.unlink()
+            code, expired, output, error = replacement.invoke(
+                cli, [*common, "resume", batch_id, "--generation", "1", "--member", "1"], env, workspace, 45,
+            )
+            assert code == (1 if guarded else 0) and not expired, (output, error, script.failures)
+            assert len(script.requests) == (2 if guarded else 3)
+        [member] = json.loads(output)["members"]
+        result = member["result"]
+        assert result["read_evidence"]["verified"]
+        if guarded:
+            assert member["state"] == "failed" and "budget_denied" in result["error"]
+            assert "finding_evidence" not in result
+            return
+        report = result["finding_evidence"]
+        if recover:
+            assert member["state"] == "completed" and result["iterations"] == 2
+            assert finding_counts(report) == {"required": 3, "cited": 3, "verified": 3}
+            assert [row["value"] for row in report["findings"]] == ["100", "500", "verify_digests=False"]
+            assert "The stale note" not in result["summary"]
+            assert result["summary"].startswith("default: 100")
+        else:
+            assert member["state"] == "failed" and result["error"] == "required_findings_failed"
+            assert finding_counts(report) == {"required": 3, "cited": 2, "verified": 1}
+        assert not script.failures
+
+
 @pytest.mark.parametrize(("recover", "transport", "batch_reads"), [
     (False, "buffered", False), (True, "buffered", False), (True, "guarded", False), (True, "native", False),
     (True, "buffered", True), (True, "guarded", True),

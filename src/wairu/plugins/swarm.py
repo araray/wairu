@@ -1221,6 +1221,7 @@ class LocalSwarm:
         member_workers: object = _OMITTED,
         member_timeout_seconds: int | None = None,
         member_required_reads: list | None = None,
+        member_required_findings: list | None = None,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -1282,6 +1283,15 @@ class LocalSwarm:
                 member_required_reads = validate_required_reads(
                     member_required_reads, len(items), commits=_operator_submission.review_commits,
                 )
+            if member_required_findings is not None or (_operator_submission and _operator_submission.requires_findings):
+                from wairu.sessions.council_sources import passage_type
+                from wairu.sessions.swarm_findings import validate_member_findings
+
+                if (not _operator_submission or not _operator_submission.requires_findings
+                        or tower_launch or requests or member_worktrees is not _OMITTED):
+                    raise ValueError("Required findings need fresh read-only operator assignments")
+                validate_member_findings(member_required_findings, member_required_reads)
+                passage_type()
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
             if compare_models:
@@ -1295,6 +1305,8 @@ class LocalSwarm:
                 prompts = prompts * len(member_models)
                 if member_required_reads:
                     member_required_reads = member_required_reads * len(member_models)
+                if member_required_findings is not None:
+                    member_required_findings = member_required_findings * len(member_models)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         worker_names = []
@@ -1740,6 +1752,8 @@ class LocalSwarm:
                         **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
                         **({"model_comparison": True} if compare_models else {}),
                         **({"member_required_reads": required_reads} if required_reads else {}),
+                        **({"member_required_findings": member_required_findings}
+                           if member_required_findings is not None else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
                         **preset_admission,
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
@@ -1786,6 +1800,7 @@ class LocalSwarm:
                     scoped_replay=scoped_replay,
                     worker_compaction=compaction,
                     member_required_reads=required_reads,
+                    member_required_findings=member_required_findings,
                     nested_reviewers=nested.get("nested_reviewers"),
                     nested_depth=nested.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -2202,6 +2217,7 @@ class LocalSwarm:
                     scoped_replay=manifest.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE,
                     worker_compaction=manifest.get("worker_compaction"),
                     member_required_reads=manifest.get("member_required_reads"),
+                    member_required_findings=manifest.get("member_required_findings"),
                     nested_reviewers=manifest.get("nested_reviewers"),
                     nested_depth=manifest.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -2525,6 +2541,7 @@ class LocalSwarm:
         scoped_replay: bool = False,
         worker_compaction=None,
         member_required_reads: list | None = None,
+        member_required_findings: list | None = None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
@@ -2675,6 +2692,7 @@ class LocalSwarm:
                     capture=self.worker_capture,
                     compaction=worker_compaction,
                     required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),
+                    finding_policy=(member_required_findings[ordinal - 1] if member_required_findings is not None else None),
                     nested_reviewers=nested_reviewers,
                     nested_depth=nested_depth,
                     nested_parent=nested_parent,

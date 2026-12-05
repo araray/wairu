@@ -64,6 +64,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+from wairu.sessions.swarm_findings import finding_prompt, finding_summary, findings_pass
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING
@@ -169,6 +170,7 @@ class SubagentResult:
     recovery_state: str | None = None
     timed_out: bool = False
     read_evidence: dict[str, Any] | None = None
+    finding_evidence: dict[str, Any] | None = None
     output_truncated: bool = False
     terminal_output_pin: dict | None = field(default=None, repr=False, compare=False)
     priced_calls: int = 0
@@ -187,6 +189,8 @@ class SubagentResult:
             payload["transcript"] = self.transcript
         if self.read_evidence is not None:
             payload["read_evidence"] = self.read_evidence
+        if self.finding_evidence is not None:
+            payload["finding_evidence"] = self.finding_evidence
         if self.worktree_checkpoint is not None:
             payload["worktree_checkpoint"] = self.worktree_checkpoint
         if self.worktree_writes is not None:
@@ -581,11 +585,15 @@ class SubagentRunner:
         breaker = _make_circuit_breaker(self._max_iterations)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
         required_reads = self._recorded_worker.required_reads if self._recorded_worker else ()
+        finding_policy = self._recorded_worker.finding_policy if self._recorded_worker else None
+        finding_instruction = finding_prompt(finding_policy, required_reads) if finding_policy else ""
         batch_reads = any(td.name == "read_file_ranges" for td, _ in self._tool_entries)
         if required_reads and not checkpoint:
             from wairu.sessions.swarm_evidence import required_read_prompt
 
             message = f"{message}\n\n{required_read_prompt(required_reads, batch_reads=batch_reads)}"
+        if finding_instruction and not checkpoint:
+            message = f"{message}\n\n{finding_instruction}"
         if self._inbox and self._inbox.peers and not checkpoint:
             from wairu.integrations.grimoire_runtime import bundled_runtime
 
@@ -636,6 +644,7 @@ class SubagentRunner:
             peers = self._inbox.peers if self._inbox else None
             last_peer_receipt = peers.last_receipt if peers else None
             synthesis_policy = None
+            result.finding_evidence = None
             try:
                 if self._recorded_worker:
                     turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
@@ -737,6 +746,20 @@ class SubagentRunner:
                         result.error = "required_read_evidence_missing"
                         break
                     message = required_read_prompt(required_reads, review=result.read_evidence, batch_reads=batch_reads)
+                    if finding_instruction:
+                        message = f"{message}\n\n{finding_instruction}"
+                    continue
+            if finding_policy is not None and complete:
+                if turn.finding_evidence is None:
+                    result.error = "required_finding_evidence_unavailable"
+                    break
+                if not findings_pass(turn.finding_evidence):
+                    result.finding_evidence = turn.finding_evidence
+                    result.summary = finding_summary(result.finding_evidence)
+                    if turns >= self._max_iterations:
+                        result.error = "required_findings_failed"
+                        break
+                    message = finding_prompt(finding_policy, required_reads, result.finding_evidence)
                     continue
             if turn.draft_repair:
                 from wairu.sessions.swarm_draft_checks import draft_repair_prompt
@@ -772,7 +795,8 @@ class SubagentRunner:
             if complete:
                 result.ok = True
                 result.error = None
-                result.summary = completion
+                result.summary = finding_summary(turn.finding_evidence) if turn.finding_evidence else completion
+                result.finding_evidence = turn.finding_evidence
                 break
             if escalate:
                 result.ok = False
@@ -789,6 +813,8 @@ class SubagentRunner:
                     "wairu/subagents/continue_after_tool_limit",
                     continuation=message, assignment=self._initial_message(description),
                 )
+            if finding_instruction:
+                message = f"{message}\n\n{finding_instruction}"
 
         result.iterations = turns
         self._fold_usage(dispatcher, result)
@@ -863,6 +889,7 @@ class SubagentRunner:
                         tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
                         output_truncated=receipts.closed.get("output_truncated", False),
                         read_evidence=receipts.closed.get("read_evidence"),
+                        finding_evidence=receipts.closed.get("finding_evidence"),
                         draft_repair=repair,
                     ), receipts.closed["output_pin"], receipts.opened.get("tool_limit_synthesis"))
             if repair_input is not None and not receipts.effects:
@@ -896,12 +923,15 @@ class SubagentRunner:
                 if self._recorded_worker.required_reads and (complete or result.output_truncated):
                     evidence = await asyncio.to_thread(receipts.read_evidence)
                     result.read_evidence = evidence
+                if self._recorded_worker.finding_policy is not None and complete and evidence and evidence["verified"]:
+                    result.finding_evidence = await asyncio.to_thread(receipts.finding_evidence, result.response_text)
                 if self._recorded_worker.draft_check and iteration + 1 < self._max_iterations and complete:
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
                                    **({"output_truncated": True} if result.output_truncated else {}),
                                    **({"read_evidence": evidence} if evidence is not None else {}),
+                                   **({"finding_evidence": result.finding_evidence} if result.finding_evidence else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))

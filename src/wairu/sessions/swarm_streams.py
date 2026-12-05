@@ -35,6 +35,8 @@ from wairu.sessions.swarm_inbox import (
 )
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evidence
+from wairu.sessions.signals import worker_completion
+from wairu.sessions.swarm_findings import check_findings, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
 from wairu.sessions.swarm_retry import parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
@@ -109,6 +111,7 @@ class RecordedWorker:
     role_reader_tools: tuple[str, ...] | None = None
     on_receipt: Callable[[RecordedWorker, int, str, str, dict, int], None] | None = None
     required_reads: tuple[dict, ...] = ()
+    finding_policy: dict | None = None
     native_stream: bool = False
     draft_check: dict | None = None
 
@@ -199,6 +202,8 @@ class RecordedWorker:
         requirements = manifest.get("member_required_reads")
         if self.required_reads != (tuple(requirements[self.member - 1]) if requirements else ()):
             raise ValueError("The worker's required reads differ from admission")
+        if self.finding_policy != member_finding_policy(manifest, self.member):
+            raise ValueError("The worker's required findings differ from admission")
         if self.role_reader_tools is not None or "member_roles" in manifest:
             keys = manifest.get("member_roles") or [None] * len(manifest["items"])
             packet = manifest.get("role_bindings", {}).get(keys[self.member - 1], {})
@@ -361,6 +366,14 @@ class RecordedWorkerTurn(CodingReceipts):
             not self.worker.required_reads or not valid_read_evidence(body["read_evidence"], self.worker.required_reads)
         ):
             raise ValueError("Invalid required read evidence in the worker turn")
+        if kind == "turn.closed":
+            report = body.get("finding_evidence")
+            should_check = (self.worker.finding_policy is not None and not body.get("tool_stop")
+                            and not body.get("output_truncated") and body.get("read_evidence", {}).get("verified")
+                            and worker_completion(body["response"]) is not None)
+            if ((should_check and not valid_finding_report(report, self.worker.finding_policy, body["response"]))
+                    or (not should_check and "finding_evidence" in body)):
+                raise ValueError("Invalid required finding evidence in the worker turn")
         if kind == "turn.closed" and "draft_repair" in body:
             from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
 
@@ -399,6 +412,15 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def _read_evidence_in(self, db):
         return check_required_reads(self.worker.required_reads, required_read_proofs_in(db, self.worker))
+
+    def finding_evidence(self, response):
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            return self._finding_evidence_in(db, response)
+
+    def _finding_evidence_in(self, db, response):
+        return check_findings(db, self.worker.finding_policy, self.worker.required_reads,
+                              required_read_proofs_in(db, self.worker), response)
 
     def _wake_step(self, step):
         return self.worker.wake_inputs and self.iteration == 0 and step == 0
@@ -490,6 +512,9 @@ class RecordedWorkerTurn(CodingReceipts):
                 self._reserve_input(db, body["step"], body["guarded_input"])
             if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
                 raise JournalConflict("Required read evidence changed before worker settlement")
+            if (kind == "turn.closed" and "finding_evidence" in body
+                    and body["finding_evidence"] != self._finding_evidence_in(db, body["response"])):
+                raise JournalConflict("Required finding evidence changed before worker settlement")
 
         try:
             await super().add(kind, key, before_insert=authorize, **body)

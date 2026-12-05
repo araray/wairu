@@ -20,6 +20,7 @@ from wairu.sessions.swarm_continuations import (
 )
 from wairu.sessions.swarm_index import parse_review_index
 from wairu.sessions.swarm_evidence import validate_required_reads
+from wairu.sessions.swarm_findings import validate_member_findings
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
@@ -39,7 +40,7 @@ _FIELDS = {
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
     "member_timeout_seconds",
-    "compare_models", "expected_destinations", "member_required_reads", "review_commits", "stream",
+    "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -205,6 +206,10 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
     )
     if "member_required_reads" in args:
         validate_required_reads(args["member_required_reads"], len(items), commits=args.get("review_commits"))
+    if "member_required_findings" in args:
+        if instructions or "member_worktrees" in args:
+            raise ValueError("Required findings need fresh read-only assignments")
+        validate_member_findings(args["member_required_findings"], args.get("member_required_reads"))
     compare = "compare_models" in args
     if compare:
         if (args["compare_models"] is not True or len(items) != 1 or minimum_fresh > 1
@@ -312,6 +317,7 @@ class OperatorSubmission:
     expected_destinations: dict | None = None
     key_destination: str | None = None
     requires_reads: bool = False
+    requires_findings: bool = False
     stream: bool = False
     verification: dict | None = None
     recheck: bool = False
@@ -371,6 +377,7 @@ class OperatorSubmission:
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
+                   requires_findings="member_required_findings" in args,
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
                    member_verifications=member_verifications, review_commits=review_commits,
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
@@ -382,6 +389,8 @@ class OperatorSubmission:
         options = {"key_destination": self.key_destination} if self.key_destination is not None else {}
         if self.requires_reads:
             options["requires_reads"] = True
+        if self.requires_findings:
+            options["requires_findings"] = True
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
@@ -466,20 +475,21 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "member_required_reads", "fresh_draft_checks"}:
+        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "fresh_draft_checks"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         return None
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
         from wairu.sessions.tower_missions import validate_launch
 
-        if body.keys() & {"model_comparison", "member_required_reads", "fresh_draft_checks"}:
+        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "fresh_draft_checks"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
     extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
-            or marker.keys() - {"source_pins", "key_destination", "requires_reads", "verification", "recheck", "draft_failure",
+            or marker.keys() - {"source_pins", "key_destination", "requires_reads", "requires_findings", "verification",
+                                "recheck", "draft_failure",
                                 "member_verifications"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
@@ -495,6 +505,11 @@ def operator_admission(body, workspace):
         if commits and "review_source_receipts" not in body:
             raise ValueError("Required committed reads need the Git source receipt policy")
         validate_required_reads(body.get("member_required_reads"), len(body["items"]), admitted=True, commits=commits)
+    if "member_required_findings" in body or "requires_findings" in marker:
+        if (marker.get("requires_findings") is not True or marker.get("requires_reads") is not True
+                or "member_worktrees" in body or "continuations" in body):
+            raise ValueError("Required findings need a fresh read-only operator admission")
+        validate_member_findings(body.get("member_required_findings"), body.get("member_required_reads"))
     if "key_destination" in marker:
         destination = marker["key_destination"]
         routes = manifest_routes(body)

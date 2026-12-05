@@ -22,6 +22,7 @@ from wairu.sessions.swarm_nested import (
 )
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_evidence import valid_read_evidence, verify_member_read_result
+from wairu.sessions.swarm_findings import findings_pass, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import (
     PEER_BROADCAST_VERSION,
@@ -38,6 +39,7 @@ from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
+    SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
@@ -470,7 +472,8 @@ def _saved_worker_boundary(db, worker):
     for iteration in count():
         turn = worker.turn(iteration)
         last = db.execute(
-            """SELECT e.kind,json_extract(e.body,'$.read_evidence.verified') AS read_evidence_verified
+            """SELECT e.kind,json_extract(e.body,'$.read_evidence.verified') AS read_evidence_verified,
+                      json_extract(e.body,'$.finding_evidence') AS finding_evidence
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
             (turn.id, worker.workspace, worker.parent),
@@ -479,6 +482,10 @@ def _saved_worker_boundary(db, worker):
             return pending
         if last["kind"] == "turn.closed":
             pending = SAVED_READ_CHECK if worker.required_reads and last["read_evidence_verified"] == 0 else None
+            if worker.finding_policy is not None and last["finding_evidence"] is not None:
+                report = json.loads(last["finding_evidence"])
+                if valid_finding_report(report, worker.finding_policy) and not findings_pass(report):
+                    pending = SAVED_FINDING_CHECK
             continue
         try:
             turn.load_in(db)
@@ -515,6 +522,7 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 forked=bool(opened.get("fork")) or ordinal <= source_count,
                 compaction=compaction, steering=opened.get("steering") == 1,
                 required_reads=tuple(member.get("required_reads", ())),
+                finding_policy=member_finding_policy(opened, ordinal),
                 native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
             )
             if boundary := _saved_worker_boundary(db, worker):
@@ -740,6 +748,13 @@ def read_swarm(
                     if ((evidence is not None and not valid_read_evidence(evidence, required))
                             or (result["ok"] and not (evidence and evidence["verified"]))):
                         raise ValueError("The saved result differs from the member's required reads")
+                finding_policy = member_finding_policy(opened, body["ordinal"])
+                finding_report = result.get("finding_evidence")
+                if (finding_report is not None or (finding_policy is not None and result["ok"])) and (
+                    finding_policy is None or not valid_finding_report(finding_report, finding_policy)
+                    or result["ok"] != findings_pass(finding_report)
+                ):
+                    raise ValueError("The saved result differs from the member's required findings")
                 if "worktree_checkpoint" in result:
                     if not worktrees or not worktrees[body["ordinal"] - 1]:
                         raise ValueError("A read-only member cannot settle a worktree")

@@ -28,6 +28,7 @@ from wairu.sessions.swarm_streams import (
     OPERATOR_WORKER_STREAM,
     RecordedWorker,
 )
+from wairu.sessions.swarm_findings import finding_counts, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_submissions import admitted_draft_check, operator_admission
 from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees
 from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, ToolReceiptNotFound, read_tool_receipt_in
@@ -186,6 +187,7 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
             task_board=manifest.get("task_board"),
             tower_context=worker_context(manifest.get("operator_submission", {}).get("tower"), ordinal),
             required_reads=tuple(manifest["member_required_reads"][ordinal - 1]) if "member_required_reads" in manifest else (),
+            finding_policy=member_finding_policy(manifest, ordinal),
             native_stream=manifest.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
         )
         worktree = worktrees[ordinal - 1]
@@ -310,6 +312,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     deliveries = {}
     draft_checks = {}
     draft_repairs = {}
+    findings = {}
     draft_source = admitted_draft_check(manifest, worker.member)
 
     def bound_rows():
@@ -336,6 +339,14 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 if any(repair[key] != value for key, value in check.items() if key != "timing"):
                     raise ValueError("Draft repair differs from the worker timeline's selected check")
                 draft_repairs[row["seq"]] = repair
+            if row["kind"] == "turn.closed" and (report := row["body"].get("finding_evidence")):
+                if not worker.finding_policy or not valid_finding_report(report, worker.finding_policy, row["body"]["response"]):
+                    raise ValueError("Invalid required findings in the worker timeline")
+                findings[row["seq"]] = {
+                    **finding_counts(report),
+                    "issues": [{"id": item["id"], "issue": item["issue"]}
+                               for item in report["findings"] if "issue" in item],
+                }
             try:
                 evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
@@ -381,6 +392,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entries[sequence]["draft_check"] = check
     for sequence, repair in draft_repairs.items():
         entries[sequence]["draft_repair"] = repair
+    for sequence, report in findings.items():
+        entries[sequence]["required_findings"] = report
     fresh = manifest.get("fresh_draft_checks", {}).get(str(worker.member), {})
     if worker_turn.iteration == 0 and fresh.get("check_base"):
         if base := base_check_at(db, owner.workspace, turn, fresh, timing=True):
@@ -853,6 +866,10 @@ def format_swarm_worker_entry(entry):
         details += f"\n  Checked draft {check['draft_commit']}"
     if repair := entry.get("draft_repair"):
         details += ("\n" if details else "") + f"  Repair planned · failed {repair['check']} · edit #{repair['edit_receipt']}"
+    if report := entry.get("required_findings"):
+        details += ("\n" if details else "") + (
+            f"  Required findings {report['verified']}/{report['required']} verified · {report['cited']} cited"
+        )
     if "generation" in entry:
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
     if "nested_batch" in entry:

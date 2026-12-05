@@ -105,7 +105,7 @@ Flags that imply recording: `--require-check`, `--swarm`,
 
 | Command | Purpose | Notable subcommands |
 |---|---|---|
-| `swarm` | Read-only (and optional worktree) reviewer batches. | `run`, `status`, `watch`, `attach`, `list`, `result`, `brief`, `recovery`, `resume`, `request-retry`, `stop`, `stop-worker`, `address`, `steer`, `broadcast`, `usage`, `timeline`, `reads`, `presets`, `roles`, `board`, `capacity` (40+ total; see `wairu-next swarm --help`) |
+| `swarm` | Read-only (and optional worktree) reviewer batches. Use `run --findings FILE` with required reads to check the worker's report. | `run`, `status`, `watch`, `attach`, `list`, `result`, `brief`, `recovery`, `resume`, `request-retry`, `stop`, `stop-worker`, `address`, `steer`, `broadcast`, `usage`, `timeline`, `reads`, `presets`, `roles`, `board`, `capacity` (40+ total; see `wairu-next swarm --help`) |
 | `council` | Operator-selected model council with a sealed memo. | `run`, `show`, `list`, `watch`, `timeline`, `resume`, `review`, `pause`, `memo`, `ballots`, `rank`, `diff`, `compare`, `usage`, `poll`, `polls`, `workgroup(s)`, `requests`, `presets`, `roles`, `sources`, `index-register`, `index-search`, `discuss`, `plan`, `inspect`, `reads` |
 | `budget` | Workspace USD budgets shared by turns, swarms and councils. | `create --usd N`, `extend`, `show ID [--attempts] [--by-workload] [--by-route]`, `list`, `quote`, `reconcile` |
 

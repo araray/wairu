@@ -93,7 +93,7 @@ you have its ID.
 | Context | `context.pressure`, `context.feedback_compacted`, `context.feedback_offloaded`, `context.memory_recall`, plus headless compaction events | `step` |
 | Checks | `check.checkpoint`, `check.reminder`, `check.finish` | `step` |
 | Programs | `program.admitted` | |
-| Swarm (with `--swarm`) | `swarm.batch.*`, `swarm.member.*`, `swarm.turn.*`, `swarm.model.*`, `swarm.tool.*`, `swarm.tools.*`, `swarm.reads.checked`, `swarm.context.*`, `swarm.replay_unavailable` | `batch_id`, `worker_turn_id`, `at`, `generation` |
+| Swarm (with `--swarm`) | `swarm.batch.*`, `swarm.member.*`, `swarm.turn.*`, `swarm.model.*`, `swarm.tool.*`, `swarm.tools.*`, `swarm.reads.checked`, `swarm.findings.checked`, `swarm.context.*`, `swarm.replay_unavailable` | `batch_id`, `worker_turn_id`, `at`, `generation` |
 
 Notes:
 

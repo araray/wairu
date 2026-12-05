@@ -55,6 +55,7 @@ from wairu.sessions.swarm_submissions import (
     fresh_routes,
     operator_manifest,
     operator_swarm,
+    read_manifest,
     read_submission,
     require_operator_profile,
     role_options,
@@ -322,6 +323,8 @@ def run_swarm(
                                             help="Require each reviewer to read this range at the captured base or head."),
     require_workspace_read: list[str] = typer.Option([], "--require-workspace-read", metavar="PATH:FIRST-LAST",
                                                     help="Require each inline reviewer to read this live workspace range."),
+    findings: Path | None = typer.Option(None, "--findings", exists=True, dir_okay=False,
+                                        help="Check a JSON finding contract against the required read ranges."),
     together: bool = typer.Option(False, "--together", help="Review the selected Git patch as one cross-file change."),
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
@@ -360,6 +363,8 @@ def run_swarm(
             raise ValueError("Use --require-workspace-read with fresh read-only --task or --item assignments.")
         required_ranges = (parse_workspace_read_ranges(require_workspace_read) if require_workspace_read
                            else parse_committed_read_ranges(require_read))
+        if findings is not None and (not required_ranges or manifest is not None or worktree):
+            raise ValueError("Use --findings with required read ranges on a fresh read-only assignment.")
         if sum((manifest is not None, changes is not None, bool(task), template is not None)) > 1:
             raise ValueError("Choose --task, --template with --item, --manifest or --changes.")
         if bool(item) != (template is not None):
@@ -431,6 +436,8 @@ def run_swarm(
                 args["review_commits"] = commits
             if required_ranges:
                 args["member_required_reads"] = [required_ranges] * len(tasks)
+            if findings is not None:
+                args["member_required_findings"] = [read_manifest(findings, "Swarm finding")] * len(tasks)
             if compare_models:
                 args.update(compare_models=True, member_models=model)
             elif len(model) > 1:

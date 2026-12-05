@@ -224,6 +224,7 @@ def _valid_range_evidence(result, requirement):
 def verify_member_read_result(db, receipt, body):
     """Bind required reads and output cutoffs to the member's closed native turn."""
     from wairu.sessions.signals import strip_worker_control_tokens
+    from wairu.sessions.swarm_findings import finding_summary, findings_pass, valid_finding_report
     from wairu.sessions.swarm_streams import RecordedWorker
     from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_NOTICE
 
@@ -231,14 +232,17 @@ def verify_member_read_result(db, receipt, body):
     cutoff = result.get("output_truncated") is True
     if cutoff and (result.get("ok") is not False or result.get("error") != OUTPUT_LIMIT_NOTICE):
         raise ValueError("Invalid recorded worker output cutoff")
-    if not (result.get("ok") or cutoff):
+    finding_report = result.get("finding_evidence")
+    if not (result.get("ok") or cutoff or finding_report is not None):
         return
     opening = db.execute(
-        "SELECT json_extract(body,?) AS ranges FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'",
-        (f"$.member_required_reads[{ordinal - 1}]", receipt.id),
+        """SELECT json_extract(body,?) AS ranges, json_extract(body,?) AS finding_policy
+           FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'""",
+        (f"$.member_required_reads[{ordinal - 1}]", f"$.member_required_findings[{ordinal - 1}]", receipt.id),
     ).fetchone()
     ranges = json.loads(opening["ranges"]) if opening and opening["ranges"] else []
-    if not ranges and not cutoff:
+    finding_policy = json.loads(opening["finding_policy"]) if opening and opening["finding_policy"] else None
+    if not ranges and not cutoff and finding_report is None:
         return
     evidence = result.get("read_evidence")
     if ranges and (not valid_read_evidence(evidence, ranges) or result["ok"] and not evidence["verified"]):
@@ -261,6 +265,12 @@ def verify_member_read_result(db, receipt, body):
     closing = json.loads(closed["body"]) if closed else None
     if result.get("session_id") != worker.session or not closing or closing.get("read_evidence") != evidence:
         raise ValueError("The worker result differs from its sealed read evidence")
+    if finding_report is not None or (finding_policy is not None and result.get("ok")):
+        if (finding_policy is None or finding_report != closing.get("finding_evidence")
+                or not valid_finding_report(finding_report, finding_policy, closing["response"])
+                or result.get("summary") != finding_summary(finding_report)
+                or result.get("ok") != findings_pass(finding_report)):
+            raise ValueError("The worker result differs from its sealed required findings")
     if cutoff and (closing.get("output_truncated") is not True
                    or result.get("summary") != strip_worker_control_tokens(closing.get("response"))):
         raise ValueError("The worker result differs from its saved output cutoff")
