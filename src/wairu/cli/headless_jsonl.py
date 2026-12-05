@@ -28,6 +28,7 @@ from wairu.sessions.tool_outcomes import (
     EXIT_TOOL_STALLED,
     feedback_offload_metadata,
     shell_result_summary,
+    source_range_summary,
     tool_error_summary,
     tool_outcome_ok,
     tool_outcome_status,
@@ -231,7 +232,8 @@ class HeadlessJsonl:
         elif not progress_only:
             if status == "start":
                 self.visible = VisibleResponse()
-            self.emit("tool.activity", name=name, status=status)
+            self.emit("tool.activity", name=name, status=status,
+                      **({"source_ranges": arguments["source_ranges"]} if "source_ranges" in arguments else {}))
 
     def tool_outcome(self, outcome):
         self.emit("tool.activity", status=tool_outcome_status(outcome), **outcome)
@@ -368,6 +370,7 @@ class HeadlessJsonl:
             self.emit("swarm.tool.settled", step=step, call_id=result["call_id"], name=result["tool_name"],
                       executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin,
                       **tool_error_summary(result), **recorded_shell_usage(body),
+                      **source_range_summary(result["tool_name"], result),
                       **(observed_test_output(result["tool_name"], result) if body["executed"] else {}))
 
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
@@ -547,7 +550,7 @@ class CodingFrames:
             self.emit("tool.settled", step=step, call_id=result["call_id"],
                       name=result["tool_name"], executed=body["executed"],
                       ok=tool_outcome_ok(result["tool_name"], result), **origin,
-                      **tool_error_summary(result),
+                      **tool_error_summary(result), **source_range_summary(result["tool_name"], result),
                       **shell_result_summary(result["tool_name"], result), **recorded_shell_usage(body),
                       **(observed_test_output(result["tool_name"], result) if body["executed"] else {}))
 

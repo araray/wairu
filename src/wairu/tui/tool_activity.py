@@ -5,7 +5,7 @@ from pathlib import Path
 from wairu.plugins.patch_files import DIRECTORY_BUSY
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.session_redaction import redact_known_secrets
-from wairu.sessions.tool_outcomes import ObservedToolArguments, shell_exit_label
+from wairu.sessions.tool_outcomes import ObservedToolArguments, format_source_range_summary, shell_exit_label
 
 _FILE_TOOLS = {"read_file", "read_file_lines", "write_file", "patch_file", "edit_file", "read_editor_lines"}
 _DIRECTORY_TOOLS = {"list_dir", "glob", "grep"}
@@ -48,7 +48,9 @@ def tool_activity_label(name: str, arguments: dict | None, status: str, *, width
             labels.append(f"last {tail:,} lines")
         elif type(offset := arguments.get("offset")) is int and 1 <= offset <= 10**9:
             labels.append(f"from line {offset:,}")
-    if name == "run_command" and status in {"success", "error"} and type(arguments.get("exit_code")) is int:
+    if name == "read_file_ranges" and isinstance(arguments, ObservedToolArguments) and (counts := arguments.get("source_ranges")):
+        labels.append(format_source_range_summary(counts))
+    elif name == "run_command" and status in {"success", "error"} and type(arguments.get("exit_code")) is int:
         labels.append(shell_exit_label(arguments))
     elif status == "error" and arguments.get("error_code") == "stale_target":
         labels.append("target changed · fresh approval required")

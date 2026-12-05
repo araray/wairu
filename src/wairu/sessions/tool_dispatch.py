@@ -229,7 +229,8 @@ from wairu.sessions.tool_outcomes import (
     SHELL_TEST_RETRY_POLICIES,
     SHELL_WORKSPACE_FEEDBACK_POLICIES,
     SHELL_WORKSPACE_PATH_POLICIES,
-    SYMBOL_SUGGESTION_POLICY,
+    SOURCE_RANGE_OUTCOME_POLICY,
+    SYMBOL_SUGGESTION_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
     TOOL_SCHEMA_FIELD_POLICIES,
@@ -259,6 +260,7 @@ from wairu.sessions.tool_outcomes import (
     repeated_local_reads,
     shell_activity_details,
     shell_detached,
+    source_range_summary,
     stalled_tool_response,
     worker_synthesis_signal,
     successful_shell_feedback,
@@ -1916,6 +1918,8 @@ def format_tool_results_as_message(
 
         if success:
             status = "executed successfully" if tool_outcome_ok(tool_name, tr) else "FAILED"
+            if (counts := source_range_summary(tool_name, tr).get("source_ranges")) and counts["succeeded"] and counts["failed"]:
+                status = "partially succeeded"
             if shell_detached(tool_name, tr):
                 status = "detached"
             parts.append(f"=== {tool_name} {status} ===")
@@ -4467,7 +4471,7 @@ class ToolDispatcher:
                     observe_usage=lambda name, usage: self._record_usage(usage, provider_tool=name),
                 ),
                 read_path_hint_scope(self.coding_loop and host_validation_policy in WORKSPACE_PATH_POLICIES),
-                symbol_suggestion_scope(host_validation_policy == SYMBOL_SUGGESTION_POLICY),
+                symbol_suggestion_scope(host_validation_policy in SYMBOL_SUGGESTION_POLICIES),
             ):
                 round_results = await self._run_tool_step(
                     tool_calls, tool_entries, receipts=receipts, step=_round,
@@ -7496,12 +7500,16 @@ class ToolDispatcher:
                     if path != workspace and path.is_relative_to(workspace):
                         exec_result["local_text_source"] = path.relative_to(workspace).as_posix()
             if (
-                receipts and receipts.opened.get("host_tool_validation") in COMPACT_RANGE_FEEDBACK_POLICIES
-                and tool_source is None and _is_builtin_range_reader(tool_def) and exec_result["success"]
+                tool_source is None and _is_builtin_range_reader(tool_def) and exec_result["success"]
                 and isinstance(exec_result.get("result"), dict) and "results" in exec_result["result"]
-                and receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") == {"local_read": True}
             ):
-                exec_result["compact_range_feedback"] = True
+                if receipts is None:
+                    exec_result["classify_source_ranges"] = True
+                elif (receipts.opened.get("host_tool_validation") in COMPACT_RANGE_FEEDBACK_POLICIES
+                      and receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") == {"local_read": True}):
+                    exec_result["compact_range_feedback"] = True
+                    if receipts.opened["host_tool_validation"] == SOURCE_RANGE_OUTCOME_POLICY:
+                        exec_result["classify_source_ranges"] = True
             if (
                 receipts and tool_source is None and call["name"] == "search_code"
                 and _is_builtin_code_tool(tool_def, "search_code") and exec_result["success"]
@@ -7550,6 +7558,7 @@ class ToolDispatcher:
             result = {"tool_name": call["name"], "call_id": call["id"], **exec_result}
             activity = ObservedToolArguments(shell_exit or activity_arguments, time.perf_counter_ns() - activity_started_ns,
                                              exec_result.get("result"), **tool_error_summary(result))
+            activity.update(source_range_summary(call["name"], exec_result))
             status = "detached" if shell_detached(call["name"], exec_result) else "success" if ok else "error"
             logger.log(logging.INFO if ok else logging.WARNING, "Tool %s %s", tool_def.name, status)
             if not (foreground and status == "detached"):

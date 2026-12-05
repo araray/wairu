@@ -1660,6 +1660,7 @@ def _checkpoint_row(checkpoint):
 def _recorded_activity_rows(report) -> Rows:
     from wairu.sessions.journal import format_elapsed_us
     from wairu.sessions.tool_inventory_receipts import approval_activity_rows
+    from wairu.sessions.tool_outcomes import format_source_range_summary
 
     rows = []
     if (span := report["journal_span_us"]) is not None:
@@ -1677,6 +1678,8 @@ def _recorded_activity_rows(report) -> Rows:
     if rejected := tools["rejected_groups"]:
         rows.append(("Rejected tool groups", f"{rejected:,}"))
     reads = tools.get("local_reads", {})
+    if source_ranges := reads.get("batch_ranges"):
+        rows.append(("Native source ranges", format_source_range_summary(source_ranges)))
     if reads.get("successful"):
         rows.append(("Repeated local reads", f"{reads['repeated']:,} repeats · "
                      f"{reads['comparable']:,}/{reads['successful']:,} successful reads comparable"))

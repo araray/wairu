@@ -7,6 +7,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_READ_STALLED,
     TOOL_STALLED,
     shell_exit_details,
+    source_range_summary,
     tool_error_summary,
     tool_outcome_ok,
 )
@@ -52,6 +53,7 @@ class ToolStallFrames:
             round_["results"].append({
                 "at": at, "name": name if name in PUBLIC_TOOLS else "other", "executed": executed,
                 "ok": tool_outcome_ok(name, result), **tool_error_summary(result), **shell_exit_details(name, result),
+                **source_range_summary(name, result),
             })
 
     def stop(self, body, at):

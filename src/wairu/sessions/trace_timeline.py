@@ -49,8 +49,10 @@ from wairu.sessions.tool_outcomes import (
     TOOL_SYNTHESIS_EMPTY,
     feedback_offload_metadata,
     format_feedback_offload,
+    format_source_range_summary,
     format_tool_proposal_issue,
     shell_detached,
+    source_range_summary,
     shell_exit_details,
     tool_error_summary,
     tool_outcome_ok,
@@ -477,6 +479,7 @@ def _project_tool(entry, body, proposals, effect_starts, requests, decisions):
         entry["outcome"] = "skipped"
     elif body.get("executed") is True and isinstance(tool, str):
         entry["outcome"] = "succeeded" if tool_outcome_ok(tool, result) else "failed"
+        entry.update(source_range_summary(tool, result))
         payload = result.get("result")
         if shell_detached(tool, result):
             entry.update(outcome="detached", job_id=payload["job_id"])
@@ -988,6 +991,8 @@ def format_timeline_entry(entry):
             lines.append(f"  Exact numbered pages · {entry['exact_read_pages']}")
         if "saved_text_read_count" in entry:
             lines.append(f"  Saved text reads · {entry['saved_text_read_count']}")
+    if ranges := entry.get("source_ranges"):
+        lines.append(f"  Source ranges · {format_source_range_summary(ranges)}")
     if "job_id" in entry:
         lines.append(f"  Job ID · {entry['job_id']}")
     if "recovery_state" in entry:

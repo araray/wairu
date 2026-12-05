@@ -159,6 +159,7 @@ from wairu.sessions.tool_outcomes import (
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
     PYTEST_FAILURE_DETAILS_POLICIES,
+    SOURCE_RANGE_OUTCOME_POLICY,
     VERIFIER_ONLY_SHELL_POLICIES,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
@@ -2190,13 +2191,16 @@ class CodingReceipts(JournalWriter):
             if "shell_owner_result" in body or result.get("recovery") == SHELL_OWNER_RESULT:
                 validate_shell_owner_result(self, body, sequence)
             proof = self.effects.get(key, {}).get("proof") or {}
-            if "compact_range_feedback" in result:
+            if "compact_range_feedback" in result or "classify_source_ranges" in result:
                 call = next((call for call in self.steps.get(body.get("step"), {}).get("calls", ())
                              if call["id"] == result["call_id"] and call["name"] == "read_file_ranges"), None)
                 payload = result.get("result")
+                policy = self.opened.get("host_tool_validation")
                 if (
-                    self.opened.get("host_tool_validation") not in COMPACT_RANGE_FEEDBACK_POLICIES
-                    or result["compact_range_feedback"] is not True or result.get("tool_name") != "read_file_ranges"
+                    policy not in COMPACT_RANGE_FEEDBACK_POLICIES
+                    or result.get("compact_range_feedback") is not True or result.get("tool_name") != "read_file_ranges"
+                    or (policy == SOURCE_RANGE_OUTCOME_POLICY and result.get("classify_source_ranges") is not True)
+                    or (policy != SOURCE_RANGE_OUTCOME_POLICY and "classify_source_ranges" in result)
                     or proof != {"local_read": True} or key in self.results or body.get("executed") is not True
                     or body.get("pending") is not None or result.get("success") is not True or "recovery" in result
                     or not call or not isinstance(ranges := call["arguments"].get("ranges"), list)

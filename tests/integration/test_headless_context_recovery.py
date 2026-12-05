@@ -956,12 +956,17 @@ next_main()
         assert (workspace / "checks").read_text() == "called\n" * 2 and not (workspace / "unauthorized").exists()
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["suggestions", "previous-policy"])
-def test_missing_symbol_recovers_its_exact_candidate_and_revision(tmp_path, legacy):
+@pytest.mark.parametrize("policy", ["HOST_TOOL_VALIDATION_POLICY", "SYMBOL_SUGGESTION_POLICY", "VERIFIER_ONLY_SHELL_POLICY"],
+                         ids=["range-outcomes", "suggestions-only", "previous-policy"])
+def test_missing_symbol_recovers_its_exact_candidate_and_revision(tmp_path, policy):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_receipt
+    from wairu.sessions.turn_usage import read_turn_usage
 
+    legacy = policy == "VERIFIER_ONLY_SHELL_POLICY"
+    classifies_ranges = policy == "HOST_TOOL_VALIDATION_POLICY"
     pytest.importorskip("tree_sitter_cpp")
     pytest.importorskip("semantiscan.analysis.symbol_suggestions")
     entry = Path(sys.executable).with_name("wairu-next")
@@ -996,11 +1001,14 @@ def test_missing_symbol_recovers_its_exact_candidate_and_revision(tmp_path, lega
                 [hint] = result["suggestions"]
                 assert hint == {"selector": selector, "qualified_name": "chess::Position::make", "start_line": 2, "end_line": 2}
                 assert "expected_revision" in result["guidance"]
-                return "stale", "read_file_ranges", {"ranges": [{**exact, "expected_revision": result["revision"]}]}
+                return "stale", "read_file_ranges", {"ranges": [
+                    {**exact, "expected_revision": result["revision"]}, {"path": source.name, "offset": 2, "limit": 1},
+                ]}
             if request == 3:
                 _, feedback = fixture.native_feedback(body["messages"], "stale")
-                [error] = json.loads(feedback[1])["results"]
+                error, page = json.loads(feedback[1])["results"]
                 assert "revision changed" in error["error"] and "lines" not in error
+                assert "value + 1" in page["lines"][0]
                 return "current", "read_file_ranges", {"ranges": [exact]}
             assert request == 4
             _, feedback = fixture.native_feedback(body["messages"], "current")
@@ -1014,9 +1022,8 @@ import signal
 from wairu.cli.commands import print_cmd
 from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.tool_outcomes import VERIFIER_ONLY_SHELL_POLICY
-if os.environ.get('REPLAY_PREVIOUS_HOST') == '1':
-    print_cmd.HOST_TOOL_VALIDATION_POLICY = VERIFIER_ONLY_SHELL_POLICY
+from wairu.sessions import tool_outcomes
+print_cmd.HOST_TOOL_VALIDATION_POLICY = getattr(tool_outcomes, os.environ['RANGE_READ_TEST_POLICY'])
 original = CodingReceipts.add_call
 async def after_result(self, kind, step, wire_id, **body):
     await original(self, kind, step, wire_id, **body)
@@ -1027,7 +1034,7 @@ next_main()
 """
     with fixture.serve(script := Script()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
-        env["REPLAY_PREVIOUS_HOST"] = str(int(legacy))
+        env["RANGE_READ_TEST_POLICY"] = policy
         profile = Path(flags[1])
         profile.write_text(profile.read_text() + "\n[wairu.plugins.files]\nbatch_reads=true\n")
         common = [*flags[:2], "--output-format", "jsonl", "--model", f"deepseek:{fixture.MODEL}",
@@ -1052,6 +1059,23 @@ next_main()
         )
         turn.load()
         assert turn.result_sequences[key] == save
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        calls = frames[-1]["result"]["tool_calls"]
+        [lookup] = [row for row in frames if row["type"] == "tool.settled" and row["call_id"] == "lookup"]
+        if classifies_ranges:
+            assert lookup["ok"] is False and lookup["source_ranges"] == {"succeeded": 0, "failed": 1}
+            assert [(row["ok"], row["source_ranges"]) for row in calls] == [
+                (False, {"succeeded": 0, "failed": 1}), (True, {"succeeded": 1, "failed": 1}),
+                (True, {"succeeded": 1, "failed": 0}),
+            ]
+            read = read_tool_receipt(journal, str(workspace), save, turn_id=turn.id)
+            assert read["state"] == "failed" and read["source_ranges"] == lookup["source_ranges"]
+            counts = read_turn_usage(journal, str(workspace), turn.id)["tool_activity"]
+            assert counts["by_tool"]["read_file_ranges"] == {"failed": 1, "succeeded": 2}
+            assert counts["local_reads"]["batch_ranges"] == {"failed": 2, "succeeded": 2}
+        else:
+            assert lookup["ok"] is True and "source_ranges" not in lookup
+            assert all(row["ok"] and "source_ranges" not in row for row in calls)
 
 
 @pytest.mark.parametrize(("reopen", "reader"), [
@@ -1929,23 +1953,30 @@ def _call(ident, name, arguments):
 
 
 @pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
-def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes):
+@pytest.mark.parametrize("reader", ["read_file_lines", "read_file_ranges"])
+def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes, reader):
     config, calls = routes
     budget = create("0.001")
     calls.stream_workers = True
+    arguments = {"path": "missing.py"}
+    if reader == "read_file_ranges":
+        config.write_text(config.read_text() + "\n[wairu.plugins.files]\nbatch_reads=true\n")
+        arguments = {"ranges": [arguments]}
 
     async def reply(wire, _message):
         feedback = [row for row in wire["messages"] if row["role"] == "tool"]
         assert len(feedback) < 2, "No model synthesis after a local tool stop"
-        return _call(f"read-{len(feedback)}", "read_file_lines", {"path": "missing.py"})
+        return _call(f"read-{len(feedback)}", reader, arguments)
 
     calls.scripted_reply = reply
-    frames = _invoke(config, ["--record-turn", "--budget", budget, "--allowed-tools", "read_file_lines",
+    frames = _invoke(config, ["--record-turn", "--budget", budget, "--allowed-tools", reader,
                               "-p", "Read the workspace file."], expected=6)
     [stop] = [frame for frame in frames if frame["type"] == "tools.stalled"]
     result = frames[-1]["result"]
     assert result["local_tool_stop_at"] == stop["at"] and result["tokens_used"] == 22
     assert result["tokens_used_source"] == "settled_requests"
+    if reader == "read_file_ranges":
+        assert [row["source_ranges"] for row in result["tool_calls"]] == [{"succeeded": 0, "failed": 1}] * 2
     assert len(calls) == 2
     spending = _command(["budget", "show", budget, "--attempts"])
     assert [attempt["state"] for attempt in spending["attempts"]] == ["settled", "settled"]

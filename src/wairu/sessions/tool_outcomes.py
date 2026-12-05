@@ -79,8 +79,11 @@ COMPACT_RANGE_FEEDBACK_POLICY = 22
 VERIFIER_ONLY_SHELL_POLICY = 23
 # Version 24 can suggest exact declarations when a native symbol lookup misses.
 SYMBOL_SUGGESTION_POLICY = 24
-HOST_TOOL_VALIDATION_POLICY = SYMBOL_SUGGESTION_POLICY
-VERIFIER_ONLY_SHELL_POLICIES = (VERIFIER_ONLY_SHELL_POLICY, SYMBOL_SUGGESTION_POLICY)
+# Version 25 distinguishes a native range batch with no readable pages from a successful read.
+SOURCE_RANGE_OUTCOME_POLICY = 25
+HOST_TOOL_VALIDATION_POLICY = SOURCE_RANGE_OUTCOME_POLICY
+SYMBOL_SUGGESTION_POLICIES = (SYMBOL_SUGGESTION_POLICY, SOURCE_RANGE_OUTCOME_POLICY)
+VERIFIER_ONLY_SHELL_POLICIES = (VERIFIER_ONLY_SHELL_POLICY, *SYMBOL_SUGGESTION_POLICIES)
 COMPACT_RANGE_FEEDBACK_POLICIES = (COMPACT_RANGE_FEEDBACK_POLICY, *VERIFIER_ONLY_SHELL_POLICIES)
 PYTEST_FAILURE_DETAILS_POLICIES = (PYTEST_FAILURE_DETAILS_POLICY, *COMPACT_RANGE_FEEDBACK_POLICIES)
 COMPILER_ERROR_LOCATIONS_POLICIES = (COMPILER_ERROR_LOCATIONS_POLICY, *PYTEST_FAILURE_DETAILS_POLICIES)
@@ -702,6 +705,23 @@ class ObservedToolArguments(dict):
         }
 
 
+def source_range_summary(tool_name: str, execution: dict[str, Any]) -> dict:
+    """Count readable pages in a host-classified native batch result."""
+    if tool_name != "read_file_ranges" or execution.get("classify_source_ranges") is not True:
+        return {}
+    payload = execution.get("result")
+    pages = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(pages, list) or not 1 <= len(pages) <= 4 or not all(isinstance(page, dict) for page in pages):
+        return {}
+    failed = sum("error" in page for page in pages)
+    return {"source_ranges": {"succeeded": len(pages) - failed, "failed": failed}}
+
+
+def format_source_range_summary(counts: dict) -> str:
+    succeeded, failed = counts.get("succeeded", 0), counts.get("failed", 0)
+    return f"{succeeded:,}/{succeeded + failed:,} source ranges read"
+
+
 def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
     """Interpret a completed invocation using Wairu's built-in tool result contracts."""
     if not execution.get("success"):
@@ -711,6 +731,8 @@ def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
         return True
     if payload.get("error") or payload.get("status") == "error":
         return False
+    if ranges := source_range_summary(tool_name, execution):
+        return ranges["source_ranges"]["succeeded"] > 0
     if tool_name in {"task", "agent_swarm"} and "ok" in payload:
         return payload["ok"] is True
     if tool_name == "batch_task" and isinstance(payload.get("results"), list):

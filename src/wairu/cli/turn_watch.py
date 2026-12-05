@@ -32,7 +32,7 @@ from wairu.sessions.recorded_provider import (
 )
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, format_saved_text_range, saved_text_pages_in
 from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.tool_outcomes import format_feedback_offload
+from wairu.sessions.tool_outcomes import format_feedback_offload, format_source_range_summary
 from wairu.sessions.turn_cancellation import cancellation_receipt
 from wairu.sessions.turn_pausing import pause_receipt_in
 from wairu.sessions.turn_steering import steering_receipts
@@ -400,7 +400,10 @@ def format_watch_record(record):
             if "question_wait_ms" in event:
                 label += f" · question wait {event['question_wait_ms']:,} ms"
         if event.get("type") == "tool.settled":
-            label += " · " + ("ok" if event["ok"] else "failed" if event["executed"] else "skipped")
+            if counts := event.get("source_ranges"):
+                label += " · " + format_source_range_summary(counts)
+            else:
+                label += " · " + ("ok" if event["ok"] else "failed" if event["executed"] else "skipped")
         elif "approved" in event:
             label += " · " + ("allowed" if event["approved"] else "denied")
         if error := event.get("error_code"):

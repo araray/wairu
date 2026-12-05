@@ -16,8 +16,10 @@ from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, format_saved_t
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 from wairu.sessions.tool_outcomes import (
-    HOST_TOOL_REJECTION, REPEATABLE_READ_TOOLS, TOOL_ERROR_CODES, format_tool_proposal_issue, local_read_round,
-    shell_detached, shell_exit_details, shell_exit_label, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
+    HOST_TOOL_REJECTION, REPEATABLE_READ_TOOLS, TOOL_ERROR_CODES,
+    format_source_range_summary, format_tool_proposal_issue, local_read_round,
+    shell_detached, shell_exit_details, shell_exit_label, source_range_summary, tool_error_summary, tool_outcome_ok,
+    valid_tool_proposal_issue,
 )
 
 _VERSION = 1
@@ -177,7 +179,8 @@ def _call_outcome(turn, key, tool, *, live, ended):
             state = "detached"
         else:
             state = "succeeded" if tool_outcome_ok(tool, result) else "failed"
-        return {"state": state, "executed": executed, **error, **shell_exit_details(tool, result)}
+        return {"state": state, "executed": executed, **error, **shell_exit_details(tool, result),
+                **source_range_summary(tool, result)}
     if key in turn.effects:
         return {"state": "effect pending" if live else "outcome unconfirmed"}
     if denied:
@@ -293,17 +296,20 @@ def _local_read_repetition(turn):
                 continue
             key = turn.call_key(step, call["id"])
             saved = turn.results.get(key)
-            if not saved or not saved["executed"] or not tool_outcome_ok(tool, saved["result"]):
+            if not saved or not saved["executed"]:
+                continue
+            execution = saved["result"]
+            local_read = turn.effects.get(key, {}).get("proof") == {"local_read": True}
+            if tool == "read_file_ranges" and local_read and execution.get("success") is True:
+                pages = execution["result"].get("results", ())
+                batch_ranges.update("failed" if "error" in page else "succeeded" for page in pages)
+            if not tool_outcome_ok(tool, execution):
                 continue
             successful += 1
-            execution = saved["result"]
             if tool == "read_file" and execution.get("local_text_read") is True:
                 digest = contract_digest({"tool": tool, "arguments": call["arguments"], "result": execution["result"]})
-            elif turn.effects.get(key, {}).get("proof") == {"local_read": True}:
+            elif local_read:
                 digest = local_read_round([call], [execution])
-                if tool == "read_file_ranges":
-                    pages = execution["result"].get("results", ())
-                    batch_ranges.update("failed" if "error" in page else "succeeded" for page in pages)
             else:
                 continue
             if digest is not None:
@@ -407,6 +413,8 @@ def tool_execution_lines(execution):
         yield f"Tool execution · proposal #{sequence} · {execution['count']} calls"
         for call in execution["calls"]:
             details = [call["state"]]
+            if ranges := call.get("source_ranges"):
+                details.append(format_source_range_summary(ranges))
             if "exit_code" in call:
                 details.append(shell_exit_label(call))
             if code := call.get("error_code"):
@@ -447,7 +455,7 @@ def valid_tool_execution(view, *, proposal, through):
     required = {"ordinal", "tool", "state", "receipts"}
     for ordinal, row in enumerate(rows, 1):
         if (not isinstance(row, dict) or not required <= row.keys() <= required | {
-            "executed", "exit_code", "timed_out", "error_code", "saved_text_page", *_TOOL_TIMINGS,
+            "executed", "exit_code", "timed_out", "error_code", "saved_text_page", "source_ranges", *_TOOL_TIMINGS,
         } or type(row["ordinal"]) is not int or row["ordinal"] != ordinal or not _valid_label(row["tool"])
                 or not isinstance(row["state"], str) or row["state"] not in _TOOL_STATES):
             return False
@@ -460,6 +468,14 @@ def valid_tool_execution(view, *, proposal, through):
             return False
         if "saved_text_page" in row and not _valid_saved_text_page(row, proposal):
             return False
+        if "source_ranges" in row:
+            counts = row["source_ranges"]
+            if (row["tool"] != "read_file_ranges" or row.get("executed") is not True or "effect_start" not in receipts
+                    or not isinstance(counts, dict) or counts.keys() != {"succeeded", "failed"}
+                    or any(type(n) is not int or not 0 <= n <= 4 for n in counts.values())
+                    or not 1 <= sum(counts.values()) <= 4
+                    or row["state"] != ("succeeded" if counts["succeeded"] else "failed")):
+                return False
         paired = {field for field, *_ in _timing_pairs(receipts)}
         if any(field not in paired or type(row[field]) is not int or not 0 <= row[field] < 2**63
                for field in _TOOL_TIMINGS.keys() & row.keys()):
@@ -682,6 +698,8 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
             lines.append(f"{label} · {format_elapsed_us(report[key])}")
     if "exit_code" in report:
         lines.append("Shell · " + shell_exit_label(report))
+    if ranges := report.get("source_ranges"):
+        lines.append(format_source_range_summary(ranges))
     lines.extend(format_test_output_rows(report))
     if error := report.get("error_code"):
         lines.append("Error · " + error.replace("_", " "))

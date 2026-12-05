@@ -168,6 +168,7 @@ from wairu.sessions.tool_outcomes import (
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
     shell_result_summary,
+    source_range_summary,
     stalled_tool_response,
     tool_error_summary,
     tool_limit_notice,
@@ -2232,6 +2233,7 @@ def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
             "approved": True,
             "ok": tool_outcome_ok(executed["tool_name"], executed),
             **tool_error_summary(executed),
+            **source_range_summary(executed["tool_name"], executed),
             **shell_result_summary(executed["tool_name"], executed),
             **({"recovery": executed["recovery"]} if "recovery" in executed else {}),
         }
