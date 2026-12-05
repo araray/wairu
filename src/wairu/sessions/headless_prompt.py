@@ -29,7 +29,7 @@ REPAIR_SPELL = "wairu/headless/response_repair"
 
 
 def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None, checkpoint=False, check_tail_lines=None,
-                            check_timeout=None, check_guidance=None):
+                            check_timeout=None, check_guidance=None, scoped_verifier=False):
     spells = {
         "base": runtime.capture_spell(BASE_SPELL, system=True),
         "continuation": runtime.capture_spell(CONTINUATION_SPELL),
@@ -38,7 +38,7 @@ def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None
         from wairu.sessions.required_check import verifier_prompt_command
 
         spell = CHECKPOINT_SPELL if checkpoint else CHECK_SPELL
-        check_command = verifier_prompt_command(command, check_tail_lines, check_timeout)
+        check_command = verifier_prompt_command(command, check_tail_lines, check_timeout, scoped=scoped_verifier)
         if check_guidance:
             check_command = f"{check_command}\n\n{check_guidance}"
         spells["check"] = runtime.capture_spell(spell, command=check_command)

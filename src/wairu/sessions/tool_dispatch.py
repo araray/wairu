@@ -211,7 +211,7 @@ from wairu.sessions.tool_artifacts import (
 )
 from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
-    COMPACT_RANGE_FEEDBACK_POLICY,
+    COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
@@ -1508,7 +1508,7 @@ def _validate_exclusive_group(calls, exclusive):
 
 def _validate_coding_group(
     calls: list[dict[str, Any]], catalog: dict[str, Any], *, schema_limits: bool = False,
-    schema_fields: bool = False,
+    schema_fields: bool = False, verifier_opening: dict | None = None,
 ) -> None:
     """Validate every invocation against the advertised schema before permitting effects."""
     for position, call in enumerate(calls, 1):
@@ -1527,6 +1527,14 @@ def _validate_coding_group(
                 if valid_tool_proposal_issue(detail):
                     error.issue = detail
             raise error from exc
+        if verifier_opening is not None and call["name"] == "run_command":
+            from wairu.sessions.required_check import matches_scoped_verifier_call
+
+            if not matches_scoped_verifier_call(verifier_opening, call):
+                raise _ToolProposalError(
+                    f"call {position} must use the exact arguments of a configured verification command",
+                    "argument_schema", position,
+                )
 
 
 def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1536,11 +1544,14 @@ def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _valid_retained_proposal(calls, *, catalog, exclusive, typed=False, schema_limits=False, schema_fields=False):
+def _valid_retained_proposal(
+    calls, *, catalog, exclusive, typed=False, schema_limits=False, schema_fields=False, verifier_opening=None,
+):
     try:
         group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
         _validate_exclusive_group(group, exclusive)
-        _validate_coding_group(group, catalog, schema_limits=schema_limits, schema_fields=schema_fields)
+        _validate_coding_group(group, catalog, schema_limits=schema_limits, schema_fields=schema_fields,
+                               verifier_opening=verifier_opening)
     except _ToolProposalError as exc:
         if typed and valid_tool_proposal_issue(exc.issue):
             from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
@@ -3219,8 +3230,10 @@ class ToolDispatcher:
             readiness_guidance,
             reserved_round_notice,
             required_check_report,
+            scoped_verifier_schema,
             smoke_check_report,
             verifier_arguments,
+            verifier_input_schema,
             verified_completion_evidence,
         )
 
@@ -3507,6 +3520,16 @@ class ToolDispatcher:
         if self.coding_loop:
             tool_entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source)
                             for td, source in tool_entries]
+        verifier_opening = receipts.opened if receipts and receipts.opened.get("verifier_only_run_command") else None
+        if verifier_opening is not None:
+            shells = [(td, source) for td, source in tool_entries if td.name == "run_command"]
+            if (len(shells) != 1 or shells[0][1] is not None or not _is_builtin_shell(shells[0][0])
+                    or shells[0][0].execution_target == "remote"):
+                raise UnsettledTurn("contract_changed", "Verifier-only run_command requires the built-in local shell")
+            shell = shells[0][0]
+            schema, description = scoped_verifier_schema(verifier_opening)
+            scoped_shell = replace(shell, parameters=schema, description=description)
+            tool_entries = [(scoped_shell if td is shell else td, source) for td, source in tool_entries]
         # Keep blocked definitions available for diagnosis if a model invents a call.
         schema_budget = 0 if planning else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
@@ -3867,12 +3890,7 @@ class ToolDispatcher:
                 if command is None or check_tool is None or not self._is_tool_allowed("run_command"):
                     raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
                 verifier_input = verifier_arguments(receipts.opened, command)
-                schema = {
-                    "type": "object", "additionalProperties": False, "required": list(verifier_input),
-                    "properties": {name: {"type": "string" if name == "command" else "integer", "enum": [value]}
-                                   for name, value in verifier_input.items()},
-                }
-                llmcore_tools = [check_tool.model_copy(update={"parameters": schema})]
+                llmcore_tools = [check_tool.model_copy(update={"parameters": verifier_input_schema(verifier_input)})]
                 if _round > 0 and not receipts.steps[_round - 1]["calls"]:
                     request_text, request_options = CHECK_REMINDER_PROMPT, {}
                     if check_after_rejection:
@@ -3961,7 +3979,7 @@ class ToolDispatcher:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
                         exclusive=exclusive, typed=sdk_proposal_issues, schema_limits=schema_limits,
-                        schema_fields=schema_fields,
+                        schema_fields=schema_fields, verifier_opening=verifier_opening,
                     )
                 try:
                     if self._worker_spend is not None:
@@ -4163,7 +4181,8 @@ class ToolDispatcher:
                     _validate_exclusive_group(tool_calls, exclusive)
                     if strict and tool_calls:
                         _validate_coding_group(tool_calls, {t.name: t.parameters for t in llmcore_tools or []},
-                                               schema_limits=schema_limits, schema_fields=schema_fields)
+                                               schema_limits=schema_limits, schema_fields=schema_fields,
+                                               verifier_opening=verifier_opening)
                 except ValueError as exc:
                     if cached:
                         raise UnsettledTurn(
@@ -7471,7 +7490,7 @@ class ToolDispatcher:
                     if path != workspace and path.is_relative_to(workspace):
                         exec_result["local_text_source"] = path.relative_to(workspace).as_posix()
             if (
-                receipts and receipts.opened.get("host_tool_validation") == COMPACT_RANGE_FEEDBACK_POLICY
+                receipts and receipts.opened.get("host_tool_validation") in COMPACT_RANGE_FEEDBACK_POLICIES
                 and tool_source is None and _is_builtin_range_reader(tool_def) and exec_result["success"]
                 and isinstance(exec_result.get("result"), dict) and "results" in exec_result["result"]
                 and receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") == {"local_read": True}

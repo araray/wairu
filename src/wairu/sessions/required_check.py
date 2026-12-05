@@ -138,7 +138,8 @@ _SINGLE_CHECKPOINT_FIELDS = {"check_after_rounds", "check_checkpoint_command"}
 CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files"})
 READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
-                         "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance")
+                         "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
+                         "verifier_only_run_command")
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +352,11 @@ def reserved_check_fields(protocol: object, tool_round_limit: int, required_comm
         raise ValueError("[wairu.protocol] finish_after_check must be true or false.")
     if finish:
         fields["finish_after_check"] = True
+    scoped = protocol.get("verifier_only_run_command", False)
+    if type(scoped) is not bool:
+        raise ValueError("[wairu.protocol] verifier_only_run_command must be true or false.")
+    if scoped:
+        fields["verifier_only_run_command"] = True
     return fields
 
 
@@ -505,6 +511,8 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
         report["timeout_seconds"] = timeout
     if turn.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS:
         report["ordinary_round_limit"] = turn.ordinary_tool_round_limit
+    if turn.opened.get("verifier_only_run_command") is True:
+        report["verifier_only_run_command"] = True
     matches = (
         (step, turn.call_key(step, call["id"]))
         for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])
@@ -702,11 +710,19 @@ def check_follows_tool_stall(turn, step: int | None) -> bool:
 
 
 def checkpoint_repair_prompt(turn, step: int) -> str | None:
-    if (turn.opened.get("version") not in CHECKPOINT_REPAIR_VERSIONS
-            or not any(checkpoint < step for checkpoint in turn.checkpoints)
-            or step >= turn.ordinary_tool_round_limit):
+    if step >= turn.ordinary_tool_round_limit:
         return None
-    if required_check_report(turn, pending=True)["status"] == "passed":
+    checkpoint = turn.opened.get("version") in CHECKPOINT_REPAIR_VERSIONS and any(
+        checkpoint < step for checkpoint in turn.checkpoints
+    )
+    scoped = turn.opened.get("verifier_only_run_command") is True
+    if not (checkpoint or scoped):
+        return None
+    report = required_check_report(turn, pending=True)
+    if report is None or report["status"] == "passed":
+        return None
+    failed_now = scoped and report["status"] in ("failed", "inconsistent") and report.get("step") == step - 1
+    if not (checkpoint or failed_now):
         return None
     remaining = turn.ordinary_tool_round_limit - step
     deferred = (base_check_evidence_policy(turn.opened) in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
@@ -718,8 +734,12 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     remaining -= min(pending, remaining - 1) if deferred else pending
     budget = ("One ordinary tool round remains" if remaining == 1 else
               f"{remaining} ordinary tool rounds remain")
+    failure = (
+        "The required check failed on the current candidate. Use the saved output and native tools to make a repair "
+        "before running it again. " if failed_now else ""
+    )
     return (
-        f"{budget} before the reserved verification round, which can only run the exact check. "
+        f"{failure}{budget} before the reserved verification round, which can only run the exact check. "
         "If the available evidence identifies a repair, apply it now. "
         "Use the remaining ordinary rounds for changes or essential diagnostics. Report any unresolved blocker."
     )
@@ -766,17 +786,52 @@ def verifier_arguments(opening: dict, command: str) -> dict:
     return {"command": command}
 
 
-VERIFIER_ARGUMENTS_NOTE = (
+def scoped_verifier_commands(opening: dict) -> tuple[str, ...]:
+    """Return the final verifier, smoke checks, and shell readiness probes in admission order."""
+    commands = [opening.get("required_check"), opening.get("check_checkpoint_command")]
+    for row in opening.get("checkpoints", ()):
+        commands.extend((row.get("command"), row.get("ready_after")))
+    return tuple(dict.fromkeys(command for command in commands if command is not None))
+
+
+def verifier_input_schema(arguments: dict) -> dict:
+    return {
+        "type": "object", "additionalProperties": False, "required": list(arguments),
+        "properties": {name: {"type": "string" if name == "command" else "integer", "enum": [value]}
+                       for name, value in arguments.items()},
+    }
+
+
+def scoped_verifier_schema(opening: dict) -> tuple[dict, str]:
+    commands = scoped_verifier_commands(opening)
+    schema = verifier_input_schema(verifier_arguments(opening, commands[0]))
+    if len(commands) == 1:
+        description = "Run the exact configured verifier. Use only the arguments in its schema."
+    else:
+        schema["required"] = ["command"]
+        schema["properties"]["command"]["enum"] = list(commands)
+        description = (
+            "Run a configured verifier, smoke check or readiness probe. Include the pinned timeout or output_tail_lines "
+            "from this schema only for the first listed command. The other commands take just command."
+        )
+    return schema, description
+
+
+_VERIFIER_ARGUMENTS_COMMON = (
     "Call run_command with exactly the following JSON object as its arguments. "
     "Omit every argument absent from this object. Include timeout and output_tail_lines "
     "only when present in this object. Omit them when they are not configured. "
-    "Other ordinary shell commands keep their usual options.\n"
 )
+VERIFIER_ARGUMENTS_NOTE = _VERIFIER_ARGUMENTS_COMMON + "Other ordinary shell commands keep their usual options.\n"
 
 
-def verifier_prompt_command(command: str, output_tail_lines: int | None, timeout: int | None = None) -> str:
+def verifier_prompt_command(
+    command: str, output_tail_lines: int | None, timeout: int | None = None, *, scoped: bool = False,
+) -> str:
     arguments = pinned_verifier_arguments(command, output_tail_lines, timeout)
-    return f"{json.dumps(command)}\n\n{VERIFIER_ARGUMENTS_NOTE}{json.dumps(arguments)}"
+    note = (_VERIFIER_ARGUMENTS_COMMON + "Use run_command only for the verification commands in its schema.\n"
+            if scoped else VERIFIER_ARGUMENTS_NOTE)
+    return f"{json.dumps(command)}\n\n{note}{json.dumps(arguments)}"
 
 
 def matches_verifier_call(call, command: str | None, *, opening: dict | None = None) -> bool:
@@ -785,6 +840,11 @@ def matches_verifier_call(call, command: str | None, *, opening: dict | None = N
     expected = verifier_arguments(opening or {}, command)
     actual = call["arguments"]
     return actual == expected and all(type(actual[name]) is int for name in expected if name != "command")
+
+
+def matches_scoped_verifier_call(opening: dict, call: dict) -> bool:
+    command = call["arguments"].get("command")
+    return command in scoped_verifier_commands(opening) and matches_verifier_call(call, command, opening=opening)
 
 
 def matches_turn_verifier_call(turn, step: int, call) -> bool:

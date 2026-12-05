@@ -4203,11 +4203,14 @@ def test_headless_replays_two_distinct_smoke_checks_after_process_loss(workspace
         assert (workspace / f"{name}-effects").read_text() == "once\n"
 
 
-@pytest.mark.parametrize(("checkpoint", "finish", "smoke", "independent"), [
-    (0, False, False, False), (0, True, False, False), (1, False, False, False),
-    (1, True, False, False), (1, True, True, False), (0, True, True, True),
+@pytest.mark.parametrize(("checkpoint", "finish", "smoke", "independent", "scoped"), [
+    (0, False, False, False, False), (0, True, False, False, False), (1, False, False, False, False),
+    (1, True, False, False, False), (1, True, True, False, False), (0, True, True, True, False),
+    (1, True, True, False, True),
 ])
-def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypatch, checkpoint, finish, smoke, independent):
+def test_next_reopens_early_verification_approval_and_repairs(
+    tmp_path, monkeypatch, checkpoint, finish, smoke, independent, scoped,
+):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -4239,13 +4242,14 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                 return super().answer(body)
             step = len(self.checks)
             tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body.get("tools") or []}
+            ordinary_commands = [verifier, smoke_verifier] if scoped else None
             if step == 0:
                 assert any("Use it as a standalone command so the recorded exit belongs to the verifier" in row["content"]
                            for row in messages if row["role"] == "system")
             if step in {checkpoint, checkpoint + 2}:
                 selected = smoke_verifier if step == checkpoint else verifier
                 if step == checkpoint + 2 and finish:
-                    assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]
+                    assert "edit_file" in tools and tools["run_command"]["properties"]["command"].get("enum") == ordinary_commands
                 else:
                     assert list(tools) == ["run_command"]
                     assert tools["run_command"]["properties"]["command"]["enum"] == [selected]
@@ -4259,12 +4263,13 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                 reply = (f"step-{step}", "run_command", {"command": selected})
             elif step == 0:
                 assert "read_file_lines" in tools
+                assert tools["run_command"]["properties"]["command"].get("enum") == ordinary_commands
                 if not smoke:
                     assert any("When Wairu requests an early verification checkpoint" in row.get("content", "")
                                for row in messages if row["role"] == "system")
                 reply = ("step-0", "read_file_lines", {"path": "quote.py"})
             elif step == checkpoint + 1:
-                assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]
+                assert "edit_file" in tools and tools["run_command"]["properties"]["command"].get("enum") == ordinary_commands
                 assert f"Exit code: {0 if finish and not smoke else 7}" in fixture.native_feedback(messages, f"step-{checkpoint}")[-1][1]
                 if smoke:
                     assert "The separate required check still governs completion" in messages[-1]["content"]
@@ -4295,6 +4300,7 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
             )
         else:
             config.write_text(profile + f"check_after_rounds={checkpoint}\n" + ("finish_after_check=true\n" if finish else "")
+                              + ("verifier_only_run_command=true\n" if scoped else "")
                               + (f"check_checkpoint_command={json.dumps(smoke_verifier)}\n" if smoke else ""))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui"]
@@ -4309,6 +4315,7 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
             turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
             turn.load()
             assert list(turn.checkpoints) == [checkpoint]
+            assert turn.opened.get("verifier_only_run_command", False) is scoped
             [approval] = turn.pending_approval_requests()
             assert approval["tool"] == "run_command" and not (workspace / "checks").exists()
             peer.kill()
@@ -4330,6 +4337,7 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
         usage = wairu_status(entry, env, tmp_path, workspace, 20, "usage", turn.id, "--json")
 
     turn.load()
+    assert turn.closed["required_check"].get("verifier_only_run_command", False) is scoped
     if independent:
         assert usage["checkpoints"] == turn.checkpoint_status_fields()["checkpoints"]
         queued, ran = usage["checkpoints"]

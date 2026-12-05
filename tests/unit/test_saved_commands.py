@@ -19,6 +19,7 @@ from wairu.sessions.required_check import (
     matches_verifier_call,
     required_check_annotation,
     required_check_evidence_version,
+    scoped_verifier_schema,
     valid_required_check_evidence,
     verifier_arguments,
     verifier_prompt_command,
@@ -31,7 +32,7 @@ from wairu.sessions.saved_commands import (
     shell_evidence_allowed,
     valid_saved_command_roster,
 )
-from wairu.sessions.tool_dispatch import format_tool_result_content
+from wairu.sessions.tool_dispatch import _validate_coding_group, format_tool_result_content
 
 
 def recorded_commands(commands):
@@ -92,6 +93,25 @@ def test_verifier_prompt_arguments_matches_verifier_arguments_contract():
     other_json = json.loads(other_rendered.partition("\n\n")[2][len(VERIFIER_ARGUMENTS_NOTE):])
     assert other_json == verifier_arguments(opening, other)
     assert verifier_arguments(opening, other) == {"command": other}
+
+
+def test_verifier_shell_scope_distinguishes_the_exact_argument_sets():
+    opening = {"required_check": "make verify", "required_check_timeout": 30, "required_check_tail_lines": 2,
+               "checkpoints": [{"after_rounds": 3, "ready_after": "make ready", "command": "make smoke"}]}
+    schema, _ = scoped_verifier_schema(opening)
+    assert schema["properties"]["command"]["enum"] == ["make verify", "make smoke", "make ready"]
+    catalog = {"run_command": schema}
+
+    def verify(arguments):
+        _validate_coding_group([{"name": "run_command", "arguments": arguments}], catalog, verifier_opening=opening)
+
+    verify({"command": "make verify", "timeout": 30, "output_tail_lines": 2})
+    verify({"command": "make smoke"})
+    verify({"command": "make ready"})
+    for invalid in ({"command": "make other"}, {"command": "make verify"}, {"command": "make smoke", "timeout": 30},
+                    {"command": "make verify", "timeout": 30.0, "output_tail_lines": 2}):
+        with pytest.raises(ValueError):
+            verify(invalid)
 
 
 def cut_for(turn, messages, digest="sha256:" + "f" * 64):

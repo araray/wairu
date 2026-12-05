@@ -10884,6 +10884,13 @@ resume. The `required_check` result includes `ordinary_round_limit` for
 these turns. Headless JSONL and `wairu turn watch` report `check.reminder`
 when Wairu requests the check.
 
+Set `verifier_only_run_command = true` in `[wairu.protocol]` for a
+reserved-check turn whose local shell is dedicated to verification. The
+model can use native tools for inspection and edits. Its `run_command`
+catalog lists the configured final verifier, smoke commands and shell
+readiness probes. Each command still goes through its usual approval.
+Wairu saves this scope with the turn and restores it on resume.
+
 If Wairu runs out of proposal corrections during ordinary work, Lite can
 use the reservation immediately to verify the candidate left on disk.
 Only the exact required command is available, and it goes through the

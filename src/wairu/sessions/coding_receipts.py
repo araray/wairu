@@ -92,6 +92,7 @@ from wairu.sessions.required_check import (
     check_follows_rejected_proposal,
     check_follows_tool_stall,
     check_reminder_needed,
+    matches_scoped_verifier_call,
     matches_verifier_call,
     observe_ready_files,
     readiness_result_sequence,
@@ -155,9 +156,10 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
-    COMPACT_RANGE_FEEDBACK_POLICY,
+    COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
     PYTEST_FAILURE_DETAILS_POLICIES,
+    VERIFIER_ONLY_SHELL_POLICY,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
@@ -695,6 +697,12 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            if "verifier_only_run_command" in body and (
+                version not in RESERVED_CHECK_TURN_VERSIONS
+                or body.get("host_tool_validation") != VERIFIER_ONLY_SHELL_POLICY
+                or body["verifier_only_run_command"] is not True or not valid_check_command(body.get("required_check"))
+            ):
+                raise ValueError("Invalid verifier-only run_command policy")
             if "required_check_tail_lines" in body and (
                 version not in CHECK_REMINDER_VERSIONS or not valid_check_tail_lines(body["required_check_tail_lines"])
             ):
@@ -1758,6 +1766,11 @@ class CodingReceipts(JournalWriter):
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if self.opened.get("verifier_only_run_command") and any(
+                call["name"] == "run_command" and not matches_scoped_verifier_call(self.opened, call)
+                for call in body["calls"]
+            ):
+                raise ValueError("Recorded shell call is outside the admitted verification commands")
             if self.tool_stall and body["calls"] and (
                 self.check_reminder_step != body["step"] or not check_follows_tool_stall(self, body["step"])
             ):
@@ -2182,7 +2195,7 @@ class CodingReceipts(JournalWriter):
                              if call["id"] == result["call_id"] and call["name"] == "read_file_ranges"), None)
                 payload = result.get("result")
                 if (
-                    self.opened.get("host_tool_validation") != COMPACT_RANGE_FEEDBACK_POLICY
+                    self.opened.get("host_tool_validation") not in COMPACT_RANGE_FEEDBACK_POLICIES
                     or result["compact_range_feedback"] is not True or result.get("tool_name") != "read_file_ranges"
                     or proof != {"local_read": True} or key in self.results or body.get("executed") is not True
                     or body.get("pending") is not None or result.get("success") is not True or "recovery" in result

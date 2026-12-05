@@ -861,6 +861,101 @@ next_main()
         assert module.read_text() == "REPETITIONS = 5\n"
 
 
+def test_verifier_only_shell_leaves_the_last_ordinary_round_for_repair(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("broken\n")
+    (workspace / "gate.py").write_text(
+        "from pathlib import Path\n"
+        "with Path('checks').open('a') as log: log.write('called\\n')\n"
+        "assert Path('answer.txt').read_text() == 'fixed\\n', 'answer is still broken'\n"
+    )
+    command = shlex.join([sys.executable, "-B", "gate.py"])
+    probe = shlex.join([sys.executable, "-B", "-c", "from pathlib import Path; Path('unauthorized').touch()"])
+    check = {"command": command, "timeout": 30, "output_tail_lines": 1}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            tools = {tool["function"]["name"]: tool["function"] for tool in body.get("tools", [])}
+            if request <= 4:
+                schema = tools["run_command"]["parameters"]
+                assert set(schema["required"]) == set(check)
+                assert {name: prop["enum"][0] for name, prop in schema["properties"].items()} == check
+                assert schema["additionalProperties"] is False
+            if request == 1:
+                return "outside", "run_command", {"command": probe}
+            if request == 2:
+                assert "Tool round rejected" in json.dumps(body["messages"]) or "invalid" in json.dumps(body["messages"])
+                return "failed-check", "run_command", check
+            if request == 3:
+                assert "edit_file" in tools
+                assert "The required check failed on the current candidate" in json.dumps(body["messages"])
+                assert "One ordinary tool round remains" in json.dumps(body["messages"])
+                _, feedback = fixture.native_feedback(body["messages"], "failed-check")
+                assert "answer is still broken" in feedback[1]
+                return "repair", "edit_file", {
+                    "path": "answer.txt", "edits": [{"old": "broken", "new": "fixed"}],
+                }
+            if request == 4:
+                assert set(tools) == {"run_command"}
+                return "passing-check", "run_command", check
+            assert request == 5 and not tools
+            return "Verified the repair."
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and wire_id == 'failed-check':
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        original = profile.read_text() + "finish_after_check=true\nverifier_only_run_command=true\n"
+        profile.write_text(original)
+        common = [*flags[:2], "--output-format", "jsonl", "--model", f"deepseek:{fixture.MODEL}",
+                  "--allowed-tools", "run_command,edit_file"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "--require-check", command, "--reserve-check-round",
+                             "--check-tail-lines", "1", "--check-timeout", "30", "--max-tool-rounds", "4",
+                             "-p", "Repair the candidate and verify it."], env, workspace, 55,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 2, (stdout, stderr, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        assert turn.opened["verifier_only_run_command"] is True
+        assert turn.steps[0]["tool_rejection"]["repair"] and not turn.steps[0]["calls"]
+        assert list(turn.effects) == [turn.call_key(1, "failed-check")]
+        assert (workspace / "checks").read_text() == "called\n"
+        profile.write_text(original.replace("verifier_only_run_command=true", "verifier_only_run_command=false"))
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 65)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == 5, (stdout, stderr, script.failures)
+        result = json.loads(stdout.splitlines()[-1])["result"]["required_check"]
+        assert result["status"] == "passed" and result["verifier_only_run_command"] is True
+        assert (workspace / "checks").read_text() == "called\n" * 2 and not (workspace / "unauthorized").exists()
+
+
 @pytest.mark.parametrize(("reopen", "reader"), [
     (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
 ], ids=["live-only", "whole-file", "numbered-page"])

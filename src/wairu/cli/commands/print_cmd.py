@@ -1400,6 +1400,7 @@ async def _run_headless(
         command = check_opening.get("required_check")
         check_tail_lines = check_opening.get("required_check_tail_lines")
         check_timeout = check_opening.get("required_check_timeout")
+        scoped_verifier = check_opening.get("verifier_only_run_command") is True
         check_guidance = (reserved_check_guidance(receipts.ordinary_tool_round_limit)
                           if receipts and receipts.opened.get("reserved_check_guidance") is True else None)
         saved_prompt = receipts.headless_prompt if receipts else None
@@ -1422,7 +1423,7 @@ async def _run_headless(
                 runtime, tools_text, command, response_schema, recall=recall,
                 checkpoint=("check_after_rounds" in receipts.opened and "check_checkpoint_command" not in receipts.opened),
                 check_tail_lines=check_tail_lines, check_timeout=check_timeout,
-                check_guidance=check_guidance,
+                check_guidance=check_guidance, scoped_verifier=scoped_verifier,
             )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
@@ -1515,7 +1516,7 @@ async def _run_headless(
             system_prompt = (headless_prompt_text(saved_prompt) if saved_prompt else
                              _build_system_prompt(runtime, tools_for_prompt, native=native_tools))
             if saved_prompt is None and command is not None:
-                fallback_command = verifier_prompt_command(command, check_tail_lines, check_timeout)
+                fallback_command = verifier_prompt_command(command, check_tail_lines, check_timeout, scoped=scoped_verifier)
                 if check_guidance:
                     fallback_command = f"{fallback_command}\n\n{check_guidance}"
                 system_prompt += "\n\n" + runtime.render(CHECK_SPELL, command=fallback_command)

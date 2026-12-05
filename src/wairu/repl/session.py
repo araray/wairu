@@ -1979,7 +1979,10 @@ class REPLSession:
                 check_spell = (CHECKPOINT_SPELL if "check_after_rounds" in response_fields
                                and "check_checkpoint_command" not in response_fields else CHECK_SPELL)
                 system_prompt += "\n\n" + runtime.render(
-                    check_spell, command=verifier_prompt_command(self.required_check, self.check_tail_lines),
+                    check_spell, command=verifier_prompt_command(
+                        self.required_check, self.check_tail_lines,
+                        scoped=response_fields.get("verifier_only_run_command") is True,
+                    ),
                 )
                 response_fields["required_check"] = self.required_check
                 if self.check_tail_lines is not None:
