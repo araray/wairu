@@ -51,6 +51,10 @@ def _worker_action(roster, member):
     elif (member.get("result") or {}).get("recovery_state") == WORKER_ACCOUNTING_PENDING:
         action = "resume"
         reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."
+    elif (member.get("result") or {}).get("recovery_state") == "provider_outcome_unknown":
+        action = "resume"
+        reason = ("The provider reply is unconfirmed. Resume to look for the saved reply. "
+                  "Use --retry-unknown to authorize sending the request again.")
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."

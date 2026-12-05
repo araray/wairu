@@ -4831,6 +4831,7 @@ class ToolDispatcher:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
+        from wairu.sessions.provider_failure import provider_failure_metadata
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
         from wairu.sessions.headless_compaction import rolling_compaction_options, worker_rolling_policy
@@ -5321,6 +5322,12 @@ class ToolDispatcher:
                         # re-validates the shared scope at admission.
                         await receipts.authorize_idle_provider_retry(cursor)
                         continue
+                if (worker_turn and completion and not (completion.get("stream") or completion.get("tool_stream"))
+                        and receipts.recoverable_provider_attempt
+                        and (provider_failure_metadata(exc) or {}).get("kind") == "transport_timeout"):
+                    raise UnsettledTurn(
+                        "provider_outcome_unknown", "The buffered provider request timed out without a verified reply",
+                    ) from exc
                 raise
 
     async def _review_notice_input(self, receipts, step, jobs, options, *, result_reader=False):

@@ -467,6 +467,62 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
+def test_buffered_provider_timeout_keeps_worker_feedback_for_an_authorized_retry(tmp_path):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Archived evidence.\n")
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            assert not body["stream"]
+            request = len(self.requests)
+            if request == 1:
+                return "read", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            call, feedback = replacement.native_feedback(body["messages"], "read")
+            assert call == ("call", "read_file_lines")
+            assert json.loads(feedback[1])["lines"] == ["1|Archived evidence."]
+            if not self.held.is_set():
+                def hold():
+                    self.held.set()
+                    self.release.wait(30)
+                    return "Reply arrived after timeout. GOAL_COMPLETE"
+                return hold
+            return "Recovered the archived evidence. GOAL_COMPLETE"
+
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            '[providers.deepseek]\n', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\ntimeout=2\n',
+        ).replace('thinking="disabled"\n', ''))
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args, status=0):
+            code, expired, output, error = replacement.invoke(cli, [*flags[:2], "swarm", *args], env, workspace, 45)
+            assert code == status and not expired and not script.failures, (output, error, script.failures)
+            return json.loads(output)
+
+        try:
+            report = run("run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}")
+            [member] = report["members"]
+            assert member["state"] == "failed" and member["result"]["recovery_state"] == "provider_outcome_unknown"
+            assert script.held.is_set() and len(script.requests) == 2
+            batch = report["batch_id"]
+            [choice] = run("recovery", batch)["workers"]
+            assert choice["action"] == "resume" and "saved reply" in choice["reason"]
+            observed = run("resume", batch, "--generation", "1", "--member", "1", status=1)
+            assert observed["members"][0]["state"] == "failed" and len(script.requests) == 2
+            recovered = run("resume", batch, "--generation", str(observed["generation"]), "--member", "1",
+                            "--retry-unknown")
+            [settled] = recovered["members"]
+            assert settled["state"] == "completed" and settled["result"]["summary"] == "Recovered the archived evidence."
+            assert len(script.requests) == 3
+        finally:
+            script.release.set()
+
+
 @pytest.mark.parametrize(("committed", "paths", "compare", "together", "unstaged", "legacy"), [
     (False, ("alpha", "beta"), False, False, False, False), (True, ("alpha", "beta"), False, False, False, False),
     (False, ("alpha",), False, False, False, False), (True, ("alpha",), True, False, False, False),
