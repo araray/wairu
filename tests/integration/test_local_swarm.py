@@ -28,6 +28,29 @@ def test_expansion_is_literal_and_accepts_128():
     assert expand_swarm_prompts("Review", "Review {{item}}", items)[-1] == "Review {{item}}"
 
 
+async def test_invalid_swarm_proposal_returns_missing_field_before_approval(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    approve = AsyncMock(return_value=True)
+    parent = ToolDispatcher(None, "parent", approval_callback=approve)
+    plugin = SubagentsPlugin({"max_parallel": 2})
+    await plugin.initialize()
+    plugin.configure_parent(dispatcher=parent)
+    swarm = LocalSwarm(parent, plugin)
+    parent.add_source(swarm)
+    repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+    await repl.handle("/swarm on")
+    [definition] = swarm.get_tool_definitions()
+    pending = []
+    executed = []
+    [outcome] = await parent._execute_tool_round(
+        [{"id": "malformed", "name": "agent_swarm", "arguments": {"description": "Review", "items": ["a", "b"]}}],
+        [(definition, swarm)], pending_approvals=pending, tools_executed=executed,
+    )
+    assert outcome["error_code"] == "invalid_args" and "Supply prompt_template" in outcome["error"]
+    approve.assert_not_awaited()
+    assert not pending and not executed
+
+
 class ReviewProvider:
     def __init__(self, slow=False):
         self.raw = {}

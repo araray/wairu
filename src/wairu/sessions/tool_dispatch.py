@@ -6659,6 +6659,8 @@ class ToolDispatcher:
         entries).  Extracted verbatim from :meth:`run_turn` so the SF-1
         moderation seam can skip it wholesale on a BLOCK.
         """
+        from wairu.plugins.swarm import LocalSwarm
+
         round_results: list[dict[str, Any]] = []
         recorder = self._recorder
         for call in tool_calls:
@@ -6747,6 +6749,23 @@ class ToolDispatcher:
                         continue
 
             proposed_arguments = _lexical_search_arguments(tool_def, call["arguments"])
+            if name == "agent_swarm" and type(tool_source) is LocalSwarm:
+                try:
+                    validate_tool_arguments(proposed_arguments, tool_argument_schema(tool_def), label=name,
+                                            schema_limits=True, schema_fields=True)
+                except ValueError as exc:
+                    message = str(exc)
+                    if isinstance(exc, _ArgumentSchemaError):
+                        missing = [".".join(map(str, item["path"])) for item in exc.violations
+                                   if item["rule"] == "required"]
+                        if missing:
+                            message += ". Supply " + ", ".join(missing) + "."
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    await self._emit_tool_activity(name, call["arguments"], "error")
+                    round_results.append({"tool_name": name, "call_id": call["id"],
+                                          **tool_failure("invalid_args", message)})
+                    continue
             council_review = None
             if type(tool_source) is LocalCouncilConsult:
                 try:
@@ -7193,8 +7212,6 @@ class ToolDispatcher:
                 continue
             recorded_swarm = None
             if receipts and receipts.opened.get("swarm_scope") and not has_tool_hooks and call["name"] == "agent_swarm":
-                from wairu.plugins.swarm import LocalSwarm
-
                 if type(tool_source) is LocalSwarm:
                     if tool_source.recorded_scope() != receipts.opened["swarm_scope"]:
                         raise UnsettledTurn("contract_changed", "The recorded swarm grant changed before dispatch")
