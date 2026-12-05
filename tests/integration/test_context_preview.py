@@ -357,6 +357,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
     from replacement_interactive import Peer
 
     import wairu
+    from wairu.sessions.saved_text_reads import COMPACT_FILE_FEEDBACK_POLICY
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -496,7 +497,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             assert db.execute("SELECT count(*) FROM events WHERE kind='turn.closed'").fetchone() == (2,)
             openings = db.execute("SELECT body FROM events WHERE kind='turn.opened'").fetchall()
             assert [json.loads(body).get("tool_schema_budget", 0) for (body,) in openings] == [schema_budget] * 2
-            assert [json.loads(body).get("offload_file_feedback", False) for (body,) in openings] == [offload_file] * 2
+            expected_policy = COMPACT_FILE_FEEDBACK_POLICY if offload_file else False
+            assert [json.loads(body).get("offload_file_feedback", False) for (body,) in openings] == [expected_policy] * 2
             assert db.execute("SELECT count(*) FROM events WHERE kind='feedback.offloaded'").fetchone() == (int(offload_file),)
         assert not (journal.parent / "traces").exists()
         assert not calls.exists() and not script.failures
