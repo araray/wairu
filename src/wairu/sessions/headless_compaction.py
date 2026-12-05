@@ -450,13 +450,14 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     sources = covered[len(base.source_message_ids):] if base else covered
     coalesce = policy.get("coalesce_worktree_history", False)
     prior_sources = covered[:len(base.source_message_ids)] if base else ()
-    exact_pages = None
+    exact_pages = covered_pages = None
     if checkout is not None:
         from wairu.sessions.worktree_read_context import active_worktree_read_pages
 
-        exact_pages = await asyncio.to_thread(
-            active_worktree_read_pages, checkout, [*(messages if opening else messages[:-1]), *extras], {m.id for m in sources},
+        covered_pages = await asyncio.to_thread(
+            active_worktree_read_pages, checkout, [*(messages if opening else messages[:-1]), *extras], set(ids),
         )
+        exact_pages = {m.id: covered_pages[m.id] for m in sources if m.id in covered_pages}
     text_policy = not worker and saved_text_reads_enabled(policy)
     matched_reads = {}
     retained_pages = frozenset()
@@ -480,21 +481,26 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
     alias_repeats = not worker and byte_policy
 
-    async def attempt(alias_repeated_user_text, omit_tool_roles=False, archive=False, sizes=None, budget=None):
+    async def attempt(alias_repeated_user_text, omit_tool_roles=False, archive=False, sizes=None, budget=None,
+                      refresh_prefix=False):
         declined = "compaction_unavailable"
         fallback = None
+        if refresh_prefix:
+            earlier_text, selected, earlier_sources, pages = "", covered, (), covered_pages
+        else:
+            earlier_text, selected, earlier_sources, pages = prefix, sources, prior_sources, exact_pages
         # The archive rendering ignores optional excerpt sizes, so it is tried
         # once instead of repeating equivalent archive candidates.
         for (head_chars, tail_chars), line_evidence in product(sizes or excerpt_sizes, line_formats):
-            text_roster = [matched_reads[msg.id] for msg in sources
+            text_roster = [matched_reads[msg.id] for msg in selected
                            if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
             try:
                 text, excerpts = await asyncio.to_thread(
-                    _archive_extract if archive else _literal_extract, sources,
-                    budget if budget is not None else MAX_HANDOFF_BYTES - len(prefix.encode()),
+                    _archive_extract if archive else _literal_extract, selected,
+                    budget if budget is not None else MAX_HANDOFF_BYTES - len(earlier_text.encode()),
                     head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
-                    worktree_read_pages=exact_pages,
-                    coalesce_worktree_history=coalesce, prior_sources=prior_sources,
+                    worktree_read_pages=pages,
+                    coalesce_worktree_history=coalesce, prior_sources=earlier_sources,
                     alias_repeated_user_text=alias_repeated_user_text,
                     omit_tool_roles=omit_tool_roles,
                     saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
@@ -502,10 +508,10 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
                     required_check=check_annotation,
                 )
-                cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
+                cut = {"source_ids": ids, "source_digest": digest, "text": earlier_text + text}
                 if worker:
                     cut["retain_assignment"] = retain_assignment
-                if exact_pages is not None:
+                if pages is not None:
                     cut["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
                 if text_policy:
                     cut["saved_text_reads"] = text_roster
@@ -533,6 +539,14 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return fallback, declined
 
     decision, declined = await attempt(False)
+    remaining_pressure = decision["after_tokens"] if decision else before["tokens"]
+    if worker and tokenizer_window is not None and remaining_pressure >= tokenizer_window:
+        # An inherited handoff can take most of a slot after several worker
+        # iterations. Re-render its bound occurrences with shorter optional
+        # excerpts while keeping exact user instructions and current feedback.
+        if refreshed := (await attempt(False, sizes=((8, 16), (0, 0)), refresh_prefix=True))[0]:
+            if decision is None or refreshed["after_tokens"] < decision["after_tokens"]:
+                return refreshed
     if decision is None and alias_repeats:
         # Repeated exact user text can keep the literal handoff over the hard cap.
         # Retry by aliasing later occurrences to an earlier one with the same text.

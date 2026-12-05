@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from llmcore.context.history_handoff import HistoryHandoff, history_handoff_digest
 from llmcore.models import ChatSession, Message, Role
 
 from wairu.sessions.coding_handoff import _literal_extract
@@ -135,3 +136,45 @@ def test_new_worktree_policy_keeps_old_rolling_admissions_readable():
         assert rolling.get("coalesce_worktree_history", False) is (policy == current)
     reader = worker_rolling_policy({"compaction": current, "worker": {}})
     assert "coalesce_worktree_history" not in reader and "preserve_worktree_reads" not in reader
+
+
+@pytest.mark.asyncio
+async def test_worker_refreshes_an_inherited_handoff_that_fills_the_provider_window():
+    task = "Apply the approved patch."
+    historical = Message(role=Role.USER, content="Keep the earlier acceptance conditions.")
+    old_answer = Message(role=Role.ASSISTANT, content="Previous source analysis. " * 100)
+    assignment = Message(role=Role.USER, content=task)
+    critique = Message(role=Role.ASSISTANT, content="Recent source analysis. " * 100)
+    pending = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+        "id": "current", "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
+    }])
+    current_result = Message(role=Role.TOOL, content="Current exact lines", tool_call_id="current")
+    inherited = [historical, old_answer]
+    covered = [*inherited, assignment, critique]
+    session = ChatSession(name="Continued worker", messages=[*covered, pending])
+    prior = HistoryHandoff(
+        source_message_ids=tuple(message.id for message in inherited),
+        source_digest=history_handoff_digest(inherited),
+        text="The inherited rendering is too large.",
+    )
+    policy = worker_compaction_policy({"auto": "literal", "keep_recent": 1, "rolling_threshold_tokens": 7800,
+                                       "rolling_tokenizer": "provider"})
+    rolling = worker_rolling_policy({"compaction": policy})
+    options = {"extra_messages": [pending, current_result], "history_handoff": prior}
+
+    async def measure(messages):
+        assert messages.count(pending) == 1 and current_result in messages
+        text = "\n".join(message.content for message in messages)
+        if prior.text not in text:
+            assert historical.content in text and task in text
+            return SimpleNamespace(input_tokens=9100, context_window=32768)
+        tokens = 33411 if critique in messages else 33000
+        return SimpleNamespace(input_tokens=tokens, context_window=32768)
+
+    cut = await _prepare_cut(session, rolling, None, task, "Continue.", options, worker=True, native_tokenizer=measure)
+    assert cut["before_tokens"] == 33411 and cut["after_tokens"] == 9100
+    assert cut["source_ids"] == [message.id for message in covered]
+    assert cut["source_digest"] == history_handoff_digest(covered)
+    assert cut["retain_assignment"] is True
+    assert prior.text not in cut["text"]
+    assert valid_rolling_cut({**cut, "step": 2, "store": "a" * 64}, rolling, None, worker=True)
