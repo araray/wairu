@@ -1293,8 +1293,8 @@ async def deliberate(
                 preview["ballot_instructions"] = system
             if expected_roster is not None and preview["sha256"] != expected_roster:
                 raise CouncilRosterChanged(
-                    "Preview the roster again.\nThe voting order or knowledge differs, or a route, destination, "
-                    "role, price, output limit, transport, quorum or citation policy changed."
+                    "Preview the roster again.\nThe voting order or knowledge differs, the quorum changed, or a route, "
+                    "destination, role, price, output limit, transport or citation policy changed."
                 )
         elif preset or owner_review or roles or has_effort:
             live_efforts = await council_effort_catalogs(

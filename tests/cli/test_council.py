@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from wairu.cli.commands import print_cmd
 from wairu.cli.main import app
+from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS
 
 
 class Provider:
@@ -1200,7 +1201,7 @@ def test_invalid_moderation_discards_the_entire_agenda(tmp_path, monkeypatch, in
 
 @pytest.mark.parametrize("flags", [
     ["--facilitator", "p/mod"], ["--max-rounds", "2", "--facilitator", "missing-model"],
-    ["--question", "another question"], ["--max-rounds", "9", "--facilitator", "p/mod"],
+    ["--question", "another question"], ["--max-rounds", str(MAX_COUNCIL_ROUNDS + 1), "--facilitator", "p/mod"],
 ])
 def test_moderation_preflight_makes_no_request(tmp_path, monkeypatch, flags):
     run, provider = run_council(tmp_path, monkeypatch, SEATS, {}, *flags)
