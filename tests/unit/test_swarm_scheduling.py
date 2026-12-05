@@ -4,6 +4,7 @@ import asyncio
 import multiprocessing as mp
 import signal
 import sqlite3
+import threading
 import uuid
 from contextlib import ExitStack
 from dataclasses import replace
@@ -107,6 +108,72 @@ def test_route_limit_does_not_clear_throttle_and_controls_probes(tmp_path):
         assert scheduler.poll(token, owner, *route) == 0
         scheduler.finish(token, "completed")
         assert scheduler.route_limits()[0]["capacity"] == expected
+
+
+def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    route = ("primary", "model")
+    scheduler.set_route_limit(*route, 1)
+    with ExitStack() as stack:
+        first = JournalWriter(journal, "repo", "parent", "swarm")
+        other = JournalWriter(journal, "repo", "parent", "swarm")
+        for batch in (first, other):
+            stack.enter_context(batch.claim())
+            scheduler.start_generation(batch.id, 1)
+        owner = scheduler.bind(first.id, 1, 1, 1200)
+        foreign = scheduler.bind(other.id, 1, 1, 1200)
+        assert scheduler.poll("active", owner, *route) == 0
+        assert scheduler.poll("older", owner, *route) > 0
+        assert scheduler.poll("younger", owner, *route) > 0
+        assert scheduler.poll("foreign", foreign, *route) > 0
+        assert scheduler.waits_in_generation("older", owner, *route)
+        assert scheduler.waits_in_generation("younger", owner, *route)
+        assert not scheduler.waits_in_generation("foreign", foreign, *route)
+        scheduler.finish("active", "completed")
+        assert not scheduler.waits_in_generation("older", owner, *route)
+        assert scheduler.waits_in_generation("younger", owner, *route)
+        assert scheduler.poll("older", owner, *route) == 0
+
+
+@pytest.mark.asyncio
+async def test_same_generation_waiter_practices_read_only_wait_before_repoll(tmp_path, monkeypatch):
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "repo")
+    route = ("primary", "model")
+    scheduler.set_route_limit(*route, 1)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    first = scheduler.bind(batch, 1, 1, scheduler.clock() + 20)
+    second = scheduler.bind(batch, 1, 2, scheduler.clock() + 20)
+    reads = threading.Event()
+    writes = []
+    poll = scheduler.poll
+    check = scheduler.waits_in_generation
+
+    def track_write(token, owner, provider, model):
+        if owner is second:
+            writes.append(token)
+        return poll(token, owner, provider, model)
+
+    def track_wait(token, owner, provider, model):
+        blocked = check(token, owner, provider, model)
+        if owner is second and blocked:
+            reads.set()
+        return blocked
+
+    monkeypatch.setattr(scheduler, "poll", track_write)
+    monkeypatch.setattr(scheduler, "waits_in_generation", track_wait)
+
+    async def run_second():
+        async with second.slot(*route):
+            return True
+
+    async with first.slot(*route):
+        waiting = asyncio.create_task(run_second())
+        assert await asyncio.to_thread(reads.wait, 5)
+        assert len(writes) == 1 and not waiting.done()
+    assert await asyncio.wait_for(waiting, timeout=5)
+    assert len(writes) == 2 and writes[0] == writes[1]
 
 
 @pytest.mark.asyncio

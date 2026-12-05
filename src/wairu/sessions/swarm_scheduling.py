@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from sqlite3 import SQLITE_BUSY, Connection, OperationalError
 from typing import Callable
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
 from wairu.sessions.swarm_capacity import (
     ACCOUNT_SCOPE,
@@ -226,6 +226,34 @@ class RouteScheduler:
                     )
             except CoordinatorBusy:
                 continue
+
+    def waits_in_generation(self, token, owner, provider, model) -> bool:
+        """Use a snapshot to defer an already queued, locally blocked ticket."""
+        if owner.shared_only or self.clock() >= owner.deadline:
+            return False
+        try:
+            with self.journal.transaction(timeout=0) as db:
+                blockers = db.execute(
+                    """SELECT r.capacity,
+                    SUM(s.state='active') AS active, SUM(s.state='queued') AS older,
+                    SUM(s.batch!=t.batch OR s.generation!=t.generation) AS elsewhere
+                    FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
+                    JOIN swarm_slots s ON (s.workspace,s.provider,s.model)=(t.workspace,t.provider,t.model)
+                    AND (s.state='active' OR (s.state='queued' AND s.seq<t.seq))
+                    WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
+                    AND t.batch=? AND t.generation=? AND t.state='queued'
+                    AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
+                    WHERE batch=t.batch AND member=t.member AND generation<=t.generation)
+                    GROUP BY r.capacity""",
+                    (token, self.workspace, provider, model, owner.batch, owner.generation),
+                ).fetchone()
+        except OperationalError as exc:
+            if not _is_contention(exc):
+                raise
+            return False
+        # Keep lease recovery on the transactional path for other generations.
+        return bool(blockers and not blockers["elsewhere"]
+                    and (blockers["older"] or blockers["active"] >= blockers["capacity"]))
 
     def poll(self, token, owner, provider, model) -> float | None:
         """Return the wait in seconds or zero after atomically claiming a slot."""
@@ -506,6 +534,9 @@ class MemberSchedule:
                 if delay == 0:
                     break
                 await asyncio.sleep(delay)
+                if delay <= POLL_SECONDS:
+                    while await asyncio.to_thread(self.scheduler.waits_in_generation, token, self, provider, model):
+                        await asyncio.sleep(POLL_SECONDS)
             self._throttled_error = None
             yield
             state = "completed"
