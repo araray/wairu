@@ -39,6 +39,8 @@ import math
 import os
 import stat
 from collections import Counter, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar, Literal
@@ -91,6 +93,7 @@ _SEARCH_SECONDS = 30.0
 READ_FILE_RANGES = "read_file_ranges"
 _RANGE_COUNT_LIMIT = 4
 _RANGE_CHAR_LIMIT = 4096
+_SYMBOL_SUGGESTIONS = ContextVar("symbol_suggestions", default=True)
 _DEPENDENCY_DIRS = frozenset({
     ".venv", "venv", "node_modules", "__pycache__", ".tox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 })
@@ -281,6 +284,49 @@ def _reader_rows_for_byte_span(payload: bytes, start_byte: int, end_byte: int) -
     if last_break_end and last_break_end == len(end_prefix):
         rows -= 1
     return start, rows
+
+
+@contextmanager
+def symbol_suggestion_scope(enabled: bool):
+    """Keep the original missing-symbol behavior for earlier recorded turns."""
+    token = _SYMBOL_SUGGESTIONS.set(enabled)
+    try:
+        yield
+    finally:
+        _SYMBOL_SUGGESTIONS.reset(token)
+
+
+def _symbol_span(entry, span_for):
+    try:
+        start, end = span_for(entry)
+    except ValueError:
+        start = end = None
+    result = {"qualified_name": entry.qualified_name, "start_line": start, "end_line": end}
+    if (selector := getattr(entry, "selector", None)) and len(selector) <= 256:
+        result["selector"] = selector
+    return result
+
+
+def _missing_symbol(entries, symbol, label, span_for, revision, budget):
+    error = {"error": f"The {label} symbol {symbol!r} was not found.", "code": "symbol_not_found"}
+    if not _SYMBOL_SUGGESTIONS.get():
+        return error
+    try:
+        from semantiscan.analysis import suggest_declarations
+    except ImportError:
+        return error
+    suggestions = []
+    for entry in suggest_declarations(entries, symbol, checkpoint=budget.check):
+        span = _symbol_span(entry, span_for)
+        if span["start_line"] is not None:
+            suggestions.append(span)
+        budget.check()
+    if suggestions:
+        error.update(
+            suggestions=suggestions, revision=revision,
+            guidance="Retry with a suggested selector or qualified_name as symbol and this revision as expected_revision.",
+        )
+    return error
 
 
 def _python_structure_available() -> bool:
@@ -980,7 +1026,8 @@ class FilesPlugin(WairuPlugin):
             return self._locate_cpp_file_symbol(resolved, payload, symbol, revision, budget)
         return self._locate_ecmascript_file_symbol(resolved, payload, symbol, revision, budget)
 
-    def _selected_symbol(self, entries, symbol: str, *, label: str, span_for, revision: str = "") -> dict[str, Any]:
+    def _selected_symbol(self, entries, symbol: str, *, label: str, span_for, revision: str,
+                         budget: SearchBudget, pin_ambiguity: bool = False) -> dict[str, Any]:
         """Shared match, ambiguity and not-found selection over declaration entries.
 
         ``span_for`` adapts an entry to reader rows; Python maps ast lines while
@@ -994,24 +1041,12 @@ class FilesPlugin(WairuPlugin):
         matches = [entry for entry in entries
                    if symbol in (entry.name, entry.qualified_name, getattr(entry, "selector", None))]
         if not matches:
-            return {"error": f"The {label} symbol {symbol!r} was not found.", "code": "symbol_not_found"}
+            return _missing_symbol(entries, symbol, label, span_for, revision, budget)
         if len(matches) > 1:
-            spans = []
-            for entry in matches[:4]:
-                try:
-                    start, end = span_for(entry)
-                except ValueError:
-                    start = end = None
-                match = {"qualified_name": entry.qualified_name, "start_line": start,
-                         "end_line": end}
-                selector = getattr(entry, "selector", None)
-                if selector and len(selector) <= 256:
-                    match["selector"] = selector
-                spans.append(match)
             ambiguity = {"error": f"The {label} symbol {symbol!r} matches more than one declaration."
                                   " Retry with the exact qualified name or a returned overload selector.",
-                         "code": "symbol_ambiguous", "matches": spans}
-            if revision:
+                         "code": "symbol_ambiguous", "matches": [_symbol_span(entry, span_for) for entry in matches[:4]]}
+            if pin_ambiguity:
                 ambiguity["revision"] = revision
             return ambiguity
         found = matches[0]
@@ -1051,7 +1086,7 @@ class FilesPlugin(WairuPlugin):
                     "code": "symbol_parse_failed"}
         budget.check()
         selected = self._selected_symbol(
-            entries, symbol, label="Python",
+            entries, symbol, label="Python", revision=revision, budget=budget,
             span_for=lambda row: _reader_lines_for_ast_span(source, row.start_line, row.end_line),
         )
         return selected if "error" in selected else {**selected, "revision": revision}
@@ -1077,7 +1112,7 @@ class FilesPlugin(WairuPlugin):
                     "code": "symbol_parse_failed"}
         budget.check()
         selected = self._selected_symbol(
-            entries, symbol, label="C++", revision=revision,
+            entries, symbol, label="C++", revision=revision, budget=budget, pin_ambiguity=True,
             span_for=lambda row: _reader_rows_for_byte_span(payload, row.start_byte, row.end_byte),
         )
         return selected if "error" in selected else {**selected, "revision": revision}
@@ -1111,7 +1146,7 @@ class FilesPlugin(WairuPlugin):
                     "code": "symbol_parse_failed"}
         budget.check()
         selected = self._selected_symbol(
-            entries, symbol, label=label,
+            entries, symbol, label=label, revision=revision, budget=budget,
             span_for=lambda row: _reader_rows_for_byte_span(payload, row.start_byte, row.end_byte),
         )
         return selected if "error" in selected else {**selected, "revision": revision}

@@ -159,7 +159,7 @@ from wairu.sessions.tool_outcomes import (
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
     PYTEST_FAILURE_DETAILS_POLICIES,
-    VERIFIER_ONLY_SHELL_POLICY,
+    VERIFIER_ONLY_SHELL_POLICIES,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
@@ -699,7 +699,7 @@ class CodingReceipts(JournalWriter):
             version = body.get("version")
             if "verifier_only_run_command" in body and (
                 version not in RESERVED_CHECK_TURN_VERSIONS
-                or body.get("host_tool_validation") != VERIFIER_ONLY_SHELL_POLICY
+                or body.get("host_tool_validation") not in VERIFIER_ONLY_SHELL_POLICIES
                 or body["verifier_only_run_command"] is not True or not valid_check_command(body.get("required_check"))
             ):
                 raise ValueError("Invalid verifier-only run_command policy")

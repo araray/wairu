@@ -229,6 +229,7 @@ from wairu.sessions.tool_outcomes import (
     SHELL_TEST_RETRY_POLICIES,
     SHELL_WORKSPACE_FEEDBACK_POLICIES,
     SHELL_WORKSPACE_PATH_POLICIES,
+    SYMBOL_SUGGESTION_POLICY,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
     TOOL_SCHEMA_FIELD_POLICIES,
@@ -3212,6 +3213,7 @@ class ToolDispatcher:
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
+        from wairu.plugins.builtin.files import symbol_suggestion_scope
         from wairu.sessions.required_check import (
             CHECK_FINISH_PROMPT,
             CHECK_REMINDER_PROMPT,
@@ -4459,10 +4461,14 @@ class ToolDispatcher:
                 "tools_executed": tools_executed,
                 "pending_approvals": pending_approvals,
             }
-            with provider_tool_scope(
-                tool_route, guarded=self._spend_guard is not None,
-                observe_usage=lambda name, usage: self._record_usage(usage, provider_tool=name),
-            ), read_path_hint_scope(self.coding_loop and host_validation_policy in WORKSPACE_PATH_POLICIES):
+            with (
+                provider_tool_scope(
+                    tool_route, guarded=self._spend_guard is not None,
+                    observe_usage=lambda name, usage: self._record_usage(usage, provider_tool=name),
+                ),
+                read_path_hint_scope(self.coding_loop and host_validation_policy in WORKSPACE_PATH_POLICIES),
+                symbol_suggestion_scope(host_validation_policy == SYMBOL_SUGGESTION_POLICY),
+            ):
                 round_results = await self._run_tool_step(
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,

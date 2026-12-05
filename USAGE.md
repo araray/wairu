@@ -3875,6 +3875,11 @@ result includes `anchor_line` and the revision used to read its context.
 Repeated text returns `anchor_ambiguous` with the first two locations. Anchor
 search uses the native search limit of 5,000,000 bytes per file.
 
+For a named `symbol` range, a missing declaration can include suggestions
+from the same file. Retry with the returned `selector` or `qualified_name`
+as `symbol` and copy `revision` into `expected_revision`. A revision error
+means the lookup must be refreshed before using those coordinates.
+
 The native reader scans the file in 64 KiB blocks. A short selection in a large file
 uses bounded memory and still reads through EOF to count lines and verify the
 complete revision. If the file changes during the scan, the tool returns an

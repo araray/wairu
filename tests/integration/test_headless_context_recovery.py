@@ -956,6 +956,104 @@ next_main()
         assert (workspace / "checks").read_text() == "called\n" * 2 and not (workspace / "unauthorized").exists()
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["suggestions", "previous-policy"])
+def test_missing_symbol_recovers_its_exact_candidate_and_revision(tmp_path, legacy):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("tree_sitter_cpp")
+    pytest.importorskip("semantiscan.analysis.symbol_suggestions")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "engine.cpp"
+    source.write_text("namespace chess { class Position { public: int make(int value) const; };\n"
+                      "int Position::make(int value) const { return value + 1; }\n"
+                      "struct Game { int make_move(int value) { return value; } }; }\n")
+    query = {"path": source.name, "symbol": "Position::make_move"}
+    selector = "chess::Position::make(int value) const"
+    exact = {**query, "symbol": selector}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            if request == 1:
+                return "lookup", "read_file_ranges", {"ranges": [query]}
+            if request == 2:
+                _, feedback = fixture.native_feedback(body["messages"], "lookup")
+                [result] = json.loads(feedback[1])["results"]
+                assert result["code"] == "symbol_not_found"
+                if legacy:
+                    assert set(result) == {"error", "code"}
+                    return "The exact spelling was absent."
+                [hint] = result["suggestions"]
+                assert hint == {"selector": selector, "qualified_name": "chess::Position::make", "start_line": 2, "end_line": 2}
+                assert "expected_revision" in result["guidance"]
+                return "stale", "read_file_ranges", {"ranges": [{**exact, "expected_revision": result["revision"]}]}
+            if request == 3:
+                _, feedback = fixture.native_feedback(body["messages"], "stale")
+                [error] = json.loads(feedback[1])["results"]
+                assert "revision changed" in error["error"] and "lines" not in error
+                return "current", "read_file_ranges", {"ranges": [exact]}
+            assert request == 4
+            _, feedback = fixture.native_feedback(body["messages"], "current")
+            [result] = json.loads(feedback[1])["results"]
+            assert result["symbol"]["selector"] == selector and "value + 1" in result["lines"][0]
+            return "Opened the current declaration."
+
+    cut = """
+import os
+import signal
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.tool_outcomes import VERIFIER_ONLY_SHELL_POLICY
+if os.environ.get('REPLAY_PREVIOUS_HOST') == '1':
+    print_cmd.HOST_TOOL_VALIDATION_POLICY = VERIFIER_ONLY_SHELL_POLICY
+original = CodingReceipts.add_call
+async def after_result(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and wire_id == 'lookup':
+        os.kill(os.getpid(), signal.SIGKILL)
+CodingReceipts.add_call = after_result
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["REPLAY_PREVIOUS_HOST"] = str(int(legacy))
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + "\n[wairu.plugins.files]\nbatch_reads=true\n")
+        common = [*flags[:2], "--output-format", "jsonl", "--model", f"deepseek:{fixture.MODEL}",
+                  "--allowed-tools", "read_file_ranges"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *common, "--record-turn", "-p", "Find the position move implementation."],
+            env, workspace, 45,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (stdout, stderr, script.failures)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        key = turn.call_key(0, "lookup")
+        save = turn.result_sequences[key]
+        assert ("suggestions" in turn.results[key]["result"]["result"]["results"][0]) is not legacy
+        with source.open("a") as output:
+            output.write("// New source revision after the process cut.\n")
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 65)
+        assert code == 0 and not expired and not script.failures and len(script.requests) == (2 if legacy else 4), (
+            stdout, stderr, script.failures,
+        )
+        turn.load()
+        assert turn.result_sequences[key] == save
+
+
 @pytest.mark.parametrize(("reopen", "reader"), [
     (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
 ], ids=["live-only", "whole-file", "numbered-page"])
