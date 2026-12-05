@@ -152,6 +152,7 @@ from wairu.sessions.swarm_index import INDEX_READER
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
+from wairu.sessions.private_council import admission_from_scope, council_effect
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
@@ -877,6 +878,12 @@ class CodingReceipts(JournalWriter):
                 validate_headless_swarm_scope(body["swarm_scope"], body.get("budget_id"), body.get("pool_name"))
             elif any(field in body for field in ("swarm_profile", "swarm_scope")):
                 raise ValueError("Unsupported recorded swarm scope")
+            if "private_council_scope" in body and (
+                self.stream_category != "coding" or version not in _INTERACTIVE_VERSIONS
+                or admission_from_scope(body["private_council_scope"]).session_id != body.get("parent_session")
+                or (self.parent and self.parent != body["parent_session"])
+            ):
+                raise ValueError("Invalid recorded private Council scope")
             if version not in (
                 1, CODING_RECEIPT_VERSION, *STRUCTURED_CODING_VERSIONS.values(),
                 *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS,
@@ -2076,6 +2083,15 @@ class CodingReceipts(JournalWriter):
                 elif (request.get("tool") not in MUTATING_FILE_TOOLS or approval.get("file") != request.get("file")
                       or not valid_single_editor_offer(offer, approval)):
                     raise ValueError("Invalid recorded editor handoff")
+            if isinstance(proof, dict) and "private_council" in proof:
+                step = body.get("step")
+                call = next((entry for entry in self.steps.get(step, {}).get("calls", ())
+                             if entry["id"] == body["call_id"] and entry["name"] == "agent_council"), None)
+                scope = self.opened.get("private_council_scope")
+                if (not self.interactive or not scope or call is None or key in self.effects or key in self.results
+                        or not (scope["automatic"] or self.approvals.get(key, {}).get("approved") is True)
+                        or proof != {"private_council": council_effect(self, step, call)}):
+                    raise ValueError("Invalid recorded private Council invocation")
             if isinstance(proof, dict) and "swarm" in proof:
                 effect = proof["swarm"]
                 call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
@@ -4215,6 +4231,8 @@ class CodingReceipts(JournalWriter):
                 proof = self.effects.get(key, {}).get("proof") or {}
                 if swarm := proof.get("swarm"):
                     item["swarm_batch"] = swarm["batch"]
+                if private_council := proof.get("private_council"):
+                    item["private_council"] = private_council["child"]
                 if program := proof.get("program"):
                     item["program_workflow"] = program["workflow"]
                 if offer := proof.get("editor_handoff"):

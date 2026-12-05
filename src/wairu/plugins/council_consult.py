@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -57,6 +57,9 @@ class CouncilConsultAdmission:
 
 
 CouncilConsult = Callable[[CouncilConsultAdmission, str, tuple[str, ...]], Awaitable[dict]]
+RecordedCouncilConsult = Callable[
+    [CouncilConsultAdmission, str, tuple[str, ...], dict, Callable[[], bool]], Awaitable[dict]
+]
 
 
 class LocalCouncilConsult:
@@ -75,13 +78,16 @@ class LocalCouncilConsult:
         *,
         session_id: str,
         admission: CouncilConsultAdmission | None,
-        consult: CouncilConsult,
+        consult: CouncilConsult | None,
         clock: Callable[[], float] = monotonic,
+        recorded_consult: RecordedCouncilConsult | None = None,
     ) -> None:
         self._session_id = session_id
         self._admission = admission
         self._consult = consult
         self._clock = clock
+        self._recorded_consult = recorded_consult
+        self._recovery_only = False
         self._activation_id = uuid4().hex
         self._lock = Lock()
         self._revoked = False
@@ -97,6 +103,26 @@ class LocalCouncilConsult:
         """Identity of this live grant for recorded tool policy checks."""
         return self._activation_id
 
+    def recorded_scope(self) -> dict | None:
+        with self._lock:
+            admission = self._live_admission()
+            if not self._recorded_consult or not admission or self._in_flight or len(self._requests) >= admission.max_calls:
+                return None
+            scope = asdict(admission)
+            scope.pop("expires_at")
+            return {"activation": self.activation_id, **scope}
+
+    @classmethod
+    def recovery_catalog(cls, scope):
+        """Reproduce the original tool schema for replay without granting new calls."""
+        from wairu.sessions.private_council import admission_from_scope
+
+        admission = admission_from_scope(scope)
+        source = cls(session_id=admission.session_id, admission=admission, consult=None)
+        source._activation_id = scope["activation"]
+        source._recovery_only = True
+        return source
+
     @property
     def remaining_calls(self) -> int:
         with self._lock:
@@ -110,7 +136,7 @@ class LocalCouncilConsult:
 
     def _live_admission(self) -> CouncilConsultAdmission | None:
         admission = self._admission
-        if (self._revoked or admission is None or admission.session_id != self._session_id
+        if (self._recovery_only or self._revoked or admission is None or admission.session_id != self._session_id
                 or self._clock() >= admission.expires_at):
             return None
         return admission
@@ -118,15 +144,17 @@ class LocalCouncilConsult:
     def review_arguments(self, arguments: dict[str, Any]) -> dict:
         """Show the owner the exact brief and the bound spending scope."""
         with self._lock:
-            if (admission := self._live_admission()) is None:
+            if (admission := self._live_admission()) is None or len(self._requests) >= admission.max_calls:
                 raise ValueError("No live Council consultation is available for this session.")
             question, options = _parse_arguments(arguments, admission)
+            if contract_digest({"question": question, "options": sorted(options)}) in self._requests:
+                raise ValueError("This consultation already used its admitted request.")
             return {"question": question, "options": list(options), "budget": admission.budget_id,
                     "roster": admission.roster_sha256}
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
         with self._lock:
-            admission = self._live_admission()
+            admission = self._admission if self._recovery_only else self._live_admission()
             if admission is None or self._in_flight or len(self._requests) >= admission.max_calls:
                 return []
         return [ToolDefinition(
@@ -156,7 +184,7 @@ class LocalCouncilConsult:
     async def _invoke(self, question: str, options: list[str]) -> dict:
         return await self.execute(COUNCIL_CONSULT_TOOL, {"question": question, "options": options})
 
-    async def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict:
+    async def execute(self, tool_name: str, arguments: dict[str, Any], *, effect=None) -> dict:
         if tool_name != COUNCIL_CONSULT_TOOL:
             raise LookupError("Unknown Council consultation tool.")
         with self._lock:
@@ -165,6 +193,8 @@ class LocalCouncilConsult:
                 raise LookupError("No live Council consultation is available for this session.")
             if self._in_flight:
                 raise RuntimeError("A Council consultation is already in progress.")
+            if effect is not None and (not self._recorded_consult or effect["activation"] != self.activation_id):
+                raise ValueError("The private Council invocation differs from its admitted activation.")
             question, options = _parse_arguments(arguments, admission)
             fingerprint = contract_digest({"question": question, "options": sorted(options)})
             if fingerprint in self._requests:
@@ -174,6 +204,10 @@ class LocalCouncilConsult:
             self._requests.add(fingerprint)
             self._in_flight = True
         try:
+            if effect is not None:
+                return await self._recorded_consult(admission, question, options, effect, self._can_publish)
+            if self._consult is None:
+                raise LookupError("No live Council consultation is available for this session.")
             report = await self._consult(admission, question, options)
             result = _consultation_result(report, options, admission)
             with self._lock:
@@ -183,6 +217,10 @@ class LocalCouncilConsult:
         finally:
             with self._lock:
                 self._in_flight = False
+
+    def _can_publish(self) -> bool:
+        with self._lock:
+            return self._live_admission() is not None
 
 
 def _request_text(value: Any, limit: int) -> str:

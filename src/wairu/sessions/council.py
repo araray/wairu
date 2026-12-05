@@ -1144,6 +1144,7 @@ async def deliberate(
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
+    private_call=None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -1617,7 +1618,35 @@ async def deliberate(
                     if agenda and managed:
                         check_managed_charge(db, agenda, facilitator)
                 before_insert = check_seal
-            if live and kind not in {"council.opened", "council.closed"}:
+            if private_call and kind in {"council.opened", "council.closed"}:
+                from wairu.sessions.private_council import (
+                    CouncilDeliveryRevoked, parent_accepts_delivery, require_parent_effect,
+                )
+
+                effect, authorize = private_call
+                settle = before_insert
+
+                def check_parent(db):
+                    require_parent_effect(db, writer.workspace, effect)
+                    if settle:
+                        settle(db)
+
+                def check_grant(db):
+                    if not authorize() or not parent_accepts_delivery(db, writer.workspace, effect):
+                        raise CouncilDeliveryRevoked("The private Council admission closed")
+                    check_parent(db)
+
+                if kind == "council.opened":
+                    body = {**body, "private_council": effect}
+                    sequence = await writer.record(command, kind, body, before_insert=check_grant)
+                else:
+                    try:
+                        sequence = await writer.record(command, kind, {**body, "private_delivery": "authorized"},
+                                                       before_insert=check_grant)
+                    except CouncilDeliveryRevoked:
+                        sequence = await writer.record(command, kind, {**body, "private_delivery": "withheld"},
+                                                       before_insert=check_parent)
+            elif live and kind not in {"council.opened", "council.closed"}:
                 async with publication:
                     while True:
                         if pause_seq is not None and kind in {

@@ -5477,6 +5477,12 @@ the grant. It applies to ordinary execution turns in this live conversation.
 The tool returns a bounded decision memo. Open the recorded details with
 `/council show ID` or use the explicit Council commands directly.
 
+In recorded Lite turns without tool hooks, `wairu run --resume-turn TURN_ID`
+can deliver a memo that the Council sealed before Wairu exited. The resumed
+turn uses the same Council ID and model attempts. For an unfinished Council,
+Wairu reports the child ID and waits. `wairu council show ID` displays saved
+seat receipts from the same workspace.
+
 To ask one model to facilitate the discussion, add a second round and give the
 facilitator an exact route. This also works from a running classic or AVUI session.
 

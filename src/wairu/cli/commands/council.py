@@ -1065,6 +1065,7 @@ async def consult_options(
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
+    private_call=None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1325,7 +1326,14 @@ async def consult_options(
         if evidence_requests or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
-    if policy:
+    if private_call:
+        effect, _ = private_call
+        if (session is None or effect["parent"] != session.session_id or not record or not expected_roster
+                or policy or preview_only):
+            raise ValueError("A private Council invocation requires its recorded parent and pinned roster")
+        writer = JournalWriter(default_journal(), str(Path.cwd().resolve()), f"session/{session.session_id}",
+                               "council", effect["child"])
+    elif policy:
         writer = JournalWriter(default_journal(), policy["workspace"], "local-cli", "council", pinned_council_id(evidence))
     else:
         writer = (
@@ -1344,9 +1352,12 @@ async def consult_options(
         evidence_requests=evidence_requests, decision_method=decision_method,
         require_citations=require_citations,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
+        **({"private_call": private_call} if private_call else {}),
         **(generation_policy or {}),
     )
     with writer.claim() if writer else nullcontext():
+        if private_call and await asyncio.to_thread(_has_council, writer):
+            raise ValueError("The recorded private Council child already exists")
         if not policy or not await asyncio.to_thread(_has_council, writer):
             return await _drive(
                 session, config, grimoire, seats, writer, trace_file,

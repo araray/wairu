@@ -2048,6 +2048,8 @@ class REPLSession:
             if swarm_task and not planning:
                 capture.enter_context(self._one_turn_swarm(spending))
             swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
+            council = getattr(self, "_agent_council", None)
+            private_council_scope = council.recorded_scope() if council is not None and not planning else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
             offload = not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol"))
@@ -2131,6 +2133,7 @@ class REPLSession:
                 **instruction_options,
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
+                **({"private_council_scope": private_council_scope} if private_council_scope else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,

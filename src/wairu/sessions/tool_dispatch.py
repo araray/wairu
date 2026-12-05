@@ -67,7 +67,8 @@ if TYPE_CHECKING:
 
 from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.credentials import DetachedReviewCredentialsError
-from wairu.plugins.council_consult import LocalCouncilConsult
+from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL, LocalCouncilConsult
+from wairu.sessions.private_council import council_effect, recorded_council_result
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
@@ -3412,6 +3413,13 @@ class ToolDispatcher:
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
             **({"local_only": True} if planning else {}),
         )
+        if receipts and (scope := receipts.opened.get("private_council_scope")):
+            live_council = next((source for _, source in tool_entries if type(source) is LocalCouncilConsult), None)
+            if live_council is None or live_council.recorded_scope() != scope:
+                tool_entries = [(td, source) for td, source in tool_entries if type(source) is not LocalCouncilConsult]
+                if not any(td.name == COUNCIL_CONSULT_TOOL for td, _ in tool_entries):
+                    replay_council = LocalCouncilConsult.recovery_catalog(scope)
+                    tool_entries.extend((td, replay_council) for td in replay_council.get_tool_definitions())
         tool_entries = [
             (td, source) for td, source in tool_entries
             if td.name not in MANAGED_JOB_TOOLS or not _native_managed_plugin(td) or (
@@ -6278,14 +6286,23 @@ class ToolDispatcher:
             if "mcp_contract" in proof or isinstance(source, MCPToolSource):
                 raise _unconfirmed_mcp_tool(call["name"])
             swarm = proof.get("swarm")
+            private_council = proof.get("private_council")
             if (
                 moderation_reason
-                or (source is not None and not (swarm and type(source) is LocalSwarm))
+                or (source is not None and not (swarm and type(source) is LocalSwarm)
+                    and not (private_council and type(source) is LocalCouncilConsult))
                 or not self._is_tool_allowed(call["name"])
                 or call["name"] not in (advertised_names or set())
             ):
                 raise UnsettledTurn("outcome_unknown", "Current policy blocks reconciliation")
-            if swarm and type(source) is LocalSwarm:
+            if private_council:
+                if type(source) is not LocalCouncilConsult or source.activation_id != private_council["activation"]:
+                    raise UnsettledTurn("outcome_unknown", "Current policy blocks private Council recovery")
+                result = {"tool_name": call["name"], "call_id": call_id,
+                          **await self._recorded_private_council_call(receipts, step, call, private_council)}
+                if self._recorder:
+                    self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif swarm and type(source) is LocalSwarm:
                 options = swarm_retry[1] if swarm_retry and swarm_retry[0] == swarm["batch"] else None
                 result = {"tool_name": call["name"], "call_id": call_id,
                           **await self._recorded_swarm_call(source, receipts, call, swarm, retry=options)}
@@ -6513,6 +6530,30 @@ class ToolDispatcher:
         except (OSError, sqlite3.Error) as exc:
             raise UnsettledTurn("outcome_unknown", "Could not verify the reviewer inbox admission") from exc
         return {"success": True, "result": accepted}
+
+    async def _recorded_private_council_call(self, receipts, step, call, effect, *, source=None):
+        async def observe():
+            try:
+                return await asyncio.to_thread(recorded_council_result, receipts, step, call, effect)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise UnsettledTurn("outcome_unknown", "Could not verify the recorded private Council") from exc
+
+        state, payload = await observe()
+        if state == "unopened" and source is not None:
+            outcome = await _run_tool_invocation(
+                lambda: source.execute(call["name"], call["arguments"], effect=effect), call["name"],
+            )
+            state, payload = await observe()
+            if state == "unopened" and not outcome["success"]:
+                return outcome
+        if state == "delivered":
+            return {"success": True, "result": payload}
+        if state == "withheld":
+            return tool_failure("denied", "The private Council admission closed before delivery.")
+        raise UnsettledTurn(
+            "outcome_unknown", f"Private Council {effect['child']} has no authorized sealed result. "
+            f"Inspect with wairu council show {effect['child']}.",
+        )
 
     async def _recorded_swarm_call(self, source, receipts, call, effect, *, retry=None):
         if (source.recorded_scope() != receipts.opened["swarm_scope"] or source.journal.path != receipts.journal.path
@@ -7217,6 +7258,12 @@ class ToolDispatcher:
                     if tool_source.recorded_scope() != receipts.opened["swarm_scope"]:
                         raise UnsettledTurn("contract_changed", "The recorded swarm grant changed before dispatch")
                     recorded_swarm = swarm_effect(receipts, step, call)
+            private_council = None
+            if (receipts and receipts.opened.get("private_council_scope") and not has_tool_hooks
+                    and type(tool_source) is LocalCouncilConsult):
+                if tool_source.recorded_scope() != receipts.opened["private_council_scope"]:
+                    raise UnsettledTurn("contract_changed", "The private Council grant changed before dispatch")
+                private_council = council_effect(receipts, step, call)
             # A scoped read can restart before its result receipt if no external hook ran.
             pure_output_read = (
                 tool_source is None and type(handler_owner) in (RecordedOutputReader, RecordedMCPOutputReader, SavedTextReader)
@@ -7271,6 +7318,8 @@ class ToolDispatcher:
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
+                if private_council:
+                    proof = {"private_council": private_council}
                 if isinstance(tool_source, MCPToolSource) and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION:
                     proof = {"mcp_contract": tool_def.handler.mcp_contract}
                 if repeatable_file_read:
@@ -7439,6 +7488,8 @@ class ToolDispatcher:
                 exec_result = {"success": True, "result": payload}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
+            elif private_council:
+                exec_result = await self._recorded_private_council_call(receipts, step, call, private_council, source=tool_source)
             elif swarm_launch is not None:
                 exec_result = await _run_tool_invocation(
                     lambda: asyncio.to_thread(swarm_launch.start, swarm_jobs), call["name"],

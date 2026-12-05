@@ -12,6 +12,9 @@ from wairu.plugins.council_consult import (
 )
 from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.sources import ToolSource
+from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.private_council import council_effect, require_parent_effect
 from wairu.sessions.tool_dispatch import ToolDispatcher, _tool_policy_digest, tool_argument_schema
 
 
@@ -55,6 +58,59 @@ def decision(options):
 
 async def unexpected_call(*_):
     pytest.fail("Admission was bypassed.")
+
+
+@pytest.mark.parametrize("delivery", ["authorized", "withheld"])
+async def test_replays_only_the_bound_private_council_delivery(admission, tmp_path, delivery):
+    admission = replace(admission, automatic=True)
+    source = LocalCouncilConsult(session_id=admission.session_id, admission=admission, consult=unexpected_call,
+                                recorded_consult=unexpected_call, clock=lambda: 5)
+    scope = source.recorded_scope()
+    replay = LocalCouncilConsult.recovery_catalog(scope)
+    assert _tool_policy_digest(source.get_tool_definitions()[0]) == _tool_policy_digest(replay.get_tool_definitions()[0])
+    assert not replay.remaining_calls
+    with pytest.raises(ValueError, match="No live Council"):
+        replay.review_arguments(REQUEST)
+    with pytest.raises(LookupError, match="No live Council"):
+        await replay.execute(COUNCIL_CONSULT_TOOL, REQUEST)
+
+    step = 0
+    call = {"name": COUNCIL_CONSULT_TOOL, "id": "original", "arguments": REQUEST}
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    parent = CodingReceipts(journal, workspace, parent=admission.session_id)
+    await parent.open_interactive(llmcore_session_id=admission.session_id, private_council_scope=scope)
+    await parent.add("attempt.settled", "0", step=step, calls=[call])
+    effect = council_effect(parent, step, call)
+    await parent.add_call("effect.started", step, call["id"], call_id=call["id"], proof={"private_council": effect})
+    turn = CodingReceipts(journal, workspace, parent.id)
+    turn.load()
+    assert turn.status()["calls"][0]["private_council"] == effect["child"]
+    runner = ToolDispatcher(None, admission.session_id)
+    with pytest.raises(UnsettledTurn, match=effect["child"]):
+        await runner._recorded_private_council_call(turn, step, call, effect)
+
+    child = JournalWriter(journal, workspace, f"session/{parent.parent}", "council", effect["child"])
+    await child.record("open", "council.opened", {
+        "private_council": effect, **REQUEST, "budget_id": admission.budget_id,
+        "preset": {"sha256": admission.preset_sha256}, "roster_preview": {"sha256": admission.roster_sha256},
+    }, before_insert=lambda db: require_parent_effect(db, workspace, effect))
+    with pytest.raises(UnsettledTurn, match=effect["child"]):
+        await runner._recorded_private_council_call(turn, step, call, effect)
+
+    await child.record("close", "council.closed", {**decision(REQUEST["options"]),
+                                                  "council_id": child.id, "private_delivery": delivery})
+    source.revoke()
+    result = await runner._recorded_private_council_call(turn, step, call, effect)
+    assert result["success"] is (delivery == "authorized")
+    if delivery == "authorized":
+        evidence = result["result"]
+        assert evidence["council_id"] == child.id and evidence["recommendation"] == "SQLite"
+        assert set(evidence) == {"council_id", "recommendation", "votes", "role_findings"}
+    else:
+        assert result["result"] is None
+    with pytest.raises(UnsettledTurn, match="Could not verify"):
+        await runner._recorded_private_council_call(turn, step, call, {**effect, "child": "a" * 32})
 
 
 def test_advertises_dispatcher_schema_and_requires_approval_by_default(admission):

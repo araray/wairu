@@ -80,13 +80,16 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         finding_chars=limits["council_tool_finding_chars"],
     )
 
-    async def consult(grant, question, options):
+    async def consult(grant, question, options, effect=None, authorize=None):
         if (session.session_id != grant.session_id or Path.cwd().resolve() != workspace
                 or session._tool_dispatcher is not dispatcher or session._llmcore is not client or session.active_engine != "lite"):
             raise ValueError("The private Council admission belongs to a different session or workspace.")
-        return await consult_options(**run_options(question, options), expected_roster=grant.roster_sha256)
+        return await consult_options(
+            **run_options(question, options), expected_roster=grant.roster_sha256,
+            **({"private_call": (effect, authorize)} if effect is not None else {}),
+        )
 
-    source = LocalCouncilConsult(session_id=source_session, admission=admission, consult=consult)
+    source = LocalCouncilConsult(session_id=source_session, admission=admission, consult=consult, recorded_consult=consult)
     if prior is not None:
         prior.revoke()
         dispatcher.remove_source(prior)
