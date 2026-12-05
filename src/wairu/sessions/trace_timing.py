@@ -90,7 +90,7 @@ class TraceTiming:
             span = boundary.elapsed_ns - elapsed, boundary.elapsed_ns
         self.accounting_lookups.append((f"Request #{request} · {row['source']} lookup", span))
         if row["source"] == "dispatch":
-            if row.get("status_code") == 404 or row["outcome"] == "timed_out":
+            if row.get("status_code") in {404, 429} or row["outcome"] == "timed_out":
                 _record_once(self.accounting_recoveries.setdefault(request, {}), "pending", boundary)
         else:
             recovery = self.accounting_recoveries.setdefault(request, {})

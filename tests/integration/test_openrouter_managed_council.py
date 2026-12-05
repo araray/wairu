@@ -169,7 +169,8 @@ def managed_council(tmp_path, monkeypatch):
         if statuses := completion.get("account_statuses"):
             status = statuses.pop(0)
             if status != 200:
-                return status, {"error": {"message": "private accounting diagnostic"}}
+                headers = {"Retry-After": "1"} if status == 429 else {}
+                return status, {"error": {"message": "private accounting diagnostic"}}, headers
         return 200, {"data": {"id": generation, "model": completion["canonical"].get(model, model), "provider_name": PROVIDER,
                              "cancelled": False, "native_tokens_prompt": 90, "native_tokens_completion": 20, **billing}}
 
@@ -437,7 +438,8 @@ def test_paired_workflow_refuses_two_aliases_of_the_same_model(managed_council):
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
-def test_council_waits_for_late_accounting_without_repeating_inference(managed_council, monkeypatch, stream):
+@pytest.mark.parametrize("status", [404, 429], ids=["unpublished", "throttled"])
+def test_council_waits_for_late_accounting_without_repeating_inference(managed_council, monkeypatch, stream, status):
     from llmcore.api import LLMCore
 
     from wairu.sessions.journal import default_journal
@@ -462,7 +464,8 @@ def test_council_waits_for_late_accounting_without_repeating_inference(managed_c
         completion["on_account"] = check_slot
     monkeypatch.setattr("llmcore.providers.openrouter_provider._GENERATION_RETRY_DELAYS", ())
     monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (0.001, 0.002))
-    completion["account_statuses"] = [404] * 8 + [200]
+    pending = [status, 404, 404, 404, status, 404, 404, 404]
+    completion["account_statuses"] = [*pending, 200]
     trace = Path("late-accounting.jsonl")
     result = invoke(*command, "--trace-file", str(trace), "--trace-http")
     assert result.exit_code == 0, result.output
@@ -474,7 +477,7 @@ def test_council_waits_for_late_accounting_without_repeating_inference(managed_c
     assert calls.count(("GET", "/api/v1/generation")) == 9
     [lookups] = json.loads(invoke("trace", "show", str(trace)).stdout)["accounting"]
     assert lookups["sources"] == {"dispatch": 1, "recovery": 8}
-    assert lookups["http_status"] == {"404": 8, "200": 1}
+    assert lookups["http_status"] == {str(code): pending.count(code) for code in set(pending)} | {"200": 1}
     timeline = json.loads(invoke("trace", "timeline", str(trace)).stdout)
     start = next(row for row in timeline["events"] if row["kind"] == "seat.started")
     assert start["sequence"] == lookups["journal_seq"]

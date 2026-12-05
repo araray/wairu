@@ -1,6 +1,7 @@
 """Pace lookup-only recovery after a verified native OpenRouter reply is saved."""
 
 import asyncio
+import math
 from itertools import chain, repeat
 
 DEFAULT_ACCOUNTING_WAIT_SECONDS = 180
@@ -19,18 +20,19 @@ def format_openrouter_reply_state(state: str) -> str:
     }.get(state, "Saved OpenRouter reply awaiting charge verification")
 
 
-def is_saved_reply_accounting_pending(error: BaseException) -> bool:
+def saved_reply_accounting_pending(error: BaseException):
     cause = error.__cause__
     if cause is None:
-        return False
+        return None
     try:
         from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
     except ImportError:
-        return False
-    return isinstance(cause, OpenRouterAccountingPending)
+        return None
+    return cause if isinstance(cause, OpenRouterAccountingPending) else None
 
 
-async def recover_with_accounting_wait(lookup, *, after_dispatch=False, on_wait=None, wait_seconds=None):
+async def recover_with_accounting_wait(lookup, *, after_dispatch=False, initial_pending=None,
+                                       on_wait=None, wait_seconds=None):
     """Retry the same saved generation while the provider's accounting catches up."""
     from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
 
@@ -38,6 +40,8 @@ async def recover_with_accounting_wait(lookup, *, after_dispatch=False, on_wait=
     if seconds == 0:
         if not after_dispatch:
             return await lookup()
+        if initial_pending is not None:
+            raise initial_pending
         raise OpenRouterAccountingPending("OpenRouter accounting is still pending for the saved native reply")
 
     clock = asyncio.get_running_loop().time
@@ -45,12 +49,17 @@ async def recover_with_accounting_wait(lookup, *, after_dispatch=False, on_wait=
     delays = _RECOVERY_DELAYS if after_dispatch else (0.0, *_RECOVERY_DELAYS)
     if seconds > LEGACY_ACCOUNTING_WAIT_SECONDS:
         delays = chain(delays, repeat(_RECOVERY_DELAYS[-1]))
-    pending = None
+    pending = initial_pending
     notified = False
     deadline = asyncio.timeout_at(cutoff)
     try:
         async with deadline:
             for delay in delays:
+                error = pending.provider_error if pending is not None else None
+                if error is not None and error.status_code == 429:
+                    retry_after = error.retry_after_seconds
+                    if isinstance(retry_after, (int, float)) and math.isfinite(retry_after):
+                        delay = max(delay, retry_after)
                 if clock() + delay >= cutoff:
                     break
                 if delay:

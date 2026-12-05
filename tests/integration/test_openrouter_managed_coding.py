@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import shlex
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -73,7 +74,8 @@ def coding(tmp_path, monkeypatch, router_script):
             if on_accounting := router_script.get("on_accounting"):
                 on_accounting(generation)
             if router_script.get("unavailable_accounting") == generation:
-                return router_script.get("accounting_status", 404), {"error": {"message": "Accounting unavailable"}}
+                return (router_script.get("accounting_status", 404), {"error": {"message": "Accounting unavailable"}},
+                        router_script.get("accounting_headers", {}))
             return 200, {"data": {"id": generation, "model": MODEL, "provider_name": UPSTREAM, "cancelled": False,
                                   "native_tokens_prompt": 500, "native_tokens_completion": 32, **billing}}
         assert (request.method, path) == ("POST", "/api/v1/chat/completions")
@@ -598,7 +600,8 @@ def test_accounting_trace_exposes_authentication_refusal_without_retry(coding, r
     assert row["recent"][0]["outcome"] == "refused"
 
 
-def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, router_script, monkeypatch):
+@pytest.mark.parametrize("status", [404, 429], ids=["unpublished", "throttled"])
+def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, router_script, monkeypatch, status):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_deferred_openrouter_accounting", False):
@@ -607,12 +610,16 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     invoke, start, budget, source, wire, accounting, _ = coding
     target = router_script["unavailable_accounting"] = "gen-tool-fixture-1"
     router_script.update(reasoning={"supported_efforts": ["low"]},
-                         catalog_parameters=["max_tokens", "tools", "reasoning"])
+                         catalog_parameters=["max_tokens", "tools", "reasoning"], accounting_status=status)
+    if status == 429:
+        router_script["accounting_headers"] = {"Retry-After": "1"}
     trace = source.with_name("accounting-in-band.jsonl")
+    target_lookups = []
 
     def publish_charge(generation):
         if generation == target:
             assert source.read_text() == "answer = 0\n"
+            target_lookups.append(time.monotonic())
         if generation == target and accounting.count(target) == 5:
             del router_script["unavailable_accounting"]
 
@@ -622,9 +629,11 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     assert json.loads(result.stdout)["response"] == "Updated the file."
     assert source.read_text() == "answer = 1\n" and len(wire) == 2
     assert accounting == [target] * 5 + ["gen-tool-fixture-2"]
+    if status == 429:
+        assert all(later - earlier >= 1 for earlier, later in zip(target_lookups, target_lookups[1:]))
     captured = json.loads(invoke("trace", "show", str(trace)).stdout)
     first, second = captured["accounting"]
-    assert first["sources"] == {"dispatch": 1, "recovery": 4} and first["http_status"] == {"404": 4, "200": 1}
+    assert first["sources"] == {"dispatch": 1, "recovery": 4} and first["http_status"] == {str(status): 4, "200": 1}
     assert second["sources"] == {"dispatch": 1} and second["http_status"] == {"200": 1}
     report = json.loads(invoke("budget", "show", budget, "--attempts").output)
     assert report["held"] == 0 and report["settled"] == 714 and len(report["attempts"]) == 2
@@ -770,6 +779,42 @@ async def test_accounting_probes_the_early_publication_gap(monkeypatch, publishe
 
     assert lookups == expected
     assert len(notices) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("window", "expected"), [(20, [3, 8]), (7, [3]), (2, [])])
+async def test_accounting_throttle_respects_provider_delay_and_budget_window(monkeypatch, window, expected):
+    from llmcore.exceptions import ProviderError
+    from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
+    from wairu.sessions.managed_accounting import recover_with_accounting_wait
+
+    elapsed = 0.0
+    lookups = []
+    first = OpenRouterAccountingPending(provider_error=ProviderError(status_code=429, retry_after_seconds=3))
+    second = OpenRouterAccountingPending(provider_error=ProviderError(status_code=429, retry_after_seconds=5))
+
+    async def wait(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    async def lookup():
+        lookups.append(elapsed)
+        if len(lookups) == 1:
+            raise second
+        return "saved reply"
+
+    with monkeypatch.context() as clock:
+        clock.setattr(asyncio.get_running_loop(), "time", lambda: elapsed)
+        clock.setattr(asyncio, "sleep", wait)
+        result = recover_with_accounting_wait(lookup, after_dispatch=True, initial_pending=first, wait_seconds=window)
+        if window == 20:
+            assert await result == "saved reply"
+        else:
+            with pytest.raises(OpenRouterAccountingPending) as pending:
+                await result
+            assert pending.value is (second if lookups else first)
+
+    assert lookups == expected
 
 
 @pytest.mark.asyncio

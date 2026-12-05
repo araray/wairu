@@ -4029,11 +4029,12 @@ class ToolDispatcher:
                 except UnsettledTurn as exc:
                     if receipts is None or receipts.managed_budget_route is None or exc.state != "budget_unconfirmed":
                         raise
-                    from wairu.sessions.managed_accounting import is_saved_reply_accounting_pending
+                    from wairu.sessions.managed_accounting import saved_reply_accounting_pending
 
-                    if not is_saved_reply_accounting_pending(exc):
+                    accounting_pending = saved_reply_accounting_pending(exc)
+                    if accounting_pending is None:
                         raise
-                    recovered = await self._lookup_saved_completion(receipts, after_dispatch=True)
+                    recovered = await self._lookup_saved_completion(receipts, initial_pending=accounting_pending)
                     if recovered is None:
                         raise
                     saved = recovered[1]
@@ -5377,7 +5378,7 @@ class ToolDispatcher:
             ), sample=saved.get("model_usage"), trace_usage=False, source="ledger",
                 estimated_cost=saved.get("worker_estimated_cost_usd", "current-card"))
 
-    async def _lookup_saved_completion(self, receipts, *, after_dispatch=False):
+    async def _lookup_saved_completion(self, receipts, *, initial_pending=None):
         from wairu.sessions.coding_archive import read_bound_saved_completion
 
         attempt = receipts.recoverable_provider_attempt
@@ -5387,7 +5388,7 @@ class ToolDispatcher:
         binding = attempt["completion"]
         saved = await read_bound_saved_completion(self._llmcore, binding, self._session_id)
         if saved is None and binding.get("spend") and receipts.managed_budget_route is not None:
-            saved = await self._recover_openrouter_native_reply(receipts, attempt, after_dispatch=after_dispatch)
+            saved = await self._recover_openrouter_native_reply(receipts, attempt, initial_pending=initial_pending)
         if saved is not None:
             if binding.get("spend"):
                 self._recorded_spending(saved, binding["key"], receipts)
@@ -5414,7 +5415,7 @@ class ToolDispatcher:
                     if self._recorder is not None else None)
         return openrouter_accounting_scope(binding["key"], observer, defer=defer)
 
-    async def _recover_openrouter_native_reply(self, receipts, attempt, *, after_dispatch):
+    async def _recover_openrouter_native_reply(self, receipts, attempt, *, initial_pending=None):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged
         from llmcore.providers.openrouter_spending import OpenRouterAccountingPending, OpenRouterTextQuote
         from llmcore.routing.reservations import SpendUnconfirmed
@@ -5448,7 +5449,7 @@ class ToolDispatcher:
             with self._accounting_scope(binding, attempt["step"], attempt["sequence"], source="recovery"):
                 if deferred:
                     return await recover_with_accounting_wait(
-                        lookup, after_dispatch=after_dispatch, on_wait=on_wait,
+                        lookup, after_dispatch=initial_pending is not None, initial_pending=initial_pending, on_wait=on_wait,
                         wait_seconds=guard.accounting_wait_seconds,
                     )
                 return await lookup()

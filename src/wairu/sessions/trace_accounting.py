@@ -84,6 +84,8 @@ def format_accounting(rows):
         lines.append(f"{label} · {row['lookups']} lookups · {row['lookup_ns'] / 1_000_000:.1f} ms in lookups")
         if row["http_status"].get("404"):
             lines.append(f"  {row['http_status']['404']} generation records unavailable (HTTP 404)")
+        if row["http_status"].get("429"):
+            lines.append(f"  {row['http_status']['429']} lookups rate limited (HTTP 429)")
         lines.extend(f"  {format_accounting_lookup(lookup)}" for lookup in row["recent"])
         if len(row["recent"]) < row["lookups"]:
             lines.append(f"  Showing the latest {len(row['recent'])} lookups")

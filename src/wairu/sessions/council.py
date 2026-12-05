@@ -559,8 +559,9 @@ async def _ask_managed_council_request(llm, seat, guard, started_at, request, ob
         except OpenRouterAccountingPending as exc:
             if not guard.openrouter_completion_staged:
                 raise
-            if exc.provider_error is not None and exc.provider_error.status_code != 404:
+            if exc.provider_error is not None and exc.provider_error.status_code not in {404, 429}:
                 return {"status": "accounting_pending"}
+            initial_pending = exc
 
     try:
         provider = llm.get_provider(seat.instance)
@@ -568,7 +569,7 @@ async def _ask_managed_council_request(llm, seat, guard, started_at, request, ob
             raise ValueError("The admitted OpenRouter destination changed during accounting")
         reply = await read_council_reply(
             guard.ledger, guard.budget, guard.owner, started_at, seat.target, seat.record(),
-            provider=provider, wait_seconds=guard.accounting_wait_seconds, after_dispatch=True,
+            provider=provider, wait_seconds=guard.accounting_wait_seconds, initial_pending=initial_pending,
             lookup_observer=partial(observe, source="recovery") if observe else None,
         )
     except (ValueError, OSError, sqlite3.Error):

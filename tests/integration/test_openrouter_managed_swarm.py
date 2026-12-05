@@ -195,7 +195,8 @@ def test_openrouter_swarm_rejects_an_endpoint_without_native_tools(coding, route
     assert not report["attempts"]
 
 
-def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_script, monkeypatch):
+@pytest.mark.parametrize("status", [404, 429], ids=["unpublished", "throttled"])
+def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_script, monkeypatch, status):
     from llmcore.api import LLMCore
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -231,7 +232,9 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
             [batch] = journal.streams(workspace, "swarm")
             observed.append(swarm_watch_snapshot(journal, workspace, batch["id"]))
 
-    router_script.update(respond=respond, on_accounting=watch_charge)
+    router_script.update(respond=respond, on_accounting=watch_charge, accounting_status=status)
+    if status == 429:
+        router_script["accounting_headers"] = {"Retry-After": "1"}
     result = invoke("swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
                     "--trace-dir", str(trace_dir), "--task", "Review fixture.py first.",
                     "--task", "Review fixture.py independently.")
@@ -251,7 +254,7 @@ def test_accounting_wait_releases_the_only_swarm_route_slot(coding, router_scrip
     [(waited_path, waited)] = [(path, row) for path, capture in captures.items()
                               for row in capture.get("accounting", ()) if "recovery" in row["sources"]]
     assert waited["sources"]["dispatch"] == 1 and waited["http_status"]["200"] == 1
-    assert waited["http_status"]["404"] >= 1
+    assert waited["http_status"][str(status)] >= 1
     counts = captures[waited_path]["counts"]
     assert counts["attempt.accounting_pending"] == counts["attempt.reconciled"] == 1
     assert "attempt.failed" not in counts and "attempt.returned" not in counts

@@ -26,7 +26,7 @@ from pathlib import Path
 from types import MethodType
 from typing import BinaryIO
 
-from wairu.sessions.managed_accounting import is_saved_reply_accounting_pending
+from wairu.sessions.managed_accounting import saved_reply_accounting_pending
 from wairu.sessions.trace_accounting import (
     ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, AccountingProjection, format_accounting, format_accounting_handoffs, lookup_fields,
 )
@@ -484,7 +484,7 @@ class TraceRecorder:
         try:
             yield
         except BaseException as exc:
-            terminal = (ACCOUNTING_PENDING if self._turn and is_saved_reply_accounting_pending(exc) else "attempt.failed")
+            terminal = (ACCOUNTING_PENDING if self._turn and saved_reply_accounting_pending(exc) else "attempt.failed")
             raise
         finally:
             self._stream_text_sample.reset(token)

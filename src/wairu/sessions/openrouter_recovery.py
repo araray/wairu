@@ -15,9 +15,9 @@ class OpenRouterReconciliationError(ValueError):
 
 
 async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=None, capture=None, exchange=None,
-                                      session_keys=None, provider=None, wait_seconds=None, after_dispatch=False,
+                                      session_keys=None, provider=None, wait_seconds=None, initial_pending=None,
                                       lookup_observer=None):
-    from llmcore.exceptions import LLMCoreError
+    from llmcore.exceptions import LLMCoreError, ProviderError
     from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL, OpenRouterProvider
     from llmcore.providers.openrouter_spending import OpenRouterAccountingPending, generation_fingerprint
 
@@ -48,12 +48,16 @@ async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=No
         async def lookup():
             try:
                 return await active_provider.get_generation_usage(identifier, wait_for_record=False, **options)
-            except (LLMCoreError, TimeoutError) as exc:
-                if isinstance(exc, TimeoutError) or getattr(exc, "status_code", None) == 404:
-                    raise OpenRouterAccountingPending("OpenRouter has no accounting record yet") from None
-                raise
+            except TimeoutError:
+                raise OpenRouterAccountingPending("OpenRouter accounting timed out") from None
+            except ProviderError as exc:
+                if exc.status_code not in {404, 429}:
+                    raise
+                raise OpenRouterAccountingPending("OpenRouter accounting is pending", provider_error=exc) from None
 
-        return await recover_with_accounting_wait(lookup, after_dispatch=after_dispatch, wait_seconds=wait_seconds)
+        return await recover_with_accounting_wait(
+            lookup, after_dispatch=initial_pending is not None, initial_pending=initial_pending, wait_seconds=wait_seconds,
+        )
 
     try:
         if provider is not None:
@@ -62,9 +66,13 @@ async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=No
             settings = await openrouter_account_settings(instance, config_path)
             async with open_provider_instance(instance, settings, session_keys=session_keys) as active_provider:
                 evidence = await read_charge(active_provider)
-    except OpenRouterAccountingPending:
+    except OpenRouterAccountingPending as exc:
+        if exc.provider_error is None or exc.provider_error.status_code != 429:
+            raise OpenRouterReconciliationError(
+                "pending", "OpenRouter accounting is still pending. The reservation remains held.",
+            ) from None
         raise OpenRouterReconciliationError(
-            "pending", "OpenRouter has no accounting record yet. The reservation remains held.",
+            "pending", "OpenRouter rate-limited accounting. The reservation remains held.",
         ) from None
     except TimeoutError:
         raise OpenRouterReconciliationError(
@@ -75,6 +83,10 @@ async def reconcile_openrouter_charge(ledger, budget, attempt, *, config_path=No
         if status == 404:
             raise OpenRouterReconciliationError(
                 "pending", "OpenRouter has no accounting record yet. The reservation remains held.",
+            ) from None
+        if status == 429:
+            raise OpenRouterReconciliationError(
+                "pending", "OpenRouter rate-limited accounting. The reservation remains held.",
             ) from None
         if status in {401, 403} or isinstance(exc, CredentialError):
             raise OpenRouterReconciliationError(
