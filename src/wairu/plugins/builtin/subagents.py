@@ -37,6 +37,7 @@ persona allowlist, and usage tally).
 from __future__ import annotations
 
 import logging
+import math
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -52,6 +53,7 @@ from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS, WORKT
 from wairu.sessions.usage import nonnegative_usd
 from wairu.subagents import (
     DEFAULT_CHILD_TOOL_ROUNDS,
+    DEFAULT_MEMBER_SETTLE_GRACE_S,
     MemberObserver,
     MemberStops,
     SubagentRunner,
@@ -97,6 +99,10 @@ class SubagentsPlugin(WairuPlugin):
         self._max_tool_rounds: int = self._as_positive_int(
             self.config.get("max_tool_rounds_per_iteration"), DEFAULT_CHILD_TOOL_ROUNDS,
         )
+        settle_grace = self.config.get("member_settle_grace_s", DEFAULT_MEMBER_SETTLE_GRACE_S)
+        if type(settle_grace) not in {int, float} or not math.isfinite(settle_grace) or settle_grace < 0:
+            raise ValueError("Swarm member settlement grace must be nonnegative and finite")
+        self._member_settle_grace_s = settle_grace
         allow = self.config.get("allow_tools")
         self._allow_tools: Optional[list[str]] = (
             [str(x) for x in allow] if isinstance(allow, list) and allow else None
@@ -356,6 +362,7 @@ class SubagentsPlugin(WairuPlugin):
             coding_loop=getattr(self._parent_dispatcher, "coding_loop", False) is True,
             max_iterations=child_iters,
             max_tool_rounds=self._max_tool_rounds,
+            member_settle_grace_s=self._member_settle_grace_s,
             max_cost=self._max_cost,
             history=history,
             spend_guard=spend_guard,

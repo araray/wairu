@@ -44,7 +44,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Iterable
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
@@ -77,6 +77,7 @@ from wairu.sessions.tool_outcomes import CONTINUABLE_WORKER_SYNTHESIS_POLICY, OU
 
 logger = logging.getLogger(__name__)
 DEFAULT_CHILD_TOOL_ROUNDS = 6
+DEFAULT_MEMBER_SETTLE_GRACE_S = 5.0
 
 __all__ = [
     "RESTRICTED_TOOL_NAMES",
@@ -362,6 +363,49 @@ def _make_circuit_breaker(max_iterations: int) -> Any:
         return None
 
 
+_MEMBER_DEADLINE = "wairu-member-deadline"
+
+
+class _MemberCutoff:
+    """Give an already received reply a short local settlement window."""
+
+    def __init__(self, timeout: asyncio.Timeout, grace_s: float) -> None:
+        self._timeout = timeout
+        self._deadline = timeout.when()
+        self._grace_s = grace_s
+        self._loop = asyncio.get_running_loop()
+
+    def received(self) -> None:
+        deadline = self._deadline
+        if deadline is not None and self._loop.time() < deadline:
+            self._timeout.reschedule(deadline + self._grace_s)
+
+    def admit(self) -> None:
+        deadline = self._deadline
+        if deadline is not None and self._loop.time() >= deadline:
+            raise asyncio.CancelledError(_MEMBER_DEADLINE)
+        self._timeout.reschedule(deadline)
+
+
+class _CutoffSchedule:
+    """Forward a member schedule, marking each complete provider reply for the cutoff."""
+
+    def __init__(self, schedule: MemberSchedule, cutoff: _MemberCutoff) -> None:
+        self._schedule = schedule
+        self._cutoff = cutoff
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._schedule, name)
+
+    @asynccontextmanager
+    async def slot(self, provider: str, model: str):
+        self._cutoff.admit()
+        async with self._schedule.slot(provider, model):
+            yield
+            # llmcore holds the slot through the complete reply (or its mapped error).
+            self._cutoff.received()
+
+
 class SubagentRunner:
     """Runs ONE scoped, budget-bounded worker to completion (F10).
 
@@ -415,6 +459,7 @@ class SubagentRunner:
         parent_usage_tally: Optional[Any] = None,
         on_activity: Optional[ChildActivityCallback] = None,
         max_tool_rounds: int = DEFAULT_CHILD_TOOL_ROUNDS,
+        member_settle_grace_s: float = DEFAULT_MEMBER_SETTLE_GRACE_S,
         coding_loop: bool = False,
         history: dict[str, Any] | None = None,
         spend_guard: BudgetGuard | None = None,
@@ -436,6 +481,8 @@ class SubagentRunner:
         self._delegation = delegation
         self._checkout = recorded_worker.checkout if recorded_worker else None
         self._request_schedule = request_schedule
+        self._cutoff: _MemberCutoff | None = None
+        self._member_settle_grace_s = member_settle_grace_s
         self._spend_guard = spend_guard
         self._hooks = hooks
         self._parent_session_id = str(parent_session_id)
@@ -476,14 +523,16 @@ class SubagentRunner:
         parent_cid = current_correlation_id() or self._parent_session_id
         child_cid = f"{parent_cid}-sub{self._child_index}"
         result = SubagentResult(correlation_id=child_cid)
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            result.timed_out = True
+            result.error = "Reviewer reached its wall-clock time limit."
+            return result
         limit = asyncio.timeout(timeout_seconds)
         with correlation_scope(child_cid):
             try:
                 async with limit:
-                    if timeout_seconds is not None and timeout_seconds <= 0:
-                        result.timed_out = True
-                        result.error = "Reviewer reached its wall-clock time limit."
-                        return result
+                    if timeout_seconds is not None and self._recorded_worker and self._request_schedule:
+                        self._cutoff = _MemberCutoff(limit, self._member_settle_grace_s)
                     await self._drive(description, result)
             except TimeoutError:
                 result.ok = False
@@ -493,7 +542,12 @@ class SubagentRunner:
                 return result
             except asyncio.CancelledError as exc:
                 if exc.args != (MEMBER_STOP,):
-                    raise
+                    if exc.args != (_MEMBER_DEADLINE,):
+                        raise
+                    result.ok = False
+                    result.timed_out = True
+                    result.error = "Reviewer reached its wall-clock time limit."
+                    return result
                 result.ok = False
                 result.cancelled = True
                 result.error = "Stopped by operator"
@@ -502,6 +556,8 @@ class SubagentRunner:
                 logger.warning("Subagent %s crashed: %s", self._child_index, e)
                 result.ok = False
                 result.error = f"subagent crashed: {e}"
+            finally:
+                self._cutoff = None
         await self._maybe_escalate(result)
         return result
 
@@ -571,7 +627,13 @@ class SubagentRunner:
             ) + ([self._delegation] if self._delegation else []),
             spend_guard=self._spend_guard,
             worker_spend=WorkerSpendLimit(self._max_cost) if self._max_cost is not None else None,
-            request_schedule=self._request_schedule,
+            # Only a recorded worker journals every later turn, request and tool round,
+            # so only it may finish settling a reply received before its deadline.
+            request_schedule=(
+                _CutoffSchedule(self._request_schedule, self._cutoff)
+                if self._request_schedule is not None and self._cutoff is not None and self._recorded_worker
+                else self._request_schedule
+            ),
             member_route=self._member_route,
             coding_pool=pool,
             hooks=self._hooks,
@@ -861,6 +923,7 @@ class SubagentRunner:
         )
 
         receipts = self._recorded_worker.turn(iteration)
+        receipts.cutoff = self._cutoff
         async with receipts.coordinate_interactive():
             try:
                 exists = await asyncio.to_thread(receipts.load_if_started)

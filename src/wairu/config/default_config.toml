@@ -375,6 +375,7 @@ warn_usd = 0.0
 # [wairu.subagents]
 # research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote"]
 # max_tool_rounds_per_iteration = 6
+# member_settle_grace_s = 5.0  # persist an already received reply after the member deadline
 #
 # [wairu.swarm_compaction]
 # auto = "model"         # or "literal" for a local, extractive handoff

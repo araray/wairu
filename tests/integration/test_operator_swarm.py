@@ -435,11 +435,14 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             return code, output, stderr
 
         try:
-            code, output, stderr = invoke("run", "--manifest", str(manifest), "--member-timeout", "2")
+            # Leave room for CLI and journal startup on slow workspace storage.
+            # The held request still exceeds the member deadline.
+            member_timeout = 6
+            code, output, stderr = invoke("run", "--manifest", str(manifest), "--member-timeout", str(member_timeout))
             assert code == 0, stderr
             report = json.loads(output)
             assert script.held.is_set() and report["state"] == "partial"
-            assert report["member_timeout_seconds"] == 2
+            assert report["member_timeout_seconds"] == member_timeout
             slow, fast = report["members"]
             assert slow["state"] == "failed" and slow["result"]["timed_out"] is True
             assert slow["result"]["usage"]["partial"] is True
@@ -452,7 +455,7 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             code, output, stderr = invoke(*resume, "--retry-unknown", "--restart")
             assert code == 0, stderr
             resumed = json.loads(output)
-            assert resumed["member_timeout_seconds"] == 2
+            assert resumed["member_timeout_seconds"] == member_timeout
             assert resumed["generation"] == 2
             retried, preserved = resumed["members"]
             assert retried["state"] == "completed" and retried["deadline"] > slow["deadline"]

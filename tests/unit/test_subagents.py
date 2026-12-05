@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -34,9 +35,28 @@ from wairu.subagents import (
     RESTRICTED_TOOL_NAMES,
     ScopedToolSource,
     SubagentRunner,
+    _MemberCutoff,
     run_subagents_parallel,
     scope_tool_entries,
 )
+
+
+async def test_member_deadline_allows_bounded_settlement_of_a_received_reply():
+    scheduled = []
+    cutoff = _MemberCutoff(SimpleNamespace(when=lambda: 10.0, reschedule=scheduled.append), 4.0)
+    now = 8.0
+    cutoff._loop = SimpleNamespace(time=lambda: now)
+
+    cutoff.received()
+    assert scheduled == [14.0]
+    cutoff.admit()
+    assert scheduled == [14.0, 10.0]
+    now = 10.0
+    cutoff.received()
+    assert scheduled == [14.0, 10.0]
+    with pytest.raises(asyncio.CancelledError, match="wairu-member-deadline"):
+        cutoff.admit()
+
 
 # ---------------------------------------------------------------------------
 # Test doubles

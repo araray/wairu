@@ -261,6 +261,8 @@ class RecordedWorkerTurn(CodingReceipts):
     """Reuse the coding journal for a worker without exposing a user turn."""
 
     stream_category = "swarm-turn"
+    # The running worker's member deadline, when its live runner enforces one.
+    cutoff = None
 
     def allows_patch_targets(self, files: list[dict]) -> bool:
         checkout = self.worker.checkout
@@ -499,6 +501,9 @@ class RecordedWorkerTurn(CodingReceipts):
             await self.add("turn.pool_admitted", "", pool=asdict(self.worker.route))
 
     async def add(self, kind, key, *, before_insert=None, **body):
+        cutoff = self.cutoff
+        if cutoff is not None and kind in {"turn.opened", "attempt.started", "effect.started"}:
+            cutoff.admit()
         if kind == "attempt.started":
             body["worker_generation"] = self.worker.generation
             if phase := self.synthesis_phase(body["step"]):
@@ -520,6 +525,9 @@ class RecordedWorkerTurn(CodingReceipts):
             await super().add(kind, key, before_insert=authorize, **body)
         except StopBeforeDispatch:
             raise asyncio.CancelledError(MEMBER_STOP) from None
+        if cutoff is not None and body.get("calls") and kind in {"attempt.settled", "attempt.reconciled"}:
+            # The received reply is kept, but its tool calls are new work after the deadline.
+            cutoff.admit()
 
     def has_step_input(self, step: int) -> bool:
         return bool(self._step_inputs.get(step))
