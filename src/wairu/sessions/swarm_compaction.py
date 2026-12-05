@@ -21,6 +21,12 @@ def _base_policy(settings):
             if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
                 raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive token threshold")
             policy[setting] = threshold
+    if "rolling_tokenizer" in settings:
+        tokenizer = settings["rolling_tokenizer"]
+        if (tokenizer not in ("local", "provider") or policy is None
+                or "rolling_threshold_tokens" not in policy):
+            raise ValueError("rolling_tokenizer must be 'local' or 'provider' with a Swarm rolling token threshold")
+        policy["rolling_tokenizer"] = tokenizer
     if policy and (policy.get("retry_target") or policy.get("feedback_retry")
                    or {"max_request_images", "max_encoded_image_bytes"} & policy.keys()):
         raise ValueError("Worker context retries use the recorded route and a literal history cut")

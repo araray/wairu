@@ -76,12 +76,12 @@ def estimate_fields(details):
 
 
 def context_pressure_fields(body):
-    """Expose the compaction decision and estimates without the saved handoff."""
+    """Expose compaction measurements without the saved handoff."""
     return {
         **{key: value for key in ("outcome", "summary_outcome")
            if isinstance(value := body.get(key), str) and value in _PRESSURE_OUTCOMES},
         **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens", "exact_read_pages",
-                                  "before_bytes", "after_bytes", "watermark_bytes")
+                                  "before_bytes", "after_bytes", "watermark_bytes", "tokenizer_window")
            if _count(value := body.get(key))},
         **({"saved_text_read_count": len(reads)} if isinstance(reads := body.get("saved_text_reads"), list) else {}),
         **({"saved_command_count": len(commands)} if isinstance(commands := body.get("saved_commands"), list) else {}),

@@ -37,6 +37,10 @@ _REPLAY_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_co
 _SKIP_OUTCOMES = {"no_eligible_cut", "compaction_unavailable", "no_reduction"}
 
 
+class NativeRollingMeasurementUnavailable(Exception):
+    """An admitted tokenizer cannot compare the original and compacted projections."""
+
+
 def headless_compaction_policy(settings):
     return _coding_compaction_policy(settings, "headless")
 
@@ -102,6 +106,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
+            **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
         }
     return None
 
@@ -118,7 +123,8 @@ def describe_rolling_compaction(decision):
             size = f"{decision[f'before_{unit}']:,}"
             if f"after_{unit}" in decision:
                 size += f" → {decision[f'after_{unit}']:,}"
-            parts.append(f"{size} estimated {unit}")
+            basis = "provider-rendered" if unit == "tokens" and "tokenizer_window" in decision else "estimated"
+            parts.append(f"{size} {basis} {unit}")
     if saved := decision.get("saved_commands"):
         parts.append(f"{len(saved)} saved shell commands")
     return " · ".join(parts)
@@ -162,6 +168,12 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         if (type(body.get("retain_assignment")) is not bool
                 or ((previous or {}).get("retain_assignment") and not body["retain_assignment"])):
             return False
+    if "tokenizer_window" in body:
+        window = body["tokenizer_window"]
+        if not (worker and policy.get("native_tokenizer") and type(window) is int and 0 < window < 2**53):
+            return False
+        fields.add("tokenizer_window")
+        watermarks["tokens"] = min(watermarks["tokens"], window)
     if policy.get("preserve_worktree_reads"):
         fields.add("exact_read_pages")
         if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
@@ -229,10 +241,15 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
             raise UnsettledTurn("history_changed", "The settled history changed before rolling compaction")
         checkout = receipts.worker.checkout if policy.get("preserve_worktree_reads") else None
         diagnostic = interactive or (not worker and "threshold_bytes" in policy and not skipped)
-        decision = await _prepare_cut(
-            session, policy, current, receipts.opened["prompt"], request, options,
+        prepare = dict(
             worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
         )
+        native = _worker_tokenizer(client, receipts, options) if worker and policy.get("native_tokenizer") else None
+        try:
+            decision = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options,
+                                          native_tokenizer=native, **prepare)
+        except NativeRollingMeasurementUnavailable:
+            decision = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options, **prepare)
         if decision and decision["outcome"] == "compacted":
             kind = (INTERACTIVE_COMPACTION_EVENT if interactive else
                     WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT)
@@ -286,6 +303,32 @@ def _assignment_guidance(guidance, task):
     return f"{guidance}\n\n{assignment}" if guidance else assignment
 
 
+def _worker_tokenizer(client, receipts, options):
+    from functools import partial
+
+    from llmcore.exceptions import ConfigError
+
+    from wairu.sessions.coding_pool import checked_destination
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_routes import split_worker_route
+
+    route = receipts.worker.route
+    if not route or not route.instance or not route.destination_revision:
+        return None
+    try:
+        provider = client.get_provider(route.instance)
+        count = getattr(provider, "count_rendered_chat_tokens", None)
+        if not callable(count):
+            return None
+        destination = checked_destination(client, route.target)
+    except (ConfigError, ValueError) as exc:
+        raise UnsettledTurn("contract_changed", "Could not verify the worker tokenizer destination") from exc
+    if destination != route.destination_revision:
+        raise UnsettledTurn("contract_changed", "The worker tokenizer destination changed")
+    _, _, effort = split_worker_route(route.grant)
+    return partial(count, model=route.model, tools=options.get("tools"), reasoning_effort=effort)
+
+
 def _replay_bytes(messages):
     """Size the projected message array and known native replay fields locally."""
     size = 2 + max(0, len(messages) - 1)  # Array brackets and commas.
@@ -304,13 +347,13 @@ def _replay_bytes(messages):
 
 
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
-                       checkout=None, diagnose_skip=False, receipts=None, reactive_step=None):
+                       checkout=None, diagnose_skip=False, receipts=None, reactive_step=None, native_tokenizer=None):
     from llmcore.context.history_handoff import (
         MAX_HANDOFF_BYTES,
         history_handoff_digest,
         resolve_history_handoff,
     )
-    from llmcore.exceptions import ContextError
+    from llmcore.exceptions import ContextError, LLMCoreError
     from llmcore.models import Message, Role
     from llmcore.tokens import LocalMessageCounter
 
@@ -371,20 +414,36 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return None
     counter = LocalMessageCounter()
     watermarks = _rolling_watermarks(policy)
+    tokenizer_window = None
 
     async def measures(history, request_guidance):
+        nonlocal tokenizer_window
         query = f"{request_guidance}\n\n{request}" if request_guidance else request
         inputs = [*history, *feedback, Message(role=Role.USER, content=query)]
-        totals = {"tokens": await counter.count_message_tokens(inputs)}
+        if native_tokenizer is not None:
+            try:
+                native = await native_tokenizer(inputs)
+            except LLMCoreError as exc:
+                raise NativeRollingMeasurementUnavailable from exc
+            if (native is None or not 0 < native.input_tokens < 2**53 or not 0 < native.context_window < 2**53
+                    or (tokenizer_window is not None and tokenizer_window != native.context_window)):
+                raise NativeRollingMeasurementUnavailable
+            tokenizer_window = native.context_window
+            totals = {"tokens": native.input_tokens}
+        else:
+            totals = {"tokens": await counter.count_message_tokens(inputs)}
         if "bytes" in watermarks:
             totals["bytes"] = await asyncio.to_thread(_replay_bytes, inputs)
         return totals
 
     before = await measures(projected, before_guidance)
+    if tokenizer_window is not None:
+        watermarks["tokens"] = min(watermarks["tokens"], tokenizer_window)
     if reactive_step is None and not any(before[unit] >= bound for unit, bound in watermarks.items()):
         return None
     observation = {**{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
-                   **{f"before_{unit}": count for unit, count in before.items()}}
+                   **{f"before_{unit}": count for unit, count in before.items()},
+                   **({"tokenizer_window": tokenizer_window} if tokenizer_window is not None else {})}
     if not eligible:
         return {"outcome": "no_eligible_cut", **observation}
     prefix = base.text + "\n\n" if base else ""

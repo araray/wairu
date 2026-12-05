@@ -3367,8 +3367,13 @@ keep_recent = 4
 rolling_threshold_tokens = 12000
 ```
 
-The threshold counts estimated message tokens. Mid-turn cuts use local
-extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
+The threshold counts local estimated message tokens by default. Set
+`rolling_tokenizer = "provider"` with `rolling_threshold_tokens` to compare
+the original and compacted projections using the pinned provider's chat
+tokenizer where available. The comparison includes the tool schemas and
+uses the lower of the configured threshold and the reported context window.
+If either measurement is unavailable, Wairu uses local estimates for both.
+Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.
 

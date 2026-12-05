@@ -1,9 +1,11 @@
 import json
+from types import SimpleNamespace
 
-from llmcore.models import Message, Role
+import pytest
+from llmcore.models import ChatSession, Message, Role
 
 from wairu.sessions.coding_handoff import _literal_extract
-from wairu.sessions.headless_compaction import worker_rolling_policy
+from wairu.sessions.headless_compaction import _prepare_cut, valid_rolling_cut, worker_rolling_policy
 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy, worker_compaction_policy
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.worktree_read_context import active_worktree_read_pages, coalesce_worktree_read_pages
@@ -83,6 +85,43 @@ def test_coalescing_retains_occurrences_and_only_references_identical_rows():
               "disjoint": page(5, ["fifth"])}
     retained, references = coalesce_worktree_read_pages({"narrow": narrow, "wide": wide, **others})
     assert retained == {"wide": wide, **others} and references == {"narrow": "wide"}
+
+
+@pytest.mark.asyncio
+async def test_worker_rolling_uses_provider_rendered_counts_and_preserves_pending_feedback():
+    task = "Inspect the source."
+    old_text = "Old result is compactable. " * 20
+    user = Message(role=Role.USER, content=task)
+
+    def declaration(call):
+        return Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "id": call, "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
+        }])
+
+    old_result = Message(role=Role.TOOL, content=old_text, tool_call_id="old")
+    pending = declaration("current")
+    current_result = Message(role=Role.TOOL, content="Current exact lines", tool_call_id="current")
+    session = ChatSession(name="Recorded worker", messages=[user, declaration("old"), old_result, pending])
+    policy = worker_compaction_policy({"auto": "literal", "keep_recent": 1, "rolling_threshold_tokens": 20_000,
+                                       "rolling_tokenizer": "provider"})
+    rolling = worker_rolling_policy({"compaction": validate_worker_compaction_policy(policy)})
+    options = {"extra_messages": [pending, current_result]}
+    observed = []
+
+    async def measure(messages):
+        observed.append(messages)
+        return SimpleNamespace(input_tokens=16_457 if old_result in messages else 2_701, context_window=16_384)
+
+    assert await _prepare_cut(session, rolling, None, task, "Continue.", options, worker=True) is None
+    cut = await _prepare_cut(session, rolling, None, task, "Continue.", options, worker=True, native_tokenizer=measure)
+    assert len(observed) == 2
+    assert all(current_result in messages and messages.count(pending) == 1 and user in messages for messages in observed)
+    assert old_result in observed[0] and old_result not in observed[1]
+    assert cut["before_tokens"] == 16_457 and cut["after_tokens"] == 2_701
+    assert cut["watermark_tokens"] == cut["tokenizer_window"] == 16_384
+    receipt = {**cut, "step": 2, "store": "a" * 64}
+    assert valid_rolling_cut(receipt, rolling, None, worker=True)
+    assert not valid_rolling_cut({**receipt, "tokenizer_window": 16_000}, rolling, None, worker=True)
 
 
 def test_new_worktree_policy_keeps_old_rolling_admissions_readable():
