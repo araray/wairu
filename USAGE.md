@@ -164,10 +164,14 @@ and `wairu turn usage TURN_ID` show the requested limit beside measured usage.
 Guarded turns use the output limit on their spending budget.
 
 Recorded Swarm workers on an unguarded direct route use this setting in
-both buffered and streaming mode. A resumed worker turn keeps the limit
-saved when Wairu opened the turn. Use `stream_idle_seconds` in the same
-profile section to control how long a recorded native stream may go
-without provider progress.
+both buffered and streaming mode. With an llmcore version that supports a
+per-request response reserve, a new worker turn reserves the greater of its
+output limit and the configured `context_management.reserved_response_tokens`.
+Set `reserve_output_context = false` in `[wairu.protocol]` to use llmcore's
+ordinary context reserve. A resumed worker turn keeps its original limit and
+per-request reserve. If required input cannot fit, Wairu records the amount
+required and available before sending a generation request. Use
+`stream_idle_seconds` in the same section to limit a native stream's idle time.
 
 If a capped tool stream reaches a verified output-limit ending, Wairu
 discards the tool proposal and asks once for a summary with tools disabled.

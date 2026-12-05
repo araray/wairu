@@ -2438,7 +2438,7 @@ main()
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
         with profile.open("a") as config:
-            config.write("max_output_tokens=480\n")
+            config.write("max_output_tokens=480\n[context_management]\nreserved_response_tokens=540\n")
 
         def cli(*args, lose_owner=False):
             command = [*flags[:2], "swarm", *args]
@@ -2455,7 +2455,9 @@ main()
         code, _, error = cli(*launch, "--stream", lose_owner=terminal)
         assert code == (74 if terminal else 0), error
         assert len(script.requests) == 1
-        profile.write_text(profile.read_text().replace("max_output_tokens=480", "max_output_tokens=960"))
+        profile.write_text(profile.read_text().replace(
+            "max_output_tokens=480", "max_output_tokens=960\nreserve_output_context=false",
+        ).replace("reserved_response_tokens=540", "reserved_response_tokens=1000"))
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
         code, _, error = cli(*launch)
@@ -2475,7 +2477,8 @@ main()
         assert len(script.requests) == (2 if terminal else 3)
         events = [row for stream in journal.streams(str(workspace), "swarm-turn")
                   for row in journal.replay(str(workspace), "swarm-turn", stream["id"])]
-        assert [row["body"]["max_output_tokens"] for row in events if row["kind"] == "turn.opened"] == [480]
+        opening = [row["body"] for row in events if row["kind"] == "turn.opened"]
+        assert [(row["max_output_tokens"], row["response_token_reserve"]) for row in opening] == [(480, 540)]
         receipts = [row["kind"] for row in events]
         assert receipts.count("tool.result") == 1
         assert ("attempt.reconciled" in receipts) is terminal
@@ -2484,6 +2487,32 @@ main()
         assert code == 0, error
         usage = json.loads(output)
         assert {row["source"] for row in usage["attempts"]} == {"stream_step"}
+
+
+def test_buffered_worker_declines_when_reserved_output_fills_the_context(tmp_path):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    with replacement.serve(script := DirectReviews(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write("max_output_tokens=16777216\n")
+        cli = Path(sys.executable).with_name("wairu")
+        code, expired, output, error = replacement.invoke(cli, [
+            *flags[:2], "swarm", "run", "--task", "Inspect the fixture", "--model", f"deepseek:{replacement.MODEL}",
+            "--trace-dir", str(tmp_path / "traces"),
+        ], env, workspace, 35)
+        assert code == 0 and not expired and not script.requests and not script.failures, (output, error)
+        [member] = json.loads(output)["members"]
+        assert member["state"] == "failed" and member["result"]["recovery_state"] == "context_request_overflow"
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "swarm-turn")
+        [preflight] = [row["body"] for row in journal.replay(str(workspace), "swarm-turn", stream["id"])
+                       if row["kind"] == "attempt.not_sent"]
+        assert preflight["context_source"] == "chat_request"
+        assert preflight["required_input_tokens"] > preflight["available_input_tokens"] == 0
 
 
 @pytest.mark.parametrize("templated", [False, True], ids=["literal", "template"])

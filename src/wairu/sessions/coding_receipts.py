@@ -1100,6 +1100,12 @@ class CodingReceipts(JournalWriter):
                         or {"budget_id", "plan_policy", "pool_name"} & body.keys()):
                     raise ValueError("Invalid recorded output-token limit")
                 max_output_tokens_from_config(body)
+            if "response_token_reserve" in body and (
+                self.stream_category != "swarm-turn" or "max_output_tokens" not in body
+                or type(body["response_token_reserve"]) is not int
+                or not body["max_output_tokens"] <= body["response_token_reserve"] < 2**53
+            ):
+                raise ValueError("Invalid recorded response-token reserve")
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body
             if worker_context:
                 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
@@ -1644,6 +1650,7 @@ class CodingReceipts(JournalWriter):
             options = self.opened.get("options", {})
             valid_source = (
                 source is None or (source == "history_handoff" and (self.active_handoff or self.rolling_cut))
+                or (source == "chat_request" and self.opened.get("response_token_reserve") is not None)
                 or (source == "inline_images" and step == 0 and (
                     options.get("attachment_references") or (
                         (self.image_limits or options.get("require_attachments")) and options.get("attachments")

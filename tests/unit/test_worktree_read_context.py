@@ -205,6 +205,17 @@ async def test_worker_reduces_recent_retention_only_when_the_native_window_is_fu
     assert valid_rolling_cut({**cut, "step": 2, "store": "a" * 64}, rolling, None, worker=True)
     assert await _prepare_cut(session, rolling, None, task, "Continue.", options, worker=True) is None
 
+    reserved = worker_rolling_policy({
+        "compaction": {**policy, "rolling_threshold_tokens": 32_000}, "response_token_reserve": 4_000,
+    })
+    current_tokens = 30_426
+    cut = await _prepare_cut(session, reserved, None, task, "Continue.", options,
+                             worker=True, native_tokenizer=measure)
+    assert cut["source_ids"] == [message.id for message in history]
+    assert cut["tokenizer_window"] == 32_768 and cut["watermark_tokens"] == 28_768
+    assert cut["after_tokens"] == 11_200
+    assert valid_rolling_cut({**cut, "step": 2, "store": "a" * 64}, reserved, None, worker=True)
+
     with pytest.raises(ValueError, match="minimum_keep_recent"):
         worker_compaction_policy({**settings, "rolling_tokenizer": "local"})
     with pytest.raises(ValueError, match="minimum_keep_recent"):

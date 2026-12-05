@@ -460,7 +460,7 @@ class RecordedWorkerTurn(CodingReceipts):
         return bool(exists)
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
-                   output_limit=None) -> None:
+                   output_limit=None, response_token_reserve=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         context = {}
         if self.worker.compaction:
@@ -494,6 +494,7 @@ class RecordedWorkerTurn(CodingReceipts):
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),
             **({"max_output_tokens": output_limit} if output_limit is not None else {}),
+            **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             prompt=prompt, system_prompt=system_prompt, rounds=rounds,
             input_pin=input_pin, send_system=send_system,
             **context,

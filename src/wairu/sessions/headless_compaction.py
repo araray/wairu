@@ -112,6 +112,8 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
                if not reactive and "required_read_excerpt_bytes" in policy else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
+            **({"response_token_reserve": opened["response_token_reserve"]}
+               if not reactive and "response_token_reserve" in opened else {}),
             **({"minimum_keep_recent": policy["minimum_keep_recent"]}
                if not reactive and "minimum_keep_recent" in policy else {}),
         }
@@ -120,6 +122,10 @@ def worker_rolling_policy(opened, *, reactive=False):
 
 def _rolling_watermarks(policy):
     return {unit: policy[key] for unit in _WATERMARK_UNITS if (key := f"threshold_{unit}") in policy}
+
+
+def _rendered_prompt_limit(window, policy):
+    return max(1, window - policy.get("response_token_reserve", 0))
 
 
 def describe_rolling_compaction(decision):
@@ -193,7 +199,7 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         if not (worker and policy.get("native_tokenizer") and type(window) is int and 0 < window < 2**53):
             return False
         fields.add("tokenizer_window")
-        watermarks["tokens"] = min(watermarks["tokens"], window)
+        watermarks["tokens"] = min(watermarks["tokens"], _rendered_prompt_limit(window, policy))
     if policy.get("preserve_worktree_reads"):
         fields.add("exact_read_pages")
         if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
@@ -462,9 +468,11 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return totals
 
     before = await measures(projected, before_guidance)
+    prompt_limit = None
     if tokenizer_window is not None:
-        watermarks["tokens"] = min(watermarks["tokens"], tokenizer_window)
-        if emergency_cut is not None and before["tokens"] >= tokenizer_window:
+        prompt_limit = _rendered_prompt_limit(tokenizer_window, policy)
+        watermarks["tokens"] = min(watermarks["tokens"], prompt_limit)
+        if emergency_cut is not None and before["tokens"] >= prompt_limit:
             covered, ids = emergency_cut
             eligible = True
     if reactive_step is None and not any(before[unit] >= bound for unit, bound in watermarks.items()):
@@ -594,7 +602,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
 
     decision, declined = await attempt(False)
     remaining_pressure = decision["after_tokens"] if decision else before["tokens"]
-    if worker and tokenizer_window is not None and remaining_pressure >= tokenizer_window:
+    if worker and prompt_limit is not None and remaining_pressure >= prompt_limit:
         # An inherited handoff can take most of a slot after several worker
         # iterations. Re-render its bound occurrences with shorter optional
         # excerpts while keeping exact user instructions and current feedback.

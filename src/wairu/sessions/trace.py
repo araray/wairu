@@ -1339,6 +1339,7 @@ def format_trace(summary: dict) -> str:
         if "required_input_tokens" in attempt:
             label = {
                 "history_handoff": "History handoff", "request_guidance": "Workspace guidance",
+                "chat_request": "Chat request",
             }.get(attempt.get("required_context_source"), "Required feedback")
             lines.append(f"  {label} preflight · {attempt['required_input_tokens']} input tokens "
                          f"required · {attempt['available_input_tokens']} available")

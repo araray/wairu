@@ -66,7 +66,7 @@ def provider_fields(observation):
     if (native := getattr(observation, "native_input", None)) is not None:
         fields["native_input"] = {key: getattr(native, key, None)
                                   for key in ("version", "exchange", "input_tokens", "input_bytes")}
-    if fields.get(_PREFLIGHT_SOURCE) == "request_guidance":
+    if fields.get(_PREFLIGHT_SOURCE) in ("request_guidance", "chat_request"):
         fields[_PREFLIGHT_SOURCE_V2] = fields.pop(_PREFLIGHT_SOURCE)
     _validate_provider_fields(fields)
     return fields
@@ -166,7 +166,7 @@ def _validate_provider_fields(row):
     source = row.get(_PREFLIGHT_SOURCE)
     extended = row.get(_PREFLIGHT_SOURCE_V2)
     if (source is not None and (source != "history_handoff" or required is None)) or (
-        extended is not None and (extended != "request_guidance" or source is not None or required is None)
+        extended is not None and (extended not in ("request_guidance", "chat_request") or source is not None or required is None)
     ):
         raise ValueError("Invalid required context source")
 

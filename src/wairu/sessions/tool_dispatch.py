@@ -3344,6 +3344,10 @@ class ToolDispatcher:
             if option is None:
                 raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
             route_options[option] = output_limit
+        if receipts and (reserve := receipts.opened.get("response_token_reserve")) is not None:
+            if not self._supports_chat_field("response_token_reserve"):
+                raise UnsettledTurn("contract_changed", "The client cannot restore the recorded response-token reserve")
+            route_options["response_token_reserve"] = reserve
         if response_schema and not response_repair_instruction:
             raise ValueError("Structured output requires a correction instruction")
         if receipts and (
@@ -5261,7 +5265,7 @@ class ToolDispatcher:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
                 feedback = isinstance(exc, RequiredFeedbackOverflow)
-                source = exc.source if exc.source in ("request_guidance", "inline_images") else "history_handoff"
+                source = exc.source if exc.source in ("request_guidance", "inline_images", "chat_request") else "history_handoff"
                 defer_reviews = bool(reviews and reviews["records"] and not owner_retry and not retry)
                 refusal_details = {}
                 if defer_reviews:
@@ -5280,6 +5284,7 @@ class ToolDispatcher:
                 if not feedback:
                     state = {
                         "request_guidance": "context_instructions_overflow", "inline_images": "context_images_overflow",
+                        "chat_request": "context_request_overflow",
                     }.get(source, "context_handoff_overflow")
                     raise UnsettledTurn(state, str(exc)) from exc
                 if projection:
@@ -5705,6 +5710,12 @@ class ToolDispatcher:
             return None
         config = {key: self._llmcore.config.get(key, {}) for key in
                   ("providers", "routing", "context_management", "llmcore")}
+        if "response_token_reserve" in receipts.opened:
+            # The request fingerprint already binds the saved override.
+            config["context_management"] = {
+                key: value for key, value in config["context_management"].items()
+                if key != "reserved_response_tokens"
+            }
         if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.scoped_replay:
             config = worker_replay_config(config, receipts.worker.route)
         return contract_digest({
@@ -8188,6 +8199,18 @@ class ToolDispatcher:
         return _accepts_kwarg(self._llmcore.chat, field) and (
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
+
+    def worker_response_token_reserve(self, output_limit, protocol):
+        """Choose the request reserve before a new worker turn is recorded."""
+        if output_limit is None:
+            return None
+        enabled = protocol.get("reserve_output_context", True)
+        if type(enabled) is not bool:
+            raise ValueError("wairu.protocol.reserve_output_context must be a boolean")
+        default = getattr(self._llmcore, "default_response_token_reserve", None)
+        if enabled and type(default) is int and self._supports_chat_field("response_token_reserve"):
+            return max(output_limit, default)
+        return None
 
     def _extra_messages_supported(self) -> bool:
         """Whether image attachments can be carried this run (F12, cached).

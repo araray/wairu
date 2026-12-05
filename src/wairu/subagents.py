@@ -970,10 +970,11 @@ class SubagentRunner:
                 route = self._recorded_worker.route
                 output_limit = (max_output_tokens_from_config(protocol) if isinstance(route, MemberRoute)
                                 and not self._recorded_worker.guarded and route.openrouter_quote is None else None)
+                reserve = dispatcher.worker_response_token_reserve(output_limit, protocol)
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < self._max_iterations,
-                    output_limit=output_limit)
+                    output_limit=output_limit, response_token_reserve=reserve)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:
