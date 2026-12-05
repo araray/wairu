@@ -1,0 +1,425 @@
+# tests/unit/test_native_research_web.py
+"""Offline tests for the opt-in host-native research route of the Web plugin."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
+
+from llmcore.research.errors import SearchRouteNotPermitted, URLNotPermitted
+
+from wairu.plugins.builtin.web import WebPlugin
+
+JOB_A = "a" * 32
+JOB_B = "b" * 32
+
+
+def _evidence(text: str | None = "Hello world from the page", *, truncated: bool = False):
+    snapshot = SimpleNamespace(
+        snapshot_id="snap-1",
+        requested_url="https://example.org/start",
+        final_url="https://example.org/final",
+        content_type="text/html",
+        body_len=1234,
+        body_sha256="f" * 64,
+        fetched_at=datetime(2026, 12, 1, tzinfo=UTC),
+        tier="T1_host_bytes",
+        truncated=truncated,
+    )
+    if text is None:
+        return SimpleNamespace(snapshot=snapshot, extraction=None, extraction_issue="binary content")
+    page = SimpleNamespace(
+        extraction=SimpleNamespace(extraction_id="ext-1", text_sha256="e" * 64),
+        text=text,
+        limitations=("markup_extracted",),
+    )
+    return SimpleNamespace(snapshot=snapshot, extraction=page, extraction_issue=None)
+
+
+class FakeResearchClient:
+    """Test double for llmcore.research.ResearchClient."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+        self.search_outcome: dict | Exception = {
+            "job_id": JOB_A,
+            "job_status": "completed",
+            "provider": "searxng",
+            "provenance": "search_leads",
+            "hits": [{"url": "https://r.example/1", "title": "R1", "snippet": "s1"}],
+        }
+        self.fetch_outcome: Any = _evidence()
+        self.create_outcome: str | Exception = JOB_B
+        self.run_outcome: str | Exception = "completed"
+        self.reports: dict[str, dict] = {}
+        self.closed = 0
+
+    async def search(self, query, *, result_limit=None):
+        self.calls.append(("search", (query, result_limit)))
+        if isinstance(self.search_outcome, Exception):
+            raise self.search_outcome
+        return self.search_outcome
+
+    async def fetch(self, request):
+        self.calls.append(("fetch", request))
+        if isinstance(self.fetch_outcome, Exception):
+            raise self.fetch_outcome
+        return self.fetch_outcome
+
+    def create_job(self, tasks, **kwargs):
+        self.calls.append(("create_job", (tasks, kwargs)))
+        if isinstance(self.create_outcome, Exception):
+            raise self.create_outcome
+        return self.create_outcome
+
+    async def run(self, job_id):
+        self.calls.append(("run", job_id))
+        if isinstance(self.run_outcome, Exception):
+            raise self.run_outcome
+        return self.run_outcome
+
+    async def cancel(self, job_id):
+        self.calls.append(("cancel", job_id))
+
+    async def report(self, job_id):
+        self.calls.append(("report", job_id))
+        return self.reports.get(job_id) or {
+            "job_id": job_id,
+            "job_status": "completed",
+            "report_status": "draft",
+            "sources": [{"url": "https://r.example/1", "snapshot_id": "snap-1"}],
+            "claims": [],
+            "failures": [],
+            "disclosures": [{"provider": "searxng"}],
+            "usage": {"metered_attempts": 0, "reported_credits": [], "assumed_billed": 0},
+        }
+
+    async def aclose(self):
+        self.closed += 1
+
+    def names(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
+
+@pytest.fixture
+async def plugin() -> WebPlugin:
+    web = WebPlugin(config={"default_count": 5, "fetch_max_chars": 100})
+    await web.initialize()
+    return web
+
+
+@pytest.fixture
+async def native(plugin: WebPlugin) -> tuple[WebPlugin, FakeResearchClient]:
+    client = FakeResearchClient()
+    plugin.set_host_research(client)
+    return plugin, client
+
+
+def _tool_names(web: WebPlugin) -> set[str]:
+    return {t.name for t in web.get_tools()}
+
+
+class TestOptIn:
+    async def test_research_tools_hidden_without_client(self, plugin):
+        names = _tool_names(plugin)
+        assert {"web_search", "web_fetch"} <= names
+        assert not names & {"research_collect", "research_report"}
+
+    async def test_research_tools_visible_with_client(self, native):
+        web, _ = native
+        assert {"web_search", "web_fetch", "research_collect", "research_report"} <= _tool_names(web)
+
+    async def test_legacy_search_path_unchanged_without_client(self, plugin, monkeypatch):
+        async def fake_ddg(self, query, count):
+            return {"status": "success", "query": query, "provider": "duckduckgo-fallback",
+                    "count": 0, "results": []}
+
+        monkeypatch.setattr(WebPlugin, "_fallback_duckduckgo", fake_ddg)
+        result = await plugin.web_search(query="q")
+        assert result["provider"] == "duckduckgo-fallback"
+        assert "job_id" not in result
+
+    async def test_tools_without_client_refuse(self, plugin):
+        assert (await plugin.research_collect(queries=["q"]))["status"] == "error"
+        assert (await plugin.research_report(JOB_A))["status"] == "error"
+
+
+class TestNativeSearch:
+    async def test_search_shape_and_provenance(self, native):
+        web, client = native
+        result = await web.web_search(query="solar", count=3)
+        assert client.calls[0] == ("search", ("solar", 3))
+        assert result["status"] == "success"
+        assert result["query"] == "solar"
+        assert result["count"] == 1
+        assert result["results"] == [{"title": "R1", "url": "https://r.example/1", "snippet": "s1"}]
+        assert result["job_id"] == JOB_A
+        assert result["job_status"] == "completed"
+        assert result["provenance"] == "search_leads"
+        assert result["untrusted_content"] is True
+
+    async def test_default_count_defers_to_client_limit(self, native):
+        web, client = native
+        await web.web_search(query="solar")
+        assert client.calls[0] == ("search", ("solar", None))
+
+    async def test_failed_search_job_reports_error_without_fallback(self, native, monkeypatch):
+        web, client = native
+        client.search_outcome = {
+            "job_id": JOB_A, "job_status": "completed",
+            "error": "SearchProviderError", "message": "Search provider request failed",
+        }
+
+        async def boom(*_a, **_k):
+            raise AssertionError("must not fall back")
+
+        monkeypatch.setattr(WebPlugin, "_fallback_duckduckgo", boom)
+        monkeypatch.setattr(WebPlugin, "_external_web_search", boom)
+        result = await web.web_search(query="q")
+        assert result["status"] == "error"
+        assert result["error"] == "Search provider request failed"
+        assert result["job_id"] == JOB_A
+        assert result["results"] == [] and result["count"] == 0
+
+    async def test_rejected_search_route_is_safe_error(self, native, monkeypatch):
+        web, client = native
+        client.search_outcome = SearchRouteNotPermitted("Configure and admit a named research search provider")
+
+        async def boom(*_a, **_k):
+            raise AssertionError("must not fall back")
+
+        monkeypatch.setattr(WebPlugin, "_fallback_duckduckgo", boom)
+        result = await web.web_search(query="q")
+        assert result["status"] == "error"
+        assert result["error"].startswith("SearchRouteNotPermitted: Configure")
+        assert "job_id" not in result
+
+    async def test_unexpected_exception_hides_message(self, native):
+        web, client = native
+        client.search_outcome = RuntimeError("/secret/path/db.sqlite3 locked")
+        result = await web.web_search(query="q")
+        assert result["status"] == "error"
+        assert "secret" not in result["error"]
+        assert result["error"].startswith("RuntimeError")
+
+    async def test_search_job_is_reportable(self, native):
+        web, _client = native
+        await web.web_search(query="q")
+        report = await web.research_report(JOB_A)
+        assert report["status"] == "success"
+        assert report["report"]["job_id"] == JOB_A
+
+
+class TestNativeFetch:
+    async def test_fetch_reports_provenance_and_is_observed(self, native):
+        web, client = native
+        seen: list[dict] = []
+        web.set_research_observer(seen.append)
+        result = await web.web_fetch(url="https://example.org/start")
+        name, request = client.calls[0]
+        assert name == "fetch" and request.url == "https://example.org/start"
+        assert result["status"] == "success"
+        assert result["content"] == "Hello world from the page"
+        assert result["url"] == "https://example.org/final"
+        assert result["requested_url"] == "https://example.org/start"
+        assert result["snapshot_id"] == "snap-1"
+        assert result["extraction_id"] == "ext-1"
+        assert result["body_sha256"] == "f" * 64
+        assert result["text_sha256"] == "e" * 64
+        assert result["truncated"] is False
+        assert result["untrusted_content"] is True
+        assert seen == [result]
+
+    async def test_fetch_caps_text_and_never_widens(self, native):
+        web, client = native
+        client.fetch_outcome = _evidence("x" * 500)
+        result = await web.web_fetch(url="https://example.org/start", max_chars=10_000)
+        assert result["content"].startswith("x" * 100)
+        assert "x" * 101 not in result["content"]
+        assert result["truncated"] is True and result["content_truncated"] is True
+        assert result["text_chars"] == 500
+
+    async def test_source_truncation_is_reported(self, native):
+        web, client = native
+        client.fetch_outcome = _evidence("short", truncated=True)
+        result = await web.web_fetch(url="https://example.org/start")
+        assert result["source_truncated"] is True
+        assert result["truncated"] is True
+        assert result["content_truncated"] is False
+
+    async def test_unextractable_content_is_error_with_snapshot(self, native):
+        web, client = native
+        client.fetch_outcome = _evidence(None)
+        result = await web.web_fetch(url="https://example.org/start")
+        assert result["status"] == "error"
+        assert result["snapshot_id"] == "snap-1"
+        assert "binary content" in result["error"]
+        assert "content" not in result
+
+    async def test_rejected_url_does_not_fall_back(self, native, monkeypatch):
+        web, client = native
+        client.fetch_outcome = URLNotPermitted("Destination resolves to a private address")
+        seen: list[dict] = []
+        web.set_research_observer(seen.append)
+
+        async def boom(*_a, **_k):
+            raise AssertionError("must not fall back")
+
+        monkeypatch.setattr(WebPlugin, "_fallback_curl", boom)
+        result = await web.web_fetch(url="http://127.0.0.1/")
+        assert result["status"] == "error"
+        assert result["error"].startswith("URLNotPermitted: Destination")
+        assert seen == [result]
+
+
+class TestCollect:
+    async def test_collect_creates_runs_and_reports(self, native):
+        web, client = native
+        result = await web.research_collect(
+            queries=["  solar   panels ", "solar panels"], seeds=["https://example.org/a"]
+        )
+        tasks, kwargs = client.calls[0][1]
+        assert [(t.kind, t.input) for t in tasks] == [
+            ("search", "solar panels"), ("fetch", "https://example.org/a"),
+        ]
+        assert kwargs == {}  # no task-limit widening
+        assert client.names() == ["create_job", "run", "report"]
+        assert result["status"] == "success"
+        assert result["job_id"] == JOB_B
+        assert result["report"]["sources"][0]["snapshot_id"] == "snap-1"
+        assert result["untrusted_content"] is True
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            {"queries": [], "seeds": []},
+            {"queries": [f"q{i}" for i in range(6)]},
+            {"seeds": [f"https://e.org/{i}" for i in range(11)]},
+            {"seeds": ["file:///etc/passwd"]},
+            {"seeds": ["javascript:alert(1)"]},
+            {"queries": ["x" * 401]},
+            {"queries": "not a list"},
+        ],
+    )
+    async def test_collect_rejects_unbounded_or_unsafe_inputs(self, native, kwargs):
+        web, client = native
+        result = await web.research_collect(**kwargs)
+        assert result["status"] == "error"
+        assert client.calls == []
+
+    async def test_collect_admission_failure(self, native):
+        web, client = native
+        client.create_outcome = URLNotPermitted("Destination is not public")
+        result = await web.research_collect(seeds=["https://intranet.example/"])
+        assert result["status"] == "error"
+        assert "not public" in result["error"]
+        assert "job_id" not in result
+
+    async def test_collect_run_failure_keeps_job_reportable(self, native):
+        web, client = native
+        client.run_outcome = RuntimeError("boom internals")
+        result = await web.research_collect(queries=["q"])
+        assert result["status"] == "error" and result["job_id"] == JOB_B
+        assert "internals" not in result["error"]
+        assert (await web.research_report(JOB_B))["status"] == "success"
+
+    async def test_collect_cancellation_cancels_job(self, native):
+        web, client = native
+        started = asyncio.Event()
+
+        async def slow_run(job_id):
+            client.calls.append(("run", job_id))
+            started.set()
+            await asyncio.sleep(60)
+
+        client.run = slow_run
+        task = asyncio.create_task(web.research_collect(queries=["q"]))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ("cancel", JOB_B) in client.calls
+
+    async def test_failed_job_report_is_error_status(self, native):
+        web, client = native
+        client.reports[JOB_B] = {"job_id": JOB_B, "job_status": "failed", "sources": []}
+        result = await web.research_collect(queries=["q"])
+        assert result["status"] == "error"
+        assert result["report"]["job_status"] == "failed"
+
+    async def test_report_lists_are_bounded(self, native):
+        web, client = native
+        client.reports[JOB_B] = {
+            "job_id": JOB_B, "job_status": "completed",
+            "sources": [{"i": i} for i in range(75)], "raw_db": "nope",
+        }
+        result = await web.research_collect(queries=["q"])
+        assert len(result["report"]["sources"]) == 50
+        assert result["report"]["sources_omitted"] == 25
+        assert "raw_db" not in result["report"]
+
+
+class TestReportOwnership:
+    async def test_unknown_job_rejected_without_client_call(self, native):
+        web, client = native
+        result = await web.research_report(JOB_A)
+        assert result["status"] == "error"
+        assert client.calls == []
+
+    async def test_malformed_job_id_rejected(self, native):
+        web, client = native
+        result = await web.research_report("../../etc")
+        assert result["status"] == "error"
+        assert client.calls == []
+
+    async def test_mismatched_report_rejected(self, native):
+        web, client = native
+        await web.research_collect(queries=["q"])
+        client.reports[JOB_B] = {"job_id": JOB_A, "job_status": "completed"}
+        result = await web.research_report(JOB_B)
+        assert result["status"] == "error"
+
+    async def test_replacing_client_forgets_jobs(self, native):
+        web, _ = native
+        await web.research_collect(queries=["q"])
+        other = FakeResearchClient()
+        web.set_host_research(other)
+        result = await web.research_report(JOB_B)
+        assert result["status"] == "error"
+        assert other.calls == []
+
+    async def test_jobs_are_per_plugin_instance(self, native):
+        web, client = native
+        await web.research_collect(queries=["q"])
+        sibling = WebPlugin(config={})
+        await sibling.initialize()
+        sibling.set_host_research(client)
+        assert (await sibling.research_report(JOB_B))["status"] == "error"
+
+
+class TestLifecycle:
+    async def test_shutdown_closes_injected_client(self, native):
+        web, client = native
+        await web.shutdown()
+        assert client.closed == 1
+        assert web._host_research is None
+        assert not {"research_collect", "research_report"} & _tool_names(web)
+
+    async def test_shutdown_without_client_is_noop(self, plugin):
+        await plugin.shutdown()
+
+    async def test_uninitialized_plugin_does_not_close(self):
+        web = WebPlugin(config={})
+        client = FakeResearchClient()
+        web.set_host_research(client)
+        await web.shutdown()
+        assert client.closed == 0
