@@ -532,15 +532,21 @@ class WebPlugin(WairuPlugin):
                    for value in (snapshot_id, extraction_id)):
             return {"status": "error", "error": "Supply valid snapshot and extraction ids"}
         try:
-            candidates = await client.find_in_snapshot(snapshot_id, extraction_id, text)
-            matches = [
-                asdict(anchor) for anchor in candidates[:self._research_max_report_items]
-                if await client.verify_citation(anchor)
-            ]
+            find_verified = getattr(client, "find_verified_citations", None)
+            if callable(find_verified):
+                anchors = await find_verified(
+                    snapshot_id, extraction_id, text, limit=self._research_max_report_items,
+                )
+            else:
+                candidates = await client.find_in_snapshot(snapshot_id, extraction_id, text)
+                anchors = [
+                    anchor for anchor in candidates[:self._research_max_report_items]
+                    if await client.verify_citation(anchor)
+                ]
         except Exception as exc:
             return {"status": "error", "error": _safe_research_error(exc)}
         return {
-            "status": "success", "citations": matches, "untrusted_content": True,
+            "status": "success", "citations": [asdict(anchor) for anchor in anchors], "untrusted_content": True,
             "content_trust": _UNTRUSTED_NOTE,
         }
 

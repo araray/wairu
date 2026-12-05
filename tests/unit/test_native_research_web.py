@@ -4,22 +4,38 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
-
+from llmcore.research import PassageAnchor
 from llmcore.research.errors import SearchRouteNotPermitted, URLNotPermitted
 
 from wairu.plugins.builtin.web import WebPlugin
 
 JOB_A = "a" * 32
 JOB_B = "b" * 32
+
+
+@pytest.mark.asyncio
+async def test_quote_uses_one_bounded_verification_batch():
+    web = WebPlugin({"research_max_report_items": 3})
+    await web.initialize()
+    snapshot_id, extraction_id = "a" * 64, "b" * 64
+    anchor = PassageAnchor(snapshot_id, extraction_id, 0, 5, ((0, 5),), "quote", "", "", "c" * 64)
+
+    async def find_verified(snapshot, extraction, quote, *, limit):
+        assert (snapshot, extraction, quote, limit) == (snapshot_id, extraction_id, "quote", 3)
+        return [anchor]
+
+    web.set_host_research(SimpleNamespace(find_verified_citations=find_verified), owns_store=True)
+    try:
+        result = await web.research_quote(snapshot_id, extraction_id, "quote")
+        assert result["status"] == "success"
+        assert result["citations"][0]["exact"] == "quote"
+    finally:
+        await web.shutdown()
 
 
 def _evidence(text: str | None = "Hello world from the page", *, truncated: bool = False):
