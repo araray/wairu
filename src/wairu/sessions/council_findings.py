@@ -158,7 +158,7 @@ def _check_origins(origins, reads):
                 yield finding, check
 
 
-def checked_links(origins, packet, recipients, allowed):
+def checked_links(origins, packet, recipients, allowed, *, numbered=False):
     """Publish anonymous, seat-scoped links without the original worker's identity."""
     if not packet or not recipients:
         return []
@@ -172,6 +172,7 @@ def checked_links(origins, packet, recipients, allowed):
     ))
     return [
         {"finding_id": finding, "check_id": identifier, "entry_id": entry, "source_line": line,
+         **({"passage_line": 1} if numbered else {}),
          "verification": "literal" if value else "citation", **({"value": value} if value else {})}
         for finding, identifier, entry, line, value in sorted(common)
     ]

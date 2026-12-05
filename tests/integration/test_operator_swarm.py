@@ -1295,7 +1295,7 @@ main()
             assert received["source_passages"][0]["lines"] == [{"line": 1, "text": ", 100)"}]
             assert received["checked_findings"] == [
                 {"check_id": "default", "entry_id": entry_id, "finding_id": received["review_evidence"]["findings"][0]["id"],
-                 "source_line": 1, "value": "100", "verification": "literal"},
+                 "source_line": 1, "passage_line": 1, "value": "100", "verification": "literal"},
             ]
             assert "checked_findings" not in withheld and batch_id not in json.dumps(received)
             memo = json.loads(memo_out)

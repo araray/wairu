@@ -38,6 +38,8 @@ def test_a_shared_passage_does_not_share_the_checked_finding_or_the_ballot():
     ]
     assert checked_links(origins, packet, ["peer"], ["entry"]) == []
     assert checked_links(origins, packet, ["reader", "peer"], ["entry"]) == []
+    [numbered] = checked_links(origins, packet, ["reader"], ["entry"], numbered=True)
+    assert numbered["source_line"] == 9 and numbered["passage_line"] == 1
     ballot = {"seat": "reader", "status": "voted", "ballot": {"choice": "agree"},
               "source_delivery": {"entries": ["entry"], "worker_reads": {"entry": [proof]}}}
     generic = {"finding_sources": {"finding-review": ["entry"]}}

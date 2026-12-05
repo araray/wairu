@@ -21,7 +21,8 @@ from wairu.router import EFFORTS
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_blind import (
     BLIND_SWARM_PROTOCOL,
-    CHECKED_BLIND_BALLOTS_PROTOCOL,
+    CHECKED_BLIND_BALLOTS_PROTOCOLS,
+    CHECKED_PASSAGE_LINES_PROTOCOL,
     LINKED_BLIND_SWARM_PROTOCOL,
     LINKED_BLIND_SWARM_PROTOCOLS,
     SCOPED_BLIND_BALLOTS_PROTOCOL,
@@ -1193,14 +1194,14 @@ async def deliberate(
         if previous:
             blind_protocol = previous.opened["source_protocol"]
         elif has_checked_grants(source_packet):
-            blind_protocol = CHECKED_BLIND_BALLOTS_PROTOCOL
+            blind_protocol = CHECKED_PASSAGE_LINES_PROTOCOL
         else:
             blind_protocol = (
                 SCOPED_BLIND_BALLOTS_PROTOCOL if source_packet and source_packet.get("worker_reads") else BLIND_SWARM_PROTOCOL
             )
         if blind_protocol in LINKED_BLIND_SWARM_PROTOCOLS:
             blind_origins = finding_origins(blind_swarm)
-            if blind_protocol == CHECKED_BLIND_BALLOTS_PROTOCOL:
+            if blind_protocol in CHECKED_BLIND_BALLOTS_PROTOCOLS:
                 validate_checked_grants(source_packet, blind_origins)
             if source_refresh and previous and intent:
                 from wairu.sessions.council_sources import packet_at
@@ -1990,7 +1991,10 @@ async def deliberate(
                     links = finding_source_links(blind_origins, source_packet, (seat.name,), allowed)
                     if links:
                         scoped["finding_sources"] = links
-                    if checks := checked_links(blind_origins, source_packet, (seat.name,), allowed):
+                    if checks := checked_links(
+                        blind_origins, source_packet, (seat.name,), allowed,
+                        numbered=line_citations and blind_protocol == CHECKED_PASSAGE_LINES_PROTOCOL,
+                    ):
                         scoped["checked_findings"] = checks
                     if prior_source_packet:
                         prior = finding_source_links(blind_origins, prior_source_packet, (seat.name,),
@@ -1998,7 +2002,7 @@ async def deliberate(
                         affected = [finding for finding, entries in prior.items() if any(
                             source_refresh["mapping"].get(entry) not in links.get(finding, ()) for entry in entries
                         )]
-                        if blind_protocol == CHECKED_BLIND_BALLOTS_PROTOCOL:
+                        if blind_protocol in CHECKED_BLIND_BALLOTS_PROTOCOLS:
                             current_checks = {(row["finding_id"], row["check_id"], row["entry_id"])
                                               for row in scoped.get("checked_findings", ())}
                             for row in checked_links(blind_origins, prior_source_packet, (seat.name,),

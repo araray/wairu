@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from wairu.sessions.council_blind import (
     BLIND_SWARM_PROTOCOLS,
-    CHECKED_BLIND_BALLOTS_PROTOCOL,
+    CHECKED_BLIND_BALLOTS_PROTOCOLS,
     LINKED_BLIND_SWARM_PROTOCOLS,
     finding_origins,
     passage_protocol,
@@ -301,9 +301,9 @@ class CouncilReview:
                     key: value for key, value in packet.items() if key != "sha256"
                 }):
                     raise ValueError("Linked blind findings require an admitted worker read grant")
-                if has_checked_grants(packet) != (wire_protocol == CHECKED_BLIND_BALLOTS_PROTOCOL):
+                if has_checked_grants(packet) != (wire_protocol in CHECKED_BLIND_BALLOTS_PROTOCOLS):
                     raise ValueError("The checked source grants differ from the recorded Council protocol")
-                if wire_protocol == CHECKED_BLIND_BALLOTS_PROTOCOL:
+                if wire_protocol in CHECKED_BLIND_BALLOTS_PROTOCOLS:
                     validate_checked_grants(packet, finding_origins(self.opened["blind_swarm"]))
         if transport := self.stream_transport:
             roster = self.opened.get("roster_preview")
