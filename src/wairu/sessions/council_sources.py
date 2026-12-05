@@ -16,6 +16,7 @@ from threading import Event
 from wairu.git_environment import git_blob_blocks, repository_environment
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
+from wairu.sessions.council_findings import CheckedFindingGrant, inspect_checked_fragment
 from wairu.sessions.council_json import JsonPointer, JsonSelectionError, locate_json_values
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
@@ -354,6 +355,8 @@ def inspect_claim_worker_read(row, origin):
         or any(receipt[key] != origin[key] for key in ("batch", "id", "member", "generation", "request", "call", "confirmation"))
     ):
         raise ValueError("The worker receipt differs from the sealed council source")
+    if "checked_finding" in origin:
+        return inspect_checked_fragment(origin, passage, report)
     excerpt = origin.get("excerpt")
     if excerpt is None:
         lines = _verified_display_rows(receipt, passage["text"])
@@ -376,6 +379,8 @@ def inspect_claim_worker_read(row, origin):
 
 
 def _coordinates(selection, receipts):
+    if isinstance(selection, CheckedFindingGrant):
+        return selection.coordinates
     if isinstance(selection, _ReadExcerpt):
         row = receipts[selection.receipt]
         first_column = row["first_column"] if selection.first == row["first"] else 0
@@ -390,6 +395,8 @@ def _coordinates(selection, receipts):
 
 
 def _receipt_key(selection):
+    if isinstance(selection, CheckedFindingGrant):
+        return selection.receipts[0]
     return selection.receipt if isinstance(selection, _ReadExcerpt) else selection if isinstance(selection, str) else None
 
 
@@ -408,7 +415,7 @@ def _file_entry(span, pointer=None, *, commit=None):
 
 def freeze_sources(
     specs: list[str], seats: list[str], ref: str | None, reads: list[str] | None = None, *,
-    config_path: Path | None = None, stop=None, workspace=False, json_specs=None, required_reads=(),
+    config_path: Path | None = None, stop=None, workspace=False, json_specs=None, required_reads=(), checked_findings=(),
 ) -> dict:
     passage_type()
     max_mib = _source_max_mib(config_path, workspace=workspace)
@@ -458,6 +465,11 @@ def freeze_sources(
         selected = (grant.seat, grant.source, selection)
         if selected not in selections:
             selections.append(selected)
+    for grant in checked_findings:
+        for key in grant.receipts:
+            if key not in receipts:
+                receipts[key] = _checked_read(grant.batch, key)
+        selections.append((grant.seat, grant.source, grant))
     resolved_selections = []
     for seat, source, selection in selections:
         if seat not in grants:
@@ -508,6 +520,8 @@ def freeze_sources(
                 raise span
             if isinstance(selection, str):
                 _verify_read_passage(receipts[selection], span)
+            if isinstance(selection, CheckedFindingGrant) and span.content_sha256 != selection.quote_sha256:
+                raise ValueError("The selected source differs from the worker's verified quotation")
             fields = _file_entry(span, selection if isinstance(selection, JsonPointer) else None,
                                  commit=commit if multiple else None)
             entry_id = fields["entry_id"]
@@ -533,16 +547,20 @@ def freeze_sources(
         if entry_id not in order:
             order.append(entry_id)
         if key := _receipt_key(selection):
-            row = receipts[key]
-            origin = {
-                k: row[k]
-                for k in ("batch", "id", "member", "generation", "request", "call", "confirmation")
-            }
-            if isinstance(selection, _ReadExcerpt):
-                origin["excerpt"] = [selection.first, selection.last]
-            origins.setdefault(seat, {}).setdefault(entry_id, []).append(
-                {**origin, **({"revision": row["revision"]} if workspace else {"commit": commit})}
-            )
+            read_ids = selection.receipts if isinstance(selection, CheckedFindingGrant) else (key,)
+            for identifier in read_ids:
+                row = receipts[identifier]
+                origin = {
+                    k: row[k]
+                    for k in ("batch", "id", "member", "generation", "request", "call", "confirmation")
+                }
+                if isinstance(selection, _ReadExcerpt):
+                    origin["excerpt"] = [selection.first, selection.last]
+                if isinstance(selection, CheckedFindingGrant):
+                    origin["checked_finding"] = selection.binding()
+                origins.setdefault(seat, {}).setdefault(entry_id, []).append(
+                    {**origin, **({"revision": row["revision"]} if workspace else {"commit": commit})}
+                )
     if multiple:
         return _packet(None, order, entries, grants, origins, schema=GIT_REVISIONS_SCHEMA)
     return _packet(next(iter(commits), default_commit), order, entries, grants, origins,
@@ -614,15 +632,17 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
-    cite_json=None, cite_receipt=None, required_reads=(),
+    cite_json=None, cite_receipt=None, required_reads=(), checked_findings=(),
 ):
     """Resolve both sources before any provider or council admission."""
-    if cite_receipt and (cite or cite_read or cite_json or required_reads) and not workspace:
+    file_specs = cite or cite_read or cite_json or required_reads or checked_findings
+    if cite_receipt and file_specs and not workspace:
         raise ValueError("Use --source-workspace to combine search receipts with other file passages.")
     files = (
         freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
-                       workspace=workspace, json_specs=cite_json, required_reads=required_reads)
-        if cite or cite_read or cite_json or required_reads else None
+                       workspace=workspace, json_specs=cite_json, required_reads=required_reads,
+                       checked_findings=checked_findings)
+        if file_specs else None
     )
     if cite_receipt:
         max_mib = _source_max_mib(config_path, workspace=True)
@@ -1515,6 +1535,9 @@ def _carried_origins(records, comparisons, mapping):
     result = {}
     for seat, by_entry in records.items():
         for key, rows in by_entry.items():
-            if comparisons[key]["status"] in {"unchanged", "reanchored"}:
+            status = comparisons[key]["status"]
+            if status == "reanchored":
+                rows = [row for row in rows if "checked_finding" not in row]
+            if rows and status in {"unchanged", "reanchored"}:
                 result.setdefault(seat, {}).setdefault(mapping[key], []).extend(rows)
     return result

@@ -7,7 +7,14 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOLS, LINKED_BLIND_SWARM_PROTOCOLS, passage_protocol, validate_blind_swarm
+from wairu.sessions.council_blind import (
+    BLIND_SWARM_PROTOCOLS,
+    CHECKED_BLIND_BALLOTS_PROTOCOL,
+    LINKED_BLIND_SWARM_PROTOCOLS,
+    finding_origins,
+    passage_protocol,
+    validate_blind_swarm,
+)
 from wairu.sessions.council_decision import (
     active_seats,
     council_quorum,
@@ -17,6 +24,7 @@ from wairu.sessions.council_decision import (
     terminal_seal,
 )
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
+from wairu.sessions.council_findings import has_checked_grants, validate_checked_grants
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, WORKSPACE_SOURCE_PROTOCOL, packet_at,
     require_citation_sources, verify_rationale_citations,
@@ -287,6 +295,10 @@ class CouncilReview:
                     key: value for key, value in packet.items() if key != "sha256"
                 }):
                     raise ValueError("Linked blind findings require an admitted worker read grant")
+                if has_checked_grants(packet) != (wire_protocol == CHECKED_BLIND_BALLOTS_PROTOCOL):
+                    raise ValueError("The checked source grants differ from the recorded Council protocol")
+                if wire_protocol == CHECKED_BLIND_BALLOTS_PROTOCOL:
+                    validate_checked_grants(packet, finding_origins(self.opened["blind_swarm"]))
         if transport := self.stream_transport:
             roster = self.opened.get("roster_preview")
             if (

@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from uuid import UUID
 
+from wairu.sessions.council_findings import ballot_check_links
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_evidence import valid_read_evidence
 
@@ -12,7 +13,8 @@ from wairu.sessions.swarm_evidence import valid_read_evidence
 BLIND_SWARM_PROTOCOL = 11
 LINKED_BLIND_SWARM_PROTOCOL = 12
 SCOPED_BLIND_BALLOTS_PROTOCOL = 13
-LINKED_BLIND_SWARM_PROTOCOLS = (LINKED_BLIND_SWARM_PROTOCOL, SCOPED_BLIND_BALLOTS_PROTOCOL)
+CHECKED_BLIND_BALLOTS_PROTOCOL = 15
+LINKED_BLIND_SWARM_PROTOCOLS = (LINKED_BLIND_SWARM_PROTOCOL, SCOPED_BLIND_BALLOTS_PROTOCOL, CHECKED_BLIND_BALLOTS_PROTOCOL)
 BLIND_SWARM_PROTOCOLS = (BLIND_SWARM_PROTOCOL, *LINKED_BLIND_SWARM_PROTOCOLS)
 _SCHEMA = "wairu.council.blind-swarm.v1"
 _MULTI_SCHEMA = "wairu.council.blind-swarm.v2"
@@ -235,6 +237,8 @@ def finding_origins(private):
             generation = member["generation"]
             if selected is None or int(selected) == generation:
                 origins[batch, int(ordinal), generation].add(member["finding_id"])
+                if type(member.get("result_sequence")) is int:
+                    origins[batch, int(ordinal), "result", member["result_sequence"]].add(member["finding_id"])
                 for receipt in member.get("required_read_receipts", ()):
                     origins[batch, int(ordinal), receipt].add(member["finding_id"])
     return origins
@@ -244,8 +248,11 @@ def findings_for_reads(origins, reads):
     findings = set()
     for read in reads:
         if confirmation := read.get("confirmation"):
-            generation = confirmation.get("confirmed_generation", read["generation"])
             coordinates = (read["batch"], read["member"])
+            if check := read.get("checked_finding"):
+                findings.update(origins.get((*coordinates, "result", check["result_sequence"]), ()))
+                continue
+            generation = confirmation.get("confirmed_generation", read["generation"])
             findings.update(origins.get((*coordinates, generation), ()))
             findings.update(origins.get((*coordinates, read.get("id")), ()))
     return sorted(findings)
@@ -272,6 +279,7 @@ def scoped_linked_ballots(records, origins, allowed, material, *, legacy_refresh
     """Forward a ballot only within its own recorded evidence scope."""
     entries = set(allowed)
     links = material.get("finding_sources", {})
+    checked = {(row["finding_id"], row["check_id"], row["entry_id"]) for row in material.get("checked_findings", ())}
     withdrawn = set(material.get("findings_with_withdrawn_sources", ()))
     visible = []
     for record in records:
@@ -286,6 +294,7 @@ def scoped_linked_ballots(records, origins, allowed, material, *, legacy_refresh
             if (
                 not delivery or not entries.issuperset(source_entries)
                 or not withdrawn.issuperset(source_withdrawals)
+                or not checked.issuperset(ballot_check_links(origins, source_reads))
                 or (seat in legacy_refresh and "withdrawn_finding_basis" not in record)
                 or any(entry not in links.get(finding, ()) for entry in source_entries
                        for finding in findings_for_reads(origins, source_reads.get(entry, ())))

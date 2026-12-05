@@ -39,6 +39,7 @@ from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS, council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs,
 )
 from wairu.sessions.council_evidence_requests import read_requests
+from wairu.sessions.council_findings import checked_finding_grants, has_checked_grants
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
     COMPLETION_ISSUES, format_citation_offset_corrections, format_citation_rejection,
@@ -132,13 +133,16 @@ def swarm_evidence_rows(batch: str) -> tuple[dict[int, dict], str | None]:
     return {member["ordinal"]: swarm_finding(member) for member in roster["members"]}, roster.get("budget_id")
 
 
-def _required_read_grants(findings, specs, seats):
+def _swarm_source_grants(findings, range_specs, check_specs, seats):
     rosters = {}
 
-    def load_ranges(batch, ordinal, generation, finding):
+    def load_attempt(batch, ordinal, generation):
         if batch not in rosters:
             rosters[batch] = _evidence_roster(batch, include_result_sequences=True)
-        member, attempt = select_worker_attempt(rosters[batch], ordinal, generation)
+        return select_worker_attempt(rosters[batch], ordinal, generation)
+
+    def load_ranges(batch, ordinal, generation, finding):
+        member, attempt = load_attempt(batch, ordinal, generation)
         ranges = member.get("required_reads", [])
         proof = (attempt.get("result") or {}).get("read_evidence")
         if (
@@ -149,7 +153,11 @@ def _required_read_grants(findings, specs, seats):
             raise ValueError("The checked ranges differ from the selected saved finding.")
         return zip(ranges, proof["ranges"], strict=True)
 
-    return required_read_grants(findings, specs, seats, load_ranges)
+    reads = required_read_grants(findings, range_specs or (), seats, load_ranges)
+    checked = checked_finding_grants(
+        findings, check_specs, seats, default_journal(), str(Path.cwd().resolve()), load_attempt,
+    ) if check_specs else []
+    return reads, checked
 
 
 def _saved_findings(roster: dict, selectors: list[str]) -> list[dict]:
@@ -336,6 +344,19 @@ def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm:
             for entry_id, row in packet["entries"].items()
         }
         result["sources"] = {**packet, "entries": entries}
+        if has_checked_grants(packet):
+            result["sources"]["worker_reads"] = {
+                seat: {
+                    entry: [
+                        {**origin, "checked_finding": {key: value for key, value in check.items() if key != "value"},
+                         "verification": "literal" if "value" in check else "citation"}
+                        if (check := origin.get("checked_finding")) else origin
+                        for origin in records
+                    ]
+                    for entry, records in grants.items()
+                }
+                for seat, grants in packet["worker_reads"].items()
+            }
     if worktree is not None:
         result["worktree"] = {key: value for key, value in worktree.items() if key != "diff"}
     return result
@@ -1036,6 +1057,7 @@ async def consult_options(
     cite_json: list[str] | None = None,
     cite_read: list[str] | None = None,
     cite_required_reads: list[str] | None = None,
+    cite_finding: list[str] | None = None,
     cite_index: list[str] | None = None,
     cite_search: list[str] | None = None,
     cite_receipt: list[str] | None = None,
@@ -1086,6 +1108,8 @@ async def consult_options(
         raise ValueError("Use --finding with --blind-swarm and without --member.")
     if cite_required_reads and not blind_swarm:
         raise ValueError("--cite-required-reads requires --blind-swarm and a selected finding.")
+    if cite_finding and not blind_swarm:
+        raise ValueError("--cite-finding requires --blind-swarm and a selected finding.")
     if swarm_edit and (swarm or finding or worktree):
         raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
     if trace_context and (trace_file is None or preview_only):
@@ -1181,7 +1205,7 @@ async def consult_options(
         raise ValueError("Review between rounds requires at least two rounds")
     if cite_receipt and source_ref is not None:
         raise ValueError("Search receipts select verified working-tree bytes. Omit --source-ref.")
-    file_passages = cite or cite_read or cite_required_reads or cite_json
+    file_passages = cite or cite_read or cite_required_reads or cite_finding or cite_json
     if source_ref is not None and not file_passages:
         raise ValueError("--source-ref requires a file citation grant")
     if source_workspace and (source_ref is not None or not (file_passages or cite_receipt)):
@@ -1189,6 +1213,7 @@ async def consult_options(
     anonymous_sources = worktree_evidence = None
     evidence, source_budget = None, None
     required_reads = []
+    checked_findings = []
     try:
         if swarm or finding:
             evidence, source_budget = await asyncio.to_thread(
@@ -1199,9 +1224,10 @@ async def consult_options(
             record = True
         if blind_swarm:
             swarm_packet = evidence
-            if cite_required_reads:
-                required_reads = await asyncio.to_thread(
-                    _required_read_grants, evidence["members"], cite_required_reads, {seat.name for seat in seats},
+            if cite_required_reads or cite_finding:
+                required_reads, checked_findings = await asyncio.to_thread(
+                    _swarm_source_grants, evidence["members"], cite_required_reads, cite_finding,
+                    {seat.name for seat in seats},
                 )
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
         if worktrees is not None and worktree_base is not None and (preview_only or expected_evidence is not None):
@@ -1225,9 +1251,10 @@ async def consult_options(
             cite_json=cite_json,
             cite_receipt=cite_receipt,
             required_reads=required_reads,
+            checked_findings=checked_findings,
             workspace=source_workspace,
             config_path=config if config is not None else getattr(session, "config_path", None),
-        ) if cite or cite_read or required_reads or cite_index or cite_search or cite_json or cite_receipt else None
+        ) if file_passages or cite_index or cite_search or cite_receipt else None
     )
     if require_citations:
         from wairu.sessions.council_sources import require_citation_sources
@@ -1244,14 +1271,15 @@ async def consult_options(
     if expected_evidence is not None:
         if evidence_preview is None:
             raise ValueError("--expect-evidence requires council evidence")
-        if (blind_swarm and not cite_required_reads and evidence_preview["sha256"] != expected_evidence
+        if (blind_swarm and not (cite_required_reads or cite_finding) and evidence_preview["sha256"] != expected_evidence
                 and any("required_read_receipts" in row for row in swarm_packet["members"])):
             legacy = _legacy_selected_swarm_packet(swarm_packet, keep_sequences=True)
             legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
             approved = preview_evidence(legacy_evidence, source_packet, blind_swarm=legacy_sources)
             if approved["sha256"] == expected_evidence:
                 evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
-        if blind_swarm and not finding and not cite_required_reads and evidence_preview["sha256"] != expected_evidence:
+        if (blind_swarm and not finding and not (cite_required_reads or cite_finding)
+                and evidence_preview["sha256"] != expected_evidence):
             # Preserve the wire IDs approved by older previews at either cursor.
             legacy = _legacy_selected_swarm_packet(swarm_packet)
             legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
@@ -2084,6 +2112,9 @@ def run(
     ),
     cite_required_reads: list[str] = typer.Option(
         [], "--cite-required-reads", help="Grant the checked ranges of a selected SEAT=BATCH:MEMBER@GENERATION[#RECEIPT]."
+    ),
+    cite_finding: list[str] = typer.Option(
+        [], "--cite-finding", help="Grant the exact checked quote for SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID."
     ),
     cite_index: list[str] = typer.Option(
         [], "--cite-index", help="Send SEAT=INDEX_ID/CHUNK_ID from a registered exact generation."

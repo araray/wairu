@@ -1146,8 +1146,8 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode):
     workspace = tmp_path / "work"
     workspace.mkdir()
     source = workspace / "api.txt"
-    source.write_text('limit = min(500, int(request.get("limit", 100)))\nverify_digests=False\n'
-                      "outside the required ranges\n")
+    content = 'limit = min(500, int(request.get("limit", 100)))\nverify_digests=False\noutside the required ranges\n'
+    source.write_text(content)
     contract = tmp_path / "findings.json"
     contract.write_text(json.dumps({
         "correction_excerpt_bytes": 1024,
@@ -1165,10 +1165,21 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode):
     ceiling = finding("ceiling", "500", 1, 1, "min(500,")
 
     class Review(DirectReviews):
+        council_briefs = None
+
         def answer(self, body):
             step = len(self.requests)
             messages = body["messages"]
             query = messages[-1]["content"]
+            if self.council_briefs is not None:
+                material = json.loads(query)
+                self.council_briefs.append(material)
+                ballot = {"choice": "verified", "rationale": "The supplied evidence can be evaluated independently.",
+                          "strongest_objection": "The source scope can be broader.",
+                          "verification": "Inspect the record of the worker's read."}
+                if grants := material["source_passages"]:
+                    ballot["citations"] = [{"field": "rationale", "entry_id": grants[0]["entry_id"], "line": 1}]
+                return json.dumps(ballot)
             if step == 1:
                 assert "Required findings for this assignment" in query and "What is the default limit?" in query
                 assert '"literal":"100"' not in query
@@ -1256,6 +1267,42 @@ main()
             assert [row["value"] for row in report["findings"]] == ["100", "500", "verify_digests=False"]
             assert "The stale note" not in result["summary"]
             assert result["summary"].startswith("default: 100")
+            selected = f"1@{member['generation']}"
+            council = [*flags[:2], "council", "run", "--question", "Review the checked pagination finding",
+                       "--option", "verified", "--option", "needs review", "--seat", f"reader=deepseek:{replacement.MODEL}",
+                       "--seat", f"peer=deepseek:{replacement.MODEL}", "--record",
+                       "--swarm-evidence", batch_id, "--finding", selected, "--blind-swarm",
+                       "--source-workspace", "--line-citations", "--cite-finding", f"reader={batch_id}:{selected}/default"]
+            code, expired, _, error = replacement.invoke(cli, [*council, "--preview-roster"], env, workspace, 35)
+            assert code == 2 and not expired, error
+            assert len(script.requests) == 3
+            source.write_text(content)
+            code, expired, preview_out, error = replacement.invoke(cli, [*council, "--preview-roster"], env, workspace, 35)
+            assert code == 0 and not expired, error
+            preview = json.loads(preview_out)["evidence_preview"]
+            entry_id, = preview["sources"]["seats"]["reader"]
+            assert not preview["sources"]["seats"]["peer"]
+            evidence, = preview["sources"]["worker_reads"]["reader"][entry_id]
+            assert "value" not in evidence["checked_finding"]
+            script.council_briefs = []
+            code, expired, memo_out, error = replacement.invoke(
+                cli, [*council, "--expect-evidence", preview["sha256"]], env, workspace, 45,
+            )
+            assert code == 0 and not expired, (error, script.failures)
+            received, = [brief for brief in script.council_briefs if brief["source_passages"]]
+            withheld, = [brief for brief in script.council_briefs if not brief["source_passages"]]
+            assert received["source_passages"][0]["lines"] == [{"line": 1, "text": ", 100)"}]
+            assert received["checked_findings"] == [
+                {"check_id": "default", "entry_id": entry_id, "finding_id": received["review_evidence"]["findings"][0]["id"],
+                 "source_line": 1, "value": "100", "verification": "literal"},
+            ]
+            assert "checked_findings" not in withheld and batch_id not in json.dumps(received)
+            memo = json.loads(memo_out)
+            assert all(seat["status"] == "voted" for seat in memo["seats"])
+            code, expired, _, error = replacement.invoke(
+                cli, [*flags[:2], "council", "show", memo["council_id"]], env, workspace, 35,
+            )
+            assert code == 0 and not expired and len(script.council_briefs) == 2, error
         else:
             assert member["state"] == "failed" and result["error"] == "required_findings_failed"
             assert finding_counts(report) == {"required": 3, "cited": 2, "verified": 1}
