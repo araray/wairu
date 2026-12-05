@@ -6,6 +6,7 @@ import re
 import shlex
 import sqlite3
 import uuid
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from time import sleep
@@ -217,14 +218,16 @@ async def _coordinate_operator(
 
                 require_provider_scopes(client.config, route_scopes)
             destination = launch_key_destination(client.config, provider) if key_from_dotenv is not None else None
-            swarm = await operator_swarm(
-                client, journal, workspace, config, runtime, routes=grants, budget=budget,
-                roles=roles or None, worker_preset=preset,
-                reader_grants=reader_grants, worktrees=worktrees, operator_writers=bool(worktrees),
-                **({"worker_capture": worker_capture} if worker_capture is not None else {}),
-                **({"code_index": code_index} if code_index is not None else {}),
-            )
-            return await action(swarm, destination)
+            async with AsyncExitStack() as cleanup:
+                swarm = await operator_swarm(
+                    client, journal, workspace, config, runtime, routes=grants, budget=budget,
+                    roles=roles or None, worker_preset=preset,
+                    reader_grants=reader_grants, worktrees=worktrees, operator_writers=bool(worktrees),
+                    **({"worker_capture": worker_capture} if worker_capture is not None else {}),
+                    **({"code_index": code_index} if code_index is not None else {}),
+                    **({"cleanup": cleanup} if settings.get("subagents", {}).get("research_tools") else {}),
+                )
+                return await action(swarm, destination)
         finally:
             await client.close()
     except LLMCoreError as exc:

@@ -373,6 +373,7 @@ warn_usd = 0.0
 # Opt in separately for recorded swarm workers. A model summary uses one
 # pinned native destination and the explicitly selected workspace budget.
 # [wairu.subagents]
+# research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote"]
 # max_tool_rounds_per_iteration = 6
 #
 # [wairu.swarm_compaction]
@@ -775,6 +776,11 @@ enabled = true
 # ingest fetched documents into a private, ephemeral per-run vector collection
 # for grounded synthesis. `enabled` turns the preset on outside `wairu research`.
 [wairu.research]
+# Set this directory to enable llmcore's host-native web search, retrieval
+# and research jobs. Wairu keeps each session's evidence in its own namespace.
+# Discovery additionally needs an admitted llmcore [research] search provider.
+host_store_dir = ""
+
 # Force the research preset (structured working memory + citation tools) even
 # in plain `wairu fly`. `wairu research` sets this implicitly. Default OFF.
 # enabled = false

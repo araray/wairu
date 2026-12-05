@@ -2229,7 +2229,7 @@ async def _load_tools(
         await registry.discover_and_load()
         if start_session:
             await registry.notify_session_start(session_id)
-        inject_llmcore_into_plugins(registry, llmcore)
+        inject_llmcore_into_plugins(registry, llmcore, session_id=session_id)
         return registry, registry.get_all_tools()
     except Exception as e:
         logger.warning("Headless plugin load failed (running without tools): %s", e)

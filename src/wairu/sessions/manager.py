@@ -1321,7 +1321,7 @@ class AutonomousSession:
         """
         from wairu.plugins.registry import inject_llmcore_into_plugins
 
-        inject_llmcore_into_plugins(self._plugin_registry, self._llmcore)
+        inject_llmcore_into_plugins(self._plugin_registry, self._llmcore, session_id=self.session_id)
 
     def _inject_research_state_into_plugins(self) -> None:
         """Give research-aware plugins a live accessor to the deduped sources (F9).

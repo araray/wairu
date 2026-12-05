@@ -101,6 +101,15 @@ class SubagentsPlugin(WairuPlugin):
         self._allow_tools: Optional[list[str]] = (
             [str(x) for x in allow] if isinstance(allow, list) and allow else None
         )
+        research_tools = self.config.get("research_tools", [])
+        if (
+            not isinstance(research_tools, list)
+            or any(not isinstance(name, str)
+                   or name not in {"web_search", "web_fetch", "research_collect", "research_report", "research_quote"}
+                   for name in research_tools)
+        ):
+            raise ValueError("Swarm research_tools must name built-in host research tools")
+        self._research_tools = sorted(set(research_tools))
         try:
             self._max_cost: Optional[float] = float(self.config.get("max_cost_per_child", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -537,6 +546,30 @@ class SubagentsPlugin(WairuPlugin):
             "cost_limit": self._max_cost,
             "parallel": self._max_parallel,
         }
+        if self._research_tools:
+            from wairu.plugins.builtin.web import WebPlugin
+
+            research = scope_tool_entries(
+                [
+                    (td, source) for td, source in entries
+                    if source is None
+                    and td.name in self._research_tools
+                    and (not self._allow_tools or td.name in self._allow_tools)
+                    and isinstance(getattr(td.handler, "__self__", None), WebPlugin)
+                    and callable(getattr(td.handler.__self__, "host_research_fingerprint", None))
+                ],
+                requested=self._research_tools,
+                persona_allow=parent.tool_allowlist,
+            )
+            if {td.name for td, _ in research} != set(self._research_tools):
+                raise ValueError("The requested Swarm research tools are outside the parent scope")
+            web = research[0][0].handler.__self__
+            try:
+                fingerprint = web.host_research_fingerprint()
+            except Exception as exc:
+                raise ValueError("The Swarm host research policy could not be bound") from exc
+            policy["research"] = {"tools": self._research_tools, "fingerprint": fingerprint}
+            scoped.extend(research)
         return scoped, policy
 
     def worktree_scope(self, *, admitted=None, admitted_digest=None) -> tuple[list, list[dict]]:

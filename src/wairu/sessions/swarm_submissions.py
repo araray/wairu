@@ -660,7 +660,7 @@ def _reader_roots_still_granted(granted, allowed):
 
 async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
                          worktrees=None, tower_survey_only=False, allow_peers=False, reader_grants=None,
-                         operator_writers=False, code_index=None, worker_capture=None):
+                         operator_writers=False, code_index=None, worker_capture=None, cleanup=None):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -712,6 +712,23 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
                 reader.allowed_dirs = granted
                 tool = replace(tool, handler=getattr(reader, tool.name))
             tools.append(replace(tool, rune_id=f"wairu/plugins/{name}/{tool.name}"))
+    subagent_settings = settings.get("subagents", {})
+    if subagent_settings.get("research_tools"):
+        if cleanup is None:
+            raise ValueError("Operator research tools require a managed Swarm lifetime")
+        from wairu.plugins.builtin.web import WebPlugin
+        from wairu.plugins.registry import configure_host_research
+
+        web = WebPlugin(settings.get("plugins", {}).get("web", {}))
+        await web.initialize()
+        cleanup.push_async_callback(web.shutdown)
+        if not configure_host_research(web, client.config, operator_parent(workspace)):
+            raise ValueError("Configure wairu.research.host_store_dir before granting research tools")
+        tools.extend(
+            replace(tool, rune_id=f"wairu/plugins/web/{tool.name}")
+            for tool in web.get_tools()
+            if tool.name in subagent_settings["research_tools"]
+        )
     allowed = None
     if worktrees or code_index:
         from wairu.personas import default_persona_name, resolve_persona
@@ -719,7 +736,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
         persona = default_persona_name(config)
         allowed = resolve_persona(persona, config).tool_allow if persona else None
     dispatcher = ToolDispatcher(client, operator_parent(workspace), tools=tools, coding_loop=True, tool_allow=allowed)
-    workers = SubagentsPlugin(settings.get("subagents", {}))
+    workers = SubagentsPlugin(subagent_settings)
     await workers.initialize()
     workers.set_llmcore(client)
     workers.configure_parent(dispatcher=dispatcher, review_reader_roots=reader_roots)
