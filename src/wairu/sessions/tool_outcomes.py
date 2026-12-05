@@ -120,6 +120,7 @@ _TOOL_PROPOSAL_ISSUES = {
     "exclusive_tool": "must run alone in its own tool round",
     "unadvertised_tool": "named a tool outside the advertised catalog",
     "argument_schema": "did not match the tool's argument schema",
+    "output_limit": "was in a tool group cut off at the output limit. Send one complete, smaller call",
 }
 EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7

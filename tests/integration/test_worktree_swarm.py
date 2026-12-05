@@ -340,6 +340,93 @@ def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path,
     assert (origin / "source.txt").read_text() == "original\n"
 
 
+@pytest.mark.parametrize("finish", ["length", "content_filter"])
+def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_path, monkeypatch, finish):
+    import llmcore
+    from benchmarks import replacement as fixture
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    writer = tmp_path / "writer"
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    original_completion = fixture.completion
+    cutoff_id = "cutoff-patch"
+
+    def completion(body, answer):
+        kind, payload = original_completion(body, answer)
+        if isinstance(answer, tuple) and answer[0] == cutoff_id:
+            assert kind == "application/json"
+            reply = json.loads(payload)
+            reply["choices"][0]["finish_reason"] = finish
+            payload = json.dumps(reply)
+        return kind, payload
+
+    monkeypatch.setattr(fixture, "completion", completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.cutoff_sent = False
+            self.repaired = False
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.native_feedback(messages, "valid-patch"):
+                return "The assigned file was edited. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "read"):
+                revision = json.loads(pair[-1][1])["revision"]
+                if not self.cutoff_sent:
+                    self.cutoff_sent = True
+                    return cutoff_id, "patch_file", {
+                        "path": "source.txt", "expected_revision": revision, "old_string": "original",
+                        "new_string": "discarded edit",
+                    }
+                assert finish == "length"
+                assert "output limit" in messages[-1]["content"]
+                assert "discarded edit" not in json.dumps(messages)
+                assert (writer / "source.txt").read_text() == "original\n"
+                self.repaired = True
+                return "valid-patch", "patch_file", {
+                    "path": "source.txt", "expected_revision": revision, "old_string": "original",
+                    "new_string": "edited",
+                }
+            return "read", "read_file_lines", {"path": "source.txt"}
+
+    script = Script()
+    with fixture.serve(script) as base:
+        env, _ = fixture.configure("wairu", tmp_path, base)
+        env["PYTHONPATH"] = str(Path(llmcore.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                         '\n[wairu.subagents]\nmax_tool_rounds_per_iteration=5\n')
+
+        def command(args):
+            code, expired, out, err = fixture.invoke(entry, ["--config", str(config), *args], env, origin, 80)
+            assert not expired and code == 0, (out + err).decode(errors="replace")
+            return json.loads(out)
+
+        assignment = command(["worktree", "create", str(writer), "--target", "main", "--owns", "source.txt"])
+        roster = command(["swarm", "run", "--task", "Edit the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
+                          "--worktree", f"1={assignment['assignment']}",
+                          "--member-role", "1=wairu/subagents/roles/worktree-coder"])
+    [member] = roster["members"]
+    repaired = finish == "length"
+    assert not script.failures
+    assert script.cutoff_sent and script.repaired == repaired
+    assert member["state"] == ("completed" if repaired else "failed")
+    assert member["result"]["worktree_writes"] == int(repaired)
+    assert (writer / "source.txt").read_text() == ("edited\n" if repaired else "original\n")
+    assert (origin / "source.txt").read_text() == "original\n"
+
+
 @pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch"])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
