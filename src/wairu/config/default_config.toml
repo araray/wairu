@@ -390,6 +390,8 @@ max_output_tokens = 15000
 count_reasoning_tokens = false
 reasoning_tokens = 4096
 context_preflight = true
+# Ask supported direct routes to decode votes against Wairu's ballot schema.
+structured_ballots = false
 max_rounds = 50
 # Per committed file, in MiB. Trusted user config or an explicit profile can
 # select 1 through 64. Larger files need Semantiscan's streaming passage API.

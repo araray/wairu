@@ -1062,6 +1062,7 @@ async def consult_options(
     count_reasoning_tokens: bool | None = None,
     reasoning_tokens: int | None = None,
     context_preflight: bool | None = None,
+    structured_ballots: bool | None = None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1261,10 +1262,12 @@ async def consult_options(
     generation_policy = None
     # Worktree review uses the token assumptions in its already pinned roster.
     if policy is None:
-        generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight,
-                                                      settings=council_config)
-    elif any(value is not None for value in (max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight)):
-        raise ValueError("The pinned worktree reviewer roster supplies its output limits")
+        generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
+                                                      context_preflight, structured_ballots, settings=council_config)
+    elif any(value is not None for value in (
+        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots,
+    )):
+        raise ValueError("The pinned worktree reviewer roster supplies its generation policy")
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -2092,6 +2095,10 @@ def run(
         None, "--context-preflight/--no-context-preflight",
         help="Check prepared seat context before generation and use supported server tokenizers."
     ),
+    structured_ballots: bool | None = typer.Option(
+        None, "--structured-ballots/--prompt-ballots",
+        help="Request native schema-constrained votes on supported direct routes, or use prompt formatting.",
+    ),
     budget: str | None = typer.Option(
         None,
         "--budget",
@@ -2621,6 +2628,7 @@ async def council_command(
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. Use --max-output-tokens, "
             "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
+            "Use --structured-ballots on supported direct routes to constrain the ballot format. "
             "Use /council tool on PRESET --budget ID to let the assistant consult that Council in this conversation. "
             "Use /council tool to see remaining calls or /council tool off to disable it. "
             "Use /council show ID to get the active round and its pause command. "

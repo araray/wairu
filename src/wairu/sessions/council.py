@@ -252,7 +252,7 @@ _LEGACY_OUTPUT_TOKENS = 1200
 
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
-                              context_preflight=None, *, settings=None):
+                              context_preflight=None, structured_ballots=None, *, settings=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -261,12 +261,26 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     reasoning = configured["reasoning_tokens"] if reasoning_tokens is None else reasoning_tokens
     count = configured["count_reasoning_tokens"] if count_reasoning_tokens is None else count_reasoning_tokens
     preflight = configured["context_preflight"] if context_preflight is None else context_preflight
+    structured = configured["structured_ballots"] if structured_ballots is None else structured_ballots
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if type(count) is not bool or type(preflight) is not bool:
-        raise ValueError("Council count_reasoning_tokens and context_preflight must be boolean")
+    if any(type(value) is not bool for value in (count, preflight, structured)):
+        raise ValueError("Council count_reasoning_tokens, context_preflight and structured_ballots must be boolean")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
-            "context_preflight": preflight}
+            "context_preflight": preflight, **({"structured_ballots": True} if structured else {})}
+
+
+def _require_ballot_routes(llm, seats, generation_policy):
+    if not (generation_policy or {}).get("structured_ballots"):
+        return
+    get_provider = getattr(llm, "get_provider", None)
+    for seat in seats:
+        if seat.pool_name or seat.openrouter_quote:
+            raise ValueError(f"Seat {seat.name!r} needs a direct route without a provider quote for structured ballots")
+        provider = get_provider(seat.instance or seat.provider) if callable(get_provider) else None
+        parameters = getattr(provider, "get_supported_parameters", None)
+        if not callable(parameters) or "response_format" not in parameters(seat.model):
+            raise ValueError(f"Seat {seat.name!r} does not advertise response_format for structured ballots")
 
 
 def _seat_generation(llm, seat, output_limit, policy, workspace_limit=None):
@@ -443,6 +457,7 @@ def council_roster(
                   bind_destinations=bind_destinations, live_efforts=live_efforts)
     pinned = [pin(seat) for seat in seats]
     moderator = pin(facilitator) if facilitator else None
+    _require_ballot_routes(llm, pinned, generation_policy)
     if decision_method == "paired" and len({seat.model_identity() for seat in pinned}) != 2:
         raise ValueError("Paired synthesis needs two distinct configured model identities")
     participants = [(seat, method_calls(decision_method, index, rounds), "voter") for index, seat in enumerate(pinned)]
@@ -576,6 +591,9 @@ def _read_object(text: str) -> dict:
     return obj
 
 
+_BALLOT_EXPLANATIONS = ("rationale", "strongest_objection", "verification")
+
+
 def _ballot(
     text: str, options: list[str], *, with_sources: bool = False,
     with_requests: bool = False, can_assess: bool = False,
@@ -586,7 +604,7 @@ def _ballot(
     if fenced := re.fullmatch(r"```json[ \t]*\r?\n(.*)\r?\n```", text, flags=re.IGNORECASE | re.DOTALL):
         text = fenced[1]
     ballot = _read_object(text)
-    required = ("rationale", "strongest_objection", "verification")
+    required = _BALLOT_EXPLANATIONS
     fields = set(ballot) - ({"citations"} if with_sources else set())
     if with_requests:
         fields.discard("evidence_requests")
@@ -601,6 +619,40 @@ def _ballot(
     for field in required:
         ballot[field].encode("utf-8")
     return ballot
+
+
+def _ballot_response_format(options, source_ids, *, with_requests, can_assess):
+    string = {"type": "string"}
+
+    def object_schema(properties, required):
+        return {"type": "object", "properties": properties, "required": list(required),
+                "additionalProperties": False}
+
+    properties = dict.fromkeys(_BALLOT_EXPLANATIONS, string)
+    if source_ids:
+        citation = object_schema({
+            "field": {"type": "string", "enum": list(_BALLOT_EXPLANATIONS)},
+            "entry_id": {"type": "string", "enum": list(source_ids)},
+            "quote": string,
+            "offset": {"type": "integer", "minimum": 0},
+        }, ("field", "entry_id", "quote"))
+        properties["citations"] = {"type": "array", "items": citation, "maxItems": 12}
+    if with_requests:
+        request = object_schema({
+            "kind": {"type": "string", "enum": ["source", "verification"]},
+            "need": string, "why": string,
+        }, ("kind", "need", "why"))
+        properties["evidence_requests"] = {"type": "array", "items": request, "maxItems": 4}
+    if can_assess:
+        properties["evidence_assessment"] = {"type": "string", "enum": list(ASSESSMENTS)}
+    # Backends that preserve schema order let the voter explain the evidence
+    # before choosing an outcome.
+    properties["choice"] = {"type": ["string", "null"], "enum": [*options, None]}
+    return {"type": "json_schema", "json_schema": {
+        "name": "wairu_council_ballot_v1",
+        "strict": len(properties) == len(_BALLOT_EXPLANATIONS) + 1,
+        "schema": object_schema(properties, (*_BALLOT_EXPLANATIONS, "choice")),
+    }}
 
 
 def _output_cap_parameter(llm, seat: Seat) -> str:
@@ -687,6 +739,7 @@ async def _ask(
     schedule: MemberSchedule | None = None,
     provider_capture=None,
     started_at: int | None = None,
+    response_format: dict | None = None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     deadline = asyncio.get_running_loop().time() + seat_seconds
@@ -731,6 +784,8 @@ async def _ask(
                 output_options = {_output_cap_parameter(llm, seat): generation["max_output_tokens"]}
                 if generation["reasoning"] == "separate":
                     output_options["thinking_token_budget"] = generation["reasoning_tokens"]
+                if response_format is not None:
+                    output_options["response_format"] = response_format
             request = partial(
                 chat,
                 brief,
@@ -1075,6 +1130,7 @@ async def deliberate(
     count_reasoning_tokens: bool | None = None,
     reasoning_tokens: int | None = None,
     context_preflight: bool | None = None,
+    structured_ballots: bool | None = None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -1219,12 +1275,13 @@ async def deliberate(
     council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
     preview = previous.opened.get("roster_preview") if previous else None
     generation_requested = any(value is not None for value in (
-        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight,
+        max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots,
     ))
     if previous and generation_requested:
-        raise ValueError("A continued council uses its saved output token limit")
+        raise ValueError("A continued council uses its saved generation policy")
     generation_policy = (previous.opened.get("generation_policy") if previous else
-                         council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight)
+                         council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
+                                                   context_preflight, structured_ballots)
                          if generation_requested or not expected_roster else None)
     output_limit = (previous.opened.get("generation_output_limit") if previous and generation_policy else
                     preview["output_token_limit"] if preview else
@@ -1319,6 +1376,7 @@ async def deliberate(
             if previous and (pinned != seats or moderator != facilitator):
                 raise ValueError("Configured council routes changed since this roster was admitted")
             seats, facilitator = pinned, moderator
+    _require_ballot_routes(llm, seats, generation_policy)
     revision = 1
     first_round = 1
     returned = {}
@@ -1768,6 +1826,7 @@ async def deliberate(
             guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             role = roles.get(seat.name)
+            can_assess = bool(answer_request and answer_request["seat"] == seat.name)
             opening = {
                 "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
                 **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
@@ -1800,6 +1859,9 @@ async def deliberate(
                     provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
                                       if writer else None),
                     started_at=started if writer else None,
+                    response_format=_ballot_response_format(options, source_ids, with_requests=evidence_requests,
+                                                            can_assess=can_assess)
+                    if (generation_policy or {}).get("structured_ballots") else None,
                     trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                                  "attempt": attempt, "seat": ordinals[seat.name]},
                 )
@@ -1810,7 +1872,7 @@ async def deliberate(
             )
             record = {"seat": seat.name, **_vote(
                 reply, options, admitted, with_requests=evidence_requests,
-                can_assess=bool(answer_request and answer_request["seat"] == seat.name),
+                can_assess=can_assess,
                 require_citations=require_citations,
                 correct_citation_offsets=citation_offset_policy == CITATION_OFFSET_POLICY,
             )}

@@ -210,14 +210,17 @@ async def test_interactive_council_tool_uses_the_inspected_preset_budget_and_con
     assert source.get_tool_definitions() == [] and not sources
 
 
-def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("structured_ballots", [False, True])
+def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
+    tmp_path, monkeypatch, structured_ballots,
+):
     from llmcore.models import Message, Role
 
     contexts = {}
 
     class NativeProvider:
         def get_supported_parameters(self, model):
-            return {"max_tokens": {}, "thinking_token_budget": {}}
+            return {"max_tokens": {}, "thinking_token_budget": {}, "response_format": {}}
 
         async def count_rendered_chat_tokens(self, messages, model, **options):
             contexts[model] = json.loads(messages[-1].content)
@@ -235,6 +238,8 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    profile = tmp_path / "council.toml"
+    profile.write_text("[wairu.council]\nstructured_ballots = true\n")
     (tmp_path / "first.txt").write_text("Evidence for the first seat only.\n")
     (tmp_path / "second.txt").write_text("Evidence for the second seat only.\n")
     client = Client({"p:m1": ("A", "m1"), "q:m2": ("A", "m2")})
@@ -243,12 +248,17 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
         return client
 
     monkeypatch.setattr(print_cmd, "_create_llmcore", create)
-    result = CliRunner().invoke(app, [
-        "council", "run", "--question", "Choose a release gate", "--option", "A", "--option", "B",
+    command = [
+        "--config", str(profile), "council", "run", "--question", "Choose a release gate",
+        "--option", "A", "--option", "B",
         "--seat", "first=p:m1", "--seat", "second=q:m2", "--source-workspace",
         "--cite", "first=first.txt:1-1", "--cite", "second=second.txt:1-1",
         "--max-output-tokens", "10000", "--reasoning-tokens", "2000",
-    ])
+        "--record",
+    ]
+    if not structured_ballots:
+        command.append("--prompt-ballots")
+    result = CliRunner().invoke(app, command)
 
     assert result.exit_code == 0, (result.stdout, result.exception)
     assert [source["source"] for source in contexts["m1"]["source_passages"]] == ["first.txt"]
@@ -257,6 +267,29 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     assert limits == {"p:m1": (11000, 1833), "q:m2": (8000, 1333)}
     memo = json.loads(result.stdout)
     assert [row["request_context"]["basis"] for row in memo["seats"]] == ["provider_tokenizer", "provider_tokenizer"]
+    assert memo["generation_policy"].get("structured_ballots", False) is structured_ballots
+    models = {"p:m1": "m1", "q:m2": "m2"}
+    for _, target, kwargs in client.calls:
+        if structured_ballots:
+            response_format = kwargs["response_format"]
+            assert response_format["type"] == "json_schema"
+            schema = response_format["json_schema"]["schema"]
+            assert schema["required"] == ["rationale", "strongest_objection", "verification", "choice"]
+            assert schema["additionalProperties"] is False
+            assert schema["properties"]["choice"]["enum"] == ["A", "B", None]
+            grants = schema["properties"]["citations"]["items"]["properties"]["entry_id"]["enum"]
+            assert grants == [source["entry_id"] for source in contexts[models[target]]["source_passages"]]
+        else:
+            assert "response_format" not in kwargs
+
+
+def test_structured_ballot_rejects_an_unsupported_route_before_dispatch(tmp_path, monkeypatch):
+    result, provider = run_council(
+        tmp_path, monkeypatch, ["one=p/m1", "two=q/m2"], {}, "--structured-ballots",
+    )
+    assert result.exit_code != 0
+    assert "does not advertise response_format" in result.output
+    assert not provider.calls
 
 
 def test_twenty_seat_council_seals_and_reopens_five_rounds(tmp_path, monkeypatch):

@@ -5448,6 +5448,14 @@ seat's prepared prompt and apportions the room between answer and reasoning.
 Workspace spending limits still cover the complete provider usage. Saved
 councils retain the admitted generation policy when continued.
 
+Use `--structured-ballots` with direct voting routes that support JSON
+Schema in `response_format`. Set `[wairu.council] structured_ballots = true`
+to make it the profile default, or use `--prompt-ballots` to use prompt-only
+formatting for a run. Wairu checks the returned fields and verifies any
+source quotes before accepting a vote. The schema only includes passages
+admitted to that seat. Pool routes and managed provider quotes require
+prompt formatting. The facilitator keeps its separate reply format.
+
 To let the primary assistant consult an existing preset during ordinary Lite
 chat, enter `/council tool on PRESET --budget ID`. Wairu previews and pins the
 roster before exposing `agent_council`. The assistant supplies a focused

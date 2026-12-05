@@ -186,8 +186,8 @@ class CouncilReview:
 
             cap = self.opened.get("generation_output_limit")
             roster = self.opened.get("roster_preview")
-            if (not isinstance(generation, dict) or set(generation) != {
-                    "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight",
+            if (not isinstance(generation, dict) or generation.keys() - {
+                    "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight", "structured_ballots",
                 } or generation != council_generation_policy(**generation)
                 or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
                 or (roster is not None and (roster.get("generation_policy") != generation
