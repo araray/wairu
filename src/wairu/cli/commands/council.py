@@ -1381,7 +1381,7 @@ async def consult_options(
             raise
     parent = (
         review_owner(session)
-        if evidence_requests or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
+        if evidence_requests or require_citations or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if private_call:
@@ -1675,6 +1675,10 @@ async def _continue_council(
         parent = f"session/{session.session_id}"
         if writer.parent != parent:
             writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
+    elif session is None and initial.opened.get("owner_parent") == "operator":
+        # Earlier standalone citation councils used the generic operator journal parent.
+        parent = "operator"
+        writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
     elif (initial.profiled_worktree or initial.finding_owned) and writer.parent != "local-cli":
         parent = "local-cli"
         writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
@@ -1870,6 +1874,8 @@ async def pause_options(*, council_id, number, revision, seal, after=0, operatio
     writer = JournalWriter(
         default_journal(), str(Path.cwd().resolve()), review_owner(session), "council", council_id,
     )
+    if session is None and (await asyncio.to_thread(CouncilReview.read, writer)).opened.get("owner_parent") == "operator":
+        writer = JournalWriter(writer.journal, writer.workspace, "operator", "council", council_id)
     return await asyncio.to_thread(pause_council, writer, number, revision, seal, after, operation)
 
 
@@ -2950,7 +2956,7 @@ async def council_command(
         if verb in {"presets", "run"}:
             from wairu.cli.main import _load_toml_config
 
-            config = await asyncio.to_thread(_load_toml_config, session.config_path)
+            config = await asyncio.to_thread(_load_toml_config, getattr(session, "config_path", None))
             section = config.get("wairu", {}).get("council", {})
         if verb == "presets":
             if (name := context.params["forget"]) is not None:
