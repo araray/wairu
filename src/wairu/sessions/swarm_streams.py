@@ -501,6 +501,16 @@ class RecordedWorkerTurn(CodingReceipts):
         if isinstance(self.worker.route, CodingPool) and self.pool is None:
             await self.add("turn.pool_admitted", "", pool=asdict(self.worker.route))
 
+    async def record(self, command, kind, body, *, before_insert=None):
+        try:
+            return await super().record(command, kind, body, before_insert=before_insert)
+        except sqlite3.OperationalError as exc:
+            if kind not in ("attempt.settled", "attempt.reconciled") or not _is_contention(exc):
+                raise
+        # A receipt append and its write fence share one SQLite transaction.
+        # Reuse the command after that failed transaction has closed.
+        return await super().record(command, kind, body, before_insert=before_insert)
+
     async def add(self, kind, key, *, before_insert=None, **body):
         cutoff = self.cutoff
         if cutoff is not None and kind in {"turn.opened", "attempt.started", "effect.started"}:

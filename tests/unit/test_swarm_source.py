@@ -12,7 +12,7 @@ from llmcore.models import Message
 from benchmarks.replacement import git
 from wairu.sessions.coding_handoff import HandoffSizeExceeded
 from wairu.sessions.coding_receipts import UnsettledTurn
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_evidence import check_required_reads, parse_workspace_read_ranges
 from wairu.sessions.swarm_reads import _read_page_receipt, required_read_excerpts
 from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING
@@ -133,3 +133,33 @@ def test_worker_feedback_retries_the_same_read_receipt_after_sqlite_contention(t
         messages, pending = turn.feedback(0, request.id, results, [request, reply], observe={"read_file_lines"})
         assert messages[0] is request and pending == {messages[1].id: ["confirmed evidence"]}
     assert len(calls) == 2 and calls[0] == calls[1]
+
+
+@pytest.mark.parametrize("kind", ["attempt.settled", "attempt.reconciled", "attempt.started"])
+async def test_worker_reply_retries_only_the_saved_receipt_append(tmp_path, monkeypatch, kind):
+    worker = RecordedWorker(SessionJournal(tmp_path), str(tmp_path), "parent", "a" * 32, 1, 1, 1, None, None)
+    turn = worker.turn(0)
+    body = {"step": 1, "text": "saved reply"}
+    calls = []
+
+    def fence(db):
+        raise AssertionError("The append stub must leave the fence alone")
+
+    async def append(self, command, event, data, *, before_insert=None):
+        assert self is turn
+        calls.append((command, event, data, before_insert))
+        if len(calls) == 1:
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return 5
+
+    monkeypatch.setattr(JournalWriter, "record", append)
+    command = f"{kind}/1"
+    if kind == "attempt.started":
+        with pytest.raises(sqlite3.OperationalError):
+            await turn.record(command, kind, body, before_insert=fence)
+        assert calls == [(command, kind, body, fence)]
+    else:
+        assert await turn.record(command, kind, body, before_insert=fence) == 5
+        assert calls == [(command, kind, body, fence)] * 2

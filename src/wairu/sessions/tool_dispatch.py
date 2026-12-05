@@ -4399,6 +4399,11 @@ class ToolDispatcher:
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     if not worker_turn:
                         raise
+                    from wairu.sessions.journal import _is_contention
+                    from wairu.sessions.swarm_retry import WORKER_REPLY_PENDING
+
+                    if _is_contention(exc):
+                        raise UnsettledTurn(WORKER_REPLY_PENDING, "The journal was busy settling the saved provider reply") from exc
                     state = "budget_unconfirmed" if guarded_worker else "worker_receipt_unavailable"
                     raise UnsettledTurn(state, "The worker could not commit its saved reply and read evidence") from exc
                 pending_usage, self._pending_recorded_usage = self._pending_recorded_usage, None
