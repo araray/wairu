@@ -35,12 +35,75 @@ async def second_terminal(*args):
     return json.loads(output)
 
 
-async def consult(seats, trace_file=None):
+async def consult(seats, trace_file=None, **kwargs):
     return await council.consult_options(
         question="Ship?", question_file=None, seat=seats, option=["A", "B"],
         seat_seconds=20, rounds=2, record=True, facilitator=None, budget=None, swarm=None,
-        member=[], review_between_rounds=True, trace_file=trace_file,
+        member=[], review_between_rounds=True, trace_file=trace_file, **kwargs,
     )
+
+
+async def test_concurrent_council_pins_its_configured_width_across_rounds(workspace, monkeypatch):
+    from wairu.sessions.council import CouncilRosterChanged
+
+    create, _ = install_provider(workspace)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    in_flight = 0
+    peak = 0
+
+    async def make_client(*args):
+        client = await create(*args)
+        generate = client.chat_with_usage
+
+        async def controlled(*args, **kwargs):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            if in_flight == 4:
+                entered.set()
+            try:
+                await release.wait()
+                return await generate(*args, **kwargs)
+            finally:
+                in_flight -= 1
+
+        client.chat_with_usage = controlled
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", make_client)
+    seats = [f"seat-{n}=alpha/model-{n}" for n in range(6)]
+    preview = await consult(seats, council_config={"max_parallel": 4}, preview_only=True)
+    roster = preview["roster_preview"]
+    assert roster["max_parallel"] == 4
+    with pytest.raises(CouncilRosterChanged):
+        await consult(seats, max_parallel=2, expected_roster=roster["sha256"])
+    assert peak == 0
+
+    async def check_wave(task):
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            assert in_flight == peak == 4
+        finally:
+            release.set()
+        return await asyncio.wait_for(task, 10)
+
+    first = await check_wave(asyncio.create_task(consult(
+        seats, max_parallel=4, council_config={"max_parallel": 1}, expected_roster=roster["sha256"],
+    )))
+    assert first["status"] == "awaiting_owner" and first["max_parallel"] == 4
+    assert len(sent(workspace)) == 6
+
+    entered.clear()
+    release.clear()
+    profile = workspace / "updated.toml"
+    profile.write_text("[wairu.council]\nmax_parallel = 1\n")
+    last = await check_wave(asyncio.create_task(council.review_options(
+        council_id=first["council_id"], action="pass", seal=first["boundary"]["seal_seq"],
+        revision=1, operation=None, question=None, reason=None, trace_file=None, config=profile,
+    )))
+    assert last["max_parallel"] == 4 and len(last["rounds"]) == 2
+    assert len(sent(workspace)) == 12
 
 
 async def test_live_pause_gates_queued_seats_and_survives_two_continuations(workspace, monkeypatch):

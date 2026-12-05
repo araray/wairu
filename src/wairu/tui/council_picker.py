@@ -43,7 +43,9 @@ from wairu.repl.route_picker import (
     close_provider_draft, prepare_provider_selection, provider_choices, route_candidates,
 )
 from wairu.repl.startup_route import prepare_saved_worker_route, read_named_routes
-from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, council_generation_policy, parse_seats
+from wairu.sessions.council import (
+    LEGACY_COUNCIL_PARALLEL, TEXT_COUNCIL_TYPES, Seat, council_generation_policy, council_parallelism, parse_seats,
+)
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS, METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs,
@@ -1229,6 +1231,9 @@ class CouncilPicker:
                 args.append("--guarded-stream")
             if self.worktree_evidence:
                 args.extend(worktree_council_arguments(self.worktree_evidence))
+            parallel = LEGACY_COUNCIL_PARALLEL if self.worktree_evidence else council_parallelism(settings=self.section)
+            if parallel != LEGACY_COUNCIL_PARALLEL:
+                args.extend(("--max-parallel", str(parallel)))
             if swarm or packet or self.worktree_evidence:
                 evidence = preview_evidence(swarm, packet, blind_swarm=blind, worktree=self.worktree_evidence)
                 args.extend(("--expect-evidence", evidence["sha256"]))
@@ -1250,6 +1255,7 @@ class CouncilPicker:
                 quorum=quorum, decision_method=method, bind_destinations=True if method else None,
                 require_citations=self.require_citations,
                 generation_policy=council_generation_policy(settings=self.section),
+                max_parallel=parallel,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
@@ -1282,6 +1288,8 @@ class CouncilPicker:
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":
                 lines.append("Voting order · facilitator chooses follow-ups")
+            else:
+                lines.append(f"Concurrent voting requests · up to {min(parallel, len(seats))}")
             if knowledge == "latest":
                 lines.append("Ballot visibility · earlier voters in this round")
             possible = "possible " if "all_candidates_total_nusd" in report else ""

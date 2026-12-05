@@ -19,10 +19,12 @@ import typer
 from wairu.host.job_access import plain_output
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import (
+    LEGACY_COUNCIL_PARALLEL,
     Seat,
     council_effort_catalogs,
     council_knowledge,
     council_order,
+    council_parallelism,
     council_roster,
     deliberate,
     parse_seats,
@@ -968,6 +970,7 @@ async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
     decision_method=None, quorum=None, require_citations=False, generation_policy=None,
+    max_parallel=LEGACY_COUNCIL_PARALLEL,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -999,6 +1002,7 @@ async def preview_roster(
         evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
         quorum=quorum, live_efforts=await council_effort_catalogs(llm, seats, moderator), require_citations=require_citations,
         generation_policy=generation_policy, workspace_output_limit=workspace_limit,
+        max_parallel=max_parallel,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -1097,6 +1101,7 @@ async def consult_options(
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
+    max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
@@ -1313,6 +1318,7 @@ async def consult_options(
     generation_policy = None
     # Worktree review uses the token assumptions in its already pinned roster.
     if policy is None:
+        max_parallel = council_parallelism(max_parallel, settings=council_config)
         generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                       context_preflight, structured_ballots, line_citations,
                                                       settings=council_config)
@@ -1322,8 +1328,11 @@ async def consult_options(
             require_display_windows()
     elif any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
+        max_parallel,
     )):
-        raise ValueError("The pinned worktree reviewer roster supplies its generation policy")
+        raise ValueError("The pinned worktree reviewer roster supplies its request limits")
+    else:
+        max_parallel = LEGACY_COUNCIL_PARALLEL
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -1347,6 +1356,7 @@ async def consult_options(
                 bind_destinations=bind_destinations, order=order,
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                 quorum=quorum, require_citations=require_citations, generation_policy=generation_policy,
+                max_parallel=max_parallel,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -1400,6 +1410,7 @@ async def consult_options(
         order=order, knowledge=knowledge, blind_swarm=anonymous_sources, quorum=quorum,
         evidence_requests=evidence_requests, decision_method=decision_method,
         require_citations=require_citations,
+        max_parallel=max_parallel,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
         **({"private_call": private_call} if private_call else {}),
         **(generation_policy or {}),
@@ -2179,6 +2190,9 @@ def run(
     seat_seconds: int = typer.Option(
         120, "--seat-timeout", min=1, help="Seconds per seat per round."
     ),
+    max_parallel: int | None = typer.Option(
+        None, "--max-parallel", min=1, help="Maximum voting requests in flight in a concurrent round."
+    ),
     max_output_tokens: int | None = typer.Option(
         None, "--max-output-tokens", min=1, help="Answer token allowance per request. Default: 15000."
     ),
@@ -2362,6 +2376,8 @@ def format_memo(report: dict) -> str:
             heading.append(f"Evidence request · {answer['request']['id']} · {answer['request']['seat']}")
     if quorum := report.get("quorum"):
         heading.append(format_quorum(quorum))
+    if (parallel := report.get("max_parallel")) and report.get("order", "concurrent") == "concurrent":
+        heading.append(f"Concurrent voting request limit · {parallel}")
     if report.get("citation_policy") or (report.get("roster_preview") or {}).get("citation_policy"):
         heading.append("Voting requires a verified rationale citation")
     if report["status"] in {"incomplete", "running", "paused"}:
@@ -2728,7 +2744,8 @@ async def council_command(
             "Use /council roles to inspect voting instructions or /council roles --personas for persona seats. "
             "Select with --seat-role NAME=ID. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "and --guarded-stream for supported budgeted seats are available. Use --max-output-tokens, "
+            "and --guarded-stream for supported budgeted seats are available. "
+            "--max-parallel bounds in-flight voting requests in concurrent rounds. Use --max-output-tokens, "
             "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
             "Use --structured-ballots on supported direct routes to constrain the ballot format. "
             "Use --line-citations to cite numbered rows of the passages admitted to each seat. "
@@ -2930,7 +2947,7 @@ async def council_command(
         if verb == "review":
             return format_memo(await review_options(session=session, **context.params))
         section = {}
-        if verb == "presets" or context.params.get("preset"):
+        if verb in {"presets", "run"}:
             from wairu.cli.main import _load_toml_config
 
             config = await asyncio.to_thread(_load_toml_config, session.config_path)

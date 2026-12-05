@@ -251,6 +251,17 @@ class Seat:
 
 
 _LEGACY_OUTPUT_TOKENS = 1200
+LEGACY_COUNCIL_PARALLEL = 3
+
+
+def council_parallelism(value=None, *, settings=None):
+    if value is None:
+        from wairu.config import load_default_config
+
+        value = (settings or {}).get("max_parallel", load_default_config()["wairu"]["council"]["max_parallel"])
+    if type(value) is not int or value < 1:
+        raise ValueError("Council max_parallel must be a positive integer")
+    return value
 
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
@@ -451,6 +462,7 @@ def council_roster(
     knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
     decision_prompts_sha256: str | None = None, quorum: dict | None = None, live_efforts: dict | None = None,
     require_citations: bool = False, generation_policy: dict | None = None, workspace_output_limit: int | None = None,
+    max_parallel: int = LEGACY_COUNCIL_PARALLEL,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -531,6 +543,7 @@ def council_roster(
         **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
         **({"citation_policy": RATIONALE_CITATION_POLICY} if require_citations else {}),
         **({"order": order} if ordered else {}),
+        **({"max_parallel": max_parallel} if max_parallel != LEGACY_COUNCIL_PARALLEL else {}),
         **({"knowledge": knowledge} if latest else {}),
         **({"transport": transport} if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
@@ -1149,11 +1162,15 @@ async def deliberate(
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
+    max_parallel: int | None = None,
     private_call=None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
     poll = previous.opened.get("poll") if previous else poll
+    max_parallel = council_parallelism(
+        previous.opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL) if previous else max_parallel,
+    )
     if previous:
         quorum = previous.opened.get("quorum")
         require_citations = previous.require_citations
@@ -1377,6 +1394,7 @@ async def deliberate(
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
                     bind_destinations=True if binding_required else (None if expected_roster else False),
                     expected=expected_roster, live_efforts=live_efforts, require_citations=require_citations,
+                    max_parallel=max_parallel,
                 )
             except ValueError as exc:
                 if expected_roster is not None:
@@ -1387,7 +1405,7 @@ async def deliberate(
             if expected_roster is not None and preview["sha256"] != expected_roster:
                 raise CouncilRosterChanged(
                     "Preview the roster again.\nThe voting order or knowledge differs, the quorum changed, or a route, "
-                    "destination, role, price, output limit, transport or citation policy changed."
+                    "destination, role, price, request limit, transport or citation policy changed."
                 )
         elif preset or owner_review or roles or has_effort:
             live_efforts = await council_effort_catalogs(
@@ -1779,6 +1797,7 @@ async def deliberate(
                 **({"voter_roles": roles, "ballot_instructions": system,
                     "voter_roles_sha256": contract_digest(roles)} if roles else {}),
                 **({"roster_preview": preview} if preview is not None else {}),
+                **({"max_parallel": max_parallel} if max_parallel != LEGACY_COUNCIL_PARALLEL else {}),
                 **({"generation_policy": generation_policy, "generation_output_limit": output_limit}
                    if generation_policy else {}),
                 **({"source_packet": source_packet} if source_packet else {}),
@@ -1803,7 +1822,7 @@ async def deliberate(
     if trace and writer and not workflow_effect:
         await asyncio.to_thread(index_council_capture, writer, trace)
     history = []
-    limit = asyncio.Semaphore(3)
+    limit = asyncio.Semaphore(max_parallel)
     owner_prefix = f"revision/{revision}/" if owner_review else ""
     scheduler = None
     if (scheduled or managed) and not replay_only and review_seats:
@@ -2236,6 +2255,8 @@ async def deliberate(
         report["roster_preview"] = preview
     if generation_policy:
         report["generation_policy"] = generation_policy
+    if max_parallel != LEGACY_COUNCIL_PARALLEL:
+        report["max_parallel"] = max_parallel
     if guarded_stream:
         report["transport"] = transport
     if preset is not None:

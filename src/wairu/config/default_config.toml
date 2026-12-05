@@ -388,6 +388,8 @@ warn_usd = 0.0
 # summary_budget = "<workspace-budget-id>"
 
 [wairu.council]
+# Maximum voting requests in flight within a concurrent round.
+max_parallel = 3
 # Per call, shared by every seat and facilitator. Override on `council run`.
 max_output_tokens = 15000
 count_reasoning_tokens = false

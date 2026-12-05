@@ -185,6 +185,12 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
+        if "max_parallel" in self.opened:
+            from wairu.sessions.council import council_parallelism
+
+            limit = council_parallelism(self.opened["max_parallel"])
+            if (roster := self.opened.get("roster_preview")) is not None and roster.get("max_parallel") != limit:
+                raise ValueError("Recorded council parallelism differs from the admitted roster")
         if generation := self.opened.get("generation_policy"):
             from wairu.sessions.council import council_generation_policy
 
@@ -703,7 +709,7 @@ class CouncilReview:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
                     "workflow", "finding_review", "poll", "decision_method", "blind_swarm", "citation_policy",
-                    "generation_policy", "generation_output_limit"):
+                    "generation_policy", "generation_output_limit", "max_parallel"):
             if key in self.opened:
                 result[key] = self.opened[key]
         for key in ("budget", "spend"):
