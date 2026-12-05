@@ -111,6 +111,67 @@ def test_council_request_pins_output_limit_before_voting(tmp_path, monkeypatch):
     assert len(client.calls) == 2 and all(call[2]["max_tokens"] == 4096 for call in client.calls)
 
 
+def test_published_persona_seat_uses_exact_instructions_and_keeps_its_identity(tmp_path, monkeypatch):
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from wairu.sessions.council_history import read_recorded_council_roster
+    from wairu.sessions.council_roles import BALLOT
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    repo = tmp_path / "roles"
+    repo.mkdir()
+    GrimoireRepo.load(repo).write_spell(Spell(
+        id="review/audit", name="Auditor", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": BALLOT, "effects": []}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Consider the data retention risk.")],
+    ))
+    profile = tmp_path / "profile.toml"
+    profile.write_text(f"[wairu.grimoire]\nuser_repo_path={json.dumps(str(repo))}\n")
+    catalog = Grimoire(repo).persona_catalog()
+    persona = catalog.publish_persona(PersonaDraft.model_validate({
+        "display_name": "Data auditor",
+        "modes": [{"purpose": "council_vote", "role_id": "review/audit", "output": BALLOT,
+                   "engine": "lite", "route": "suggested:unused-model"}],
+    }), operation_id="register-auditor")
+
+    provider = Provider({"p:a": ("A", "a"), "p:a#p": ("A", "a"), "q:b": ("A", "b"), "q:b#q": ("A", "b")})
+
+    async def create(*args, **kwargs):
+        return provider
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    runner = CliRunner()
+    base = ["--config", str(profile), "council"]
+    choices = runner.invoke(app, [*base, "roles", "--personas"])
+    assert choices.exit_code == 0, choices.output
+    [row] = json.loads(choices.stdout)
+    selector = f"persona:{persona.persona_id}@{persona.sha256}"
+    assert row["selector"] == selector and row["suggested_route"] == "suggested:unused-model"
+
+    command = [*base, "run", "--record", "--question", "Which migration?", "--option", "A", "--option", "B",
+               "--seat", "first=p:a", "--seat", "second=q:b", "--seat-role", f"first={selector}"]
+    outcome = runner.invoke(app, command)
+    assert outcome.exit_code == 0, (outcome.output, outcome.exception)
+    report = json.loads(outcome.stdout)
+    bound = report["voter_roles"]["first"]
+    assert bound["persona"]["id"] == persona.persona_id and bound["persona"]["sha256"] == persona.sha256
+    first_call = next(call for call in provider.calls if call[1].startswith("p:a"))
+    assert "Consider the data retention risk." in first_call[2]["system_message"]
+    assert len(provider.calls) == 2
+    saved = read_recorded_council_roster(default_journal(), str(tmp_path), report["council_id"])
+    assert saved.roles == {"first": selector}
+
+    catalog.publish_persona(None, operation_id="retire-auditor", persona_id=persona.persona_id,
+                           expected_sha256=persona.sha256, retire=True)
+    changed = runner.invoke(app, command)
+    assert changed.exit_code != 0 and len(provider.calls) == 2
+
+
 @pytest.mark.asyncio
 async def test_interactive_council_tool_uses_the_inspected_preset_budget_and_conversation(tmp_path, monkeypatch):
     from wairu.cli.commands import council

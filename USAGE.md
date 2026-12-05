@@ -6031,6 +6031,31 @@ the declared output, effects and rune requests before dispatch. A new host can
 reopen an admitted role-bearing council using the private journal, even when
 the current Grimoire pack no longer provides that role.
 
+To reuse a named persona, publish a draft in the same Grimoire user
+repository. For example, `persona.json` can refer to `release/migration`.
+
+```json
+{
+  "display_name": "Migration reviewer",
+  "modes": [{
+    "purpose": "council_vote",
+    "role_id": "release/migration",
+    "output": "wairu.council.ballot.v1"
+  }]
+}
+```
+
+```sh
+grimoire --repo "$GRIMOIRE_USER_REPO" persona publish persona.json
+wairu council roles --personas
+```
+
+Copy the listed `persona:ID@SHA256` selector into `--seat-role SEAT=SELECTOR`
+or the named seat's preset role. The Council records the exact persona
+revision and role instructions alongside the explicitly chosen route.
+`/council roles --personas` lists the same choices in chat. A published
+edit or retirement blocks new admissions pinned to the earlier revision.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records

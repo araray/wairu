@@ -60,6 +60,7 @@ from wairu.sessions.council_roles import (
     BASE_SPELL,
     bind_voter,
     facilitator_system,
+    persona_voter_catalog,
     role_catalog,
     seat_roles,
     voter_roles,
@@ -906,7 +907,11 @@ def presets(
         raise typer.BadParameter(str(exc)) from exc
 
 
-def _role_info(runtime, role_id):
+def _role_info(runtime, role_id, *, personas=False):
+    if personas:
+        if role_id is not None:
+            raise ValueError("Use --personas to list persona seats or a selector to inspect one")
+        return persona_voter_catalog(runtime)
     if role_id is None:
         return role_catalog(runtime)
     base = runtime.render_system(BASE_SPELL)
@@ -914,12 +919,16 @@ def _role_info(runtime, role_id):
 
 
 @app.command("roles")
-def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> None:
+def roles(
+    ctx: typer.Context, role_id: str | None = typer.Argument(None),
+    personas: bool = typer.Option(False, "--personas", help="List persona revisions with Council voting roles."),
+) -> None:
     """List eligible voting roles or inspect the exact instructions of one role."""
     try:
         section = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("grimoire", {})
-        typer.echo(json.dumps(_role_info(build_grimoire_runtime(section), role_id), ensure_ascii=False, indent=2))
-    except ValueError as exc:
+        runtime = build_grimoire_runtime(section)
+        typer.echo(json.dumps(_role_info(runtime, role_id, personas=personas), ensure_ascii=False, indent=2))
+    except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 
@@ -2055,7 +2064,7 @@ def run(
     expected_evidence: str | None = typer.Option(
         None, "--expect-evidence", help="Require the previewed digest for swarm summaries and cited passages.",
     ),
-    seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
+    seat_role: list[str] = typer.Option([], "--seat-role", help="Bind NAME=ROLE_ID or NAME=persona:ID, with optional @SHA256."),
     seat: list[str] = typer.Option(
         [], "--seat", help="Repeat NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each seat.",
     ),
@@ -2604,7 +2613,8 @@ async def council_command(
         return (
             '/council run --question "Decision?" --option A --option B '
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
-            "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
+            "Use /council roles to inspect voting instructions or /council roles --personas for persona seats. "
+            "Select with --seat-role NAME=ID. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. Use --max-output-tokens, "
             "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
@@ -2698,7 +2708,8 @@ async def council_command(
             report = await asyncio.to_thread(revoke_search, context.params["search_id"])
             return json.dumps(report, ensure_ascii=True, indent=2)
         if verb == "roles":
-            return json.dumps(_role_info(session._require_grimoire_runtime(), context.params["role_id"]), ensure_ascii=False, indent=2)
+            runtime = session._require_grimoire_runtime()
+            return json.dumps(await asyncio.to_thread(_role_info, runtime, **context.params), ensure_ascii=False, indent=2)
         if verb == "list":
             rows = await asyncio.to_thread(recorded_councils, **context.params)
             scope = "for this conversation" if context.params["session"] else "in this workspace"

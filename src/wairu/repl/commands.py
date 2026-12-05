@@ -2090,7 +2090,7 @@ class REPLCommandHandler:
         "council",
         options=("ask", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets", "rank",
-                 "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline",
+                 "reads", "requests", "resume", "review", "roles", "roles --personas", "run", "show", "sources", "timeline",
                  "tool", "tool off", "tool on", "tool status", "usage", "watch",
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
