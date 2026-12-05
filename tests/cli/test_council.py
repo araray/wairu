@@ -240,9 +240,10 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
         def get_supported_parameters(self, model):
             return {"max_tokens": {}, "thinking_token_budget": {}, "response_format": {}}
 
-        async def count_rendered_chat_tokens(self, messages, model, **options):
+        async def count_rendered_chat_tokens(self, messages, model, *, near_limit=False, **options):
             contexts[model] = json.loads(messages[-1].content)
             assert ("response_format" in options) is structured_ballots
+            assert near_limit is reserve_output_context
             if rendered_tokenizer:
                 return SimpleNamespace(input_tokens=1000 if model == "m1" else 4000, context_window=12000)
             return None

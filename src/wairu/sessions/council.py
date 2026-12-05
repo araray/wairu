@@ -368,6 +368,8 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         raise ContextLengthError(seat.model, message="Council preparation altered required instructions or evidence.")
     evidence = {"basis": "local_estimate", "input_tokens": prepared["final_token_count"],
                 "context_window": prepared["max_tokens_for_model"]}
+    margin = prepared.get("safety_margin_tokens") or 0
+    local_remaining = evidence["context_window"] - evidence["input_tokens"] - margin
     get_provider = getattr(llm, "get_provider", None)
     measure = getattr(get_provider(instance), "count_rendered_chat_tokens", None) if callable(get_provider) else None
     if callable(measure):
@@ -377,6 +379,8 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         )
         options = {"response_format": response_format} if response_format is not None else {}
         if not options or supports_format:
+            if "near_limit" in params and reserve_output:
+                options["near_limit"] = generation["max_output_tokens"] >= local_remaining
             try:
                 exact = await measure(messages, seat.model, reasoning_effort=seat.effort, **options)
             except ProviderError:
@@ -386,11 +390,10 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
                             "context_window": exact.context_window}
     window = evidence["context_window"]
     input_tokens = evidence["input_tokens"]
-    margin = prepared.get("safety_margin_tokens") or 0
     remaining = window - input_tokens - margin
     if reserve_output:
         # The request must also fit llmcore's mandatory-context packing.
-        remaining = min(remaining, prepared["max_tokens_for_model"] - prepared["final_token_count"] - margin)
+        remaining = min(remaining, local_remaining)
     if remaining < 1:
         raise ContextLengthError(seat.model, limit=window, actual=input_tokens)
     total = min(remaining, generation["max_output_tokens"])
