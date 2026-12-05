@@ -1615,7 +1615,15 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
         return await _finish_headless_stall(receipts, output_format, stream)
     if response_schema and turn.structured_output is None:
         raise ValueError("The structured turn produced no validated outcome")
-    answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
+    text = turn.response_text.strip() if turn.response_text else ""
+    answer = turn.structured_output or {"response": clean_assistant_text(text)}
+    payload = {
+        **answer,
+        "engine": "lite",
+        **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
+        **({"output_truncated": True} if turn.output_truncated else {}),
+        **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
+    }
     if output_format in ("json", "jsonl") or receipts or response_schema:
         tokens_used = None
         if receipts:
@@ -1625,19 +1633,14 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
                 db.execute("BEGIN")
                 tokens_used = settled_model_tokens(db, receipts)
         source = "settled_requests" if tokens_used is not None else "saved_session"
-        payload = {
-            **answer,
+        payload.update({
             "session_id": session_id,
-            "engine": "lite",
             "turns": 1,
             "tokens_used": tokens_used if tokens_used is not None else await _tokens_used(llmcore, usage_session),
             **({"tokens_used_source": source} if receipts else {}),
             "tool_calls": _summarize_tool_calls(turn),
-            **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
-            **({"output_truncated": True} if turn.output_truncated else {}),
             **({"truncated_tool_stream": True} if receipts and receipts.truncated_tool_stream else {}),
-            **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
-        }
+        })
         if receipts:
             if (marker := verified_completion_evidence(receipts)) is not None \
                     and _tool_stop_code(turn.tool_stop) == EXIT_TOOL_STALLED \
@@ -1645,12 +1648,8 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
                     and not answer.get("response_validation", {}).get("reason"):
                 payload["verified_completion"] = marker
             await _record_headless_result(receipts, payload)
-        return _emit_headless(payload, output_format, stream,
-                              empty_catalog_rejection=_empty_catalog_rejection(receipts))
-    print(answer["response"])
-    if turn.tool_round_limit_reached:
-        print(tool_limit_notice(turn.tool_round_limit_reached), file=sys.stderr)
-    return _tool_stop_code(turn.tool_stop)
+    return _emit_headless(payload, output_format, stream,
+                          empty_catalog_rejection=_empty_catalog_rejection(receipts))
 
 
 async def _finish_headless_stall(receipts, output_format, stream):
@@ -1765,6 +1764,14 @@ def _emit_headless(
     check = payload.get("required_check")
     if check and check["status"] != "passed":
         print(f"Required shell check {check['status'].replace('_', ' ')}.", file=sys.stderr)
+    empty_response = (
+        payload.get("engine") == "lite" and "response_validation" not in payload
+        and not payload.get("tool_stop") and not payload.get("output_truncated")
+        and isinstance(response := payload.get("response"), str) and not response.strip()
+    )
+    if empty_response:
+        payload = {**payload, "completion_issue": "empty_response"}
+        print("The model returned no visible response. The answer is incomplete.", file=sys.stderr)
     if stream:
         stream.payload = payload
     elif output_format == "json":
@@ -1793,6 +1800,8 @@ def _emit_headless(
         return EXIT_REQUIRED_CHECK_FAILED
     if stop_code == EXIT_OK and check and check["status"] != "passed":
         return EXIT_REQUIRED_CHECK_FAILED
+    if empty_response:
+        return EXIT_OUTPUT_TRUNCATED
     return stop_code
 
 

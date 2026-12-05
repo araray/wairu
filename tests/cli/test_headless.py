@@ -326,6 +326,29 @@ class TestHeadlessOutput:
         assert payload["tokens_used"] == 0
         assert payload["tool_calls"] == []
 
+    @pytest.mark.parametrize("output_format", ["text", "json", "jsonl"])
+    def test_blank_answer_after_tool_result_is_incomplete(self, monkeypatch, make_mock_llmcore, output_format):
+        llm = make_mock_llmcore(final_text=" \n")
+        tool, calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, [
+                "-p", "List the files", "--allowed-tools", "run_command", "--output-format", output_format,
+            ])
+
+        assert result.exit_code == 8, result.output
+        assert "The model returned no visible response" in result.stderr
+        assert len(calls) == 1 and llm.call_count == 2
+        if output_format == "text":
+            assert not result.stdout.strip()
+            return
+        payload = json.loads(result.stdout.splitlines()[-1])
+        if output_format == "jsonl":
+            assert payload["type"] == "result" and payload["status"] == "incomplete"
+            payload = payload["result"]
+        assert payload["response"] == ""
+        assert payload["completion_issue"] == "empty_response"
+        assert payload["tool_calls"] == [EXECUTED_SHELL]
+
     def test_jsonl_unrecorded_turn_keeps_incidental_output_out_of_the_stream(self, monkeypatch, make_mock_llmcore):
         llm = make_mock_llmcore(final_text="All done.")
         tool, calls = make_tool()

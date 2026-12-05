@@ -10727,6 +10727,11 @@ results with tools disabled. A still-incomplete answer exits with code 8
 and reports `status: incomplete` and `output_truncated: true`. This streaming
 option applies to plain answers without moderation or a response schema.
 
+If a Lite turn ends with an empty or whitespace-only answer, it exits with
+code 8. JSON and JSONL show `completion_issue: empty_response` and keep the
+tool results in the result payload. Replay uses the saved answer and tool
+outcomes without issuing another provider request.
+
 In the Lite coding profile, two consecutive tool rounds with the same
 arguments and failures stop ordinary tool calls for that turn. JSONL shows a
 `tools.stalled` receipt for recorded turns and a final `status: stalled`.
