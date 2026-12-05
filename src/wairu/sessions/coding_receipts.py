@@ -155,8 +155,9 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
+    COMPACT_RANGE_FEEDBACK_POLICY,
     COMPILER_ERROR_LOCATIONS_POLICIES,
-    PYTEST_FAILURE_DETAILS_POLICY,
+    PYTEST_FAILURE_DETAILS_POLICIES,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
@@ -2176,6 +2177,21 @@ class CodingReceipts(JournalWriter):
             if "shell_owner_result" in body or result.get("recovery") == SHELL_OWNER_RESULT:
                 validate_shell_owner_result(self, body, sequence)
             proof = self.effects.get(key, {}).get("proof") or {}
+            if "compact_range_feedback" in result:
+                call = next((call for call in self.steps.get(body.get("step"), {}).get("calls", ())
+                             if call["id"] == result["call_id"] and call["name"] == "read_file_ranges"), None)
+                payload = result.get("result")
+                if (
+                    self.opened.get("host_tool_validation") != COMPACT_RANGE_FEEDBACK_POLICY
+                    or result["compact_range_feedback"] is not True or result.get("tool_name") != "read_file_ranges"
+                    or proof != {"local_read": True} or key in self.results or body.get("executed") is not True
+                    or body.get("pending") is not None or result.get("success") is not True or "recovery" in result
+                    or not call or not isinstance(ranges := call["arguments"].get("ranges"), list)
+                    or not isinstance(payload, dict) or set(payload) != {"results"}
+                    or not isinstance(pages := payload["results"], list) or len(pages) != len(ranges)
+                    or not all(isinstance(page, dict) for page in pages)
+                ):
+                    raise ValueError("Compact range feedback lacks a settled native batch read")
             if "local_text_read" in result and (
                 result["local_text_read"] is not True or self.stream_category != "coding" or not self.step_scoped
                 or key not in self.effects or key in self.results or proof or body.get("executed") is not True
@@ -2416,7 +2432,7 @@ class CodingReceipts(JournalWriter):
                 from wairu.sessions.pytest_output import valid_pytest_failure_details
 
                 if (
-                    self.opened.get("host_tool_validation") != PYTEST_FAILURE_DETAILS_POLICY
+                    self.opened.get("host_tool_validation") not in PYTEST_FAILURE_DETAILS_POLICIES
                     or key in self.results or body.get("executed") is not True or body.get("pending") is not None
                     or result.get("success") is not True
                     or ("shell_completion" not in body and (not foreground_job or payload.get("status") != "exited"))

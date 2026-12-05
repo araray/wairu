@@ -211,6 +211,7 @@ from wairu.sessions.tool_artifacts import (
 )
 from wairu.sessions.tool_outcomes import (
     CAPTURED_TEST_COUNTS_POLICIES,
+    COMPACT_RANGE_FEEDBACK_POLICY,
     COMPILER_ERROR_LOCATIONS_POLICIES,
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
@@ -222,7 +223,7 @@ from wairu.sessions.tool_outcomes import (
     NAMED_EDIT_FIELDS_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ObservedToolArguments,
-    PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_FAILURE_DETAILS_POLICY,
+    PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_FAILURE_DETAILS_POLICIES,
     REPEATED_TOOL_FAILURE_POLICIES,
     SHELL_TEST_FEEDBACK_POLICIES,
     SHELL_TEST_RETRY_POLICIES,
@@ -1941,6 +1942,8 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
     """
     tool_name = tool_result.get("tool_name", "unknown")
     if tool_result.get("success", False):
+        if tool_name == "read_file_ranges" and tool_result.get("compact_range_feedback") is True:
+            return json.dumps(tool_result["result"], separators=(",", ":"))
         return _format_result_value(tool_name, tool_result.get("result"))
     code = tool_error_summary(tool_result).get("error_code") if include_error_code else None
     prefix = f"[{code}] " if code else ""
@@ -7400,7 +7403,9 @@ class ToolDispatcher:
                 images = observe_write_images(capture_edit) if capture_edit is not None else nullcontext()
                 with guard_directory_retry(retry_guard), images, file_stage:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
-            elif self.reference_dirs and tool_source is None and _foreground_file_read(tool_def):
+            elif self.reference_dirs and tool_source is None and (
+                _foreground_file_read(tool_def) or _is_builtin_range_reader(tool_def)
+            ):
                 from wairu.plugins.workspace import file_reference_dirs
 
                 token = file_reference_dirs.set(self.reference_dirs)
@@ -7465,6 +7470,13 @@ class ToolDispatcher:
                     workspace, path = Path(receipts.workspace), Path(source_path)
                     if path != workspace and path.is_relative_to(workspace):
                         exec_result["local_text_source"] = path.relative_to(workspace).as_posix()
+            if (
+                receipts and receipts.opened.get("host_tool_validation") == COMPACT_RANGE_FEEDBACK_POLICY
+                and tool_source is None and _is_builtin_range_reader(tool_def) and exec_result["success"]
+                and isinstance(exec_result.get("result"), dict) and "results" in exec_result["result"]
+                and receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") == {"local_read": True}
+            ):
+                exec_result["compact_range_feedback"] = True
             if (
                 receipts and tool_source is None and call["name"] == "search_code"
                 and _is_builtin_code_tool(tool_def, "search_code") and exec_result["success"]
@@ -7578,7 +7590,7 @@ class ToolDispatcher:
             tail_lines=tail_lines, capture_output=capture,
             spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
             capture_test_counts=policy in CAPTURED_TEST_COUNTS_POLICIES,
-            capture_pytest_failures=policy == PYTEST_FAILURE_DETAILS_POLICY,
+            capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
         )
 
     @staticmethod
@@ -7687,7 +7699,7 @@ class ToolDispatcher:
                 preview.finish(resource_usage)
             if captured is not None:
                 payload = retain_test_observations(
-                    payload, captured.text(), capture_pytest_failures=policy == PYTEST_FAILURE_DETAILS_POLICY,
+                    payload, captured.text(), capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
                 )
             payload = self._settled_shell_feedback(
                 receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,

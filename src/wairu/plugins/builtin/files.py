@@ -38,7 +38,7 @@ import logging
 import math
 import os
 import stat
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar, Literal
@@ -61,7 +61,7 @@ from wairu.plugins.lexical_search import (
     line_match,
     snapshot_text,
 )
-from wairu.plugins.line_reader import LINE_BREAK_RE, MAX_TAIL_LINES, read_line_page
+from wairu.plugins.line_reader import LINE_BREAK_RE, MAX_TAIL_LINES, LinePageRequest, read_line_page, read_line_pages
 from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
 from wairu.plugins.text_edits import (
     apply_text_edits,
@@ -859,9 +859,72 @@ class FilesPlugin(WairuPlugin):
                                  "or set limit to the same count.",
                         "code": "invalid_args"}
             requests.append(request)
+        numbered, results = await asyncio.to_thread(self._group_numbered_ranges, requests)
         async with asyncio.TaskGroup() as group:
-            pages = [group.create_task(self._read_file_range(request)) for request in requests]
-        return {"results": [page.result() for page in pages]}
+            scans = [group.create_task(self._read_numbered_ranges(path, members)) for path, members in numbered.items()]
+            located = {index: group.create_task(self._read_file_range(request)) for index, request in enumerate(requests)
+                       if request.anchor or request.symbol}
+        for scan in scans:
+            results.update(scan.result())
+        results.update((index, task.result()) for index, task in located.items())
+        pages = [results[index] for index in range(len(requests))]
+        return {"results": self._coherent_range_pages(requests, pages)}
+
+    def _group_numbered_ranges(self, requests):
+        """Resolve each supplied path once, then share a scan among its aliases."""
+        targets, groups, errors = {}, defaultdict(list), {}
+        for index, request in enumerate(requests):
+            if request.anchor or request.symbol:
+                continue
+            if request.path not in targets:
+                targets[request.path] = self._line_target(request.path)
+            target = targets[request.path]
+            if isinstance(target, Path):
+                groups[target].append((index, request))
+            else:
+                errors[index] = target
+        return groups, errors
+
+    async def _read_numbered_ranges(self, path, members):
+        results, specifications = {}, []
+        for index, request in members:
+            expected = self._effective_line_revision(request.expected_revision)
+            if expected is None:
+                results[index] = {"error": "This review requires its admitted file revision"}
+                continue
+            specification = LinePageRequest(
+                request.offset, request.limit, request.column_offset, expected,
+                min(request.max_chars, self.max_read_size), request.tail_lines,
+            )
+            specifications.append((index, request.max_chars, specification))
+        if not specifications:
+            return results
+        stop = Event()
+        try:
+            pages = await asyncio.to_thread(read_line_pages, path, [row[2] for row in specifications], stop)
+        except OSError as exc:
+            pages = [{"error": f"Could not read file: {exc}"} for _ in specifications]
+        finally:
+            stop.set()
+        for (index, max_chars, _), page in zip(specifications, pages, strict=True):
+            if continuation := page.get("next_read"):
+                continuation["max_chars"] = max_chars
+            results[index] = page
+        return results
+
+    @staticmethod
+    def _coherent_range_pages(requests, pages):
+        """Reject conflicting snapshots of one source, including separately located ranges."""
+        revisions, resolved = defaultdict(set), defaultdict(set)
+        for request, page in zip(requests, pages, strict=True):
+            if "path" in page and "revision" in page and "error" not in page:
+                revisions[page["path"]].add(page["revision"])
+                resolved[request.path].add(page["path"])
+        return [
+            {"error": "The source changed during the batch. Read its ranges together again.", "code": "range_source_changed"}
+            if len(revisions.get(page.get("path"), ())) > 1 or len(resolved.get(request.path, ())) > 1 else page
+            for request, page in zip(requests, pages, strict=True)
+        ]
 
     async def _read_file_range(self, request: _SymbolFileRange) -> dict[str, Any]:
         if request.symbol:
@@ -883,10 +946,6 @@ class FilesPlugin(WairuPlugin):
             if position.get("selector"):
                 symbol_meta["selector"] = position["selector"]
             return {**page, "symbol": symbol_meta}
-        if not request.anchor:
-            return await self.read_file_lines(
-                **request.model_dump(exclude={"anchor", "before", "after", "symbol"}),
-            )
         position = await self._run_search(self._locate_file_anchor, request.path, request.anchor, request.expected_revision)
         if "error" in position:
             return position
@@ -1091,6 +1150,18 @@ class FilesPlugin(WairuPlugin):
         self, path: str, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, tail_lines: int,
     ) -> dict[str, Any]:
         """Resolve the grant and open its target in the same worker that scans it."""
+        resolved = self._line_target(path)
+        if not isinstance(resolved, Path):
+            return resolved
+        expected = self._effective_line_revision(expected)
+        if expected is None:
+            return {"error": "This review requires its admitted file revision"}
+        try:
+            return read_line_page(resolved, offset, limit, column, expected, budget, stop, tail_lines=tail_lines)
+        except OSError as exc:
+            return {"error": f"Could not read file: {exc}"}
+
+    def _line_target(self, path: str) -> Path | dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -1100,15 +1171,14 @@ class FilesPlugin(WairuPlugin):
             return self._missing_read_path(path, label="File", kind="file")
         if not resolved.is_file():
             return {"error": f"Not a file: {path}"}
+        return resolved
 
+    def _effective_line_revision(self, expected: str) -> str | None:
         if pinned := getattr(getattr(self, "worker_checkout", None), "read_revision", None):
             if expected and expected != pinned:
-                return {"error": "This review requires its admitted file revision"}
-            expected = pinned
-        try:
-            return read_line_page(resolved, offset, limit, column, expected, budget, stop, tail_lines=tail_lines)
-        except OSError as exc:
-            return {"error": f"Could not read file: {exc}"}
+                return None
+            return pinned
+        return expected
 
     # ------------------------------------------------------------------
     # Edit tools

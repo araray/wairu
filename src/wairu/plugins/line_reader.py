@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from collections import deque
+from dataclasses import dataclass
 from os import fstat
 from pathlib import Path
 from threading import Event
@@ -19,6 +20,16 @@ _CHANGED = "File changed during read. Start a new read to inspect the current fi
 _COLUMN_ERROR = "Column offset is outside the starting line."
 COMPACT_LINE_PAGE_CHARS = 512
 MAX_TAIL_LINES = 10_000
+
+
+@dataclass(frozen=True)
+class LinePageRequest:
+    offset: int
+    limit: int
+    column: int
+    expected: str
+    budget: int
+    tail_lines: int = 0
 
 
 class _Page:
@@ -152,10 +163,19 @@ def read_line_page(
     path: Path, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, *, tail_lines: int = 0,
 ) -> dict:
     """Read one display page and fingerprint its entire input on the same descriptor."""
+    [page] = read_line_pages(path, [LinePageRequest(offset, limit, column, expected, budget, tail_lines)], stop)
+    return page
+
+
+def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event) -> list[dict]:
+    """Read independent bounded pages from a single verified traversal of one file."""
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    page = _Page(offset, limit, column, budget) if not tail_lines else None
-    tail = _TailPage(tail_lines, budget) if tail_lines else None
+    pages = [
+        _TailPage(request.tail_lines, request.budget) if request.tail_lines
+        else _Page(request.offset, request.limit, request.column, request.budget)
+        for request in requests
+    ]
     finished_rows = 0
     open_row = previous_cr = False
     with path.open("rb") as stream:
@@ -169,7 +189,7 @@ def read_line_page(
             # A growing log may never reach EOF. Some virtual files legitimately
             # report zero size, so require an observed size change before refusing.
             if scanned > initial.st_size and fstat(stream.fileno()).st_size != initial.st_size:
-                return {"error": _CHANGED}
+                return [{"error": _CHANGED} for _ in requests]
             digest.update(raw)
             block = decoder.decode(raw, final=not raw)
             if block:
@@ -183,22 +203,7 @@ def read_line_page(
                 finished_rows += sum(block.count(end) for end in _LINE_ENDS if end in block)
                 if "\r" in block:
                     finished_rows -= block.count("\r\n")
-                last = finished_rows + int(open_row)
-                if tail is not None:
-                    start = max(first, finished_rows - tail.count + 1)
-                    if start <= last:
-                        parts = block.splitlines()
-                        for number in range(start, last + 1):
-                            tail.add(number, parts[number - first], complete=number <= finished_rows)
-                elif page is not None and not page.error and page.continuation is None:
-                    start = max(first, page.first)
-                    last = min(last, page.last)
-                    if start <= last:
-                        parts = block.splitlines()
-                        for number in range(start, last + 1):
-                            page.add(number, parts[number - first], complete=number <= finished_rows)
-                            if page.error or page.continuation:
-                                break
+                _add_block_to_pages(pages, block, first, finished_rows, int(open_row))
             if not raw:
                 break
         final = fstat(stream.fileno())
@@ -207,19 +212,43 @@ def read_line_page(
             final.st_mtime_ns,
             final.st_ctime_ns,
         ):
-            return {"error": _CHANGED}
+            return [{"error": _CHANGED} for _ in requests]
     revision = "sha256:" + digest.hexdigest()
-    if expected and revision != expected:
-        return {"error": "File revision changed. Start a new read to inspect the current file."}
     total = finished_rows + int(open_row)
-    if tail is not None:
+    return [_render_page(path, request, page, revision, total, open_row) for request, page in zip(requests, pages, strict=True)]
+
+
+def _add_block_to_pages(pages, block, first, finished_rows, open_row):
+    last = finished_rows + open_row
+    parts = None
+    for page in pages:
+        tail = isinstance(page, _TailPage)
+        if tail:
+            start, end = max(first, finished_rows - page.count + 1), last
+        elif page.error or page.continuation is not None:
+            continue
+        else:
+            start, end = max(first, page.first), min(last, page.last)
+        if start > end:
+            continue
+        if parts is None:
+            parts = block.splitlines()
+        for number in range(start, end + 1):
+            page.add(number, parts[number - first], complete=number <= finished_rows)
+            if not tail and (page.error or page.continuation):
+                break
+
+
+def _render_page(path, request, page, revision, total, open_row):
+    if request.expected and request.expected != revision:
+        return {"error": "File revision changed. Start a new read to inspect the current file."}
+    if isinstance(page, _TailPage):
         if open_row:
-            tail.add(total, "", complete=True)
-        return _tail_result(str(path), revision, total, tail.count, list(tail.lines))
-    assert page is not None
+            page.add(total, "", complete=True)
+        return _tail_result(str(path), revision, total, page.count, list(page.lines))
     if open_row and page.first <= total <= page.last and not page.error and not page.continuation:
         page.add(total, "", complete=True)
-    return page.result(path, revision, total, limit)
+    return page.result(path, revision, total, request.limit)
 
 
 def snapshot_line_page(path: Path, lines: list[str], revision: str, offset: int, limit: int, column: int, budget: int) -> dict:

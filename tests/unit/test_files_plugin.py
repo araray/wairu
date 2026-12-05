@@ -208,6 +208,54 @@ async def test_batch_source_ranges_validate_all_items_before_reading(initialized
     assert result == {"error": "Invalid read arguments at range 2.", "code": "invalid_args"}
 
 
+async def test_batch_numbered_ranges_share_one_snapshot_and_preserve_continuations(initialized_plugin, tmp_path, monkeypatch):
+    source, alias = tmp_path / "source.txt", tmp_path / "alias.txt"
+    source.write_bytes(("first\r\n" + "x" * 65_526 + "κ\r\nlast\u2028end").encode())
+    alias.symlink_to(source)
+    ranges = [
+        {"path": str(source), "limit": 3, "max_chars": 35},
+        {"path": str(alias), "offset": 2, "limit": 1, "column_offset": 65_524, "max_chars": 20},
+        {"path": str(alias), "tail_lines": 2, "max_chars": 20},
+        {"path": str(source), "offset": 3, "limit": 1, "expected_revision": "sha256:" + "0" * 64},
+    ]
+    expected = [await initialized_plugin.read_file_lines(**request) for request in ranges]
+    opened = []
+    original_open = Path.open
+
+    def count_open(path, mode="r", *args, **kwargs):
+        if path == source and mode == "rb":
+            opened.append(path)
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count_open)
+    assert (await initialized_plugin.read_file_ranges(ranges))["results"] == expected
+    assert opened == [source]
+
+
+async def test_batch_rejects_mixed_revisions_of_one_file_without_losing_unrelated_pages(
+    initialized_plugin, tmp_path, monkeypatch,
+):
+    source, unrelated = tmp_path / "source.txt", tmp_path / "other.txt"
+    source.write_text("needle\nold\n")
+    unrelated.write_text("unrelated line\n")
+    old = (await initialized_plugin.read_file_ranges([{"path": str(source), "anchor": "needle"}]))["results"][0]
+    source.write_text("needle\nnew\n")
+
+    async def located_before_replace(request):
+        assert request.anchor == "needle"
+        return old
+
+    monkeypatch.setattr(initialized_plugin, "_read_file_range", located_before_replace)
+    first, second, third = (await initialized_plugin.read_file_ranges([
+        {"path": str(source), "anchor": "needle"},
+        {"path": str(unrelated), "offset": 1, "limit": 1},
+        {"path": str(source), "offset": 2, "limit": 1},
+    ]))["results"]
+    assert first["code"] == third["code"] == "range_source_changed"
+    assert "lines" not in first and "lines" not in third
+    assert second["lines"] == ["1|unrelated line"]
+
+
 async def test_batch_anchors_use_literal_text_and_numbered_context(initialized_plugin, tmp_path):
     source = tmp_path / "source.js"
     source.write_bytes("above\r\nstate[0].active\u2028duplicate\nend\rduplicate".encode())
