@@ -867,6 +867,8 @@ async def _ask(
         "total_tokens": usage.total_tokens,
         **observed_usage.counts(usage, provider, guarded=guard is not None),
     }
+    if (finish := getattr(usage, "finish_reason", None)) in ("stop", "length"):
+        record["finish_reason"] = finish
     if record["resolved"] is None:
         return {**record, "status": "identity_unknown", **({} if seat.pool else {"response": text})}
     instance = getattr(usage, "configured_instance", None)
@@ -896,8 +898,6 @@ async def _ask(
             return {**record, "status": "budget_unconfirmed"}
         record["openrouter_spend"] = proof
         record["usage"]["token_source"] = "provider"
-        if (finish := getattr(usage, "finish_reason", None)) in ("stop", "length"):
-            record["finish_reason"] = finish
     if seat.pool:
         try:
             charge = getattr(usage, "spend_attempt_id", None)

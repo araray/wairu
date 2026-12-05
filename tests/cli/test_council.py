@@ -92,6 +92,22 @@ def test_blind_council_keeps_dissent_and_unknown_usage(tmp_path, monkeypatch):
     assert provider.closed
 
 
+def test_council_explains_buffered_reply_cutoff(tmp_path, monkeypatch):
+    def truncated(brief, target):
+        return "", SimpleNamespace(
+            provider="p", model="m1", prompt_tokens=200, completion_tokens=100, total_tokens=300,
+            finish_reason="length",
+        )
+
+    result, _ = run_council(tmp_path, monkeypatch, ["one=p:m1", "two=q:m2"],
+                            {"p:m1": truncated, "q:m2": ("A", "m2")})
+    report = json.loads(result.stdout)
+    cutoff, other = report["seats"]
+    assert cutoff["status"] == "invalid_ballot"
+    assert cutoff["finish_reason"] == "length" and cutoff["completion_issue"] == "output_limit"
+    assert other["status"] == "voted"
+
+
 def test_council_request_pins_output_limit_before_voting(tmp_path, monkeypatch):
     seats = ["one=p:m1", "two=q:m2"]
     outcomes = {"p:m1#p": ("A", "m1"), "q:m2#q": ("A", "m2")}
