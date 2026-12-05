@@ -581,6 +581,12 @@ def reviewed_council_roster(
 
 
 def _read_object(text: str) -> dict:
+    if not isinstance(text, str):
+        raise ValueError("Expected response text")
+    text = text.strip()
+    if fenced := re.fullmatch(r"```json[ \t]*\r?\n(.*)\r?\n```", text, flags=re.IGNORECASE | re.DOTALL):
+        text = fenced[1]
+
     def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result = dict(pairs)
         if len(result) != len(pairs):
@@ -602,9 +608,6 @@ def _ballot(
 ) -> dict[str, Any]:
     if not isinstance(text, str):
         raise ValueError("Expected ballot text")
-    text = text.strip()
-    if fenced := re.fullmatch(r"```json[ \t]*\r?\n(.*)\r?\n```", text, flags=re.IGNORECASE | re.DOTALL):
-        text = fenced[1]
     ballot = _read_object(text)
     required = _BALLOT_EXPLANATIONS
     fields = set(ballot) - ({"citations"} if with_sources else set())

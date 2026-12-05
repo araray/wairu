@@ -1413,11 +1413,13 @@ def test_empty_round_skips_nonvoting_call(tmp_path, monkeypatch):
     assert report["facilitation"]["challenges"] == []
 
 
+@pytest.mark.parametrize("fenced", [False, True])
 @pytest.mark.parametrize("route,status", [("actual", "published"), ("unexpected", "route_mismatch")])
-def test_configured_moderator_instance_and_prior_round_cutoff(tmp_path, monkeypatch, route, status):
+def test_configured_moderator_instance_and_prior_round_cutoff(tmp_path, monkeypatch, route, status, fenced):
     def reply(material, target):
         agenda = [CHALLENGE] if material["source_round"] == 1 else []
-        return moderator_reply(material, target, agenda, provider="native", instance=route)
+        response, usage = moderator_reply(material, target, agenda, provider="native", instance=route)
+        return (f"```json\n{response}\n```" if fenced else response), usage
 
     run, provider = run_council(
         tmp_path, monkeypatch, SEATS, {"p:a": (None, "a"), "q:b": ("B", "b"), "actual:mod": reply},
