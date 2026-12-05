@@ -228,6 +228,25 @@ class TestSubagentRunner:
         assert len(calls) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("partial", [
+        "GOAL_COMPLETE is withheld. Two source facts are still missing.",
+        "Two source facts are still missing. I withheld `GOAL_COMPLETE`",
+        "<think>I consider GOAL_COMPLETE</think>Two source facts are still missing.",
+    ])
+    async def test_worker_continues_after_a_mention_of_the_completion_token(self, partial):
+        class Reviewer(MockLLMCore):
+            async def chat(self, **kwargs):
+                self.final_text = partial if self.chat_count == 0 else "Verified the two remaining facts. GOAL_COMPLETE"
+                return await super().chat(**kwargs)
+
+        runner = SubagentRunner(
+            Reviewer(), parent_session_id="parent", tool_entries=_entries(_mk_tool("read_file")), max_iterations=2,
+        )
+        result = await runner.run("Complete the source review")
+        assert result.ok and result.iterations == 2
+        assert result.summary == "Verified the two remaining facts."
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("first_reply", "continues"), [
         ("NEEDS_ESCALATION is unnecessary. I can finish the remaining repair.", True),
         ("The repair is blocked.\n\nNEEDS_ESCALATION: A fixture is missing.", False),

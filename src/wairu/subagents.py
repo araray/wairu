@@ -58,7 +58,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.signals import (
     strip_worker_control_tokens,
-    token_regex as _token_regex,
+    worker_completion,
     worker_escalated_at_tool_limit,
     worker_escalation,
 )
@@ -91,11 +91,6 @@ __all__ = [
 #: Tools a subagent may NEVER receive — the delegation tools themselves.
 #: Enforced so a worker cannot spawn further workers (depth-1 only).
 RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task", "agent_swarm", "agent_council", "delegate_review"})
-
-#: Completion / escalation sentinels the worker is asked to emit.  Mirrors the
-#: convention already used by the dispatcher's tool-results continuation.
-
-_COMPLETE_RE = _token_regex(_COMPLETE_MARKER)
 
 #: Risk levels a subagent may run unattended by default (no requested subset).
 _DEFAULT_ALLOWED_RISK: frozenset[str] = frozenset({"low"})
@@ -720,7 +715,8 @@ class SubagentRunner:
                 if turn.tool_stop in TOOL_STALL_CONTINUATIONS:
                     result.terminal_output_pin = worker_output
                 break
-            complete = bool(_COMPLETE_RE.search(text))
+            completion = worker_completion(text)
+            complete = completion is not None
             escalation = worker_escalation(text)
             escalate = escalation is not None
             continue_after_limit = (
@@ -736,7 +732,7 @@ class SubagentRunner:
                     result.error = "required_read_evidence_unavailable"
                     break
                 if not result.read_evidence["verified"]:
-                    result.summary = _COMPLETE_RE.sub("", text).strip()
+                    result.summary = completion
                     if turns >= self._max_iterations:
                         result.error = "required_read_evidence_missing"
                         break
@@ -745,7 +741,7 @@ class SubagentRunner:
             if turn.draft_repair:
                 from wairu.sessions.swarm_draft_checks import draft_repair_prompt
 
-                result.summary = _COMPLETE_RE.sub("", text).strip()
+                result.summary = completion if complete else text.strip()
                 repair_input = turn.draft_repair
                 message = draft_repair_prompt(repair_input)
                 continue
@@ -776,7 +772,7 @@ class SubagentRunner:
             if complete:
                 result.ok = True
                 result.error = None
-                result.summary = _COMPLETE_RE.sub("", text).strip()
+                result.summary = completion
                 break
             if escalate:
                 result.ok = False
@@ -895,7 +891,8 @@ class SubagentRunner:
                         await publish_recovered_handoff(self._llmcore, receipts)
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 evidence = None
-                complete = not result.output_truncated and not result.tool_stop and bool(_COMPLETE_RE.search(result.response_text))
+                complete = (not result.output_truncated and not result.tool_stop
+                            and worker_completion(result.response_text) is not None)
                 if self._recorded_worker.required_reads and (complete or result.output_truncated):
                     evidence = await asyncio.to_thread(receipts.read_evidence)
                     result.read_evidence = evidence

@@ -131,7 +131,7 @@ def _worker_instruction(session: Any) -> str:
 async def review_transcript(client: Any, result: dict, *, output_pin: dict | None = None) -> dict:
     """Identify a closed worker prefix by its actual messages and its terminal receipt."""
     from llmcore.context.messages import sanitize_tool_message_pairs
-    from wairu.sessions.signals import GOAL_COMPLETE, strip_worker_control_tokens, token_regex
+    from wairu.sessions.signals import GOAL_COMPLETE, strip_worker_control_tokens, token_regex, worker_completion
     from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS, stalled_tool_response
 
     session_id = result.get("session_id")
@@ -167,7 +167,8 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
         raise ValueError("The saved worker answer is empty")
     elif result["ok"] or (saved and result.get("failed_draft") and text != result.get("summary")):
         # A passing-check gate can reject the model's completion after its transcript is sealed.
-        text = token_regex(GOAL_COMPLETE).sub("", text).strip()
+        completed = worker_completion(text)
+        text = completed if completed == result.get("summary") else token_regex(GOAL_COMPLETE).sub("", text).strip()
     if text != result.get("summary", ""):
         raise ValueError("Saved worker answer differs from its terminal receipt")
     service = result.get("last_service") or {}

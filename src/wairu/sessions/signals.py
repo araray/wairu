@@ -36,6 +36,7 @@ def token_regex(token: str) -> re.Pattern[str]:
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _GOAL_COMPLETE_RE = token_regex(GOAL_COMPLETE)
 _NEEDS_ESCALATION_RE = token_regex(NEEDS_ESCALATION)
+_WORKER_COMPLETE_RE = re.compile(rf"(?<!\S){re.escape(GOAL_COMPLETE)}\Z", re.IGNORECASE)
 _WORKER_ESCALATION_RE = re.compile(
     rf"(?:\A|\n)[ \t]*{re.escape(NEEDS_ESCALATION)}(?:[ \t]*:[ \t]*(?P<reason>[^\r\n]+))?\Z",
     re.IGNORECASE,
@@ -70,6 +71,15 @@ def worker_escalation(text: str | None) -> str | None:
     """Return the final worker escalation reason, or None for ordinary prose."""
     match = _WORKER_ESCALATION_RE.search(strip_think_blocks(text))
     return (match["reason"] or "").strip() if match else None
+
+
+def worker_completion(text: str | None) -> str | None:
+    """Return the worker report only when the visible answer ends with the completion token."""
+    visible = strip_think_blocks(text)
+    match = _WORKER_COMPLETE_RE.search(visible)
+    if not match or _WORKER_ESCALATION_RE.search(visible):
+        return None
+    return visible[:match.start()].rstrip()
 
 
 def worker_escalated_at_tool_limit(reason: str) -> bool:
