@@ -1,6 +1,7 @@
 """Review exact Git objects without consulting the live file contents."""
 
 import json
+import sqlite3
 from contextlib import nullcontext
 from hashlib import sha256
 from types import SimpleNamespace
@@ -10,9 +11,13 @@ from llmcore.models import Message
 
 from benchmarks.replacement import git
 from wairu.sessions.coding_handoff import HandoffSizeExceeded
+from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_evidence import check_required_reads, parse_workspace_read_ranges
 from wairu.sessions.swarm_reads import _read_page_receipt, required_read_excerpts
+from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING
 from wairu.sessions.swarm_source import ReviewFileReader
+from wairu.sessions.swarm_streams import RecordedWorker
 
 
 async def test_review_file_pages_keep_the_committed_side_path_and_revision(tmp_path):
@@ -96,3 +101,35 @@ def test_workspace_range_parsing_accepts_canonical_relative_paths_only():
     for invalid in ("../outside.py:8-11", "/work/x.py:8-11", "src/x.py:11-8", "src/x.py:0-1"):
         with pytest.raises(ValueError):
             parse_workspace_read_ranges([invalid])
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_worker_feedback_retries_the_same_read_receipt_after_sqlite_contention(tmp_path, monkeypatch, failures):
+    worker = RecordedWorker(SessionJournal(tmp_path), str(tmp_path), "parent", "a" * 32, 1, 1, 1, None, None)
+    turn = worker.turn(0)
+    request = Message(role="assistant", content="", tool_calls=[{
+        "id": "read", "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
+    }])
+    reply = Message(role="tool", content='{"lines":["1|evidence"]}', tool_call_id="read")
+    results = [{"tool_name": "read_file_lines", "call_id": "read", "result": {"lines": ["1|evidence"]}}]
+    calls = []
+
+    def prepare(owner, session, request_id, saved, messages, *, guarded, reader_tools):
+        assert owner is worker and session == worker.session and request_id == request.id
+        assert saved == results and guarded and reader_tools == {"read_file_lines"}
+        calls.append((messages[0].id, messages[0].content))
+        if len(calls) <= failures:
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+            raise error
+        return {messages[0].id: ["confirmed evidence"]}
+
+    monkeypatch.setattr("wairu.sessions.swarm_streams.prepare_reads", prepare)
+    if failures == 2:
+        with pytest.raises(UnsettledTurn) as error:
+            turn.feedback(0, request.id, results, [request, reply], observe={"read_file_lines"})
+        assert error.value.state == WORKER_FEEDBACK_PENDING
+    else:
+        messages, pending = turn.feedback(0, request.id, results, [request, reply], observe={"read_file_lines"})
+        assert messages[0] is request and pending == {messages[1].id: ["confirmed evidence"]}
+    assert len(calls) == 2 and calls[0] == calls[1]

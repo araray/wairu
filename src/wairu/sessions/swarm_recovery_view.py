@@ -13,6 +13,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     WORKER_ACCOUNTING_PENDING,
+    WORKER_FEEDBACK_PENDING,
     batch_retries,
     foreground_retry_mode,
     needs_fresh_reader,
@@ -55,6 +56,9 @@ def _worker_action(roster, member):
         action = "resume"
         reason = ("The provider reply is unconfirmed. Resume to look for the saved reply. "
                   "Use --retry-unknown to authorize sending the request again.")
+    elif (member.get("result") or {}).get("recovery_state") == WORKER_FEEDBACK_PENDING:
+        action = "resume"
+        reason = "The worker saved its reads before the journal became busy. Resume to deliver that feedback."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."

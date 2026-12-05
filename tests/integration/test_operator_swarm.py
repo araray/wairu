@@ -523,6 +523,67 @@ def test_buffered_provider_timeout_keeps_worker_feedback_for_an_authorized_retry
             script.release.set()
 
 
+def test_numbered_worker_feedback_resumes_after_journal_contention(tmp_path):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Archived evidence.\n")
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "read", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            call, feedback = replacement.native_feedback(body["messages"], "read")
+            assert call == ("call", "read_file_lines")
+            assert json.loads(feedback[1])["lines"] == ["1|Archived evidence."]
+            return "Verified the saved read. GOAL_COMPLETE"
+
+    fault = """
+import sqlite3
+from wairu.cli.main import main
+from wairu.sessions import swarm_streams
+
+remaining = 2
+prepare = swarm_streams.prepare_reads
+def contend(*args, **kwargs):
+    global remaining
+    if remaining:
+        remaining -= 1
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+    return prepare(*args, **kwargs)
+
+swarm_streams.prepare_reads = contend
+main()
+"""
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        common = [*flags[:2], "swarm"]
+        cli = Path(sys.executable).with_name("wairu")
+        cli_timeout = 120
+        code, expired, output, error = replacement.invoke(sys.executable, [
+            "-B", "-c", fault, *common, "run", "--task", "Read evidence.txt", "--stream",
+            "--model", f"deepseek:{replacement.MODEL}",
+        ], env, workspace, cli_timeout)
+        assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+        report = json.loads(output)
+        batch = report["batch_id"]
+        [member] = report["members"]
+        assert member["result"]["recovery_state"] == "worker_feedback_pending"
+        assert len(script.requests) == 1
+        code, expired, output, error = replacement.invoke(cli, [
+            *common, "resume", batch, "--generation", "1", "--member", "1",
+        ], env, workspace, cli_timeout)
+        assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+        report = json.loads(output)
+        [member] = report["members"]
+        assert member["state"] == "completed" and len(script.requests) == 2
+        assert member["result"]["summary"] == "Verified the saved read."
+        assert member["file_reads"] == {"confirmed": 1, "unconfirmed": 0}
+
+
 @pytest.mark.parametrize(("committed", "paths", "compare", "together", "unstaged", "legacy"), [
     (False, ("alpha", "beta"), False, False, False, False), (True, ("alpha", "beta"), False, False, False, False),
     (False, ("alpha",), False, False, False, False), (True, ("alpha",), True, False, False, False),

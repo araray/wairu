@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -21,7 +22,7 @@ from wairu.sessions.coding_receipts import (
     CodingReceipts,
     UnsettledTurn,
 )
-from wairu.sessions.journal import JournalConflict, SessionJournal, contract_digest
+from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import (
@@ -38,7 +39,7 @@ from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evide
 from wairu.sessions.signals import worker_completion
 from wairu.sessions.swarm_findings import check_findings, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
-from wairu.sessions.swarm_retry import parent_retry_admission
+from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WorkerCheckout
@@ -824,6 +825,17 @@ class RecordedWorkerTurn(CodingReceipts):
             message.model_copy(update={"id": uuid5(NAMESPACE_URL, f"wairu:{self.id}:{step}:{message.tool_call_id}").hex})
             for message in messages[1:]
         ]
-        pending = prepare_reads(self.worker, self.worker.session, request, results, feedback,
-                                guarded=True, reader_tools=observe) if observe else {}
-        return [messages[0], *feedback], pending
+        if not observe:
+            return [messages[0], *feedback], {}
+        for retry in (True, False):
+            try:
+                pending = prepare_reads(self.worker, self.worker.session, request, results, feedback,
+                                        guarded=True, reader_tools=observe)
+                return [messages[0], *feedback], pending
+            except sqlite3.OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+                if not retry:
+                    raise UnsettledTurn(WORKER_FEEDBACK_PENDING, "The journal was busy admitting saved read feedback") from exc
+                # The failed transaction is closed. Retry the same read results
+                # and feedback IDs before admitting another provider request.

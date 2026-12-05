@@ -20,6 +20,7 @@ SAVED_SYNTHESIS = "saved_synthesis"
 SAVED_READ_CHECK = "saved_read_check"
 SAVED_FINDING_CHECK = "saved_finding_check"
 WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
+WORKER_FEEDBACK_PENDING = "worker_feedback_pending"
 MIXED_CHECKPOINT_RESUME = 2
 
 
