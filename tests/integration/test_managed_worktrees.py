@@ -982,6 +982,42 @@ def test_worktree_council_rejects_a_diff_it_cannot_deliver_in_full(workspace, tm
     assert not git(origin, "for-each-ref", prefix)
 
 
+def test_worktree_council_pins_configured_limits_and_delivers_the_full_patch(workspace, tmp_path):
+    origin, journal = workspace
+    profile = tmp_path / "review.toml"
+    profile.write_text("[wairu.worktree_review]\nmax_diff_bytes = 1024\nmax_packet_bytes = 131072\n")
+    path = tmp_path / "large-review"
+    created = CliRunner().invoke(app, [
+        "--config", str(profile), "worktree", "create", str(path), "--target", "main",
+        "--review-diff-bytes", "98304",
+    ])
+    assert created.exit_code == 0, created.output
+    assignment = json.loads(created.output)
+    assert assignment["review_limits"] == {"max_diff_bytes": 98_304, "max_packet_bytes": 131_072}
+    content = "Requested text for the complete patch.\n" * 1800 + "Last changed line\n"
+    head = write_commit(path, "left.txt", content)
+    profile.write_text("[wairu.worktree_review]\nmax_diff_bytes = 2048\n")
+
+    manager = Worktrees(journal, origin)
+    packet = manager.council_packet(assignment["assignment"], assignment["base"], head, [])
+    assert packet["review_limits"] == assignment["review_limits"]
+    assert 48 * 1024 < len(packet["diff"].encode()) < assignment["review_limits"]["max_diff_bytes"]
+    assert packet["diff"].endswith("+Last changed line\n")
+    assert manager.council_packet(assignment["assignment"], assignment["base"], head, []) == packet
+
+
+def test_worktree_council_enforces_pinned_packet_limit_before_creating_advice(workspace, tmp_path):
+    origin, journal = workspace
+    path = tmp_path / "small-packet"
+    assignment = command("create", path, "--target", "main", "--review-packet-bytes", "1024")
+    head = write_commit(path, "left.txt", "Patch line\n" * 150)
+    manager = Worktrees(journal, origin)
+    with pytest.raises(ValueError, match="review packet exceeds 1 KiB"):
+        manager.council_packet(assignment["assignment"], assignment["base"], head, [])
+    prefix = f"refs/wairu/worktrees/{assignment['assignment']}/advice"
+    assert not git(origin, "for-each-ref", prefix)
+
+
 def test_worktree_council_rejects_hidden_gitlinks(workspace, tmp_path):
     origin, journal = workspace
     path = tmp_path / "checkout"

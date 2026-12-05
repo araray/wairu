@@ -70,7 +70,7 @@ def reviewed_candidate(tower, assignment, owner):
     if verification["state"] != "passed" or any(run["round"] != job["verifier_round"] for run in runs):
         raise ValueError("The handoff's checks differ from the passing verifier round")
     profile = manifest["reviewer_profile"]
-    packet = worktrees._council_evidence(assignment, base, head, paths, touched, runs, profile)
+    packet = worktrees._council_evidence(manifest, base, head, paths, touched, runs)
     advice = council_advice(tower.journal, job["council"]["id"], None, packet, "approve", profile)
     if any(job["council"].get(key) != advice[key] for key in ("id", "seq", "evidence_sha256")):
         raise ValueError("The council memo differs from the handoff's recorded advice")

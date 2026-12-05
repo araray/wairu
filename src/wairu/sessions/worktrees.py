@@ -23,7 +23,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch
+from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch, worktree_review_limits
 from wairu.sessions.worktree_retirement import (
     CANCELLED,
     REQUESTED,
@@ -469,7 +469,10 @@ class Worktrees:
         reviewer_profile: dict | None = None,
         *, tower_id: str | None = None,
         reservation: tuple[str, str] | None = None,
+        review_limits: dict | None = None,
     ) -> dict[str, Any]:
+        if review_limits is not None:
+            review_limits = worktree_review_limits(review_limits)
         version = 2 if require_verification else 1
         if verification_profile is not None:
             validate_profile(verification_profile)
@@ -499,6 +502,7 @@ class Worktrees:
                 **({"require_verification": True} if require_verification else {}),
                 **({"verification_profile": verification_profile} if verification_profile is not None else {}),
                 **({"reviewer_profile": reviewer_profile} if reviewer_profile is not None else {}),
+                **({"review_limits": review_limits} if review_limits is not None else {}),
                 **({"tower_id": tower_id} if tower_id is not None else {}),
                 "assignment": assignment,
                 "origin": str(self.origin),
@@ -1093,7 +1097,7 @@ class Worktrees:
             runs = _check_verifiers(events, base, head, verifications,
                                    required=bool(manifest.get("require_verification")), approving=bool(profile))
             paths, touched = self._changed_paths(manifest, base, head)
-            packet = self._council_evidence(assignment, base, head, paths, touched, runs, profile)
+            packet = self._council_evidence(manifest, base, head, paths, touched, runs)
             if expected is not None and packet["sha256"] != expected:
                 raise ValueError("The worktree patch or verifier receipts changed.")
             if pin:
@@ -1104,9 +1108,11 @@ class Worktrees:
                 )
             return packet
 
-    def _council_evidence(self, assignment, base, head, paths, touched, runs, profile):
-        patch = review_patch(self.origin, base, head)
-        return review_packet(assignment, base, head, patch, paths, touched, runs, profile)
+    def _council_evidence(self, manifest, base, head, paths, touched, runs):
+        limits = manifest.get("review_limits")
+        patch = review_patch(self.origin, base, head, limits=limits)
+        return review_packet(manifest["assignment"], base, head, patch, paths, touched, runs,
+                             manifest.get("reviewer_profile"), limits=limits)
 
     def review(
         self,
@@ -1145,7 +1151,7 @@ class Worktrees:
             paths, touched = self._changed_paths(manifest, base, head)
             advice = None
             if council_id is not None:
-                evidence = self._council_evidence(assignment, base, head, paths, touched, runs, profile)
+                evidence = self._council_evidence(manifest, base, head, paths, touched, runs)
                 advice = council_advice(self.journal, council_id, council_seat, evidence, decision, profile)
             result = {
                 "base": base, "head": head, "reviewer": reviewer.strip(), "decision": decision,

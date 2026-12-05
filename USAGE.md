@@ -8959,9 +8959,13 @@ wairu worktree review "$assignment" --base "$base" --head "$head" \
 
 Use the same verifier sequences in the council and the worktree review.
 The seats see the complete textual patch and the selected verifier outcomes.
-The worktree council accepts up to 48 KiB of UTF-8 patch data and a 64 KiB
-total evidence packet. Use the local review command for binary, submodule
-or larger changes. Add `--council-seat NAME` to cite a specific recorded vote,
+The default limits are 48 KiB for the UTF-8 patch and 64 KiB for its
+serialized evidence. Set `max_diff_bytes` and `max_packet_bytes` under
+`[wairu.worktree_review]` in your profile, or pass `--review-diff-bytes`
+and `--review-packet-bytes` to `worktree create`. The assignment saves
+these limits when it is created. Choose a model with a context window large
+enough for the patch and its instructions. Use local review for binary and
+submodule changes. Add `--council-seat NAME` to cite a specific recorded vote,
 including when the council is split. The cited choice must match the
 operator's explicit decision. Preparation keeps the link to the closed
 memo and the serving model identities.

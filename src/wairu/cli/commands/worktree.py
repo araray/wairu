@@ -17,10 +17,10 @@ app = typer.Typer(help="Manage Git worktree assignments and prepare reviewed cha
 app.add_typer(handoff_app, name="handoff")
 
 
-def _run(command: str, *args):
+def _run(command: str, *args, **kwargs):
     try:
         worktrees = Worktrees(default_journal(), Path.cwd())
-        result = getattr(worktrees, command)(*args)
+        result = getattr(worktrees, command)(*args, **kwargs)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result))
@@ -37,12 +37,29 @@ def create(
     verifier_profile: Annotated[Path | None, typer.Option(help="Pin required verifier checks from this TOML file.")] = None,
     reviewer_preset: Annotated[str | None, typer.Option(help="Pin a configured council preset to required review.")] = None,
     review_budget: Annotated[str | None, typer.Option(help="Bind the review to this workspace spending budget.")] = None,
+    review_diff_bytes: Annotated[int | None, typer.Option(min=1, help="Maximum complete Git diff bytes for council review.")] = None,
+    review_packet_bytes: Annotated[int | None, typer.Option(min=1, help="Maximum serialized council evidence bytes.")] = None,
 ) -> None:
     """Reserve and check out a private branch in an unused directory."""
+    from wairu.config.resolver import resolve_config
+    from wairu.sessions.worktree_advice import worktree_review_limits
+
     try:
         profile = read_profile(verifier_profile) if verifier_profile is not None else None
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc), param_hint="--verifier-profile") from exc
+    config = resolve_config((ctx.obj or {}).get("config_path"))
+    found, settings = config.lookup(("wairu", "worktree_review"))
+    limits = None
+    if found or review_diff_bytes is not None or review_packet_bytes is not None:
+        try:
+            limits = worktree_review_limits(settings if found else None)
+            if review_diff_bytes is not None:
+                limits["max_diff_bytes"] = review_diff_bytes
+            if review_packet_bytes is not None:
+                limits["max_packet_bytes"] = review_packet_bytes
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
     if bool(reviewer_preset) != bool(review_budget) or (reviewer_preset and profile is None):
         raise typer.BadParameter("Pinned review requires --reviewer-preset, --review-budget and --verifier-profile")
     policy = None
@@ -53,7 +70,7 @@ def create(
             policy = asyncio.run(pin_worktree_review(reviewer_preset, review_budget, ctx.obj or {}))
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise typer.BadParameter(str(exc), param_hint="--reviewer-preset") from exc
-    _run("create", path, target, owns or [], require_verification, profile, policy)
+    _run("create", path, target, owns or [], require_verification, profile, policy, review_limits=limits)
 
 
 @app.command()

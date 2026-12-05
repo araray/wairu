@@ -21,8 +21,23 @@ WORKTREE_REVIEW_QUESTION = (
     "Review whether this exact worktree change is ready to integrate. Look for regressions "
     "and missing verification. Base your recommendation on the supplied patch and test evidence."
 )
-_MAX_DIFF = 48 * 1024
-_MAX_PACKET = 64 * 1024
+_DEFAULT_LIMITS = {"max_diff_bytes": 48 * 1024, "max_packet_bytes": 64 * 1024}
+
+
+def worktree_review_limits(settings: dict | None) -> dict[str, int]:
+    if settings is None:
+        return _DEFAULT_LIMITS.copy()
+    if not isinstance(settings, dict) or settings.keys() - _DEFAULT_LIMITS.keys():
+        raise ValueError("Worktree review settings accept max_diff_bytes and max_packet_bytes")
+    limits = {**_DEFAULT_LIMITS, **settings}
+    for name, value in limits.items():
+        if type(value) is not int or not 0 < value < 2**53:
+            raise ValueError(f"Worktree review {name} must be a positive byte count")
+    return limits
+
+
+def _limit_label(size: int) -> str:
+    return f"{size // 1024} KiB" if size % 1024 == 0 else f"{size} bytes"
 
 
 def worktree_council_arguments(packet):
@@ -57,24 +72,25 @@ def reviewer_prompts_digest(voter_system: str, facilitator_system: str | None) -
     return contract_digest({"voter": voter_system, "facilitator": facilitator_system})
 
 
-async def _diff(origin: Path, base: str, head: str) -> bytes:
+async def _diff(origin: Path, base: str, head: str, limit: int) -> bytes:
     try:
         return await read_git_output(
             origin, "-c", "core.quotePath=true", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
             "--no-color", "--no-relative", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3",
             "--diff-algorithm=myers", "--no-indent-heuristic", "--submodule=short", "--ignore-submodules=none",
-            base, head, "--", limit=_MAX_DIFF,
+            base, head, "--", limit=limit,
         )
     except GitOutputLimit as exc:
-        raise ValueError("The complete worktree diff exceeds 48 KiB") from exc
+        raise ValueError(f"The complete worktree diff exceeds {_limit_label(limit)}") from exc
     except ValueError as exc:
         if isinstance(exc.__cause__, TimeoutError):
             raise ValueError("Git timed out preparing the worktree diff") from exc
         raise ValueError("Git could not produce the selected worktree diff") from exc
 
 
-def review_patch(origin: Path, base: str, head: str) -> str:
-    diff = asyncio.run(_diff(origin, base, head))
+def review_patch(origin: Path, base: str, head: str, *, limits=None) -> str:
+    configured = worktree_review_limits(limits)
+    diff = asyncio.run(_diff(origin, base, head, configured["max_diff_bytes"]))
     unsupported = rb"^(?:Binary files .+ differ|(?:index |(?:new |old |deleted )?file mode |(?:new |old )mode ).*\b160000)$"
     if b"\0" in diff or re.search(unsupported, diff, re.M):
         raise ValueError("This review requires a textual diff without binary or submodule changes")
@@ -84,7 +100,7 @@ def review_patch(origin: Path, base: str, head: str) -> str:
         raise ValueError("This review requires a UTF-8 textual diff") from exc
 
 
-def review_packet(assignment, base, head, diff, paths, touched, runs, profile=None) -> dict:
+def review_packet(assignment, base, head, diff, paths, touched, runs, profile=None, *, limits=None) -> dict:
     try:
         for path in touched:
             path.encode("utf-8")
@@ -109,8 +125,12 @@ def review_packet(assignment, base, head, diff, paths, touched, runs, profile=No
         **({"reviewer_profile_sha256": profile["sha256"]} if profile else {}),
         **({"reviewer_profile_version": profile["version"]} if profile and profile["version"] >= 2 else {}),
     }
-    if len(json.dumps(evidence, ensure_ascii=True).encode()) > _MAX_PACKET:
-        raise ValueError("The complete worktree review packet exceeds 64 KiB")
+    configured = worktree_review_limits(limits)
+    if limits is not None:
+        evidence["review_limits"] = configured
+    packet_limit = configured["max_packet_bytes"]
+    if len(json.dumps(evidence, ensure_ascii=True).encode()) > packet_limit:
+        raise ValueError(f"The complete worktree review packet exceeds {_limit_label(packet_limit)}")
     return {**evidence, "sha256": contract_digest(evidence)}
 
 
