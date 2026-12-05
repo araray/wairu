@@ -227,8 +227,9 @@ async def test_interactive_council_tool_uses_the_inspected_preset_budget_and_con
 
 
 @pytest.mark.parametrize("structured_ballots", [False, True])
+@pytest.mark.parametrize("rendered_tokenizer", [False, True])
 def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
-    tmp_path, monkeypatch, structured_ballots,
+    tmp_path, monkeypatch, structured_ballots, rendered_tokenizer,
 ):
     from llmcore.models import Message, Role
 
@@ -240,7 +241,10 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
 
         async def count_rendered_chat_tokens(self, messages, model, **options):
             contexts[model] = json.loads(messages[-1].content)
-            return SimpleNamespace(input_tokens=1000 if model == "m1" else 4000, context_window=12000)
+            assert ("response_format" in options) is structured_ballots
+            if rendered_tokenizer:
+                return SimpleNamespace(input_tokens=1000 if model == "m1" else 4000, context_window=12000)
+            return None
 
     class Client(Provider):
         def get_provider(self, name):
@@ -248,9 +252,10 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
 
         async def preview_context_for_chat(self, brief, *, system_message, local_only, **options):
             assert local_only and options["enable_rag"] is False
+            count = 1500 if options["model_name"] == "m1" else 3000
             return {"prepared_messages": [Message(role=Role.SYSTEM, content=system_message).model_dump(),
                                           Message(role=Role.USER, content=brief).model_dump()],
-                    "final_token_count": 950, "max_tokens_for_model": 12000}
+                    "final_token_count": count, "max_tokens_for_model": 12000}
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
@@ -280,9 +285,13 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     assert [source["source"] for source in contexts["m1"]["source_passages"]] == ["first.txt"]
     assert [source["source"] for source in contexts["m2"]["source_passages"]] == ["second.txt"]
     limits = {target: (kwargs["max_tokens"], kwargs["thinking_token_budget"]) for _, target, kwargs in client.calls}
-    assert limits == {"p:m1": (11000, 1833), "q:m2": (8000, 1333)}
+    if rendered_tokenizer:
+        assert limits == {"p:m1": (11000, 1833), "q:m2": (8000, 1333)}
+    else:
+        assert limits == {"p:m1": (10500, 1750), "q:m2": (9000, 1500)}
     memo = json.loads(result.stdout)
-    assert [row["request_context"]["basis"] for row in memo["seats"]] == ["provider_tokenizer", "provider_tokenizer"]
+    basis = "provider_tokenizer" if rendered_tokenizer else "local_estimate"
+    assert [row["request_context"]["basis"] for row in memo["seats"]] == [basis, basis]
     assert memo["generation_policy"].get("structured_ballots", False) is structured_ballots
     models = {"p:m1": "m1", "q:m2": "m2"}
     for _, target, kwargs in client.calls:

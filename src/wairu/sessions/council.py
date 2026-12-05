@@ -321,7 +321,7 @@ def _seat_generation(llm, seat, output_limit, policy, workspace_limit=None):
             "answer_token_allowance": total - reasoning}
 
 
-async def _size_seat_generation(llm, seat, brief, system, generation):
+async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None):
     """Check the independently prepared brief and fit native generation to the remaining window."""
     from llmcore.exceptions import ContextLengthError, ProviderError
     from llmcore.models import Message, Role
@@ -340,19 +340,25 @@ async def _size_seat_generation(llm, seat, brief, system, generation):
                 "context_window": prepared["max_tokens_for_model"]}
     get_provider = getattr(llm, "get_provider", None)
     measure = getattr(get_provider(instance), "count_rendered_chat_tokens", None) if callable(get_provider) else None
-    if not callable(measure):
-        return generation, evidence
-    try:
-        exact = await measure(messages, seat.model, reasoning_effort=seat.effort)
-    except ProviderError:
-        return generation, evidence
-    if exact is None:
-        return generation, evidence
-    evidence = {"basis": "provider_tokenizer", "input_tokens": exact.input_tokens,
-                "context_window": exact.context_window}
-    remaining = exact.context_window - exact.input_tokens
+    if callable(measure):
+        params = inspect.signature(measure).parameters
+        supports_format = "response_format" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        options = {"response_format": response_format} if response_format is not None else {}
+        if not options or supports_format:
+            try:
+                exact = await measure(messages, seat.model, reasoning_effort=seat.effort, **options)
+            except ProviderError:
+                exact = None
+            if exact is not None:
+                evidence = {"basis": "provider_tokenizer", "input_tokens": exact.input_tokens,
+                            "context_window": exact.context_window}
+    window = evidence["context_window"]
+    input_tokens = evidence["input_tokens"]
+    remaining = window - input_tokens - (prepared.get("safety_margin_tokens") or 0)
     if remaining < 1:
-        raise ContextLengthError(seat.model, limit=exact.context_window, actual=exact.input_tokens)
+        raise ContextLengthError(seat.model, limit=window, actual=input_tokens)
     total = min(remaining, generation["max_output_tokens"])
     if generation["reasoning"] == "separate":
         reasoning = generation["reasoning_tokens"] * total // generation["max_output_tokens"]
@@ -805,7 +811,8 @@ async def _ask(
                                               guard.output_limit if guard is not None else None)
                 if generation_policy and generation_policy["context_preflight"]:
                     generation, context = await asyncio.wait_for(
-                        _size_seat_generation(llm, seat, brief, system, generation), timeout=seat_seconds,
+                        _size_seat_generation(llm, seat, brief, system, generation, response_format=response_format),
+                        timeout=seat_seconds,
                     )
                     if context is not None:
                         record["request_context"] = context
