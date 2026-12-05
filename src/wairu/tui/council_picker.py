@@ -33,6 +33,8 @@ from wairu.cli.commands.council import (
     read_swarm_edit_evidence,
     read_swarm_evidence,
     swarm_evidence_rows,
+    swarm_finding_quotes,
+    swarm_source_grants,
 )
 from wairu.host.job_access import plain_output
 from wairu.repl.commands import _escape_terminal_controls
@@ -121,6 +123,7 @@ class CouncilPicker:
         self.source_workspace = source_workspace
         self.cite: tuple[str, ...] = ()
         self.cite_reads = []
+        self.cite_findings: set[tuple[int | str, str, str]] = set()
         self.require_citations = False
         self.finding_batch = read_batch
         self.finding_budget = finding_budget
@@ -160,14 +163,16 @@ class CouncilPicker:
         self.saved_seat_routes = dict(prior.saved_seat_routes)
         self.cite = prior.cite
         self.cite_reads = list(prior.cite_reads)
+        self.cite_findings = set(prior.cite_findings)
+        self.read_batch, self.source_ref = prior.read_batch, prior.source_ref
+        self.source_workspace = prior.source_workspace
         self.require_citations = prior.require_citations
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
         self.finding_budget = prior.finding_budget
         self.worker_edit = prior.worker_edit
         self.worktree_evidence = prior.worktree_evidence
         self.saved_findings = prior.saved_findings
-        if self.saved_findings:
-            self.finding_rows = dict(prior.finding_rows)
+        self.finding_rows = dict(prior.finding_rows)
         if isinstance(reason, CouncilEvidenceChanged):
             self.selected = prior.selected
             self.brief()
@@ -417,6 +422,7 @@ class CouncilPicker:
             self.roles.pop(seat.name, None)
             self.required_seats.discard(seat.name)
             self.saved_seat_routes.pop(seat.name, None)
+            self.cite_findings = {grant for grant in self.cite_findings if grant[1] != seat.name}
             self.seats.pop(index)
             self.custom()
 
@@ -711,7 +717,10 @@ class CouncilPicker:
                 edit = self.worker_edit[1]["edit"]
                 choices.append((f"Recorded worker edit · operation {edit['operation']}", self.show_worker_edit))
             else:
-                choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
+                label = f"Blind swarm findings · {len(self.findings)} selected"
+                if self.cite_findings:
+                    label += f" · quotation grants {len(self.cite_findings)}"
+                choices.append((label, self.choose_findings))
         if method:
             choices.append((f"Decision method · {method}", self.choose_method))
         citation_label = "required" if self.require_citations else "optional"
@@ -872,6 +881,7 @@ class CouncilPicker:
     def select_finding_batch(self, batch):
         if batch != self.finding_batch or self.saved_findings:
             self.findings.clear()
+            self.cite_findings.clear()
             self.finding_budget = None
             self.saved_findings = False
         self.finding_batch = batch
@@ -912,6 +922,7 @@ class CouncilPicker:
 
     def clear_findings(self):
         self.findings.clear()
+        self.cite_findings.clear()
         self.findings_menu()
 
     def open_finding(self, ordinal):
@@ -927,6 +938,8 @@ class CouncilPicker:
         choices.extend((("Back to findings", partial(self.findings_menu, ordinal)), ("Back to brief", self.brief)))
         if completed_finding(row):
             choices.append(("Browse confirmed reads", partial(self.choose_reads, finding=ordinal)))
+        if selected == digest and row.get("required_read_receipts"):
+            choices.append(("Browse checked quotations", partial(self.choose_quotes, ordinal)))
         batch, member, generation = self._finding_read_scope(ordinal)
         header = f"Worker {member} · generation {generation} · {row['state']} · {batch}"
         if sequence := row.get("result_sequence"):
@@ -935,11 +948,59 @@ class CouncilPicker:
         self.menu("Review swarm finding", choices, details=f"{header}\n\n{summary}")
 
     def set_finding(self, ordinal, digest):
+        self.cite_findings = {grant for grant in self.cite_findings if grant[0] != ordinal}
         if digest is None:
             self.findings.pop(ordinal, None)
         else:
             self.findings[ordinal] = digest
         self.open_finding(ordinal)
+
+    def choose_quotes(self, ordinal):
+        self.menu("Loading checked quotations", [])
+        self.pending = asyncio.create_task(self.load_quotes(ordinal))
+
+    async def load_quotes(self, ordinal):
+        try:
+            quotes = await asyncio.to_thread(swarm_finding_quotes, self.finding_rows[ordinal])
+            self.quotes_menu(ordinal, quotes)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self.open_finding(ordinal)
+            self.hint.set_text(str(exc))
+
+    def quotes_menu(self, ordinal, quotes):
+        choices = []
+        for identifier, quote in quotes.items():
+            grants = sum(key == ordinal and check == identifier for key, _, check in self.cite_findings)
+            choices.append((f"{identifier} · line {quote['line']} · {grants} grants",
+                            partial(self.review_quote, ordinal, quotes, identifier)))
+        choices.append(("Back to finding", partial(self.open_finding, ordinal)))
+        self.menu("Checked quotations" if quotes else "No checked quotations", choices)
+
+    def review_quote(self, ordinal, quotes, identifier):
+        quote = quotes[identifier]
+
+        def toggle(grant):
+            self.cite_findings.symmetric_difference_update({grant})
+            self.review_quote(ordinal, quotes, identifier)
+
+        def toggle_revision():
+            self.source_workspace = not self.source_workspace
+            self.review_quote(ordinal, quotes, identifier)
+
+        choices = []
+        for seat in self.selected.seats if self.selected else self.seats:
+            grant = ordinal, seat.name, identifier
+            label = "Remove grant from" if grant in self.cite_findings else "Grant to"
+            choices.append((f"{label} {seat.name}", partial(toggle, grant)))
+        source = "current workspace" if self.source_workspace else self.source_ref or "Recorded commit or Git HEAD"
+        choices.extend(((f"Source · {source}", toggle_revision),
+                        ("Back to quotations", partial(self.quotes_menu, ordinal, quotes)),
+                        ("Back to brief", self.brief)))
+        details = [f"{json.dumps(quote['source'], ensure_ascii=True)} · line {quote['line']}", "",
+                   _escape_terminal_controls(quote["quote"])]
+        if quote["value"] is not None:
+            details.extend(("", f"Checked literal · {json.dumps(quote['value'], ensure_ascii=True)}"))
+        self.menu(f"Checked quotation · {identifier}", choices, details="\n".join(details))
 
     def toggle_pause(self):
         self.pause_rounds = not self.pause_rounds
@@ -1103,24 +1164,10 @@ class CouncilPicker:
             if pause_rounds:
                 args.append("--review-between-rounds")
             packet = swarm = blind = None
+            checked = []
             source_budget = None
             budget = self.source_budget or self.budget
-            if self.cite or self.cite_reads:
-                packet = await scan_evidence_in_thread(
-                    freeze_evidence, self.cite, self.cite_reads, None, [seat.name for seat in seats],
-                    self.source_ref, config_path=self.session.config_path, workspace=self.source_workspace,
-                )
-                for grant in self.cite:
-                    args.extend(("--cite", grant))
-                for grant in self.cite_reads:
-                    args.extend(("--cite-read", grant))
-                if self.source_workspace:
-                    args.append("--source-workspace")
-                elif self.source_ref:
-                    args.extend(("--source-ref", self.source_ref))
-            if self.require_citations:
-                require_citation_sources(packet, (seat.name for seat in seats))
-                args.append("--require-citations")
+            names = [seat.name for seat in seats]
             if self.findings:
                 selected_workers = sorted(self.findings)
                 selected, source_budget = await asyncio.to_thread(
@@ -1135,6 +1182,16 @@ class CouncilPicker:
                     observed[key] = contract_digest(row)
                 if observed != self.findings:
                     raise CouncilEvidenceChanged("A selected swarm finding changed. Review it again under Blind swarm findings.")
+                if self.cite_findings:
+                    grants = []
+                    for key, seat, identifier in self.cite_findings:
+                        batch, member, generation = self._finding_read_scope(key)
+                        sequence = self.finding_rows[key]["result_sequence"]
+                        grants.append(f"{seat}={batch}:{member}@{generation}#{sequence}/{identifier}")
+                    grants.sort()
+                    _, checked = await asyncio.to_thread(swarm_source_grants, selected["members"], (), grants, set(names))
+                    for grant in grants:
+                        args.extend(("--cite-finding", grant))
                 swarm, blind = freeze_blind_swarm(selected)
                 if self.finding_batch is not None:
                     args.extend(("--swarm-evidence", self.finding_batch))
@@ -1148,6 +1205,22 @@ class CouncilPicker:
                 if swarm != reviewed or expected_budget != source_budget:
                     raise CouncilEvidenceChanged("The recorded worker edit differs from the selection. Open the diff again.")
                 args.extend(("--swarm-edit", selector))
+            if self.cite or self.cite_reads or checked:
+                packet = await scan_evidence_in_thread(
+                    freeze_evidence, self.cite, self.cite_reads, None, names, self.source_ref,
+                    config_path=self.session.config_path, workspace=self.source_workspace, checked_findings=checked,
+                )
+                for grant in self.cite:
+                    args.extend(("--cite", grant))
+                for grant in self.cite_reads:
+                    args.extend(("--cite-read", grant))
+                if self.source_workspace:
+                    args.append("--source-workspace")
+                elif self.source_ref:
+                    args.extend(("--source-ref", self.source_ref))
+            if self.require_citations:
+                require_citation_sources(packet, names)
+                args.append("--require-citations")
             budget = bind_swarm_budget(budget, source_budget)
             guarded_stream = self.guarded_stream and budget is not None
             if budget:
@@ -1303,6 +1376,10 @@ class CouncilPicker:
                         path = json.dumps(row["source"], ensure_ascii=True)
                         commit = f" · {row['commit']}" if "commit" in row else ""
                         lines.append(f"{seat} · {path}{commit} · bytes [{row['start']}, {row['end']})")
+                        for origin in packet.get("worker_reads", {}).get(seat, {}).get(entry_id, ()):
+                            if check := origin.get("checked_finding"):
+                                lines.append(f"  Checked quotation · {check['id']} · line {check['line']}"
+                                             f" · result #{check['result_sequence']}")
             command = shlex.join(args)
             choices = [
                 ("Edit brief", self.brief),

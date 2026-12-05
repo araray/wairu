@@ -39,7 +39,7 @@ from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS, council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs,
 )
 from wairu.sessions.council_evidence_requests import read_requests
-from wairu.sessions.council_findings import checked_finding_grants, has_checked_grants
+from wairu.sessions.council_findings import checked_finding_grants, checked_quotation_rows, has_checked_grants
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
     COMPLETION_ISSUES, format_citation_offset_corrections, format_citation_rejection,
@@ -133,7 +133,16 @@ def swarm_evidence_rows(batch: str) -> tuple[dict[int, dict], str | None]:
     return {member["ordinal"]: swarm_finding(member) for member in roster["members"]}, roster.get("budget_id")
 
 
-def _swarm_source_grants(findings, range_specs, check_specs, seats):
+def swarm_finding_quotes(row):
+    batch, _, position = row["id"].rpartition("/")
+    member, _ = parse_worker_result_selector(position)
+    opening, attempt = select_worker_attempt(
+        _evidence_roster(batch, include_result_sequences=True), member, row["generation"],
+    )
+    return checked_quotation_rows(row, opening, attempt)
+
+
+def swarm_source_grants(findings, range_specs, check_specs, seats):
     rosters = {}
 
     def load_attempt(batch, ordinal, generation):
@@ -1226,7 +1235,7 @@ async def consult_options(
             swarm_packet = evidence
             if cite_required_reads or cite_finding:
                 required_reads, checked_findings = await asyncio.to_thread(
-                    _swarm_source_grants, evidence["members"], cite_required_reads, cite_finding,
+                    swarm_source_grants, evidence["members"], cite_required_reads, cite_finding,
                     {seat.name for seat in seats},
                 )
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
@@ -1244,18 +1253,23 @@ async def consult_options(
         raise ValueError("--guarded-stream requires --budget")
     if pooled and not (budget and guarded_stream):
         raise ValueError("Council pools require --budget and --guarded-stream")
-    source_packet = (
-        await scan_evidence_in_thread(
-            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref,
-            cite_search=cite_search,
-            cite_json=cite_json,
-            cite_receipt=cite_receipt,
-            required_reads=required_reads,
-            checked_findings=checked_findings,
-            workspace=source_workspace,
-            config_path=config if config is not None else getattr(session, "config_path", None),
-        ) if file_passages or cite_index or cite_search or cite_receipt else None
-    )
+    source_packet = None
+    if file_passages or cite_index or cite_search or cite_receipt:
+        try:
+            source_packet = await scan_evidence_in_thread(
+                freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref,
+                cite_search=cite_search,
+                cite_json=cite_json,
+                cite_receipt=cite_receipt,
+                required_reads=required_reads,
+                checked_findings=checked_findings,
+                workspace=source_workspace,
+                config_path=config if config is not None else getattr(session, "config_path", None),
+            )
+        except ValueError as exc:
+            if expected_evidence is not None and cite_finding:
+                raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
+            raise
     if require_citations:
         from wairu.sessions.council_sources import require_citation_sources
 
@@ -2740,6 +2754,7 @@ async def council_command(
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
             "Use --blind-swarm --finding BATCH:MEMBER@GENERATION to review exact saved reports across batches. "
             "Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION to grant the checked ranges of a selected finding. "
+            "Use --cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID to grant one checked quotation. "
             "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0].casefold() == "tool":

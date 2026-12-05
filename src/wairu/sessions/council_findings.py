@@ -80,6 +80,29 @@ def _checked_line(journal, workspace, batch, member, generation, attempt, check,
     return (line, line, start, end), receipts
 
 
+def _checked_result(row, opening, attempt):
+    result = attempt.get("result") or {}
+    ranges, reading = opening.get("required_reads", []), result.get("read_evidence")
+    if (attempt.get("result_sequence") != row.get("result_sequence")
+            or not result.get("ok") or not valid_read_evidence(reading, ranges) or not reading["verified"]):
+        raise ValueError("The checked citation differs from the sealed worker result.")
+    checks = {
+        record["id"]: record for record in (result.get("finding_evidence") or {}).get("findings", ())
+        if "issue" not in record
+    }
+    return ranges, checks
+
+
+def checked_quotation_rows(row, opening, attempt):
+    """Read the saved quotes for the owner. Source admission verifies their current revision."""
+    ranges, checks = _checked_result(row, opening, attempt)
+    return {
+        identifier: {"source": ranges[check["citation"]["range"] - 1]["path"],
+                     **check["citation"], "value": check.get("value")}
+        for identifier, check in checks.items()
+    }
+
+
 def checked_finding_grants(findings, specs, seats, journal, workspace, load_attempt):
     """Resolve only the exact saved worker results the operator selected for the brief."""
     selected = {}
@@ -103,14 +126,8 @@ def checked_finding_grants(findings, specs, seats, journal, workspace, load_atte
         if row is None or (sequence and row.get("result_sequence") != int(sequence)):
             raise ValueError("A checked citation must name an exact worker result selected for this council.")
         opening, attempt = load_attempt(batch, member, generation)
-        result = attempt.get("result") or {}
-        ranges, reading = opening.get("required_reads", []), result.get("read_evidence")
-        if (attempt.get("result_sequence") != row.get("result_sequence")
-                or not result.get("ok") or not valid_read_evidence(reading, ranges) or not reading["verified"]):
-            raise ValueError("The checked citation differs from the sealed worker result.")
-        checks = (result.get("finding_evidence") or {}).get("findings", ())
-        check = next((record for record in checks if record["id"] == identifier and "issue" not in record), None)
-        if check is None:
+        ranges, checks = _checked_result(row, opening, attempt)
+        if (check := checks.get(identifier)) is None:
             raise ValueError(f"No verified check named {identifier} in the saved finding.")
         source = ranges[check["citation"]["range"] - 1]
         coords, receipts = _checked_line(journal, workspace, batch, member, generation, attempt, check, source)

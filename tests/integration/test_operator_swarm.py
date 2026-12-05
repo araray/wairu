@@ -1,5 +1,6 @@
 """Submit and recover an exact worker roster from the real CLI and a local adapter."""
 
+import importlib.util
 import json
 import os
 import signal
@@ -1135,7 +1136,7 @@ main()
 
 
 @pytest.mark.parametrize("mode", ["reject-inaccurate", "recover-correction", "budget-exhausted"])
-def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode):
+def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, monkeypatch):
     from benchmarks import replacement
     from wairu.sessions.swarm_findings import finding_counts
     from wairu.sessions.swarm_retry import SAVED_FINDING_CHECK
@@ -1303,6 +1304,59 @@ main()
                 cli, [*flags[:2], "council", "show", memo["council_id"]], env, workspace, 35,
             )
             assert code == 0 and not expired and len(script.council_briefs) == 2, error
+            if importlib.util.find_spec("avui") is not None:
+                monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+                from replacement_interactive import Peer
+
+                with Path(flags[1]).open("a") as profile:
+                    profile.write(
+                        '\n[wairu.council]\nline_citations=true\n[wairu.council.presets.checked]\nrevision=1\n'
+                        f'seats=["reader=deepseek:{replacement.MODEL}","peer=deepseek:{replacement.MODEL}"]\n'
+                    )
+                ask = (f'/council ask --preset checked --question "Check the default" '
+                       f'--option verified --option "needs review" --finding {batch_id}:{selected}')
+                terminal = [str(cli), *flags[:2], "run", "--tui-backend", "avui", "--engine", "lite"]
+                trace = tmp_path / "checked-quotations.terminal.log"
+                down = b"\x1b[B"
+                script.council_briefs.clear()
+                with Peer(terminal, {**env, "TERM": "xterm-256color"}, workspace, 65, trace) as peer:
+                    peer.terminal(b"Enter sends")
+                    peer.send(ask.encode() + b"\r")
+                    peer.terminal(b"Inspect selected findings")
+                    peer.send(down * 2 + b"\r")
+                    peer.terminal(f"Worker {selected}".encode())
+                    peer.send(b"\r")
+                    peer.terminal(b"Browse checked quotations")
+                    peer.send(down * 4 + b"\r")
+                    peer.terminal("default · line 1".encode())
+                    peer.send(b"\r")
+                    peer.terminal(b"Grant to reader")
+                    peer.terminal(b", 100)")
+                    peer.send(b"\r")
+                    peer.terminal(b"Remove grant from reader")
+                    peer.send(down * 2 + b"\r")
+                    peer.terminal(b"current workspace")
+                    peer.send(down * 4 + b"\r")
+                    peer.terminal(b"quotation grants 1")
+                    peer.send(down * 5 + b"\r")
+                    peer.terminal(b"Start recorded vote")
+                    assert not script.council_briefs
+                    source.write_text("stale after the AVUI preview\n")
+                    peer.send(down + b"\r")
+                    peer.terminal(b"evidence changed since preview")
+                    assert not script.council_briefs
+                    source.write_text(content)
+                    peer.send(down * 5 + b"\r")
+                    peer.terminal(b"Start recorded vote")
+                    peer.send(down + b"\r")
+                    peer.terminal(b"Recommendation")
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+                second_send, = [brief for brief in script.council_briefs if brief["source_passages"]]
+                second_withheld, = [brief for brief in script.council_briefs if not brief["source_passages"]]
+                assert second_send["checked_findings"] == received["checked_findings"]
+                assert second_send["source_passages"] == received["source_passages"]
+                assert "checked_findings" not in second_withheld
         else:
             assert member["state"] == "failed" and result["error"] == "required_findings_failed"
             assert finding_counts(report) == {"required": 3, "cited": 2, "verified": 1}
