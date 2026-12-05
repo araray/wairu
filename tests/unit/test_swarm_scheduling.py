@@ -50,6 +50,65 @@ def test_fifo_capacity_and_independent_routes(tmp_path):
         assert slow["active"] == 3 and slow["capacity"] == 3
 
 
+def test_route_limit_fills_new_capacity_and_drains_existing_calls(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    owner = scheduler.bind(batch, 1, 1, 2000)
+    route = ("primary", "org/model")
+    for token in ("one", "two", "three"):
+        assert scheduler.poll(token, owner, *route) == 0
+    assert scheduler.poll("four", owner, *route) > 0
+    assert scheduler.set_route_limit(*route, 4)["limit"] == 4
+    assert scheduler.poll("four", owner, *route) == 0
+    assert scheduler.poll("five", owner, *route) > 0
+
+    reopened = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: 1000)
+    assert reopened.route_limits() == [{"instance": "primary", "model": "org/model", "limit": 4, "capacity": 4}]
+    assert RouteScheduler(journal, "other").route_limits() == []
+    assert reopened.set_route_limit(*route, 2)["limit"] == 2
+    assert scheduler.snapshot(batch, 1)[0]["active"] == 4
+    for token in ("one", "two"):
+        scheduler.finish(token, "completed")
+    assert scheduler.poll("five", owner, *route) > 0
+    scheduler.finish("three", "completed")
+    assert scheduler.poll("five", owner, *route) == 0
+
+    scheduler.set_capacity("shared", 2, ["primary"])
+    assert reopened.set_route_limit(*route, None) == {
+        "instance": "primary", "model": "org/model", "limit": 3, "explicit": False,
+    }
+    assert reopened.route_limits() == []
+    assert scheduler.poll("six", owner, *route) > 0
+    scheduler.finish("four", "completed")
+    assert scheduler.poll("six", owner, *route) == 0
+
+
+def test_route_limit_does_not_clear_throttle_and_controls_probes(tmp_path):
+    now = 1000.0
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    owner = scheduler.bind(batch, 1, 1, 5000)
+    route = ("primary", "chat")
+    scheduler.set_route_limit(*route, 4)
+    assert scheduler.poll("first", owner, *route) == 0
+    scheduler.finish("first", "throttled", 20)
+    scheduler.set_route_limit(*route, 5)
+    assert scheduler.route_limits()[0]["capacity"] == 2
+    assert scheduler.poll("cooling", owner, *route) == 20
+    now += 20
+    assert scheduler.poll("cooling", owner, *route) == 0
+    scheduler.finish("cooling", "completed")
+    for expected in (3, 4, 5):
+        now += RECOVERY_SECONDS
+        token = f"probe-{expected}"
+        assert scheduler.poll(token, owner, *route) == 0
+        scheduler.finish(token, "completed")
+        assert scheduler.route_limits()[0]["capacity"] == expected
+
+
 @pytest.mark.asyncio
 async def test_slot_retries_busy_journal_admission_and_release_without_repeating_request(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)

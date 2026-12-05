@@ -76,7 +76,7 @@ _WorkerTraceBodies = Annotated[int | None, typer.Option(
     "--trace-http-bodies", min=1, max=1440, metavar="MINUTES", help="Retain private worker HTTP bodies for this duration.",
 )]
 app.add_typer(board_app, name="board")
-capacity_app = typer.Typer(help="Limit concurrent scheduled calls across provider instances sharing a quota.")
+capacity_app = typer.Typer(help="Set route concurrency and shared provider quotas.")
 app.add_typer(capacity_app, name="capacity")
 
 
@@ -116,6 +116,45 @@ def remove_capacity(
         if not scheduler.remove_capacity(name, account=account):
             raise ValueError("Unknown shared capacity group")
         typer.echo(json.dumps({"removed": name, **({"scope": "account"} if account else {})}))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _capacity_route(reference: str) -> tuple[str, str]:
+    from wairu.sessions.swarm_routes import canonical_worker_route, split_route
+
+    return split_route(canonical_worker_route(reference))
+
+
+@capacity_app.command("set-route")
+def set_route_capacity(
+    route: str = typer.Argument(..., metavar="INSTANCE:MODEL"),
+    limit: int = typer.Option(..., "--limit", min=1),
+) -> None:
+    """Set an exact route's concurrency ceiling in this workspace."""
+    try:
+        scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
+        typer.echo(json.dumps(scheduler.set_route_limit(*_capacity_route(route), limit)))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@capacity_app.command("list-routes")
+def list_route_capacity() -> None:
+    """Show configured route ceilings and current adaptive capacity."""
+    try:
+        scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
+        typer.echo(json.dumps(scheduler.route_limits()))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@capacity_app.command("reset-route")
+def reset_route_capacity(route: str = typer.Argument(..., metavar="INSTANCE:MODEL")) -> None:
+    """Restore the workspace route's default ceiling."""
+    try:
+        scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
+        typer.echo(json.dumps(scheduler.set_route_limit(*_capacity_route(route), None)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

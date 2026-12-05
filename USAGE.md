@@ -2794,6 +2794,17 @@ wairu swarm capacity list
 wairu swarm capacity remove kimi-team
 ```
 
+The default route ceiling is three in-flight model requests. Set an exact
+workspace route's ceiling to match a serving deployment. Shared quota
+limits and adaptive cooldowns also apply. Lowering the ceiling lets
+active calls finish and makes later calls queue until there is room.
+
+```sh
+wairu swarm capacity set-route colab-model:qwen4-35b-a3b --limit 4
+wairu swarm capacity list-routes
+wairu swarm capacity reset-route colab-model:qwen4-35b-a3b
+```
+
 `set` replaces the complete group. An instance can belong to one group in
 this workspace. Wairu stores the public instance names, group name and limit
 in the local journal. Setting or inspecting a group works offline. Use instance

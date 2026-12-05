@@ -54,6 +54,9 @@ def _ensure_scheduling(db: Connection) -> None:
         capacity INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 0,
         blocked_until REAL NOT NULL DEFAULT 0, last_shrink REAL,
         probe_after REAL NOT NULL DEFAULT 0, PRIMARY KEY(workspace,provider,model))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_route_limits (
+        workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, ceiling INTEGER NOT NULL,
+        PRIMARY KEY(workspace,provider,model))""")
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_slots (
         seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
         provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -64,6 +67,11 @@ def _ensure_scheduling(db: Connection) -> None:
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
         ON swarm_slots(workspace,batch,generation)""")
     enable_capacity(db)
+
+
+def _route_ceiling(db: Connection, key: tuple[str, str, str]) -> int:
+    row = db.execute("SELECT ceiling FROM swarm_route_limits WHERE workspace=? AND provider=? AND model=?", key).fetchone()
+    return row["ceiling"] if row is not None else MAX_ROUTE_CALLS
 
 
 def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: int) -> bool:
@@ -108,6 +116,45 @@ class RouteScheduler:
         with self.journal.transaction(write=True) as db:
             _ensure_scheduling(db)
             return replace_capacity(db, ACCOUNT_SCOPE if account else self.workspace, name, limit, instances)
+
+    def set_route_limit(self, provider: str, model: str, limit: int | None) -> dict:
+        """Set the workspace's route ceiling, preserving active calls and cooldowns."""
+        from wairu.sessions.swarm_routes import split_route
+
+        if split_route(f"{provider}/{model}") != (provider, model):
+            raise ValueError("Choose a configured INSTANCE:MODEL for the route limit")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 2**31 - 1):
+            raise ValueError("Route capacity requires a positive concurrency limit")
+        key = (self.workspace, provider, model)
+        ceiling = MAX_ROUTE_CALLS if limit is None else limit
+        with self.journal.transaction(write=True) as db:
+            _ensure_scheduling(db)
+            if limit is None:
+                db.execute("DELETE FROM swarm_route_limits WHERE workspace=? AND provider=? AND model=?", key)
+            else:
+                db.execute(
+                    """INSERT INTO swarm_route_limits VALUES(?,?,?,?)
+                    ON CONFLICT(workspace,provider,model) DO UPDATE SET ceiling=excluded.ceiling""",
+                    (*key, limit),
+                )
+            db.execute(
+                """UPDATE swarm_routes SET capacity=CASE WHEN strikes=0 THEN ? ELSE min(capacity,?) END
+                WHERE workspace=? AND provider=? AND model=?""",
+                (ceiling, ceiling, *key),
+            )
+        return {"instance": provider, "model": model, "limit": ceiling, "explicit": limit is not None}
+
+    def route_limits(self) -> list[dict]:
+        with self.journal.transaction() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='swarm_route_limits'").fetchone():
+                return []
+            return [dict(row) for row in db.execute(
+                """SELECT l.provider AS instance,l.model,l.ceiling AS 'limit',
+                coalesce(r.capacity,l.ceiling) AS capacity
+                FROM swarm_route_limits l LEFT JOIN swarm_routes r USING(workspace,provider,model)
+                WHERE l.workspace=? ORDER BY l.provider,l.model""",
+                (self.workspace,),
+            )]
 
     def capacities(self, *, account_only: bool = False) -> list[dict]:
         try:
@@ -218,7 +265,7 @@ class RouteScheduler:
             db.execute(
                 """INSERT INTO swarm_routes(workspace,provider,model,capacity)
                 VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
-                (*key, MAX_ROUTE_CALLS),
+                (*key, _route_ceiling(db, key)),
             )
             held = dispatch_hold_in(db, owner.batch) is not None
             db.execute(
@@ -316,13 +363,14 @@ class RouteScheduler:
                 and now >= route["probe_after"]
                 and ticket["started_at"] >= route["blocked_until"]
             ):
-                capacity = min(MAX_ROUTE_CALLS, route["capacity"] + 1)
+                ceiling = _route_ceiling(db, key)
+                capacity = min(ceiling, route["capacity"] + 1)
                 db.execute(
                     """UPDATE swarm_routes SET capacity=?,strikes=?,probe_after=?
                     WHERE workspace=? AND provider=? AND model=?""",
                     (
                         capacity,
-                        0 if capacity == MAX_ROUTE_CALLS else route["strikes"],
+                        0 if capacity == ceiling else route["strikes"],
                         now + RECOVERY_SECONDS,
                         *key,
                     ),
