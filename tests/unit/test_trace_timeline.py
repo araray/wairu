@@ -11,7 +11,7 @@ from wairu.sessions.recorded_provider import _record
 from wairu.sessions.trace import TraceRecorder, inspect_trace_command
 from wairu.sessions.trace_catalog import remember_capture
 from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
-from wairu.sessions.trace_links import inspect_effect_link, select_effect_link
+from wairu.sessions.trace_links import _check_proposal, inspect_effect_link, select_effect_link
 from wairu.sessions.trace_timeline import (
     focus_coding_timeline,
     format_timeline,
@@ -373,3 +373,11 @@ def test_council_timeline_does_not_bind_a_route_to_a_mismatched_slot(tmp_path, w
     _capture(another, council, 2)
     with pytest.raises(ValueError, match="same recorded council"):
         inspect_timeline([trace, another], journal=journal, workspace=workspace)
+
+
+def test_research_tool_link_preserves_legacy_masked_captures():
+    calls = [{"id": "wire", "name": "research_collect"}]
+    assert _check_proposal(calls, "wire", "research_collect") == "research_collect"
+    assert _check_proposal(calls, "wire", "other") == "research_collect"
+    with pytest.raises(ValueError, match="label differs"):
+        _check_proposal(calls, "wire", "research_quote")

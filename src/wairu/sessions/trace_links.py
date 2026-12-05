@@ -32,7 +32,7 @@ from wairu.sessions.tool_outcomes import (
     tool_effect_ok,
     tool_error_summary,
 )
-from wairu.sessions.trace_context import PUBLIC_TOOLS
+from wairu.sessions.trace_context import PUBLIC_TOOLS, PUBLIC_WEB_TOOLS
 
 _TITLES = {
     "effect.started": "Tool invocation reached start",
@@ -339,7 +339,10 @@ def _check_proposal(calls, wire, label):
     names = [call.get("name") for call in calls if isinstance(call, dict) and call.get("id") == wire]
     if not isinstance(wire, str) or len(names) != 1 or not isinstance(name := names[0], str):
         raise ValueError("Tool link does not identify a unique proposed call")
-    if (name if name in PUBLIC_TOOLS else "other") != label:
+    labels = {name if name in PUBLIC_TOOLS else "other"}
+    if name in PUBLIC_WEB_TOOLS:
+        labels.add("other")  # Earlier research captures masked these names.
+    if label not in labels:
         raise ValueError("Tool link label differs from the proposed call")
     return name
 

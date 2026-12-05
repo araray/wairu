@@ -6,6 +6,9 @@ import re
 from collections import Counter, defaultdict, deque
 
 # Catalog extensions may carry local or service-specific names.
+PUBLIC_WEB_TOOLS = frozenset({
+    "web_search", "web_fetch", "research_collect", "research_report", "research_quote",
+})
 PUBLIC_TOOLS = frozenset({
     "read_file", "read_file_lines", "read_file_ranges", "write_file", "patch_file", "patch_files", "edit_file", "list_dir", "glob", "grep",
     "run_command", "read_saved_command", "read_saved_text", "search_code", "index_code", "get_context", "task", "batch_task",
@@ -15,7 +18,7 @@ PUBLIC_TOOLS = frozenset({
     "start_managed_job", "read_managed_job", "wait_managed_job", "stop_managed_job",
     "read_managed_source", "list_managed_artifacts", "read_managed_artifact",
     "team_task_list", "team_task_update", "team_task_board", "team_task_create", "team_task_propose", "team_task_assign",
-})
+}) | PUBLIC_WEB_TOOLS
 _ROLES = frozenset({"system", "developer", "user", "assistant", "tool", "other"})
 _BUDGET_LABELS = {
     "max_tokens_for_model": "context window",
