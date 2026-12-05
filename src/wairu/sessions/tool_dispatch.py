@@ -6753,6 +6753,7 @@ class ToolDispatcher:
                 try:
                     validate_tool_arguments(proposed_arguments, tool_argument_schema(tool_def), label=name,
                                             schema_limits=True, schema_fields=True)
+                    tool_source.review_proposal(proposed_arguments)
                 except ValueError as exc:
                     message = str(exc)
                     if isinstance(exc, _ArgumentSchemaError):

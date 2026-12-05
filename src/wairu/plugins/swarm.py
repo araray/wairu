@@ -869,6 +869,13 @@ class LocalSwarm:
         if self.recorded_scope() != scope:
             raise ValueError("The recorded swarm grant changed")
 
+    @staticmethod
+    def review_proposal(arguments: dict[str, Any]) -> None:
+        """Check fresh and continued inputs before asking the owner to approve."""
+        _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
+                       arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
+                       minimum=1)
+
     def get_tool_definitions(self) -> list[ToolDefinition]:
         if not self.enabled:
             return []

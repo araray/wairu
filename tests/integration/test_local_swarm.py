@@ -28,13 +28,15 @@ def test_expansion_is_literal_and_accepts_128():
     assert expand_swarm_prompts("Review", "Review {{item}}", items)[-1] == "Review {{item}}"
 
 
-async def test_invalid_swarm_proposal_returns_missing_field_before_approval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("continuations", [False, True])
+async def test_invalid_swarm_proposal_returns_missing_field_before_approval(tmp_path, monkeypatch, continuations):
     monkeypatch.chdir(tmp_path)
     approve = AsyncMock(return_value=True)
     parent = ToolDispatcher(None, "parent", approval_callback=approve)
     plugin = SubagentsPlugin({"max_parallel": 2})
     await plugin.initialize()
     plugin.configure_parent(dispatcher=parent)
+    monkeypatch.setattr(plugin, "supports_continuations", lambda: continuations)
     swarm = LocalSwarm(parent, plugin)
     parent.add_source(swarm)
     repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
@@ -46,7 +48,8 @@ async def test_invalid_swarm_proposal_returns_missing_field_before_approval(tmp_
         [{"id": "malformed", "name": "agent_swarm", "arguments": {"description": "Review", "items": ["a", "b"]}}],
         [(definition, swarm)], pending_approvals=pending, tools_executed=executed,
     )
-    assert outcome["error_code"] == "invalid_args" and "Supply prompt_template" in outcome["error"]
+    message = "prompt_template must contain {{item}}" if continuations else "Supply prompt_template"
+    assert outcome["error_code"] == "invalid_args" and message in outcome["error"]
     approve.assert_not_awaited()
     assert not pending and not executed
 
