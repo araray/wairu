@@ -158,7 +158,8 @@ next_main()
         assert counter.read_text() == "verified\n" and turn.closed["required_check"]["status"] == "passed"
 
 
-@pytest.mark.parametrize("reader", ["read_file", "read_file_lines"], ids=["whole-file", "numbered-page"])
+@pytest.mark.parametrize("reader", ["read_file", "read_file_lines", "read_file_ranges"],
+                         ids=["whole-file", "numbered-page", "batch-pages"])
 def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch, reader):
     from benchmarks.chess_observations import report_trial
 
@@ -179,6 +180,10 @@ def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monk
     (workspace / "AGENTS.md").write_text(guidance + "\n")
     secret_middle = "Historical middle marker."
     historical = "Old evidence row. " * 210 + secret_middle + " Retired row." * 210
+    batched = reader == "read_file_ranges"
+    if batched:
+        historical = "Old evidence row. " * 102 + secret_middle + " Retired row." * 102
+        (workspace / "other.txt").write_text("The other saved source page. " * 115)
     (workspace / "history.txt").write_text(historical)
     correction = "Keep the existing per-item arithmetic rule."
     verifier = "python3 -B verify.py"
@@ -229,6 +234,8 @@ next_main()
             if step == 0:
                 self.admitted.set()
                 assert self.release.wait(15)
+                if batched:
+                    return "old-read", reader, {"ranges": [{"path": "history.txt"}, {"path": "other.txt"}]}
                 return "old-read", reader, {"path": "history.txt"}
             assert correction in messages[-1]["content"]
             if step == 1:
@@ -262,8 +269,10 @@ next_main()
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = Path(flags[1])
+        batch_setting = "batch_reads=true\n" if batched else ""
         settings = ('\n[wairu.project]\nscoped_instructions=true\n'
                     '\n[wairu.plugins.files]\nallowed_dirs=["."]\n'
+                    f'{batch_setting}'
                     f'\n[wairu.compaction]\ninteractive_threshold_bytes={watermark}\nkeep_recent=1\n'
                     'interactive_reopen_text_reads=true\n')
         profile.write_text(profile.read_text() + settings)

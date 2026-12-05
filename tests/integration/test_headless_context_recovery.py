@@ -416,37 +416,45 @@ main()
         assert script.handoff not in trace.read_text()
 
 
-@pytest.mark.parametrize("reader", ["read_file", "read_file_lines"])
+@pytest.mark.parametrize("reader", ["read_file", "read_file_lines", "read_file_ranges"])
 def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(reader):
     from types import SimpleNamespace
 
     from llmcore.models import Message
 
     from wairu.sessions.journal import contract_bytes
-    from wairu.sessions.saved_text_reads import SAVED_NUMBERED_READ_POLICY, SAVED_TEXT_READ_POLICY, match_saved_text_reads
+    from wairu.sessions.saved_text_reads import (
+        SAVED_BATCH_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_TEXT_READ_POLICY, match_saved_text_reads,
+    )
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
     turn = SimpleNamespace(
-        id="f" * 32, steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call),
-        coding_rolling_policy={"rolling_read_evidence": SAVED_NUMBERED_READ_POLICY},
+        id="f" * 32, workspace="/work", steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call),
+        coding_rolling_policy={"rolling_read_evidence": SAVED_BATCH_READ_POLICY},
         offloaded_feedback={},
     )
     covered = []
     for step, content in enumerate(("old evidence", "new evidence")):
+        path = {"path": "evidence.txt"}
+        arguments = {"ranges": [path]} if reader == "read_file_ranges" else path
         declaration = {"id": "read-again", "type": "function", "function": {
-            "name": reader, "arguments": '{"path":"evidence.txt"}',
+            "name": reader, "arguments": json.dumps(arguments),
         }}
         execution = {"tool_name": reader, "local_text_source": "evidence.txt", "success": True}
         if reader == "read_file":
             execution.update(local_text_read=True, result={"content": content, "size": len(content)})
-        else:
+        elif reader == "read_file_lines":
             execution.update(file_page=True, result={"path": "/work/evidence.txt", "lines": [f"1|{content}"]})
+        else:
+            execution.update(compact_range_feedback=True, result={"results": [
+                {"path": "/work/evidence.txt", "lines": [f"1|{content}"], "revision": "sha256:" + "a" * 64},
+            ]})
         assistant = Message(role="assistant", content="", tool_calls=[declaration])
         feedback = format_tool_result_content(json.loads(contract_bytes(execution)))
         result = Message(role="tool", tool_call_id="read-again", content=feedback)
         covered.extend((assistant, result))
         turn.steps[step] = {"request_id": assistant.id, "calls": [
-            {"id": "read-again", "name": reader, "arguments": {"path": "evidence.txt"}},
+            {"id": "read-again", "name": reader, "arguments": arguments},
         ]}
         turn.results[step, "read-again"] = {"executed": True, "result": execution}
         turn.result_sequences[step, "read-again"] = step + 10
@@ -456,6 +464,15 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
     assert {entry["assistant"] for entry in matched.values()} == {covered[0].id, covered[2].id}
     assert len({entry["ref"] for entry in matched.values()}) == 2
     assert match_saved_text_reads(turn, [covered[0], covered[3], covered[2], covered[1]]) == {}
+    if reader == "read_file_ranges":
+        pages = turn.results[0, "read-again"]["result"]["result"]["results"]
+        for unsafe in ({**pages[0], "path": "/other/evidence.txt"}, {"error": "Unresolved source"}):
+            pages.append(unsafe)
+            feedback = format_tool_result_content(json.loads(contract_bytes(turn.results[0, "read-again"]["result"])))
+            assert match_saved_text_reads(turn, [covered[0], covered[1].model_copy(update={"content": feedback})]) == {}
+            pages.pop()
+        turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_NUMBERED_READ_POLICY
+        assert match_saved_text_reads(turn, covered) == {}
     if reader == "read_file":
         excerpt = '{"saved_text":"earlier-selector"}'
         turn.offloaded_feedback[1] = {"saved_text_calls": ["read-again"], "feedback": {"read-again": excerpt}}
@@ -1080,7 +1097,8 @@ next_main()
 
 @pytest.mark.parametrize(("reopen", "reader"), [
     (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
-], ids=["live-only", "whole-file", "numbered-page"])
+    (True, "read_file_ranges"),
+], ids=["live-only", "whole-file", "numbered-page", "batch-pages"])
 def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
@@ -1097,6 +1115,10 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     workspace.mkdir()
     middle = "ORIGINAL-MIDDLE"
     original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
+    batched = reader == "read_file_ranges"
+    if batched:
+        original = "archived page " * 130 + middle + "-κ" + " archived page" * 130
+        (workspace / "notes.txt").write_text("Old notes from the second workspace file. " * 91)
     (workspace / "evidence.txt").write_text(original)
     (workspace / "task-state.txt").write_text("The historical field is in the middle.\n")
     task = "Read the evidence and locate the recorded middle field. Check whether the working copy changed."
@@ -1167,14 +1189,18 @@ main()
                 self.archived = old[-1][1]
                 self.offset = self.archived.encode().index(middle.encode()) - 15
                 return "latest-read", "read_file_lines", {"path": "task-state.txt", "limit": 1}
-            return "original-read", reader, {"path": "evidence.txt"}
+            arguments = {"ranges": [{"path": "evidence.txt", "limit": 1}, {"path": "notes.txt", "limit": 1}]} if batched else {
+                "path": "evidence.txt",
+            }
+            return "original-read", reader, arguments
 
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
         profile.write_text(profile.read_text() + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
-                           f'headless_reopen_text_reads={str(reopen).lower()}\n')
+                           f'headless_reopen_text_reads={str(reopen).lower()}\n'
+                           + ('\n[wairu.plugins.files]\nbatch_reads=true\n' if batched else ''))
         common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "7"]
 
         def run(arguments, mode=None, expected=0):
@@ -1193,6 +1219,8 @@ main()
         assert cut.get("saved_text_read_count") == (1 if reopen else None)
         assert len(script.requests) == 2
         (workspace / "evidence.txt").write_text("CHANGED-WORKING-COPY\n")
+        if batched:
+            (workspace / "notes.txt").write_text("The second file also changed.\n")
         if reopen:
             interrupted = run(resume, mode="range", expected=74)
             assert sum(row["type"] == "tool.settled" and row["name"] == "read_saved_text" for row in interrupted) == 2
@@ -1235,14 +1263,16 @@ main()
         assert {"metric": "Historical text recovered", "value": "1 page · 160 bytes · 1 source result"} in usage["rows"]
         assert middle.encode() not in stdout and script.selector.encode() not in stdout
         calls = []
+        sources = ["evidence.txt", "notes.txt"] if batched else ["evidence.txt"]
+        expected_calls = [(reader, source) for source in [None, *sources, *sources]]
 
         def revoke_before_delivery(name, source):
             calls.append((name, source))
-            return len(calls) < 3
+            return len(calls) < len(expected_calls)
 
         with pytest.raises(ValueError, match="access was withdrawn"):
             asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, script.offset, 160))
-        assert calls == [(reader, None), (reader, "evidence.txt"), (reader, "evidence.txt")]
+        assert calls == expected_calls
         if reader == "read_file":
             unicode_tail = script.archived.encode().index("κ".encode()) + 1
             byte_page = asyncio.run(SavedTextReader(turn, lambda *_: True).read(script.selector, unicode_tail, 1))

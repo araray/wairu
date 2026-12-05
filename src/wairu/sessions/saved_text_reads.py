@@ -14,6 +14,7 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 SAVED_TEXT_READ_TOOL = "read_saved_text"
 SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
+SAVED_BATCH_READ_POLICY = 5
 SEARCHABLE_FILE_FEEDBACK_POLICY = 2
 COMPACT_FILE_FEEDBACK_POLICY = 3
 FILE_FEEDBACK_REPEAT_WINDOW = 8
@@ -50,11 +51,17 @@ def retains_whole_file_source(turn):
 
 
 def saved_text_reads_enabled(policy):
-    return (policy or {}).get("rolling_read_evidence") in (SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY)
+    return (policy or {}).get("rolling_read_evidence") in (
+        SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY,
+    )
 
 
 def saved_numbered_reads_enabled(policy):
-    return (policy or {}).get("rolling_read_evidence") == SAVED_NUMBERED_READ_POLICY
+    return (policy or {}).get("rolling_read_evidence") in (SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY)
+
+
+def saved_batch_reads_enabled(policy):
+    return (policy or {}).get("rolling_read_evidence") == SAVED_BATCH_READ_POLICY
 
 
 def valid_saved_text_source(source):
@@ -76,10 +83,35 @@ def _verified_result(turn, step, call_id):
     whole = name == "read_file" and execution.get("local_text_read") is True
     numbered = (name == "read_file_lines" and execution.get("file_page") is True
                 and saved_numbered_reads_enabled(turn.coding_rolling_policy))
-    if (saved.get("executed") is True and (whole or numbered)
-            and valid_saved_text_source(execution.get("local_text_source"))):
+    batch = (name == "read_file_ranges" and execution.get("compact_range_feedback") is True
+             and saved_batch_reads_enabled(turn.coding_rolling_policy))
+    if saved.get("executed") is True and (whole or numbered or batch) and _source_paths(turn, execution):
         return execution
     return None
+
+
+def _source_paths(turn, execution):
+    if execution["tool_name"] != "read_file_ranges":
+        source = execution.get("local_text_source")
+        return (source,) if valid_saved_text_source(source) else ()
+
+    # A selector returns the exact native batch. Every page in it must have a
+    # proven workspace source so no bytes can bypass the current path checks.
+    workspace = PurePosixPath(turn.workspace)
+    sources = {}
+    for page in execution["result"]["results"]:
+        path = page.get("path")
+        revision = page.get("revision")
+        if ("error" in page or not isinstance(path, str)
+                or not isinstance(revision, str) or not revision.startswith("sha256:")
+                or not _DIGEST.fullmatch(revision[7:]) or not isinstance(page.get("lines"), list)
+                or not (target := PurePosixPath(path)).is_relative_to(workspace)):
+            return ()
+        source = target.relative_to(workspace).as_posix()
+        if not valid_saved_text_source(source) or path != (workspace / source).as_posix():
+            return ()
+        sources[source] = None
+    return tuple(sources)
 
 
 def covered_tool_results(turn, covered, *tool_names):
@@ -122,7 +154,9 @@ def _saved_feedback(execution):
 def match_saved_text_reads(turn, covered):
     """Bind covered native result messages to the original assistant and host receipt."""
     matched = {}
-    for message, assistant, step, call in covered_tool_results(turn, covered, "read_file", "read_file_lines"):
+    for message, assistant, step, call in covered_tool_results(
+        turn, covered, "read_file", "read_file_lines", "read_file_ranges",
+    ):
         call_id = call["id"]
         execution = _verified_result(turn, step, call_id)
         if execution is None:
@@ -355,8 +389,13 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
     return {page["result_sequence"]: page for page in turn.saved_text_pages.values()}
 
 
-def saved_text_tool_definition(handler, *, numbered=False, file_feedback=False, searchable=False):
-    source = "read_file or read_file_lines" if numbered else "read_file"
+def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False):
+    if batches:
+        source = "read_file, read_file_lines or read_file_ranges"
+    elif numbered:
+        source = "read_file or read_file_lines"
+    else:
+        source = "read_file"
     selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"
     description = f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}."
     if searchable:
@@ -388,6 +427,7 @@ class SavedTextReader:
     def definition(self):
         return saved_text_tool_definition(
             self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
+            batches=saved_batch_reads_enabled(self.turn.coding_rolling_policy),
             file_feedback=file_feedback_policy(self.turn.opened) is not None,
             searchable=searchable_file_feedback(file_feedback_policy(self.turn.opened)),
         )
@@ -399,11 +439,16 @@ class SavedTextReader:
         entry, execution, origin = found
         if not self.allowed(execution["tool_name"], None):
             raise ValueError("Saved text selector is unavailable")
-        name, source = execution["tool_name"], execution["local_text_source"]
-        if not await asyncio.to_thread(self.allowed, name, source):
+        name = execution["tool_name"]
+        sources = _source_paths(self.turn, execution)
+
+        def allowed():
+            return all(self.allowed(name, source) for source in sources)
+
+        if not sources or not await asyncio.to_thread(allowed):
             raise ValueError("Saved text access was withdrawn")
         page = _text_page(execution, entry, offset, limit, match=match,
                           searchable=searchable_file_feedback(file_feedback_policy(self.turn.opened)))
-        if not await asyncio.to_thread(self.allowed, name, source) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
+        if not await asyncio.to_thread(allowed) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
             raise ValueError("Saved text access was withdrawn")
         return page

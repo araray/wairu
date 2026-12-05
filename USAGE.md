@@ -993,8 +993,9 @@ The original transcript remains available, and `/resume-turn` reuses the saved
 cut and admitted watermarks after a restart.
 
 Set `interactive_reopen_text_reads = true` to include receipt-backed historical
-`read_file` and `read_file_lines` feedback in compacted history. The model can
-use `read_saved_text` while the original direct reader and its grant are active.
+`read_file`, `read_file_lines` and `read_file_ranges` feedback in compacted
+history. The model can use `read_saved_text` while the original direct
+reader and every source grant for the selected result are active.
 Use `/context --recovery`, `/usage last`, or `wairu turn watch ID`
 to see the local projection estimates. The serialized Chat Completions estimate,
 HTTP byte count and provider-reported token usage are separate observations.
@@ -10434,11 +10435,12 @@ watch shows `context.headless_compaction_skipped` with its reason and size
 estimates. The turn continues with its active history projection.
 
 Set `headless_reopen_text_reads = true` in the same section to let a new
-native Lite turn reopen abbreviated `read_file` or `read_file_lines`
+native Lite turn reopen abbreviated `read_file`, `read_file_lines` or `read_file_ranges`
 feedback. The handoff can publish up to 32 `saved_text` references from
 trusted reads inside the workspace. `read_saved_text` pages the original
-feedback, including the numbered page's recorded revision and rows, through
-the corresponding active read grant. Use a live reader to check current file
+feedback, including the numbered pages' recorded revisions and rows, through
+the corresponding active read grant. A batch gets one reference when every
+page has a verified workspace source. Use a live reader to check current file
 contents. The recorded policy and references survive restart.
 JSONL and `turn watch` show the number of references without their contents.
 `turn usage` reports settled historical pages, their byte count, and their

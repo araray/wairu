@@ -108,7 +108,8 @@ from wairu.sessions.saved_commands import (
 from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SavedTextReader,
     offloaded_file_feedback, searchable_file_feedback,
-    retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled, saved_text_tool_definition,
+    retains_whole_file_source, saved_batch_reads_enabled, saved_numbered_reads_enabled, saved_text_reads_enabled,
+    saved_text_tool_definition,
 )
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
 from wairu.sessions.editor_line_reader import (
@@ -2795,6 +2796,8 @@ class ToolDispatcher:
         reader_types = {"read_file": _is_builtin_whole_file_reader}
         if saved_numbered_reads_enabled(policy):
             reader_types["read_file_lines"] = _is_builtin_file_reader
+        if saved_batch_reads_enabled(policy):
+            reader_types["read_file_ranges"] = _is_builtin_range_reader
         readers = {}
         for name, is_direct in reader_types.items():
             reader, source = self._resolve_tool(name, entries)
