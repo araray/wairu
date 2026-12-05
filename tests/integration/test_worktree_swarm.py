@@ -196,13 +196,16 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
-@pytest.mark.parametrize("repair", [True, False])
-def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_path, repair):
+@pytest.mark.parametrize(("repair", "missing_anchor"), [(True, False), (False, False), (True, True)],
+                         ids=["creation-repaired", "false-creation-claim", "missing-anchor"])
+def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, missing_anchor):
     from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "existing.txt").write_text("base\n")
+    target = "existing.txt" if missing_anchor else "new.txt"
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -218,7 +221,22 @@ def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_pa
         def answer(self, body):
             messages = body["messages"]
             if fixture.native_feedback(messages, "fixed-create"):
-                return "Created the assigned file. GOAL_COMPLETE"
+                return "Edited the assigned file. GOAL_COMPLETE"
+            if missing_anchor:
+                if pair := fixture.native_feedback(messages, "fresh-read"):
+                    return "fixed-create", "patch_file", {
+                        "path": target, "old_string": "base\n", "new_string": "worker result\n",
+                        "expected_revision": json.loads(pair[-1][1])["revision"],
+                    }
+                if pair := fixture.native_feedback(messages, "missing-anchor"):
+                    assert "old_string not found" in pair[-1][1]
+                    assert "read_file_lines" in pair[-1][1]
+                    assert (checkout / target).read_text() == "base\n"
+                    return "fresh-read", "read_file_lines", {"path": target}
+                return "missing-anchor", "patch_file", {
+                    "path": target, "old_string": "missing line\n", "new_string": "worker result\n",
+                    "expected_revision": byte_revision(b"base\n"),
+                }
             if pair := fixture.native_feedback(messages, "reversed-create"):
                 assert 'old_string=""' in pair[-1][1]
                 assert 'expected_revision="absent"' in pair[-1][1]
@@ -242,9 +260,9 @@ def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_pa
             assert exit_code == 0 and not expired, (out + err).decode(errors="replace")
             return json.loads(out)
 
-        assignment = command(["worktree", "create", str(checkout), "--target", "main", "--owns", "new.txt"])
+        assignment = command(["worktree", "create", str(checkout), "--target", "main", "--owns", target])
         roster = command([
-            "swarm", "run", "--task", "Create the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
+            "swarm", "run", "--task", "Write the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
             "--worktree", f"1={assignment['assignment']}", "--member-role", "1=wairu/subagents/roles/worktree-coder",
         ])
         assert roster["members"][0]["state"] == "completed"
@@ -255,10 +273,11 @@ def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_pa
         assert exit_code == 0 and not expired, (out + err).decode(errors="replace")
         assert f"Confirmed worktree write operations · {int(repair)}" in out.decode()
         if repair:
-            assert (checkout / "new.txt").read_text() == "worker result\n"
+            assert (checkout / target).read_text() == "worker result\n"
         else:
             assert not (checkout / "new.txt").exists()
         assert not (origin / "new.txt").exists()
+        assert (origin / "existing.txt").read_text() == "base\n"
 
 
 @pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch"])
