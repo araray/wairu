@@ -19,6 +19,8 @@ chat → tool-call → execute → feed-back loop with NO real LLM. Covers:
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 from typing import Any
 
 import pytest
@@ -494,6 +496,33 @@ class TestFanOut:
     async def test_mismatched_lengths_raise(self):
         with pytest.raises(ValueError):
             await run_subagents_parallel([], ["a"], max_parallel=1)
+
+    @pytest.mark.asyncio
+    async def test_stop_monitor_retries_journal_contention_without_cancelling_the_batch(self):
+        started = asyncio.Event()
+        polls = 0
+
+        class Runner:
+            async def run(self, description):
+                started.set()
+                await asyncio.Event().wait()
+
+        async def requested_stops():
+            nonlocal polls
+            if not started.is_set():
+                return set()
+            polls += 1
+            if polls == 1:
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return {1}
+
+        results = await asyncio.wait_for(
+            run_subagents_parallel([Runner()], ["work"], requested_stops=requested_stops), timeout=2,
+        )
+        assert polls == 2
+        assert results[0].cancelled and results[0].error == "Stopped by operator"
 
 
 # ---------------------------------------------------------------------------

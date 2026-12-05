@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Iterable
@@ -1070,11 +1071,19 @@ async def run_subagents_parallel(
             return result
 
     async def watch(stops: MemberStops) -> None:
+        from wairu.sessions.journal import _is_contention
+
         while running:
-            for ordinal in await stops():
-                task = running.pop(ordinal, None)
-                if task is not None:
-                    task.cancel(MEMBER_STOP)
+            try:
+                selected = await stops()
+            except sqlite3.OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+            else:
+                for ordinal in selected:
+                    task = running.pop(ordinal, None)
+                    if task is not None:
+                        task.cancel(MEMBER_STOP)
             await asyncio.sleep(0.15)
 
     async with asyncio.TaskGroup() as workers:
