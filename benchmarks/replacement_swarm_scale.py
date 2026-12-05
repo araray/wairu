@@ -84,6 +84,7 @@ class ScaleScript:
         self.restarted = False
         self.right_waiting = threading.Event()
         self.late_waiters = set()
+        self.release_throttle = threading.Event()
         self.release_late = threading.Event()
         self.release_old = threading.Event()
 
@@ -123,8 +124,10 @@ class ScaleScript:
         steps = self.steps.get(item, [])
         if item == THROTTLED and not steps:
             self.observe(item, "http-429")
-            return fixture.HttpFailure(429, {"code": "rate_limit", "message": "fixture rate limit"},
-                                       headers={"Retry-After": str(RETRY_AFTER)})
+            return self.hold(self.release_throttle, fixture.HttpFailure(
+                429, {"code": "rate_limit", "message": "fixture rate limit"},
+                headers={"Retry-After": str(RETRY_AFTER)},
+            ))
         if item == THROTTLED and steps == ["http-429"]:
             require(self.restarted, "An ambiguous rate-limited attempt was replayed before consent")
             self.retry_at = time.time()
@@ -136,6 +139,9 @@ class ScaleScript:
             reply = read_id, "read_file_lines", {"path": writer_path(item, self.lifecycle)}
             if item in CASES[-2:]:
                 self.late_waiters.add(item)
+                # Start the real cooldown at the checkpoint. Slow early workers
+                # must not use up the window this trial needs to observe.
+                self.release_throttle.set()
                 return self.hold(self.release_late, reply)
             return reply
         read = exchange(messages, read_id, "read_file_lines")
@@ -266,6 +272,7 @@ def run_trial(command, root, timeout=95, *, lifecycle=None, graduate=None):
                 if graduate:
                     report["worktree_lifecycle"] = graduate(command, env, root, workspace, script, report, before)
             finally:
+                script.release_throttle.set()
                 script.release_late.set()
                 script.release_old.set()
     finally:
