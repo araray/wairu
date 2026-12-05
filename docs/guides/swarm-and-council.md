@@ -182,10 +182,28 @@ Evidence options:
 | `--cite SEAT=PATH:FIRST-LAST` | A line range from the selected Git commit (`--source-ref`) or, with `--source-workspace`, current bytes. |
 | `--cite-read SEAT=BATCH/READ_ID` | A worker's confirmed file read, verified against Git or the workspace. |
 | `--cite-required-reads SEAT=BATCH:MEMBER@GENERATION` | Only the checked ranges behind a required-read finding. |
+| `--cite-finding SEAT=BATCH:MEMBER@GENERATION[#RESULT]/CHECK_ID` | The exact source quotation and any checked literal for one required finding. |
 | `--cite-index`, `--cite-search`, `--cite-receipt`, `--cite-json` | Indexed chunks, ranked search hits, code search receipts, JSON pointers. |
 
-Worker findings stay labeled as **unverified claims** in the memo; cited
-passages carry path, revision, byte range and digest.
+For a completed review with a required finding named `pagination-default`,
+preview the quotation grant to the `reader` seat.
+
+```sh
+wairu-next council run --preview-roster --blind-swarm \
+  --question 'Does the saved source establish the default page size?' \
+  --option supported --option needs-verification \
+  --seat reader=INSTANCE_A:MODEL_A --seat skeptic=INSTANCE_B:MODEL_B \
+  --finding BATCH_ID:1@1 \
+  --cite-finding reader=BATCH_ID:1@1/pagination-default \
+  --source-workspace
+```
+
+Both seats receive the anonymous worker summary. The reader alone receives
+the exact quotation and check details. Use `--source-workspace` from the
+same workspace at the recorded revision, or `--source-ref COMMIT` to check
+the archived Git source. A citation in a returned ballot identifies the
+granted passage by entry ID. The memo keeps the source provenance with
+path, revision, byte range and digest.
 
 ## Related
 
