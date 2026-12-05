@@ -291,6 +291,8 @@ def _summary(record: dict, *, include_output=True) -> str:
             lines.append(f"Continuation head {checkpoint['head']}")
         if result.get("worktree_checkpoint"):
             lines.append("Worktree sealed for a follow-up")
+        if (writes := result.get("worktree_writes")) is not None:
+            lines.append(f"Confirmed worktree write operations · {writes}")
         if review:
             lines.append(f"Reviewed base {review['base']}")
             lines.append(f"Reviewed head {review['head']}")
@@ -392,6 +394,7 @@ class WorkerResultPage:
     text: str
     usage_detail: str = ""
     verified_draft: dict | None = None
+    worktree_writes: int | None = None
 
     @property
     def label(self) -> str:
@@ -401,15 +404,18 @@ class WorkerResultPage:
         return {"schema": _RESULT_SCHEMA, **self.ref.coordinates(), "state": self.state,
                 "page": self.number, "page_count": self.count, "text": self.text,
                 **({"usage_detail": self.usage_detail} if self.usage_detail else {}),
-                **({"verified_draft": self.verified_draft} if self.verified_draft is not None else {})}
+                **({"verified_draft": self.verified_draft} if self.verified_draft is not None else {}),
+                **({"worktree_writes": self.worktree_writes} if self.worktree_writes is not None else {})}
 
     @property
     def display_text(self) -> str:
         from wairu.sessions.swarm_draft_checks import format_verified_draft
 
         evidence = format_verified_draft(self.verified_draft) if self.verified_draft is not None else ""
-        summary = f"Worker summary\n{self.text}" if evidence else self.text
-        return "\n\n".join(filter(None, (evidence, self.usage_detail, summary)))
+        writes = (f"Confirmed worktree write operations · {self.worktree_writes}"
+                  if self.worktree_writes is not None else "")
+        summary = f"Worker summary\n{self.text}" if evidence or writes else self.text
+        return "\n\n".join(filter(None, (evidence, writes, self.usage_detail, summary)))
 
     def quote(self) -> str:
         """Quote the reviewed page as evidence in an operator's draft."""
@@ -438,7 +444,10 @@ def decode_worker_result_page(data: dict, ref: WorkerResultRef, page: int) -> Wo
 
         if page != 1 or data["state"] != "completed" or not valid_verified_draft(verdict):
             raise ValueError("The host returned an invalid verified draft.")
-    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"], usage, verdict)
+    writes = data.get("worktree_writes")
+    if "worktree_writes" in data and (page != 1 or type(writes) is not int or writes < 0):
+        raise ValueError("The host returned an invalid worktree write count.")
+    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"], usage, verdict, writes)
 
 
 def worker_result_ref(batch: str, ordinal: int, attempt: dict) -> WorkerResultRef | None:
@@ -488,7 +497,8 @@ def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> Worker
     return WorkerResultPage(ref, attempt["state"], page, count,
                             output[offset:offset + _RESULT_PAGE_CHARS] or "The worker saved no report text.",
                             _worker_cost_summary(attempt["result"]) if page == 1 else "",
-                            attempt["result"].get("verified_draft") if page == 1 else None)
+                            attempt["result"].get("verified_draft") if page == 1 else None,
+                            attempt["result"].get("worktree_writes") if page == 1 else None)
 
 
 def select_worker_attempt(roster: dict, ordinal: int, generation: int | None) -> tuple[dict, dict]:

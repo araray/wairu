@@ -122,6 +122,7 @@ from wairu.sessions.swarm_submissions import (
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
+    count_worktree_writes,
     ASSIGNMENT_ID,
     WorkerCheckout,
     bind_goal_handoff,
@@ -2567,6 +2568,12 @@ class LocalSwarm:
             stop_at = None
             if result is None and member_timeout_seconds is not None:
                 stop_at = member_deadlines.setdefault(ordinal, min(deadline, time.time() + member_timeout_seconds))
+            checkout = (checkouts or {}).get(ordinal)
+            if result and checkout:
+                result.worktree_writes = await asyncio.to_thread(
+                    count_worktree_writes, self.journal, receipt.workspace, receipt.parent, receipt.id,
+                    ordinal, stream_origins[ordinal], checkout.binding["assignment"],
+                )
             if (
                 result
                 and not result.cancelled
@@ -2581,7 +2588,7 @@ class LocalSwarm:
             if draft_check and result and result.ok and not result.transcript:
                 result.ok = False
                 result.error = "The checked writer has no settled transcript"
-            if result and result.ok and result.transcript and (checkout := (checkouts or {}).get(ordinal)):
+            if result and result.ok and result.transcript and checkout:
                 try:
                     if draft_check:
                         from wairu.sessions.swarm_draft_checks import verified_checkpoint

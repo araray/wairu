@@ -7,6 +7,7 @@ import re
 import stat
 from pathlib import Path
 
+from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_continuations import member_ref
@@ -70,6 +71,26 @@ def worker_settlement(binding, result, *, draft_failure=None):
         or not result.get("transcript") or not _valid_checkpoint(checkpoint) or checkpoint["head"] != head):
         raise ValueError("This writer has no verified settled checkout to continue")
     return checkpoint
+
+
+def count_worktree_writes(journal, workspace, parent, batch, member, origin, assignment):
+    """Count successful native write receipts for the admitted worker session."""
+    with journal.transaction() as db:
+        return db.execute(
+            """SELECT count(*)
+               FROM streams s
+               JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='turn.opened'
+               JOIN events result ON result.stream=s.id AND result.kind='tool.result'
+               WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+                 AND json_extract(opening.body,'$.worker.batch')=?
+                 AND json_extract(opening.body,'$.worker.member')=?
+                 AND json_extract(opening.body,'$.worker.origin')=?
+                 AND json_extract(opening.body,'$.worker.worktree.assignment')=?
+                 AND json_type(result.body,'$.executed')='true'
+                 AND json_type(result.body,'$.result.success')='true'
+                 AND json_extract(result.body,'$.result.tool_name') IN (SELECT value FROM json_each(?))""",
+            (workspace, parent, batch, member, origin, assignment, json.dumps(sorted(WORKTREE_EDITS | {PATCH_FILES}))),
+        ).fetchone()[0]
 
 
 def goal_handoff_source(handoff) -> bool:

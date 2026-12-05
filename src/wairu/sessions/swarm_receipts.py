@@ -730,6 +730,11 @@ def read_swarm(
                     member["stream_origin"] = origin
             else:
                 result = body["result"]
+                if "worktree_writes" in result and (
+                    not worktrees or not worktrees[body["ordinal"] - 1]
+                    or type(result["worktree_writes"]) is not int or result["worktree_writes"] < 0
+                ):
+                    raise ValueError("Invalid saved worktree write count")
                 if required := member.get("required_reads"):
                     evidence = result.get("read_evidence")
                     if ((evidence is not None and not valid_read_evidence(evidence, required))

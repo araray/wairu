@@ -191,11 +191,13 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
         assert continued["agent_id"] == writer["agent_id"] and continued["worktree"]["assignment"] == assignment
         assert continued["state"] == "completed"
         assert continued["role"] == writer["role"]
+        assert continued["result"]["worktree_writes"] == 0
 
     assert not script.failures
 
 
-def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_path):
+@pytest.mark.parametrize("repair", [True, False])
+def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_path, repair):
     from benchmarks import replacement as fixture
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
@@ -220,6 +222,8 @@ def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_pa
             if pair := fixture.native_feedback(messages, "reversed-create"):
                 assert 'old_string=""' in pair[-1][1]
                 assert 'expected_revision="absent"' in pair[-1][1]
+                if not repair:
+                    return "Created the assigned file. GOAL_COMPLETE"
                 return "fixed-create", "patch_file", {
                     "path": "new.txt", "old_string": "", "new_string": "worker result\n", "expected_revision": "absent",
                 }
@@ -244,7 +248,16 @@ def test_worker_gets_actionable_feedback_after_reversing_a_creation_patch(tmp_pa
             "--worktree", f"1={assignment['assignment']}", "--member-role", "1=wairu/subagents/roles/worktree-coder",
         ])
         assert roster["members"][0]["state"] == "completed"
-        assert (checkout / "new.txt").read_text() == "worker result\n"
+        assert roster["members"][0]["result"]["worktree_writes"] == int(repair)
+        exit_code, expired, out, err = fixture.invoke(
+            host, ["--config", str(config), "swarm", "result", roster["batch_id"], "1"], env, origin, 45,
+        )
+        assert exit_code == 0 and not expired, (out + err).decode(errors="replace")
+        assert f"Confirmed worktree write operations · {int(repair)}" in out.decode()
+        if repair:
+            assert (checkout / "new.txt").read_text() == "worker result\n"
+        else:
+            assert not (checkout / "new.txt").exists()
         assert not (origin / "new.txt").exists()
 
 
