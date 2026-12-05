@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from httpx import ConnectError, ReadTimeout
+from httpx import ConnectError, ReadTimeout, RemoteProtocolError
 from llmcore.exceptions import NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
@@ -31,6 +31,7 @@ PRIVATE = "private provider response and account information"
     (ProviderError("fixture", PRIVATE, status_code=402), "quota", 402),
     (ProviderError("fixture", PRIVATE, original_exception=ReadTimeout(PRIVATE)), "transport_timeout", None),
     (ProviderError("fixture", PRIVATE, original_exception=ConnectError(PRIVATE)), "transport_connection", None),
+    (ProviderError("fixture", PRIVATE, original_exception=RemoteProtocolError(PRIVATE)), "transport_connection", None),
     (StreamCompletionUnconfirmed(PRIVATE), "stream_unconfirmed", None),
     (NoTargetAvailableError(PRIVATE, last_error=ProviderError("fixture", PRIVATE, status_code=403)), "routes_exhausted", 403),
 ])

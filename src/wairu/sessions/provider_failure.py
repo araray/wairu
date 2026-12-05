@@ -36,7 +36,7 @@ def _supports_retry_interval(kind, status):
 
 def provider_failure_metadata(error, *, observed_status=None, observed_failure=False):
     """Return only a known category and optional typed provider metadata."""
-    from httpx import NetworkError, TimeoutException
+    from httpx import NetworkError, RemoteProtocolError, TimeoutException
     from llmcore.exceptions import (
         ConfigError, ContextLengthError, NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed,
     )
@@ -65,7 +65,7 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
         kind = "stream_unconfirmed"
     elif any(isinstance(exc, (TimeoutError, TimeoutException)) for exc in chain):
         kind = "transport_timeout"
-    elif any(isinstance(exc, (ConnectionError, NetworkError)) for exc in chain):
+    elif any(isinstance(exc, (ConnectionError, NetworkError, RemoteProtocolError)) for exc in chain):
         kind = "transport_connection"
     elif any(isinstance(exc, ConfigError) for exc in chain):
         kind = "provider_configuration"
