@@ -975,7 +975,8 @@ def test_json_pointer_replacement_rechecks_and_seals_the_selected_value(tmp_path
     assert archived["original"]["json_pointer"] == "/policy" and archived["original"]["text"] == updated_value
 
 
-def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
+@pytest.mark.parametrize("field_bytes", [0, 8])
+def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch, field_bytes):
     import subprocess
 
     pytest.importorskip("semantiscan.indexing.passages")
@@ -1004,15 +1005,21 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
         {"p:a#p": echo, "q:b#q": echo, "t:c#t": ("B", "c")},
         "--source-workspace", "--cite", "one=private.txt:1-1", "--cite", "two=private.txt:1-1",
         "--order", "fixed", "--knowledge", "latest", "--max-rounds", "2", "--trace-file", str(capture),
+        "--prior-ballot-field-bytes", str(field_bytes),
     )
     assert run.exit_code == 0, (run.output, run.exception)
     memo = json.loads(run.stdout)
     assert memo["rounds"][0]["seats"][1]["ballot"]["rationale"] == secret
     assert len(provider.calls) == 6
     for wire, target, _ in provider.calls:
+        brief = json.loads(wire)
+        if field_bytes and "previous_round" in brief and target == "q:b#q":
+            prior, *_ = brief["previous_round"]
+            assert prior["ballot"]["rationale"] == secret[:field_bytes]
+            assert prior["omitted_narrative_bytes"]["rationale"] == len(secret) - field_bytes
+            assert brief["earlier_ballots"][0]["ballot"]["rationale"] == secret
         if target == "t:c#t":
             assert secret not in wire
-            brief = json.loads(wire)
             withheld = [{"seat": name, "status": "withheld", "ballot": None} for name in ("one", "two")]
             assert brief["earlier_ballots"] == withheld and brief["source_passages"] == []
             if "previous_round" in brief:
@@ -1026,6 +1033,46 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
         assert [(ballot["ordinal"], ballot["state"]) for ballot in row["peer_ballots"]] == [
             (1, "withheld"), (2, "withheld"),
         ]
+
+
+def test_previous_ballot_excerpts_keep_the_admitted_limit_after_owner_review(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    rationale = "α€🙂original explanation"
+
+    def extended_ballot(brief, target):
+        return json.dumps({"choice": "A", "rationale": rationale, "strongest_objection": "cost",
+                           "verification": "measure"}), SimpleNamespace(
+            provider="p", model="a", configured_instance="p", prompt_tokens=20,
+            completion_tokens=10, total_tokens=30,
+        )
+
+    outcomes = {"p:a": extended_ballot, "p:a#p": extended_ballot, "q:b": ("B", "b"), "q:b#q": ("B", "b")}
+    outcome, provider = run_council(
+        tmp_path, monkeypatch, SEATS, outcomes,
+        "--review-between-rounds", "--record", "--max-rounds", "2", "--prior-ballot-field-bytes", "8",
+    )
+    assert outcome.exit_code == 0, (outcome.output, outcome.exception)
+    memo = json.loads(outcome.stdout)
+    assert memo["rounds"][0]["seats"][0]["ballot"]["rationale"] == rationale
+    assert len(provider.calls) == 2 and "previous_round" not in json.loads(provider.calls[0][0])
+
+    profile = tmp_path / "changed.toml"
+    profile.write_text("[wairu.council]\nprior_ballot_field_bytes = 1\n")
+    outcome = CliRunner().invoke(app, [
+        "--config", str(profile), "council", "review", memo["council_id"], "pass",
+        "--seal", str(memo["boundary"]["seal_seq"]), "--revision", "1",
+    ])
+    assert outcome.exit_code == 0, (outcome.output, outcome.exception)
+    final = json.loads(outcome.stdout)
+    assert final["generation_policy"]["prior_ballot_field_bytes"] == 8
+    assert final["rounds"][0]["seats"][0]["ballot"]["rationale"] == rationale
+    assert len(provider.calls) == 4
+    for wire, _, _ in provider.calls[2:]:
+        majority, dissent = json.loads(wire)["previous_round"]
+        assert majority["seat"] == "first" and majority["ballot"]["rationale"] == "α€"
+        assert majority["omitted_narrative_bytes"] == {"rationale": len(rationale.encode()) - 5}
+        assert dissent["seat"] == "second" and dissent["ballot"]["choice"] == "B"
 
 
 def test_blind_source_links_require_exact_generation_and_common_origin():

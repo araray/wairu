@@ -1101,6 +1101,7 @@ async def consult_options(
     context_preflight: bool | None = None,
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
+    prior_ballot_field_bytes: int | None = None,
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
 ) -> dict:
@@ -1321,14 +1322,15 @@ async def consult_options(
         max_parallel = council_parallelism(max_parallel, settings=council_config)
         generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                       context_preflight, structured_ballots, line_citations,
-                                                      settings=council_config)
+                                                      settings=council_config,
+                                                      prior_ballot_field_bytes=prior_ballot_field_bytes)
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows
 
             require_display_windows()
     elif any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        max_parallel,
+        max_parallel, prior_ballot_field_bytes,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its request limits")
     else:
@@ -2220,6 +2222,10 @@ def run(
     line_citations: bool | None = typer.Option(
         None, "--line-citations/--quote-citations",
         help="Let seats cite displayed passage lines or copy exact quotes.",
+    ),
+    prior_ballot_field_bytes: int | None = typer.Option(
+        None, "--prior-ballot-field-bytes", min=0,
+        help="UTF-8 bytes per explanation from a prior ballot delivered to a voter. Zero keeps full text.",
     ),
     budget: str | None = typer.Option(
         None,

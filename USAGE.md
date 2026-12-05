@@ -5522,6 +5522,14 @@ to use the ordinary llmcore reserve. The Python API accepts the same switch.
 Workspace spending limits still cover the complete provider usage. Saved
 councils retain the admitted generation policy when continued.
 
+For a long Council, pass `--prior-ballot-field-bytes 512` or set
+`prior_ballot_field_bytes = 512` under `[wairu.council]`. In later rounds,
+voters receive exact UTF-8 excerpts from each entitled prior ballot's
+rationale, objection and verification text. Each excerpt reports how
+many bytes were omitted. The full votes remain in the saved memo and the
+facilitator receives the full explanations within its grants. Use zero
+to deliver the full eligible text, which is the default.
+
 `--seat-timeout` bounds each Council seat per round. A provider transport
 has its own timeout. For a vLLM route that needs more time, set `timeout`
 under `[providers.INSTANCE]` in the selected profile as well as choosing

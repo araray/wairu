@@ -267,7 +267,7 @@ def council_parallelism(value=None, *, settings=None):
 
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
-                              constrain_line_citations=None, reserve_output_context=None):
+                              constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -286,15 +286,21 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     reserve = reserve_output_context
     if reserve is None:
         reserve = settings is not None and configured["reserve_output_context"]
+    prior_bytes = prior_ballot_field_bytes
+    if prior_bytes is None:
+        prior_bytes = configured["prior_ballot_field_bytes"] if settings is not None else 0
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
     if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve)):
         raise ValueError("Council generation policy switches must be boolean")
+    if type(prior_bytes) is not int or prior_bytes < 0:
+        raise ValueError("Council prior_ballot_field_bytes must be a non-negative integer")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
             "context_preflight": preflight, **({"structured_ballots": True} if structured else {}),
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
-            **({"reserve_output_context": True} if preflight and reserve else {})}
+            **({"reserve_output_context": True} if preflight and reserve else {}),
+            **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {})}
 
 
 def _require_ballot_routes(llm, seats, generation_policy):
@@ -1217,6 +1223,7 @@ async def deliberate(
     line_citations: bool | None = None,
     constrain_line_citations: bool | None = None,
     reserve_output_context: bool | None = None,
+    prior_ballot_field_bytes: int | None = None,
     max_parallel: int | None = None,
     private_call=None,
 ) -> dict:
@@ -1315,7 +1322,7 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        constrain_line_citations, reserve_output_context,
+        constrain_line_citations, reserve_output_context, prior_ballot_field_bytes,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1323,7 +1330,8 @@ async def deliberate(
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
                                                    constrain_line_citations=constrain_line_citations,
-                                                   reserve_output_context=reserve_output_context)
+                                                   reserve_output_context=reserve_output_context,
+                                                   prior_ballot_field_bytes=prior_ballot_field_bytes)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
     if line_citations and source_packet:
@@ -2035,6 +2043,7 @@ async def deliberate(
             return record
 
     seats_by_name = {seat.name: seat for seat in seats}
+    prior_ballot_bytes = (generation_policy or {}).get("prior_ballot_field_bytes", 0)
     for number in range(first_round, rounds + 1):
         current_seats = active_seats(decision_method, number, seats)
         if decision_method:
@@ -2074,6 +2083,8 @@ async def deliberate(
                     scoped["previous_round"] = scoped_linked_ballots(
                         previous_records, blind_origins, allowed, scoped, legacy_refresh=legacy_refresh,
                     )
+            if prior_ballot_bytes and scoped.get("previous_round"):
+                scoped = {**scoped, "previous_round": _excerpt_ballots(scoped["previous_round"], prior_ballot_bytes)}
             seat_material[seat.name] = scoped
         if answer_request:
             name = answer_request["seat"]
@@ -2085,7 +2096,7 @@ async def deliberate(
                 value["removed_source_outcomes"] = source_refresh["removed"][name]
         briefs = {
             name: json.dumps(value, ensure_ascii=False, sort_keys=sort_brief_keys)
-            if source_packet or blind_swarm is not None
+            if source_packet or blind_swarm is not None or prior_ballot_bytes
             else brief
             for name, value in seat_material.items()
         }
@@ -2339,6 +2350,27 @@ async def deliberate(
 
 def ballot_projection(records: list[dict]) -> list[dict]:
     return [{"seat": r["seat"], "status": r["status"], "ballot": r.get("ballot")} for r in records]
+
+
+def _excerpt_ballots(ballots: list[dict], field_bytes: int) -> list[dict]:
+    """Limit visible narrative fields while preserving seat, choice and scope."""
+    projected = []
+    for row in ballots:
+        if (ballot := row.get("ballot")) is None:
+            projected.append(row)
+            continue
+        excerpts = {}
+        omitted = {}
+        for field in _BALLOT_EXPLANATIONS:
+            raw = ballot[field].encode("utf-8")
+            if len(raw) > field_bytes:
+                text = raw[:field_bytes].decode("utf-8", errors="ignore")
+                excerpts[field] = text
+                omitted[field] = len(raw) - len(text.encode("utf-8"))
+        if omitted:
+            row = {**row, "ballot": {**ballot, **excerpts}, "omitted_narrative_bytes": omitted}
+        projected.append(row)
+    return projected
 
 
 def summarize_round(
