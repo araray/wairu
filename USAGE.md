@@ -5538,6 +5538,9 @@ rows within each admitted passage. A seat cites the passage ID and row.
 Wairu resolves the original UTF-8 bytes and records their range and digest. The option
 works with either ballot format. Use `[wairu.council] line_citations = true`
 for a profile default, or `--quote-citations` to select quotes for a run.
+Structured numbered ballots constrain each citation to a nonblank row in the
+named passage granted to that seat. Set `constrain_line_citations = false`
+under `[wairu.council]` for a decoder that needs the general line schema.
 
 To let the primary assistant consult an existing preset during ordinary Lite
 chat, enter `/council tool on PRESET --budget ID`. Wairu previews and pins the
