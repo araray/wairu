@@ -280,6 +280,66 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, mi
         assert (origin / "existing.txt").read_text() == "base\n"
 
 
+@pytest.mark.parametrize("retry", [True, False], ids=["tool-limit", "owner-blocker"])
+def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, retry):
+    from benchmarks import replacement as fixture
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    writer = tmp_path / "writer"
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.native_feedback(messages, "edit"):
+                return "The assigned file was edited. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "read"):
+                if not body.get("tools"):
+                    assert (writer / "source.txt").read_text() == "original\n"
+                    reason = "Tool round limit reached before edit could be applied." if retry else "An owner decision is required."
+                    return f"I inspected the source.\nNEEDS_ESCALATION: {reason}"
+                return "edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "edited",
+                    "expected_revision": json.loads(pair[-1][1])["revision"],
+                }
+            return "read", "read_file_lines", {"path": "source.txt"}
+
+    script = Script()
+    with fixture.serve(script) as base:
+        env, _ = fixture.configure("wairu", tmp_path, base)
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                         '\n[wairu.subagents]\nmax_tool_rounds_per_iteration=1\nmax_iterations_per_child=2\n')
+
+        def command(args):
+            code, expired, out, err = fixture.invoke(entry, ["--config", str(config), *args], env, origin, 60)
+            assert not expired and code == 0, (out + err).decode(errors="replace")
+            return json.loads(out)
+
+        assignment = command(["worktree", "create", str(writer), "--target", "main", "--owns", "source.txt"])
+        roster = command(["swarm", "run", "--task", "Edit the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
+                          "--worktree", f"1={assignment['assignment']}",
+                          "--member-role", "1=wairu/subagents/roles/worktree-coder"])
+    [member] = roster["members"]
+    assert not script.failures
+    assert member["state"] == ("completed" if retry else "failed")
+    assert member["result"]["worktree_writes"] == int(retry)
+    assert (writer / "source.txt").read_text() == ("edited\n" if retry else "original\n")
+    assert (origin / "source.txt").read_text() == "original\n"
+
+
 @pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch"])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture

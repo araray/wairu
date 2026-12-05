@@ -59,6 +59,7 @@ from wairu.sessions.signals import (
 from wairu.sessions.signals import (
     strip_worker_control_tokens,
     token_regex as _token_regex,
+    worker_escalated_at_tool_limit,
     worker_escalation,
 )
 from wairu.sessions.spending import BudgetGuard
@@ -722,8 +723,13 @@ class SubagentRunner:
             complete = bool(_COMPLETE_RE.search(text))
             escalation = worker_escalation(text)
             escalate = escalation is not None
-            if escalate and turn.tool_round_limit_reached is not None and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY:
-                escalate = bool(escalation)
+            continue_after_limit = (
+                escalation is not None and turn.tool_round_limit_reached is not None
+                and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY and turns < self._max_iterations
+                and (not escalation or worker_escalated_at_tool_limit(escalation))
+            )
+            if continue_after_limit:
+                escalate = False
             if required_reads and complete:
                 result.read_evidence = turn.read_evidence
                 if not result.read_evidence:
@@ -778,9 +784,9 @@ class SubagentRunner:
                 result.error = "subagent requested escalation"
                 break
             if text.strip():
-                result.summary = text.strip()
+                result.summary = strip_worker_control_tokens(text) if continue_after_limit else text.strip()
             message = self._continuation
-            if turn.tool_round_limit_reached is not None and focused_continuation:
+            if turn.tool_round_limit_reached is not None and (focused_continuation or continue_after_limit):
                 from wairu.integrations.grimoire_runtime import bundled_runtime
 
                 message = bundled_runtime().render(

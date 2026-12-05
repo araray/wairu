@@ -40,6 +40,9 @@ _WORKER_ESCALATION_RE = re.compile(
     rf"(?:\A|\n)[ \t]*{re.escape(NEEDS_ESCALATION)}(?:[ \t]*:[ \t]*(?P<reason>[^\r\n]+))?\Z",
     re.IGNORECASE,
 )
+_TOOL_LIMIT_ESCALATION_RE = re.compile(
+    r"^(?:the )?tool[- ]round limit (?:was |has been )?reached(?:[.!](?:\s|$)| before\b|$)", re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,11 @@ def worker_escalation(text: str | None) -> str | None:
     """Return the final worker escalation reason, or None for ordinary prose."""
     match = _WORKER_ESCALATION_RE.search(strip_think_blocks(text))
     return (match["reason"] or "").strip() if match else None
+
+
+def worker_escalated_at_tool_limit(reason: str) -> bool:
+    """Recognize a worker reporting the host's tool round limit as its blocker."""
+    return _TOOL_LIMIT_ESCALATION_RE.match(reason) is not None
 
 
 def parse_control_signal(text: str | None) -> ControlSignal:
