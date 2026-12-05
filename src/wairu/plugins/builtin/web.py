@@ -719,7 +719,7 @@ class WebPlugin(WairuPlugin):
             "report_status": report.get("report_status", "draft"),
             "usage": report.get("usage", {}),
         }
-        for key in ("sources", "claims", "failures", "disclosures"):
+        for key in ("sources", "leads", "claims", "failures", "disclosures"):
             items = list(report.get(key) or [])
             bounded[key] = items[:self._research_max_report_items]
             if len(items) > self._research_max_report_items:
