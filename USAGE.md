@@ -7822,6 +7822,57 @@ document ingestion and grounded retrieval are controlled by `[wairu.research]`
 (see [config](#configuration-reference)). See
 [deep research below](#deep-research-details) for the research tools.
 
+#### Host-native research tools
+
+Configure a private state directory to use llmcore's host-native fetch
+broker in Wairu. Each session has its own namespace, so its research jobs
+remain available when the session is reopened. Add an explicit discovery
+provider if the session needs search.
+
+```toml
+[wairu.research]
+host_store_dir = "/path/to/private/research-state"
+
+[research]
+search_provider = "local_search"
+search_result_limit = 8
+task_limit = 16
+
+[search_providers.local_search]
+type = "searxng"
+endpoint = "http://127.0.0.1:8080/search"
+```
+
+Enable JSON output on the SearXNG instance. To use Serper, configure the
+named provider and an `api_key_env_var`, set `max_retries = 1`,
+`trust_env = false`, and a finite `max_response_bytes`. Set
+`research.search_max_metered_attempts` to admit provider calls per job.
+Set `research.store_metered_limit` to cap the total across jobs in the
+same session store. Wairu follows the chosen route and records the
+outbound disclosure and metered attempts.
+
+| Tool | Result |
+| --- | --- |
+| `web_search(query, count)` | Discovery leads and a durable job ID. |
+| `web_fetch(url, max_chars)` | Bounded source text, the final URL, and snapshot and extraction IDs. |
+| `research_collect(queries, seeds)` | A bounded collection job and private draft with sources, leads, failures, disclosures and usage. |
+| `research_report(job_id)` | The current draft for a job owned by this session. |
+| `research_quote(snapshot_id, extraction_id, text)` | Verified exact quotations and offsets from a retained source. |
+
+Fetched text and search snippets are external data. Quote receipts identify
+the stored source and the exact match. Keep them with any feature claim
+that uses the source.
+
+Grant the host tools explicitly to Swarm reviewers through
+`[wairu.subagents]`. When `allow_tools` is set, it must include the
+research tools you grant. A recorded batch pins the web policy with its
+tool scope.
+
+```toml
+[wairu.subagents]
+research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote"]
+```
+
 `--retain-artifacts` keeps the cited Markdown report and its research evidence
 receipt in the private workspace catalog for 24 hours, subject to the shared
 artifact quota. Wairu prints the catalog ID when both snapshots are committed.
