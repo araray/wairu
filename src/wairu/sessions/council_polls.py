@@ -157,7 +157,7 @@ def validate_poll_opening(council_id: str, opened: dict) -> None:
         or plan["budget"] != opened.get("budget_id") or plan["guarded_stream"] != bool(opened.get("transport"))
         or plan["seat_seconds"] != opened["seat_seconds"]
         or opened.get("round_limit") != 1 or opened.get("order") != "fixed" or opened.get("knowledge")
-        or plan["roles"] != {key: f"{row['id']}@{row['sha256']}" for key, row in opened.get("voter_roles", {}).items()}
+        or plan["roles"] != parent_roles(opened, opened.get("voter_roles", {}))
     ):
         raise ValueError("Invalid frozen council poll admission")
     require_poll_voters(plan, [Seat.from_record(seat) for seat in opened["pinned_seats"]])

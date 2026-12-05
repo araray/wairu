@@ -568,7 +568,7 @@ def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None
 
 @app.command("roles")
 def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> None:
-    """List review roles or inspect the exact system message of a selected worker."""
+    """List worker roles and personas or inspect their exact instructions."""
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.swarm_roles import worker_info
 
@@ -577,7 +577,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
         runtime = build_grimoire_runtime(section)
         info = worker_info(runtime, role_id)
         typer.echo(json.dumps(info, ensure_ascii=False, indent=2))
-    except ValueError as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 

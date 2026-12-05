@@ -85,6 +85,7 @@ from wairu.sessions.council_usage import (
     spend_line,
 )
 from wairu.sessions.council_workgroups import prepare_workgroup, read_workgroups, save_workgroup
+from wairu.sessions.coordination_roles import recorded_role_selector
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -750,7 +751,7 @@ async def appoint_workgroup(
         if selectors:
             base = voter_system(runtime, "previous-round", evidence_requests=True)
             for seat, row in voter_roles(runtime, selectors, base).items():
-                roles[seat] = f"{row['id']}@{row['sha256']}"
+                roles[seat] = recorded_role_selector(row)
         try:
             if owned:
                 first = next((seat for seat in invited if seat.provider), invited[0])

@@ -55,6 +55,7 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
     from wairu.sessions.council_memo import closed_council_row_in
     from wairu.sessions.council_roles import seat_roles
     from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY
+    from wairu.sessions.coordination_roles import recorded_role_selector
 
     observed = source if isinstance(source, dict) else None
     identifier = observed["id"] if observed is not None else source
@@ -91,13 +92,9 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
             raise ValueError("Round count does not match decision method")
         order = council_order(data.get("order", "concurrent"), facilitator, rounds)
         knowledge = council_knowledge(data.get("knowledge", "previous-round"), order)
-        bindings = []
-        for name, role in data.get("voter_roles", {}).items():
-            if persona := role.get("persona"):
-                bindings.append(f"{name}=persona:{persona['id']}@{persona['sha256']}")
-            else:
-                bindings.append(f"{name}={role['id']}@{role['sha256']}")
-        roles = seat_roles(bindings, seats)
+        roles = seat_roles([
+            f"{name}={recorded_role_selector(role)}" for name, role in data.get("voter_roles", {}).items()
+        ], seats)
         preview = data.get("roster_preview") or {}
         quorum = data.get("quorum") or preview.get("quorum")
         if quorum is not None:

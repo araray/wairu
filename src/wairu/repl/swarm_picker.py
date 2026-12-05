@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from wairu.sessions.coordination_roles import recorded_role_selector
 from wairu.sessions.swarm_presets import browse_swarm_presets
 from wairu.sessions.swarm_roles import WORKTREE_ROLE
 
@@ -68,7 +69,8 @@ def inspect_swarm_choices(session, args: str) -> tuple[tuple[SwarmChoice, ...], 
                        "This session grants none of this role's workspace readers.")
         elif writer and "--worktree" not in options:
             problem = "Use /swarm pick --worktree ASSIGNMENT_ID to grant a checkout for this coding role."
-        label = f"Role · {role['name']} · {role_id}"
+        persona = role.get("persona")
+        label = f"Persona · {persona['name']} · revision {persona['revision']}" if persona else f"Role · {role['name']} · {role_id}"
         detail = [f"{role_id} · version {role['version']} · {role['layer']}",
                   f"Role revision {role['sha256']}",
                   ("Allow the parent to choose this role for fresh worktree assignments." if writer else
@@ -79,5 +81,5 @@ def inspect_swarm_choices(session, args: str) -> tuple[tuple[SwarmChoice, ...], 
             detail.insert(2, f"Code index · {grant['collection']}@{grant['generation']} · {grant['source_root']}")
         if problem:
             detail.append(problem)
-        choices.append(SwarmChoice(label, "\n".join(detail), ("--role", f"{role_id}@{role['sha256']}"), problem))
+        choices.append(SwarmChoice(label, "\n".join(detail), ("--role", recorded_role_selector(role)), problem))
     return tuple(choices), options

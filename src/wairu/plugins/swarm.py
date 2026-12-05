@@ -61,6 +61,7 @@ from wairu.sessions.swarm_nested import (
 from wairu.sessions.swarm_peer_groups import PEER_BROADCAST_VERSION, read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
+from wairu.sessions.coordination_roles import pinned_role_selector
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
@@ -396,7 +397,8 @@ class LocalSwarm:
             bound = bind_worker(self.runtime, selector)
             if bound.descriptor.output == WORKTREE_ROLE and not worktree_grants:
                 raise ValueError("Grant a managed worktree before enabling a coding role")
-            pins[bound.descriptor.id] = f"{bound.descriptor.id}@{bound.sha256}"
+            pinned = pinned_role_selector(bound)
+            pins[pinned.partition("@")[0]] = pinned
         preset_pins = {}
         if profiles:
             saved_pins = preset_route_bindings(profiles, worker_preset_routes) if worker_preset_routes is not None else {}

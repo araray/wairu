@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from copy import deepcopy
 from dataclasses import asdict, replace
 
+from wairu.sessions.coordination_roles import (
+    ROLE_REFERENCE, bind_coordination_role, catalog_personas, persona_receipt, recorded_role_selector,
+)
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_index import INDEX_READER
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
@@ -42,22 +44,29 @@ def _compatible(descriptor):
 
 def worker_catalog(runtime):
     book = _book(runtime)
-    return sorted(
-        (asdict(d) for output in WORKER_ROLE_OUTPUTS for d in book.list_roles(output=output) if _compatible(d)),
-        key=lambda row: row["id"],
-    )
+    roles = {
+        descriptor.id: asdict(descriptor) for output in WORKER_ROLE_OUTPUTS
+        for descriptor in book.list_roles(output=output) if _compatible(descriptor)
+    }
+    personas = []
+    for revision in catalog_personas(runtime, optional=True):
+        for mode in revision.draft.modes:
+            if mode.purpose == "swarm_worker" and (role := roles.get(mode.role_id)) and role["output"] == mode.output:
+                personas.append({
+                    **role, "id": f"persona:{revision.persona_id}@{revision.sha256}",
+                    "name": revision.draft.display_name, "persona_revision": revision.revision,
+                })
+    return sorted([*roles.values(), *personas], key=lambda row: row["id"])
 
 
 def bind_worker(runtime, selector):
     from grimoire.exceptions import GrimoireError
 
-    if not isinstance(selector, str) or not re.fullmatch(
-        r"[\w.-]+(?:/[\w.-]+)+(?:@[0-9a-f]{64})?", selector
-    ):
-        raise ValueError("Choose a qualified worker role ID, optionally followed by @SHA256")
-    role_id, _, digest = selector.partition("@")
+    if not isinstance(selector, str) or not ROLE_REFERENCE.fullmatch(selector):
+        raise ValueError("Choose a qualified worker role or persona:ID, optionally followed by @SHA256")
+    role_id = selector.partition("@")[0]
     try:
-        bound = _book(runtime).bind_role(role_id, expected_sha256=digest or None)
+        bound = bind_coordination_role(runtime, _book(runtime), selector, "swarm_worker")
     except (GrimoireError, ValueError) as exc:
         raise ValueError(f"Cannot bind worker role {role_id!r}: {exc}") from exc
     if not _compatible(bound.descriptor):
@@ -161,6 +170,7 @@ def role_packet(bound, base):
         "sha256": bound.sha256,
         "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
         "system": system,
+        **persona_receipt(bound),
     }
 
 
@@ -243,6 +253,8 @@ def manifest_roles(opened):
             or hashlib.sha256(packet["system"].encode()).hexdigest() != packet.get("system_sha256")
         ):
             raise ValueError("Damaged archived worker role")
+        if "persona" in packet:
+            recorded_role_selector(packet)
         if packet.get("output") == SCOPED_REVIEW:
             scoped_roles = True
             names = packet.get("reader_tools")

@@ -1157,8 +1157,9 @@ def test_avui_ranks_a_sealed_first_round_before_showing_authors(tmp_path, counci
 
 
 @pytest.mark.parametrize(("with_role", "guarded_stream", "fixed"), [
-    (False, False, False), (True, False, False), (False, True, False), (False, True, True),
-], ids=["buffered", "role", "guarded", "latest-guarded"])
+    (False, False, False), (True, False, False), ("persona", False, False),
+    (False, True, False), (False, True, True),
+], ids=["buffered", "role", "persona", "guarded", "latest-guarded"])
 def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, council_http, with_role, guarded_stream, fixed):
     if with_role and not hasattr(pytest.importorskip("grimoire").Grimoire, "bind_role"):
         pytest.skip("requires versioned Grimoire voting roles")
@@ -1190,6 +1191,24 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     if select_effort:
         profile = tmp_path / "wairu.toml"
         profile.write_text(profile.read_text().replace('default_model="deepseek-chat"', f'default_model="{deepseek_model}"'))
+    persona = None
+    role_keys = down * 2
+    if with_role == "persona":
+        from grimoire.personas import PersonaDraft
+
+        from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+        from wairu.sessions.council_roles import BALLOT, role_catalog
+
+        pack = tmp_path / "roles"
+        runtime = build_grimoire_runtime({"user_repo_path": str(pack)})
+        with (tmp_path / "wairu.toml").open("a") as profile:
+            profile.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+        catalog = runtime.grimoire.persona_catalog(runtime.user_layer)
+        persona = catalog.publish_persona(PersonaDraft.model_validate({
+            "display_name": "Evidence auditor",
+            "modes": [{"purpose": "council_vote", "role_id": "wairu/council/roles/skeptic", "output": BALLOT}],
+        }), operation_id="auditor")
+        role_keys = down * (len(role_catalog(runtime)) + 1)
 
     def vote():
         assert calls == [] and cli("council", "list") == []
@@ -1232,7 +1251,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
                 [
                     (b"Use this roster", b"\r"),
                     (b"Voting role", down + b"\r"),
-                    (b"Independent review", down * 2 + b"\r"),
+                    (b"Independent review", role_keys + b"\r"),
                     (b"Assign to reader", b"\r"),
                 ]
                 if with_role
@@ -1316,6 +1335,8 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         if with_role:
             role = memo["voter_roles"]["reader"]
             assert role["id"] == "wairu/council/roles/skeptic"
+            if persona:
+                assert role["persona"]["id"] == persona.persona_id and role["persona"]["sha256"] == persona.sha256
             system = next(m["content"] for m in wire["messages"] if m["role"] == "system")
             assert (role["instructions"] in system) == (wire["model"] == "moonshot-v1-8k")
         brief = json.loads(wire["messages"][-1]["content"])

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import re
 
+from wairu.sessions.coordination_roles import PINNED_ROLE_REFERENCE, pinned_role_selector, recorded_role_selector
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_roles import WORKTREE_ROLE, bind_worker
 from wairu.sessions.swarm_routes import canonical_worker_route, pinned_route, pool_grant, read_member_route, split_worker_route
 
 _NAME = re.compile(r"[\w.-]{1,64}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
-_ROLE_PIN = re.compile(r"[\w.-]+(?:/[\w.-]+)+@[a-f0-9]{64}")
 _SCHEMA = "wairu.swarm.preset.v1"
 
 
@@ -45,7 +45,7 @@ def resolve_swarm_preset(section, runtime, selector):
             bound = bind_worker(runtime, role)
             if bound.descriptor.output == WORKTREE_ROLE:
                 raise ValueError("Swarm presets use read-only roles. Assign a coding role with an explicit worktree.")
-            role = f"{bound.descriptor.id}@{bound.sha256}"
+            role = pinned_role_selector(bound)
         workers.append({"name": worker, "route": route, "role": role})
     default = entry.get("default", workers[0]["name"])
     if not _name(default) or default not in configured:
@@ -97,7 +97,7 @@ def worker_profiles(preset):
         if (not isinstance(profile, dict) or profile.keys() != {"name", "route", "role"}
                 or not _name(profile["name"]) or profile["name"] in profiles
                 or (profile["role"] is not None and (not isinstance(profile["role"], str)
-                                                     or not _ROLE_PIN.fullmatch(profile["role"])))):
+                                                     or not PINNED_ROLE_REFERENCE.fullmatch(profile["role"])))):
             raise ValueError("Invalid recorded swarm worker profile")
         _route(profile["route"])
         profiles[profile["name"]] = profile
@@ -136,7 +136,7 @@ def manifest_worker_profiles(opened, routes, packets, continued):
     for index, name in enumerate(names[continued:], continued):
         profile = profiles.get(name) if isinstance(name, str) else None
         packet = packets[index] if packets else None
-        role = f"{packet['id']}@{packet['sha256']}" if packet else None
+        role = recorded_role_selector(packet) if packet else None
         if not profile or bindings[profile["route"]] != routes[index] or profile["role"] != role:
             raise ValueError("Worker role or route differs from its admitted profile")
     return names

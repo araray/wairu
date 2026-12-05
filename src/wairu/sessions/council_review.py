@@ -386,6 +386,10 @@ class CouncilReview:
                 system = base + "\n\n" + role["instructions"]
                 if hashlib.sha256(system.encode()).hexdigest() != role.get("system_sha256"):
                     raise ValueError("Recorded council voting instructions changed")
+                if "persona" in role:
+                    from wairu.sessions.coordination_roles import recorded_role_selector
+
+                    recorded_role_selector(role)
 
     @classmethod
     def read(cls, writer: JournalWriter) -> CouncilReview:

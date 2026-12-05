@@ -88,8 +88,10 @@ def _role_selectors(manifest):
 
 
 def _valid_role_pins(pins, selectors):
+    from wairu.sessions.coordination_roles import PINNED_ROLE_REFERENCE
+
     return isinstance(pins, dict) and pins.keys() == selectors and all(
-        isinstance(pin, str) and re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+@[0-9a-f]{64}", pin)
+        isinstance(pin, str) and PINNED_ROLE_REFERENCE.fullmatch(pin)
         and selector in (pin, pin.split("@", 1)[0]) for selector, pin in pins.items()
     )
 
@@ -104,6 +106,7 @@ def _review_runtime(config):
 
 
 def _pin_roles(config, manifest):
+    from wairu.sessions.coordination_roles import pinned_role_selector
     from wairu.sessions.swarm_roles import checked_launch_roles
 
     runtime = _review_runtime(config)
@@ -111,7 +114,7 @@ def _pin_roles(config, manifest):
     for selector, bound in checked_launch_roles(runtime, manifest).items():
         if bound.descriptor.required_runes:
             raise ValueError(f"{bound.descriptor.id} requires reader runes unavailable in detached review jobs")
-        pins[selector] = f"{bound.descriptor.id}@{bound.sha256}"
+        pins[selector] = pinned_role_selector(bound)
     return pins
 
 

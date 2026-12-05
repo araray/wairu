@@ -6,6 +6,7 @@ import json
 import re
 from uuid import UUID
 
+from wairu.sessions.coordination_roles import recorded_role_selector
 from wairu.sessions.journal import JournalConflict, contract_digest
 
 _SCHEMA = "wairu.council.workgroup.v1"
@@ -34,7 +35,7 @@ def parent_seats(opened: dict):
 
 
 def parent_roles(opened: dict, names) -> dict[str, str]:
-    return {name: f"{role['id']}@{role['sha256']}" for name, role in opened.get("voter_roles", {}).items() if name in names}
+    return {name: recorded_role_selector(role) for name, role in opened.get("voter_roles", {}).items() if name in names}
 
 
 def _identity(parent: str, name: str) -> str:

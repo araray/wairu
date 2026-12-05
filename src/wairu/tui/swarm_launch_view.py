@@ -762,10 +762,11 @@ class SwarmLaunchView(Stack):
             return
         self.choice_worker = index
         defaults = ["Standard writer"] if writing else ["Use launch role", "No role"]
-        role_ids = [role["id"] for role in roles]
-        self.choice_values = [None] * len(defaults) + role_ids
+        self.choice_values = [None] * len(defaults) + [role["id"] for role in roles]
+        labels = [plain_output(f"Persona · {role['name']} · revision {role['persona_revision']}")
+                  if "persona_revision" in role else role["id"] for role in roles]
         self._show_options(f"Choose role for worker {index + 1}", "Enter selects role · Esc worker list",
-                           [*defaults, *role_ids])
+                           [*defaults, *labels])
 
     def _open_profiles(self, index):
         profiles = self.launch.reviewed_preset["workers"]
@@ -862,6 +863,7 @@ class SwarmLaunchView(Stack):
             self.task = None
 
     def _set_role(self, task, index):
+        from wairu.sessions.coordination_roles import pinned_role_selector
         from wairu.sessions.swarm_roles import bind_worker
 
         role = self.choice_values[index]
@@ -875,7 +877,7 @@ class SwarmLaunchView(Stack):
             except ValueError as exc:
                 self.roster_hint.set_text(plain_output(str(exc)))
                 return False
-            self.role_overrides[task] = f"{bound.descriptor.id}@{bound.sha256}"
+            self.role_overrides[task] = pinned_role_selector(bound)
         return True
 
     def on_mount(self):

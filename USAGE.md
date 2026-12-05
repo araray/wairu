@@ -2666,6 +2666,14 @@ selection to all fresh items. Add `--route` and `--budget` to the same enable
 command to grant model choices and spending. Each `/swarm on` replaces the
 session’s grants for new workers.
 
+A published Grimoire persona with a `swarm_worker` mode appears in
+`wairu swarm roles`, `/swarm roles` and AVUI's worker role picker. Use its
+`persona:ID@SHA256` selector where you would pass a role. For example,
+`--member-role 2=persona:ID@SHA256` assigns that revision to the second
+worker. The persona supplies instructions and identity. The host still
+applies the selected route, allowed readers, budget and worktree grant.
+Saved worker details preserve the persona revision used for that run.
+
 To supply your own role, save a spell in the configured Grimoire user pack.
 Use `wairu.swarm.review.v2` to restrict its tools to the intersection of the
 parent's permitted readers and the role's `requires_runes` and `suggests_runes`

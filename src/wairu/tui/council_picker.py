@@ -47,7 +47,7 @@ from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS, METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs,
 )
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
-from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
+from wairu.sessions.council_roles import bind_voter, persona_voter_catalog, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, require_citation_sources, scan_evidence_in_thread
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
@@ -456,9 +456,16 @@ class CouncilPicker:
             self.custom()
 
         def inspect(role_id):
-            role = bind_voter(runtime, role_id, voter_system(runtime, self.knowledge))
+            try:
+                role = bind_voter(runtime, role_id, voter_system(runtime, self.knowledge))
+            except ValueError as exc:
+                self.hint.set_text(plain_output(str(exc)))
+                return
+            persona = role.get("persona")
+            title = (f"Persona · {plain_output(persona['name'])} · revision {persona['revision']}" if persona else
+                     f"{role['name']} · {role['version']} · {role['layer']}")
             self.menu(
-                f"{role['name']} · {role['version']} · {role['layer']}",
+                title,
                 [
                     (f"Assign to {name}", partial(apply, role_id)),
                     ("Back", partial(self.choose_role, index)),
@@ -470,10 +477,20 @@ class CouncilPicker:
             (f"{role['name']} · {role['id']}", partial(inspect, role["id"]))
             for role in role_catalog(runtime)
         ]
+        catalog_error = None
+        try:
+            personas = persona_voter_catalog(runtime, optional=True)
+        except ValueError as exc:
+            catalog_error = plain_output(str(exc))
+        else:
+            choices.extend((f"Persona · {plain_output(row['name'])} · revision {row['revision']}",
+                            partial(inspect, row["selector"])) for row in personas)
         self.menu(
             f"Voting role for {name}",
             [("Independent review", apply), *choices, ("Back", partial(self.edit_seat, index))],
         )
+        if catalog_error is not None:
+            self.hint.set_text(catalog_error)
 
     def instances(self, moderator, index=None):
         self.menu("Loading configured providers…", [("Back", self.custom)])

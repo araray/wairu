@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.coordination_roles import recorded_role_selector
 from wairu.sessions.journal import default_journal
 
 _PAGE_CHARS = 3200
@@ -51,7 +52,7 @@ def read_recorded_swarm_draft(journal, workspace, batch) -> RecordedSwarmDraft:
     packets = manifest_roles(data) or [None] * len(prompts)
     return RecordedSwarmDraft(
         batch, prompts, tuple(route.grant if route else None for route in routes),
-        tuple(f"{packet['id']}@{packet['sha256']}" if packet else None for packet in packets),
+        tuple(recorded_role_selector(packet) if packet else None for packet in packets),
         tuple(route.destination_bindings() if route else {} for route in routes),
     )
 

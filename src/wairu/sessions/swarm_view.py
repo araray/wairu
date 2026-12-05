@@ -231,6 +231,9 @@ def _summary(record: dict, *, include_output=True) -> str:
     if profile := record.get("worker_profile"):
         lines.append(f"Worker profile {profile}")
     if role := record.get("role"):
+        if persona := role.get("persona"):
+            name = _CONTROL.sub("", " ".join(persona["name"].split()))
+            lines.append(f"Persona {name} · revision {persona['revision']}")
         lines.append(f"Role {role['id']} · {role['name']} {role['version']} · {role['layer']}")
         if readers := role.get("reader_tools"):
             lines.append("Readers · " + ", ".join(readers))

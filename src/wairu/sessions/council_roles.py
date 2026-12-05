@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import asdict
 from typing import Any
+
+from wairu.sessions.coordination_roles import ROLE_REFERENCE, bind_coordination_role, catalog_personas, persona_receipt
 
 BALLOT = "wairu.council.ballot.v1"
 BASE_SPELL = "wairu/council/independent_review"
@@ -15,7 +16,6 @@ RATIONALE_CITATION_INSTRUCTIONS = (
     'from that passage. Include its relative byte "offset" if the quote occurs more than once. '
     "An abstention can omit the citation."
 )
-_ROLE_REFERENCE = re.compile(r"(?:[\w.-]+(?:/[\w.-]+)+|persona:[a-f0-9]{32})(?:@[a-f0-9]{64})?")
 
 
 def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None,
@@ -46,7 +46,7 @@ def seat_roles(specs: list[str], seats) -> dict[str, str]:
         name, sep, role = spec.partition("=")
         if not sep or name not in names or name in selected:
             raise ValueError("Each --seat-role needs a distinct voting seat NAME=QUALIFIED_ID")
-        if not _ROLE_REFERENCE.fullmatch(role):
+        if not ROLE_REFERENCE.fullmatch(role):
             raise ValueError("Choose a qualified Grimoire role or persona:ID, optionally followed by @SHA256")
         selected[name] = role
     return selected
@@ -74,49 +74,25 @@ def role_catalog(runtime) -> list[dict]:
     return [asdict(role) for role in _book(runtime).list_roles(output=BALLOT) if eligible(role)]
 
 
-def _persona_catalog(runtime):
-    open_catalog = getattr(_book(runtime), "persona_catalog", None)
-    if not callable(open_catalog):
-        raise ValueError("Persona seats require Grimoire with versioned persona catalogs")
-    if not runtime.user_layer:
-        raise ValueError("Configure a Grimoire user repository to select a persona seat")
-    return open_catalog(runtime.user_layer)
-
-
-def persona_voter_catalog(runtime) -> list[dict]:
+def persona_voter_catalog(runtime, *, optional=False) -> list[dict]:
     """List possible persona references without rendering or launching them."""
     admitted_roles = {role["id"] for role in role_catalog(runtime)}
     return [
         {"selector": f"persona:{row.persona_id}@{row.sha256}", "name": row.draft.display_name,
          "revision": row.revision, "role": mode.role_id, "engine": mode.engine,
          "suggested_route": mode.route, "suggested_effort": mode.effort}
-        for row in _persona_catalog(runtime).list_personas()
+        for row in catalog_personas(runtime, optional=optional)
         for mode in row.draft.modes if mode.purpose == "council_vote" and mode.role_id in admitted_roles
     ]
 
 
 def bind_voter(runtime, selector: str, base: str) -> dict[str, Any]:
-    role_id, _, digest = selector.partition("@")
+    role_id = selector.partition("@")[0]
     book = _book(runtime)
     from grimoire.exceptions import GrimoireError
 
-    persona = None
     try:
-        if role_id.startswith("persona:"):
-            selected = _persona_catalog(runtime).bind_persona(
-                role_id.removeprefix("persona:"), "council_vote", expected_sha256=digest or None,
-            )
-            bound = selected.role
-            persona = {
-                "id": selected.persona.persona_id,
-                "name": selected.persona.draft.display_name,
-                "revision": selected.persona.revision,
-                "sha256": selected.persona.sha256,
-                "origin": selected.origin,
-                "dependencies_sha256": selected.mode.dependencies_sha256,
-            }
-        else:
-            bound = book.bind_role(role_id, expected_sha256=digest or None)
+        bound = bind_coordination_role(runtime, book, selector, "council_vote")
     except (GrimoireError, ValueError) as exc:
         raise ValueError(f"Cannot bind voting role {role_id!r}: {exc}") from exc
     if not eligible(bound.descriptor):
@@ -129,7 +105,7 @@ def bind_voter(runtime, selector: str, base: str) -> dict[str, Any]:
         "sha256": bound.sha256,
         "instructions": bound.instructions,
         "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
-        **({"persona": persona} if persona else {}),
+        **persona_receipt(bound),
     }
 
 

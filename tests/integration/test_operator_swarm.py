@@ -20,6 +20,86 @@ FOLLOW_ID = "941eebe7-fd61-4e74-93b5-c05a7a1a0637"
 ROLE = "wairu/subagents/roles/regression"
 
 
+def test_operator_swarm_keeps_distinct_personas_and_the_old_roster_after_retirement(tmp_path):
+    from benchmarks import replacement as fixture
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from wairu.sessions.swarm_assignments import read_recorded_swarm_draft
+    from wairu.sessions.swarm_roles import REVIEW
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    pack = tmp_path / "roles"
+    pack.mkdir()
+    GrimoireRepo.load(pack).write_spell(Spell(
+        id="review/independent", name="Independent review", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": REVIEW, "effects": ["read_fs"]}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Check the exact evidence before giving a finding.")],
+    ))
+    catalog = Grimoire(pack).persona_catalog()
+    personas = [
+        catalog.publish_persona(PersonaDraft.model_validate({
+            "display_name": name,
+            "modes": [{"purpose": "swarm_worker", "role_id": "review/independent", "output": REVIEW,
+                       "engine": "lite", "route": "unused:suggested-route"}],
+        }), operation_id=name)
+        for name in ("Migration reviewer", "Recovery reviewer")
+    ]
+    selectors = [f"persona:{persona.persona_id}@{persona.sha256}" for persona in personas]
+
+    class Review:
+        lock = threading.Lock()
+        requests, failures = [], []
+
+        def answer(self, body):
+            system = next(row["content"] for row in body["messages"] if row["role"] == "system")
+            assert "Check the exact evidence before giving a finding." in system
+            assert body["model"] == fixture.MODEL
+            assert {tool["function"]["name"] for tool in body.get("tools", [])} <= {
+                "list_dir", "glob", "grep", "read_file", "read_file_lines",
+            }
+            return "Checked. GOAL_COMPLETE"
+
+    script = Review()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args, status=0):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, workspace, 40)
+            assert code == status and not expired and not script.failures, (output, error, script.failures)
+            return json.loads(output) if status == 0 else error.decode()
+
+        listed = run("swarm", "roles")
+        assert {row["id"] for row in listed if "persona_revision" in row} == set(selectors)
+        command = ("swarm", "run", "--task", "Review the migration", "--task", "Review recovery",
+                   "--model", f"deepseek:{fixture.MODEL}", "--member-role", "1=" + selectors[0],
+                   "--member-role", "2=" + selectors[1])
+        report = run(*command, "--request-id", REQUEST_ID)
+        assert report["state"] == "completed"
+        roles = [member["role"] for member in report["members"]]
+        assert [role["persona"]["sha256"] for role in roles] == [persona.sha256 for persona in personas]
+        assert roles[0]["id"] == roles[1]["id"] and roles[0]["sha256"] == roles[1]["sha256"]
+        assert len(script.requests) == 2
+
+        first = personas[0]
+        catalog.publish_persona(None, persona_id=first.persona_id, expected_sha256=first.sha256,
+                               operation_id="retire-migration", retire=True)
+        reopened = run("swarm", "status", report["batch_id"])
+        assert [member["role"] for member in reopened["members"]] == roles
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        assert read_recorded_swarm_draft(journal, str(workspace), report["batch_id"]).roles == tuple(selectors)
+        refusal = run(*command, "--request-id", FOLLOW_ID, status=2)
+        assert "persona changed" in refusal.lower() and "inspection" in refusal, refusal
+        assert len(script.requests) == 2
+
+
 def test_openrouter_swarm_resume_and_follow_require_the_saved_upstream(tmp_path):
     from benchmarks import replacement as fixture
 

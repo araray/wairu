@@ -2482,7 +2482,7 @@ class REPLCommandHandler:
             '/swarm launch --template "Review {{item}}" [--item ITEM ...] [--draft]\n'
             "In AVUI, omit the items to enter them in a draft. F2 then F8 previews the assigned prompt.\n"
             "Use --worktree POSITION=ASSIGNMENT_ID to give a fresh assignment its own managed checkout. Positions start at 1.\n"
-            "Use --member-role POSITION=ROLE_ID for individual workers. Coding roles require a managed worktree.\n"
+            "Use --member-role POSITION=ROLE_ID or POSITION=persona:ID for individual workers. Coding roles require a managed worktree.\n"
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
             "/swarm launch --reuse BATCH [--budget ID]    Open a fresh AVUI draft from a settled swarm\n"
             "In AVUI, F2 opens the worker list, F6 browses presets, and F5 reloads the selected preset. "
@@ -2619,10 +2619,10 @@ class REPLCommandHandler:
             tokens = args.split()
             try:
                 if len(tokens) > 2:
-                    raise ValueError("Usage: /swarm roles [QUALIFIED_ID]")
+                    raise ValueError("Usage: /swarm roles [ROLE_ID|persona:ID]")
                 info = await asyncio.to_thread(swarm.inspect_roles, tokens[1] if len(tokens) == 2 else None)
                 console.print(json.dumps(info, ensure_ascii=False, indent=2), markup=False, highlight=False)
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["presets"]:
             from wairu.sessions.swarm_presets import swarm_preset_rows
