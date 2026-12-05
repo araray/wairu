@@ -163,6 +163,12 @@ feedback and the final reply, including after a restart. `/usage turn TURN_ID`
 and `wairu turn usage TURN_ID` show the requested limit beside measured usage.
 Guarded turns use the output limit on their spending budget.
 
+Recorded Swarm workers on an unguarded direct route use this setting in
+both buffered and streaming mode. A resumed worker turn keeps the limit
+saved when Wairu opened the turn. Use `stream_idle_seconds` in the same
+profile section to control how long a recorded native stream may go
+without provider progress.
+
 If a capped tool stream reaches a verified output-limit ending, Wairu
 discards the tool proposal and asks once for a summary with tools disabled.
 The turn remains incomplete. Headless exits with code 8 and marks the request
