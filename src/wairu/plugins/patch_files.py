@@ -457,7 +457,16 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
             allowed += ({"delete"}, {"move_to"}, {"move_to", "edits"})
         if fields not in allowed:
             raise ValueError("Patch entry requires a creation, replacements, a deletion, or a move with optional replacements")
-        path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen, root)
+        try:
+            path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen, root)
+        except FileNotFoundError as exc:
+            if revision != "absent":
+                raise
+            raise ValueError(
+                f"The parent directory of {spec['path']} does not exist. "
+                'Use patch_file with the same path, old_string="", the contents in new_string, '
+                'and expected_revision="absent" to create a file and its parent directories.'
+            ) from exc
         move_to = None
         if "move_to" in spec:
             move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root)

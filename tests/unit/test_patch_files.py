@@ -84,6 +84,18 @@ def test_pinned_creation_does_not_overwrite_a_competing_file(tmp_path, monkeypat
     assert not list(target.parent.glob(".wairu-patch-*"))
 
 
+def test_batch_create_explains_how_to_create_a_missing_parent(tmp_path, resolve):
+    target = tmp_path / "nested" / "report.md"
+    with pytest.raises(ValueError, match='parent directory .* patch_file .* old_string=""'):
+        patch_files.prepare_files([{
+            "path": str(target), "expected_revision": "absent", "content": "report\n",
+        }], resolve)
+    assert not target.parent.exists()
+
+    patch_files.write_revision(target, b"report\n", "absent", create_parents=True)
+    assert target.read_bytes() == b"report\n"
+
+
 def test_pinned_write_refuses_to_replace_a_readonly_file(tmp_path):
     target = tmp_path / "document"
     target.write_text("original")
