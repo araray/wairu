@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 
 from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.credentials import DetachedReviewCredentialsError
+from wairu.plugins.council_consult import LocalCouncilConsult
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
@@ -1161,6 +1162,9 @@ def _tool_policy_binding(td: Any) -> dict[str, Any]:
         "requires_approval": getattr(td, "requires_approval", False) is True,
     }
     handler = getattr(td, "handler", None)
+    owner = getattr(handler, "__self__", None)
+    if type(owner) is LocalCouncilConsult:
+        policy["council_activation"] = owner.activation_id
     module = getattr(handler, "__module__", None)
     qualname = getattr(handler, "__qualname__", None)
     if isinstance(module, str) and isinstance(qualname, str):
@@ -2589,7 +2593,8 @@ class ToolDispatcher:
         entries = self._aggregate_tools(preview_omissions=omissions, cached_only=True)
         projected = self._tool_catalog_permission is not None and self._rune_catalog is not None
         if projected:
-            entries = [(self._rune_catalog.inspect_policy(td), source) for td, source in entries]
+            entries = [(td if type(source) is LocalCouncilConsult else self._rune_catalog.inspect_policy(td), source)
+                       for td, source in entries]
         deferred = {tool.name for tool in self._deferred_candidates(
             entries, self.max_tool_rounds, schema_budget=self.tool_schema_budget,
         )}
@@ -2606,7 +2611,7 @@ class ToolDispatcher:
             if definition.name in observed:
                 continue
             observed.add(definition.name)
-            if inspect_policy and self._rune_catalog is not None:
+            if inspect_policy and self._rune_catalog is not None and type(source) is not LocalCouncilConsult:
                 definition = self._rune_catalog.inspect_policy(definition)
             if type(source) is LocalSwarm:
                 origin = "swarm"
@@ -2665,6 +2670,10 @@ class ToolDispatcher:
         """
         self._sources.append(source)
 
+    def remove_source(self, source: "ToolSource") -> None:
+        """Remove a specific session-owned source from future turns."""
+        self._sources = [entry for entry in self._sources if entry is not source]
+
     def replace_mcp_sources(self, sources: list[MCPToolSource]) -> None:
         """Publish the MCP source list at the owning session's idle boundary."""
         self._sources = [*sources, *(source for source in self._sources if not isinstance(source, MCPToolSource))]
@@ -2679,8 +2688,8 @@ class ToolDispatcher:
         wired, the direct list gets catalog policy stamped
         (``apply_catalog_policy``) and each source's definitions go through
         ``catalog.sync`` — register-on-first-sight for lazily-discovered
-        (MCP) tools, idempotent afterwards.  Both engines then enforce the
-        same rune-carried policy.
+        (MCP) tools, idempotent afterwards. A private Council uses its own
+        session grant and stays out of the shared RuneCatalog.
 
         Returns:
             Ordered ``(tool_definition, source)`` pairs, where ``source`` is
@@ -2712,7 +2721,7 @@ class ToolDispatcher:
                         definitions = source.cached_tool_definitions()
                     elif cached_only and type(source) is RuneToolSource:
                         definitions = source.cached_tool_definitions()
-                    elif type(source) is LocalSwarm or (
+                    elif type(source) in (LocalSwarm, LocalCouncilConsult) or (
                         not cached_only and type(source) in (RuneToolSource, RegistryToolSource)
                     ):
                         definitions = source.get_tool_definitions()
@@ -2729,7 +2738,8 @@ class ToolDispatcher:
                     continue
                 logger.warning("Tool source %s failed to list tools: %s", label, e)
                 continue
-            if self._rune_catalog is not None and definitions and not preview:
+            if (self._rune_catalog is not None and definitions and not preview
+                    and type(source) is not LocalCouncilConsult):
                 try:
                     definitions = self._rune_catalog.sync(label, definitions)
                 except Exception as e:
@@ -3022,7 +3032,7 @@ class ToolDispatcher:
         entries = await asyncio.to_thread(
             self._aggregate_tools, local_only=bool(planning), preview_omissions=omissions,
         )
-        registered_tools = ({id(td) for td, _ in entries}
+        registered_tools = ({id(td) for td, source in entries if type(source) is not LocalCouncilConsult}
                             if self._tool_catalog_permission is not None and self._rune_catalog is not None else set())
         plan_tool = None
         if planning:
@@ -3413,7 +3423,10 @@ class ToolDispatcher:
                         or (source is None and self.coding_loop and _recorded_swarm_job_store(td, receipts, self._hooks))]
         if receipts:
             tool_entries = [(td, source) for td, source in tool_entries
-                            if _swarm_review_admitted(td, receipts)]
+                            if _swarm_review_admitted(td, receipts) and (
+                                type(source) is not LocalCouncilConsult
+                                or (receipts.interactive and host_validation_policy in TOOL_POLICY_BINDING_POLICIES)
+                            )]
         job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
                      and _native_job_plugin(td, td.name)]
         review_jobs = next((_recorded_job_store(td, receipts, WAIT_SWARM) for td in job_waits
@@ -6724,6 +6737,16 @@ class ToolDispatcher:
                         continue
 
             proposed_arguments = _lexical_search_arguments(tool_def, call["arguments"])
+            council_review = None
+            if type(tool_source) is LocalCouncilConsult:
+                try:
+                    council_review = tool_source.review_arguments(proposed_arguments)
+                except ValueError as exc:
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    round_results.append({"tool_name": name, "call_id": call["id"],
+                                          **tool_failure("invalid_args", str(exc))})
+                    continue
             if (tool_source is None and call["name"] == "edit_file" and local_edit(tool_def)
                     and tool_def.parameters.get("atomic", {}).get("default") is True):
                 if proposed_arguments.get("atomic", True) is not True:
@@ -6900,6 +6923,8 @@ class ToolDispatcher:
                     context = await self._build_approval_context(
                         tool_def, proposed_arguments, local=tool_source is None
                     )
+                if council_review is not None:
+                    context.review_arguments = council_review
                 preview = context.preview
                 if index_launch is not None:
                     context.review_arguments = index_review["index_job"]["arguments"]

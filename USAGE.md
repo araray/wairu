@@ -5427,6 +5427,21 @@ seat's prepared prompt and apportions the room between answer and reasoning.
 Workspace spending limits still cover the complete provider usage. Saved
 councils retain the admitted generation policy when continued.
 
+To let the primary assistant consult an existing preset during ordinary Lite
+chat, enter `/council tool on PRESET --budget ID`. Wairu previews and pins the
+roster before exposing `agent_council`. The assistant supplies a focused
+decision question and alternatives. Its tool arguments cannot change the
+preset, model destinations, or budget. Wairu asks before each consultation
+unless the owner adds `--automatic` to that enable command. The tool belongs
+to this conversation and does not appear in worker tool catalogs.
+
+The `[wairu.coordination]` profile controls the grant's lifetime, number of
+consultations, model requests per consultation, and seat timeout. Use
+`/council tool` to see the remaining calls and `/council tool off` to revoke
+the grant. It applies to ordinary execution turns in this live conversation.
+The tool returns a bounded decision memo. Open the recorded details with
+`/council show ID` or use the explicit Council commands directly.
+
 To ask one model to facilitate the discussion, add a second round and give the
 facilitator an exact route. This also works from a running classic or AVUI session.
 

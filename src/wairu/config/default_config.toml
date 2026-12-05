@@ -392,6 +392,18 @@ max_rounds = 50
 # select 1 through 64. Larger files need Semantiscan's streaming passage API.
 git_source_max_mib = 8
 
+[wairu.coordination]
+# Limits for an explicitly enabled private Council tool in the conversation.
+council_tool_calls = 3
+council_tool_ttl_seconds = 1800
+council_tool_requests_per_call = 24
+council_tool_seat_seconds = 120
+council_tool_question_chars = 4096
+council_tool_max_options = 8
+council_tool_option_chars = 256
+council_tool_max_findings = 16
+council_tool_finding_chars = 512
+
 # -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------

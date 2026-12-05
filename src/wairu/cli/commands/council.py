@@ -2608,6 +2608,8 @@ async def council_command(
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. Use --max-output-tokens, "
             "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
+            "Use /council tool on PRESET --budget ID to let the assistant consult that Council in this conversation. "
+            "Use /council tool to see remaining calls or /council tool off to disable it. "
             "Use /council show ID to get the active round and its pause command. "
             "Use --require-citations with a source passage for every voting seat. "
             "Use /council watch ID for a live activity snapshot. "
@@ -2630,6 +2632,10 @@ async def council_command(
             "Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION to grant the checked ranges of a selected finding. "
             "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
+    if tokens[0].casefold() == "tool":
+        from wairu.repl.council_tool import council_tool_command
+
+        return await council_tool_command(session, tokens[1:])
     if tokens[0].casefold() == "history":
         from wairu.sessions.council_history import read_council_decision_page
 

@@ -111,6 +111,44 @@ def test_council_request_pins_output_limit_before_voting(tmp_path, monkeypatch):
     assert len(client.calls) == 2 and all(call[2]["max_tokens"] == 4096 for call in client.calls)
 
 
+@pytest.mark.asyncio
+async def test_interactive_council_tool_uses_the_inspected_preset_budget_and_conversation(tmp_path, monkeypatch):
+    from wairu.cli.commands import council
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    setup = {"council": {"presets": {"check": {"revision": 1, "seats": ["first=p:a", "second=q:b"]}}}}
+    sources = []
+    dispatcher = SimpleNamespace(add_source=sources.append, remove_source=sources.remove)
+    session = SimpleNamespace(session_id="owner-conversation", _tool_dispatcher=dispatcher, _llmcore=object(),
+                              active_engine="lite", config_path=None,
+                              _wairu_config_section=lambda name: setup.get(name, {}))
+    calls = []
+
+    async def consult(**options):
+        calls.append(options)
+        if options.get("preview_only"):
+            return {"roster_preview": {"sha256": "a" * 64, "max_model_calls": 2}}
+        return {"council_id": "b" * 32, "status": "sealed", "recommendation": "A",
+                "votes": {"A": 2, "B": 0}, "seats": [{"seat": "first"}, {"seat": "second"}]}
+
+    monkeypatch.setattr(council, "consult_options", consult)
+    message = await council.council_command(session, "tool on check --budget release-limit")
+    assert "Private Council tool enabled" in message and len(calls) == 1
+    [source] = sources
+    [tool] = source.get_tool_definitions()
+    assert tool.name == "agent_council" and tool.requires_approval
+    result = await source.execute(tool.name, {"question": "Which release gate?", "options": ["A", "B"]})
+    assert result["council_id"] == "b" * 32
+    status = await council.council_command(session, "tool")
+    assert "2 calls left" in status and "budget release-limit" in status
+    assert calls[1]["preset"] == calls[0]["preset"] and "@" in calls[1]["preset"]
+    assert calls[1]["budget"] == "release-limit" and calls[1]["expected_roster"] == "a" * 64
+    assert calls[1]["session"] is session and calls[1]["record"] is True
+    await council.council_command(session, "tool off")
+    assert source.get_tool_definitions() == [] and not sources
+
+
 def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(tmp_path, monkeypatch):
     from llmcore.models import Message, Role
 
