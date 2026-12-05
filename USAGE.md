@@ -5483,6 +5483,13 @@ whose identity comes only from the resolved route. Ties remain unresolved.
 The default requests one advisory round. `--max-rounds 2` or `3` gives every seat
 the same sealed ballots from the preceding round. Provider charges apply per call.
 
+Concurrent rounds allow three voting requests in flight by default. Set
+`max_parallel` under `[wairu.council]` in your profile, or pass
+`--max-parallel N` for one run. Wairu binds that limit to the previewed
+roster and saves it for resumed rounds. Fixed and facilitator-ordered
+rounds send votes one at a time. The provider or a shared route quota can
+apply a lower concurrency limit.
+
 Each seat and facilitator gets an independent, scoped model request. The
 default answer allowance is 15,000 tokens. Set `[wairu.council]`
 `max_output_tokens`, `reasoning_tokens`, `count_reasoning_tokens`, and
@@ -6170,7 +6177,8 @@ repository. For example, `persona.json` can refer to `release/migration`.
 ```
 
 ```sh
-grimoire --repo "$GRIMOIRE_USER_REPO" persona publish persona.json
+wairu persona preview persona.json
+wairu persona publish persona.json
 wairu council roles --personas
 ```
 
@@ -6179,6 +6187,30 @@ or the named seat's preset role. The Council records the exact persona
 revision and role instructions alongside the explicitly chosen route.
 `/council roles --personas` lists the same choices in chat. A published
 edit or retirement blocks new admissions pinned to the earlier revision.
+
+### Manage the persona catalog
+
+`wairu persona list` shows the effective built-in and user roles alongside
+versioned persona records. Use `wairu persona show ROLE_ID` to read a role's
+instructions and contract. The profile's `[wairu.grimoire].user_repo_path`
+selects the writable overlay and its Grimoire persona catalog. An explicit
+`--config` selects the profile for all these commands. Role spells under
+that overlay can add roles or override the instructions of a built-in ID.
+
+```sh
+wairu persona show PERSONA_ID
+wairu persona show PERSONA_ID --revision 1
+wairu persona publish revised.json --id PERSONA_ID --expect CURRENT_SHA256
+wairu persona retire PERSONA_ID --expect CURRENT_SHA256
+wairu persona list --include-retired
+```
+
+Edit the `draft` from `show` to prepare a revision. Keep its mode pins to
+require the same role and prompt dependencies, or remove those pins to
+bind the current role after inspecting a fresh preview. Set
+`--operation ID` on a write to retry the same publication safely. The
+catalog stores role bindings and route suggestions. Council and Swarm
+still admit their own model routes, tools and workspaces.
 
 ### Invite a persona into the conversation
 
