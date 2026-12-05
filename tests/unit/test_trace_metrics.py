@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 from tests.unit.test_trace import write_provider_trace
 from tests.unit.test_trace_find import recorded_capture
 from wairu.cli.main import app
+from wairu.sessions.recorded_provider import format_provider_phase
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace_command
 from wairu.sessions.trace_export import export_shareable_trace
@@ -130,6 +131,15 @@ def test_metrics_distinguish_buffered_adapter_from_schedule_release(tmp_path):
     assert timing["scheduled_adapter"]["sum_ns"] == 20 * MS
     assert timing["schedule_release"]["sum_ns"] == 4 * MS
     assert timing["schedule_release"]["unmeasured"] == 1
+    assert format_provider_phase("schedule_releasing") == "releasing provider slot"
+
+    remote = export_shareable_trace(pending, tmp_path / "portable")
+    [attempt] = remote["attempts"]
+    assert attempt["outcome"] == "unconfirmed"
+    assert attempt["directions"]["response"] == {
+        "boundary": "adapter_response", "representation": "semantic_metadata",
+        "completeness": "partial", "payload": "withheld",
+    }
 
 
 def test_metrics_route_first_stream_text_requires_streaming_evidence(tmp_path):

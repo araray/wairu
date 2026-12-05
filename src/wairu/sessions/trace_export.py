@@ -120,7 +120,7 @@ def _directions(phases, outcome, status, streaming):
     request = direction("normalized_adapter_input", "adapter_entered" in phases)
     response_boundary = "adapter_stream" if streaming else "adapter_response"
     response_observed = outcome == "returned" or (
-        "stream_consumed" in phases if streaming else "sdk_returned" in phases
+        "stream_consumed" in phases if streaming else bool({"sdk_returned", "schedule_releasing"}.intersection(phases))
     )
     if not response_observed and status is not None:
         response_boundary, response_observed = "provider_error_status", True

@@ -32,6 +32,7 @@ _PROGRESS_LABELS = {
     "sdk_returned": "Provider response received",
     "stream_opened": "Opening response stream",
     "stream_consumed": "Reading response stream",
+    "schedule_releasing": "Releasing provider slot",
 }
 
 

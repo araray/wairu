@@ -73,7 +73,8 @@ _OUTCOMES = {
 _PHASE_LABELS = {
     "resolved": "route resolved", "adapter_entered": "adapter entered", "budget_denied": "budget denied",
     "sdk_entered": "SDK admitted", "sdk_returned": "SDK returned", "stream_opened": "stream opened",
-    "stream_consumed": "stream consumption started", "finished": "observation finished",
+    "stream_consumed": "stream consumption started", "schedule_releasing": "releasing provider slot",
+    "finished": "observation finished",
 }
 
 
