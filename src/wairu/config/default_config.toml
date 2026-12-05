@@ -410,6 +410,8 @@ constrain_line_citations = true
 prior_ballot_field_bytes = 0
 # Give voters the verified tally for the previous ballots they may see.
 include_prior_ballot_tally = true
+# Count an exact verified citation once when a seat repeats it.
+deduplicate_citations = true
 max_rounds = 50
 # Per committed file, in MiB. Trusted user config or an explicit profile can
 # select 1 through 64. Larger files need Semantiscan's streaming passage API.

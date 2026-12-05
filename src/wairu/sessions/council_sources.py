@@ -863,7 +863,7 @@ def _resolve_line(passage, line):
     )
 
 
-def bind_citations(items, entries, *, offset_corrections=None, line_citations=False):
+def bind_citations(items, entries, *, offset_corrections=None, line_citations=False, duplicate_citations=None):
     """Validate the model's claim references against this seat's actual input."""
     if not isinstance(items, list) or len(items) > 12:
         raise CitationRejection("invalid_list", "A ballot accepts up to twelve citations")
@@ -913,7 +913,10 @@ def bind_citations(items, entries, *, offset_corrections=None, line_citations=Fa
             "quote_sha256": excerpt.content_sha256,
         }
         if receipt in validated:
-            raise CitationRejection("duplicate_citation", "Duplicate citation", number)
+            if duplicate_citations is None:
+                raise CitationRejection("duplicate_citation", "Duplicate citation", number)
+            duplicate_citations.append(number)
+            continue
         validated.append(receipt)
     if offset_corrections is not None:
         offset_corrections.extend(corrections)

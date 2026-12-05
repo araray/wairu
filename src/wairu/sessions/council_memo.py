@@ -487,6 +487,9 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["citation_rejection"] = rejection
         if corrections := recorded_citation_offset_corrections(row):
             vote["citation_offset_corrections"] = corrections
+        ordinals = row.get("duplicate_citation_ordinals")
+        if isinstance(ordinals, list) and ordinals and all(type(item) is int and 2 <= item <= 12 for item in ordinals):
+            vote["duplicate_citation_ordinals"] = ordinals
         if (finish := row.get("finish_reason")) in ("stop", "length"):
             vote["finish_reason"] = finish
         if route := row.get("resolved"):
@@ -609,6 +612,8 @@ def format_council_memo(report: dict) -> str:
             if message := format_citation_rejection(vote):
                 lines.append(f"  - {message}")
             lines.extend(f"  - {message}" for message in format_citation_offset_corrections(vote))
+            if ordinals := vote.get("duplicate_citation_ordinals"):
+                lines.append("  - Repeated verified citations combined at entries " + ", ".join(map(str, ordinals)))
             if ballot := vote.get("ballot"):
                 lines.extend(f"  - **{title}** {_md(ballot[key])}" for key, title in
                              zip(_VOTE_TEXT, ("Rationale", "Objection", "Verification"), strict=True))

@@ -268,7 +268,7 @@ def council_parallelism(value=None, *, settings=None):
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
                               constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
-                              include_prior_ballot_tally=None):
+                              include_prior_ballot_tally=None, deduplicate_citations=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -293,9 +293,12 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     tally = include_prior_ballot_tally
     if tally is None:
         tally = settings is not None and configured["include_prior_ballot_tally"]
+    deduplicate = deduplicate_citations
+    if deduplicate is None:
+        deduplicate = settings is not None and configured["deduplicate_citations"]
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve, tally)):
+    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve, tally, deduplicate)):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
         raise ValueError("Council prior_ballot_field_bytes must be a non-negative integer")
@@ -305,7 +308,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
-            **({"include_prior_ballot_tally": True} if tally else {})}
+            **({"include_prior_ballot_tally": True} if tally else {}),
+            **({"deduplicate_citations": True} if deduplicate else {})}
 
 
 def _require_ballot_routes(llm, seats, generation_policy):
@@ -1022,7 +1026,8 @@ def _completion_issue(record):
 
 
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
-          require_citations=False, correct_citation_offsets=False, line_citations=False) -> dict:
+          require_citations=False, correct_citation_offsets=False, line_citations=False,
+          deduplicate_citations=False) -> dict:
     if record["status"] != "returned":
         return record
     try:
@@ -1036,10 +1041,11 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
         issue = _completion_issue(record) or {"completion_issue": "invalid_ballot_format"}
         return {**record, "status": "invalid_ballot", **issue}
     corrections = [] if correct_citation_offsets else None
+    duplicates = [] if deduplicate_citations else None
     try:
         citations = (
             bind_citations(ballot.pop("citations", []), entries, offset_corrections=corrections,
-                           line_citations=line_citations)
+                           line_citations=line_citations, duplicate_citations=duplicates)
             if entries is not None else None
         )
     except (TypeError, ValueError, RecursionError) as exc:
@@ -1059,6 +1065,7 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
         **({"evidence_assessment": assessment} if assessment else {}),
         **({"source_citations": citations} if citations is not None else {}),
         **({"citation_offset_corrections": corrections} if corrections else {}),
+        **({"duplicate_citation_ordinals": duplicates} if duplicates else {}),
     }
 
 
@@ -1233,6 +1240,7 @@ async def deliberate(
     reserve_output_context: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
+    deduplicate_citations: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
 ) -> dict:
@@ -1332,6 +1340,7 @@ async def deliberate(
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
         constrain_line_citations, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
+        deduplicate_citations,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1341,7 +1350,8 @@ async def deliberate(
                                                    constrain_line_citations=constrain_line_citations,
                                                    reserve_output_context=reserve_output_context,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
-                                                   include_prior_ballot_tally=include_prior_ballot_tally)
+                                                   include_prior_ballot_tally=include_prior_ballot_tally,
+                                                   deduplicate_citations=deduplicate_citations)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
     if line_citations and source_packet:
@@ -2015,6 +2025,7 @@ async def deliberate(
                 require_citations=require_citations,
                 correct_citation_offsets=citation_offset_policy == CITATION_OFFSET_POLICY,
                 line_citations=line_citations,
+                deduplicate_citations=(generation_policy or {}).get("deduplicate_citations", False),
             )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {

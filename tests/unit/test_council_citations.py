@@ -10,7 +10,7 @@ from wairu.sessions.council_memo import _voter, format_citation_rejection
 from wairu.sessions.council_sources import WORKSPACE_SCHEMA, scoped_material
 
 
-def _vote_with_citations(text, claims, *, correct=True, line_citations=False):
+def _vote_with_citations(text, claims, *, correct=True, line_citations=False, deduplicate_citations=False):
     start = 73
     pages = {"approved": {"source": "review.txt", "revision": "fixture", "start": start,
                           "end": start + len(text.encode()), "text": text}}
@@ -18,7 +18,8 @@ def _vote_with_citations(text, claims, *, correct=True, line_citations=False):
                            "strongest_objection": "Recheck the source.", "verification": "Use the numbered review.",
                            "citations": claims})
     return _vote({"status": "returned", "response": response}, ["Ship", "Hold"], pages,
-                 require_citations=True, correct_citation_offsets=correct, line_citations=line_citations)
+                 require_citations=True, correct_citation_offsets=correct, line_citations=line_citations,
+                 deduplicate_citations=deduplicate_citations)
 
 
 def test_unique_unicode_quote_keeps_exact_byte_range_after_offset_correction():
@@ -64,6 +65,22 @@ def test_explicit_duplicate_match_and_canonical_duplicate_validation():
     duplicate = _vote_with_citations("word", [citation, {**citation, "offset": 0}])
     assert duplicate["status"] == "invalid_ballot" and "citation_offset_corrections" not in duplicate
     assert duplicate["citation_rejection"] == {"reason": "duplicate_citation", "citation": 2}
+
+
+def test_verified_duplicate_counts_once_without_removing_invalid_or_distinct_citations():
+    pytest.importorskip("semantiscan.indexing.passages")
+    citation = {"field": "rationale", "entry_id": "approved", "line": 1}
+    claims = [citation, citation, {**citation, "field": "verification"}, {**citation, "line": 2}]
+    receipt = _vote_with_citations("same\nsame\n", claims, line_citations=True, deduplicate_citations=True)
+    assert receipt["status"] == "voted"
+    assert receipt["duplicate_citation_ordinals"] == [2]
+    assert [(c["field"], c["start"]) for c in receipt["source_citations"]] == [
+        ("rationale", 73), ("verification", 73), ("rationale", 78),
+    ]
+    invalid = _vote_with_citations("same\nsame\n", [*claims, {**citation, "entry_id": "withheld"}],
+                                   line_citations=True, deduplicate_citations=True)
+    assert invalid["citation_rejection"] == {"reason": "unavailable_passage", "citation": 5}
+    assert "duplicate_citation_ordinals" not in invalid
 
 
 def test_numbered_citation_binds_the_right_utf8_occurrence_without_the_separator():
@@ -136,9 +153,10 @@ def test_new_generation_options_are_canonical_only_when_admitted():
     new = council_generation_policy(structured_ballots=True, line_citations=True, settings={})
     disabled = council_generation_policy(structured_ballots=True, line_citations=True, settings={
         "constrain_line_citations": False, "reserve_output_context": False, "include_prior_ballot_tally": False,
+        "deduplicate_citations": False,
     })
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
-                   "include_prior_ballot_tally": True}
+                   "include_prior_ballot_tally": True, "deduplicate_citations": True}
     assert disabled == legacy
     assert "reserve_output_context" not in council_generation_policy(context_preflight=False, settings={})
     assert council_generation_policy(**legacy) == legacy
