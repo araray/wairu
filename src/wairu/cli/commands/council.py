@@ -1617,7 +1617,7 @@ async def _continue_council(
     initial = await asyncio.to_thread(CouncilReview.read, writer)
     private_effect = initial.opened.get("private_council")
     if private_effect:
-        if getattr(session, "session_id", None) != private_effect["parent"]:
+        if private_effect.get("headless") or getattr(session, "session_id", None) != private_effect["parent"]:
             raise ValueError("Resume the private Council from its original conversation")
         parent = f"session/{session.session_id}"
         if writer.parent != parent:

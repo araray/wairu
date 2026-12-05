@@ -5492,6 +5492,20 @@ Council, `/council resume ID` uses the saved preset, token settings and seat
 timeout. It checks the original budget for prior attempts before opening the
 child. The conversation needs an explicit resume command for this case.
 
+For a headless Lite turn, select the Council and its workspace budget on the command line.
+
+```sh
+wairu --print 'Consult the release Council about this decision.' \
+  --council-preset release --council-budget "$budget" --allowed-tools agent_council
+```
+
+`--council-preset` enables recording for this turn. The usual headless tool
+approval rules apply. Use `--budget` to share the parent's budget on a supported
+parent route, or set `--council-budget` to meter the Council separately. The
+opening context preview shows the eligible tool without sending a model request.
+If the child has sealed its memo, `--resume-turn TURN_ID` with the original
+approval settings feeds that memo into the waiting headless turn.
+
 To ask one model to facilitate the discussion, add a second round and give the
 facilitator an exact route. This also works from a running classic or AVUI session.
 

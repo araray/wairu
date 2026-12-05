@@ -61,11 +61,9 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         raise ValueError("Use /council tool [status], /council tool on PRESET --budget ID [--automatic], or /council tool off.")
 
     from wairu.cli.commands.council import consult_options
-    from wairu.config import load_default_config
-    from wairu.plugins.council_consult import CouncilConsultAdmission, LocalCouncilConsult
     from wairu.sessions.council import council_generation_policy
     from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
-    from wairu.sessions.private_council import PrivateCouncilCall
+    from wairu.sessions.private_council import PrivateCouncilCall, private_council_limits, private_council_source
 
     dispatcher = session._tool_dispatcher
     client = session._llmcore
@@ -76,23 +74,15 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     automatic = arguments[4:] == ["--automatic"]
     budget = arguments[3]
 
-    defaults = load_default_config()["wairu"]["coordination"]
-    limits = {**defaults, **session._wairu_config_section("coordination")}
-    max_calls = limits["council_tool_calls"]
-    ttl = limits["council_tool_ttl_seconds"]
-    max_requests = limits["council_tool_requests_per_call"]
-    seat_seconds = limits["council_tool_seat_seconds"]
-    if any(type(value) is not int or value < 1 for value in (max_calls, ttl, max_requests, seat_seconds)):
-        raise ValueError("Private Council limits must be positive integers.")
-
     def settings():
         return session._wairu_config_section("council")
 
     preset = resolve_preset(council_presets_for_profile(session.config_path, settings()), arguments[1])
     snapshot = preset.snapshot()
-    if snapshot["max_model_calls"] > max_requests:
-        raise ValueError(f"The selected Council can make up to {snapshot['max_model_calls']} requests. "
-                         f"This grant allows {max_requests} per call.")
+    limits = private_council_limits(session._wairu_config_section("coordination"), snapshot)
+    max_calls = limits["council_tool_calls"]
+    ttl = limits["council_tool_ttl_seconds"]
+    seat_seconds = limits["council_tool_seat_seconds"]
     members = [*preset.seats, *([preset.facilitator] if preset.facilitator else [])]
     selector = f"{preset.name}@{snapshot['sha256']}"
 
@@ -103,15 +93,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         **run_options("Inspect the private Council admission.", ("proceed", "reconsider")), preview_only=True,
     )
     roster = preview["roster_preview"]
-    launch = {"preset": snapshot, "seat_seconds": seat_seconds,
-              "generation_policy": roster.get("generation_policy") or council_generation_policy(settings=settings())}
-    admission = CouncilConsultAdmission(
-        session_id=source_session, preset_sha256=snapshot["sha256"], roster_sha256=roster["sha256"], budget_id=budget,
-        max_calls=max_calls, expires_at=time.monotonic() + ttl, automatic=automatic,
-        question_chars=limits["council_tool_question_chars"], max_options=limits["council_tool_max_options"],
-        option_chars=limits["council_tool_option_chars"], max_findings=limits["council_tool_max_findings"],
-        finding_chars=limits["council_tool_finding_chars"],
-    )
+    generation = roster.get("generation_policy") or council_generation_policy(settings=settings())
 
     async def consult(grant, question, options, effect=None, authorize=None):
         if (session.session_id != grant.session_id or Path.cwd().resolve() != workspace
@@ -122,8 +104,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             **({"private_call": PrivateCouncilCall(effect, authorize)} if effect is not None else {}),
         )
 
-    source = LocalCouncilConsult(session_id=source_session, admission=admission, consult=consult,
-                                recorded_consult=consult, recorded_launch=launch)
+    source = private_council_source(source_session, budget, snapshot, roster, limits, consult, generation, automatic=automatic)
     if prior is not None:
         prior.revoke()
         dispatcher.remove_source(prior)

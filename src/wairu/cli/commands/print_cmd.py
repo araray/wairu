@@ -243,6 +243,8 @@ def print_command(
     batch_reads_default: bool = False,
     swarm: bool = False,
     swarm_retry: str | None = None,
+    council_preset: str | None = None,
+    council_budget: str | None = None,
     preview_context: bool = False,
     context_text: bool = False,
     pin_task: bool = False,
@@ -344,8 +346,14 @@ def print_command(
     # A resume never opens a new recorded turn; --review-tools there only
     # asserts the recorded review profile after the receipt is loaded.
     record_turn |= resume_turn is None and (
-        swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
+        swarm or council_preset is not None or pin_task or allow_steering or review_tools or allow_questions or trace_draft
     )
+    if council_budget is not None and council_preset is None:
+        print("Error: --council-budget requires --council-preset", file=sys.stderr)
+        return EXIT_FATAL
+    if council_preset is not None and ((not council_budget and not budget) or resume_turn is not None):
+        print("Error: --council-preset requires a new recorded Lite turn and a Council budget", file=sys.stderr)
+        return EXIT_FATAL
     headless_cancellation = record_turn and CODING_RECEIPT_VERSION > 1
     headless_pause = headless_cancellation
     if resume_turn is not None and (record_turn or prompt or image):
@@ -663,6 +671,7 @@ def print_command(
     receipts = None
     saved_route = named_launch_route
     direct_opening = None
+    council_opening = None
     exit_code = EXIT_FATAL
     run_engine = _resolve_headless_engine(effective_engine, resolved_prompt)
     approval_catalog = HEADLESS_APPROVAL_CATALOG_VERSION if (
@@ -814,6 +823,8 @@ def print_command(
             if receipts:
                 if swarm_scope and hook_runner and (hook_runner.has_pre_tool or hook_runner.has_post_tool):
                     raise ValueError("Recorded headless swarms require a profile without pre-tool or post-tool hooks")
+                if council_preset is not None and hook_runner and (hook_runner.has_pre_tool or hook_runner.has_post_tool):
+                    raise ValueError("Recorded private Councils require a profile without pre-tool or post-tool hooks")
                 if resume_turn is not None:
                     local_stall = receipts.opened.get("headless_local_stall")
                     tool_limits = {key: receipts.opened[key]
@@ -917,7 +928,7 @@ def print_command(
                         **({"headless_compaction": headless_compaction} if headless_compaction else {}),
                         **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                         **({"llmcore_session_id": f"headless-{receipts.id}"}
-                           if headless_compaction or headless_context or swarm_scope is not None else {}),
+                           if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                         host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
                         **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
@@ -959,6 +970,8 @@ def print_command(
                     )
                     if direct_route:
                         direct_opening = opening, binding_fields
+                    elif council_preset is not None:
+                        council_opening = opening
                     else:
                         asyncio.run(_open_headless_turn(receipts, opening))
             worker_capture = None
@@ -1010,6 +1023,9 @@ def print_command(
                 mcp_sources=mcp_sources,
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
+                **({"council_preset": council_preset, "council_budget": council_budget or budget, "council_opening": council_opening,
+                    "council_settings": wairu_config.get("council", {}),
+                    "coordination_settings": wairu_config.get("coordination", {})} if council_preset is not None else {}),
                 **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
                 **({"draft_context": draft_context} if draft_context is not None else {}),
                 **({"opening_preview": {
@@ -1220,6 +1236,11 @@ async def _run_headless(
     key_from_dotenv: tuple[Path, str] | None = None,
     tool_catalog_permission: Callable[[Any], bool] | None = None,
     stream_idle_seconds: float | None = None,
+    council_preset: str | None = None,
+    council_budget: str | None = None,
+    council_opening: dict | None = None,
+    council_settings: dict | None = None,
+    coordination_settings: dict | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -1272,6 +1293,8 @@ async def _run_headless(
     registry: Optional[Any] = None
     try:
         route_options = {}
+        opening_to_record = council_opening
+        council_source = None
         managed_effort = None
         preview_effort = effort
         if direct_route:
@@ -1329,10 +1352,21 @@ async def _run_headless(
                     raise ValueError("Select a configured provider instance for a recorded direct route")
                 route = asdict(StartupRoute(choice, scope, listed_effort))
                 binding = contract_digest({**binding_fields, "provider": provider, "model": model, "headless_route": route})
-                await _open_headless_turn(receipts, {
+                opening_to_record = {
                     **opening, "headless_route_profile_version": opening["version"], "version": HEADLESS_ROUTE_TURN_VERSION,
                     "headless_route": route, "binding": binding,
-                })
+                }
+        if council_preset is not None:
+            from wairu.cli.commands.print_council import prepare_print_council
+
+            council_source = await prepare_print_council(
+                llmcore, runtime, receipts, session_id, config, council_preset, council_budget,
+                council_settings or {}, coordination_settings or {},
+            )
+            if opening_to_record is not None:
+                opening_to_record["private_council_scope"] = council_source.recorded_scope()
+        if opening_to_record is not None:
+            await _open_headless_turn(receipts, opening_to_record)
         if receipts and recorder and receipts.opened:
             from wairu.sessions.trace_catalog import index_capture
 
@@ -1475,6 +1509,8 @@ async def _run_headless(
             dispatcher.observe_foreground_shell = stream.foreground_shell_progress
 
         try:
+            if council_source is not None:
+                dispatcher.add_source(council_source)
             swarm_scope = receipts.opened.get("swarm_scope") if receipts else (opening_preview or {}).get("swarm_scope")
             if swarm_scope:
                 from wairu.plugins.builtin.subagents import SubagentsPlugin

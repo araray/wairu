@@ -6,13 +6,41 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from time import monotonic
 
-from wairu.plugins.council_consult import CouncilConsultAdmission, _consultation_result, _parse_arguments
+from wairu.plugins.council_consult import CouncilConsultAdmission, LocalCouncilConsult, _consultation_result, _parse_arguments
 from wairu.sessions.journal import contract_digest
 
 
 class CouncilDeliveryRevoked(ValueError):
     """The live grant closed before the parent delivery was authorized."""
+
+
+def private_council_limits(config, preset):
+    from wairu.config import load_default_config
+
+    limits = {**load_default_config()["wairu"]["coordination"], **config}
+    for key in ("council_tool_calls", "council_tool_ttl_seconds", "council_tool_requests_per_call", "council_tool_seat_seconds"):
+        if type(limits[key]) is not int or limits[key] < 1:
+            raise ValueError("Private Council limits must be positive integers.")
+    allowed = limits["council_tool_requests_per_call"]
+    if preset["max_model_calls"] > allowed:
+        raise ValueError(f"The selected Council can make up to {preset['max_model_calls']} requests. "
+                         f"This grant allows {allowed} per call.")
+    return limits
+
+
+def private_council_source(session_id, budget, preset, roster, limits, consult, generation, *, automatic=False):
+    admission = CouncilConsultAdmission(
+        session_id=session_id, preset_sha256=preset["sha256"], roster_sha256=roster["sha256"], budget_id=budget,
+        max_calls=limits["council_tool_calls"], expires_at=monotonic() + limits["council_tool_ttl_seconds"], automatic=automatic,
+        question_chars=limits["council_tool_question_chars"], max_options=limits["council_tool_max_options"],
+        option_chars=limits["council_tool_option_chars"], max_findings=limits["council_tool_max_findings"],
+        finding_chars=limits["council_tool_finding_chars"],
+    )
+    launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
+    return LocalCouncilConsult(session_id=session_id, admission=admission, consult=consult,
+                               recorded_consult=consult, recorded_launch=launch)
 
 
 @dataclass(frozen=True)
@@ -97,8 +125,10 @@ def admission_from_scope(scope):
 def council_effect(turn, step, call):
     scope = turn.opened["private_council_scope"]
     position = next(i for i, proposed in enumerate(turn.steps[step]["calls"], 1) if proposed["id"] == call["id"])
+    parent = turn.opened.get("parent_session")
     identity = {
-        "schema": "wairu.private-council.v1", "parent": turn.opened["parent_session"], "turn": turn.id,
+        "schema": "wairu.private-council.v1", "parent": parent or turn.opened["llmcore_session_id"], "turn": turn.id,
+        **({"headless": True} if parent is None else {}),
         "step": step, "position": position, "arguments": contract_digest(call["arguments"]),
         "scope": contract_digest(scope), "activation": scope["activation"],
     }
@@ -111,7 +141,7 @@ def require_parent_effect(db, workspace, effect):
            WHERE s.id=? AND s.workspace=? AND s.category='coding' AND s.parent=?
              AND e.kind='effect.started' AND json_extract(e.body, '$.step')=?
              AND json_extract(e.body, '$.call_id')=?""",
-        (effect["turn"], workspace, effect["parent"], effect["step"], effect["call_id"]),
+        (effect["turn"], workspace, "" if effect.get("headless") else effect["parent"], effect["step"], effect["call_id"]),
     ).fetchone()
     if original is None or json.loads(original["body"]).get("proof") != {"private_council": effect}:
         raise ValueError("The private Council child has no matching parent effect")

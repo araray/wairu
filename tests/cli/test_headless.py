@@ -25,6 +25,23 @@ from wairu.plugins.base import ToolDefinition
 runner = CliRunner()
 
 
+@pytest.mark.parametrize("budget_flag", ["--budget", "--council-budget"])
+def test_headless_private_council_requires_a_named_budget(monkeypatch, budget_flag):
+    from wairu.cli.commands import print_cmd
+
+    calls = []
+    monkeypatch.setattr(print_cmd, "print_command", lambda **options: calls.append(options) or 0)
+    flags = ["--print", "Review this decision", "--council-preset", "release"]
+    rejected = runner.invoke(app, flags)
+    assert rejected.exit_code == 2 and not calls
+    result = runner.invoke(app, [*flags, budget_flag, "release-limit", "--allowed-tools", "agent_council"])
+    assert result.exit_code == 0, result.output
+    [opts] = calls
+    assert opts["record_turn"] is True and opts["council_preset"] == "release"
+    assert opts[budget_flag.removeprefix("--").replace("-", "_")] == "release-limit"
+    assert opts["allowed_tools"] == "agent_council"
+
+
 def test_local_swarm_listing_does_not_load_model_runtime(tmp_path):
     script = """
 import sys

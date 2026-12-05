@@ -3433,7 +3433,8 @@ class ToolDispatcher:
             tool_entries = [(td, source) for td, source in tool_entries
                             if _swarm_review_admitted(td, receipts) and (
                                 type(source) is not LocalCouncilConsult
-                                or (receipts.interactive and host_validation_policy in TOOL_POLICY_BINDING_POLICIES)
+                                or ((receipts.interactive or receipts.opened.get("private_council_scope"))
+                                    and host_validation_policy in TOOL_POLICY_BINDING_POLICIES)
                             )]
         job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
                      and _native_job_plugin(td, td.name)]
@@ -6552,8 +6553,11 @@ class ToolDispatcher:
             return tool_failure("denied", "The private Council admission closed before delivery.")
         child = effect["child"]
         can_resume = state == "open" or "launch" in receipts.opened["private_council_scope"]
-        continuation = (f" Inspect with /council show {child}. Run /council resume {child}, then /resume-turn."
-                        if can_resume else "")
+        if not receipts.interactive:
+            continuation = f" Inspect with wairu council show {child}." if state == "open" else ""
+        else:
+            continuation = (f" Inspect with /council show {child}. Run /council resume {child}, then /resume-turn."
+                            if can_resume else "")
         raise UnsettledTurn("outcome_unknown", f"Private Council {child} has no authorized sealed result.{continuation}")
 
     async def _recorded_swarm_call(self, source, receipts, call, effect, *, retry=None):

@@ -305,6 +305,12 @@ def main_callback(
     ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose a recorded read-only reviewer swarm to a new Lite prompt."),
+    council_preset: str | None = typer.Option(
+        None, "--council-preset", metavar="PRESET", help="Expose a private Council preset to a recorded Lite prompt.",
+    ),
+    council_budget: str | None = typer.Option(
+        None, "--council-budget", metavar="ID", help="Use a separate workspace budget for the headless private Council.",
+    ),
     swarm_retry: str | None = typer.Option(
         None, "--swarm-retry", metavar="SELECTION", help="Recover a recorded headless swarm with BATCH --generation G and optional member flags.",
     ),
@@ -490,6 +496,10 @@ def main_callback(
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
         raise typer.BadParameter("--swarm requires a new --print prompt.")
+    if council_budget is not None and council_preset is None:
+        raise typer.BadParameter("--council-budget requires --council-preset.")
+    if council_preset is not None and (print_prompt is None or (council_budget is None and budget is None)):
+        raise typer.BadParameter("--council-preset requires a new --print prompt and --council-budget or --budget.")
     if swarm_retry is not None and resume_turn is None:
         raise typer.BadParameter("--swarm-retry requires --resume-turn.")
     if retry_provider_at is not None and resume_turn is None:
@@ -524,7 +534,7 @@ def main_callback(
     # A resume never opens a new recorded turn; review assertions only compare
     # against the saved opening, so they must not flip record_turn on.
     record_turn |= resume_turn is None and (
-        swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
+        swarm or council_preset is not None or pin_task or allow_steering or review_tools or allow_questions or trace_draft
     )
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
@@ -571,6 +581,8 @@ def main_callback(
                 **({"review_only": review_only} if review_only is not None else {}),
                 **({"allow_questions": True} if allow_questions else {}),
                 **({"swarm": True} if swarm else {}),
+                **({"council_preset": council_preset} if council_preset is not None else {}),
+                **({"council_budget": council_budget} if council_budget is not None else {}),
                 **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),
                 **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),
                 **({"batch_reads_default": True} if ctx.obj.get("next_profile") else {}),

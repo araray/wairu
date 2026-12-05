@@ -878,12 +878,18 @@ class CodingReceipts(JournalWriter):
                 validate_headless_swarm_scope(body["swarm_scope"], body.get("budget_id"), body.get("pool_name"))
             elif any(field in body for field in ("swarm_profile", "swarm_scope")):
                 raise ValueError("Unsupported recorded swarm scope")
-            if "private_council_scope" in body and (
-                self.stream_category != "coding" or version not in _INTERACTIVE_VERSIONS
-                or admission_from_scope(body["private_council_scope"]).session_id != body.get("parent_session")
-                or (self.parent and self.parent != body["parent_session"])
-            ):
-                raise ValueError("Invalid recorded private Council scope")
+            if "private_council_scope" in body:
+                scope = body["private_council_scope"]
+                grant = admission_from_scope(scope)
+                if version in _HEADLESS_CODING_VERSIONS:
+                    valid_council = (not self.parent and not body.get("parent_session")
+                                     and grant.session_id == body.get("llmcore_session_id") == f"headless-{self.id}"
+                                     and not grant.automatic and "launch" in scope)
+                else:
+                    valid_council = (version in _INTERACTIVE_VERSIONS and grant.session_id == body.get("parent_session")
+                                     and (not self.parent or self.parent == grant.session_id))
+                if self.stream_category != "coding" or not valid_council:
+                    raise ValueError("Invalid recorded private Council scope")
             if version not in (
                 1, CODING_RECEIPT_VERSION, *STRUCTURED_CODING_VERSIONS.values(),
                 *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS,
@@ -2088,7 +2094,7 @@ class CodingReceipts(JournalWriter):
                 call = next((entry for entry in self.steps.get(step, {}).get("calls", ())
                              if entry["id"] == body["call_id"] and entry["name"] == "agent_council"), None)
                 scope = self.opened.get("private_council_scope")
-                if (not self.interactive or not scope or call is None or key in self.effects or key in self.results
+                if (self.stream_category != "coding" or not scope or call is None or key in self.effects or key in self.results
                         or not (scope["automatic"] or self.approvals.get(key, {}).get("approved") is True)
                         or proof != {"private_council": council_effect(self, step, call)}):
                     raise ValueError("Invalid recorded private Council invocation")
