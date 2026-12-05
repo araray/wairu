@@ -5404,6 +5404,24 @@ whose identity comes only from the resolved route. Ties remain unresolved.
 The default requests one advisory round. `--max-rounds 2` or `3` gives every seat
 the same sealed ballots from the preceding round. Provider charges apply per call.
 
+Each seat and facilitator gets an independent, scoped model request. The
+default answer allowance is 15,000 tokens. Set `[wairu.council]`
+`max_output_tokens`, `reasoning_tokens`, `count_reasoning_tokens`, and
+`context_preflight` in your profile. Override them on a single run with
+`--max-output-tokens`, `--reasoning-tokens`, `--count-reasoning-tokens` or
+`--separate-reasoning-tokens`, and `--context-preflight` or
+`--no-context-preflight`. The Python council API accepts the same values as
+keyword arguments.
+
+By default, an adapter with a native thinking limit receives a separate
+4,096-token reasoning allowance. Adapters with a shared generation limit use
+the answer allowance for both kinds of tokens. The roster preview shows the
+mode and requested limits for each seat. When the configured vLLM endpoint
+exposes its tokenizer, Wairu sizes the generation to the room left by the
+seat's prepared prompt and apportions the room between answer and reasoning.
+Workspace spending limits still cover the complete provider usage. Saved
+councils retain the admitted generation policy when continued.
+
 To ask one model to facilitate the discussion, add a second round and give the
 facilitator an exact route. This also works from a running classic or AVUI session.
 

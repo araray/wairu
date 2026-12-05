@@ -381,6 +381,12 @@ warn_usd = 0.0
 # summary_budget = "<workspace-budget-id>"
 
 [wairu.council]
+# Per call, shared by every seat and facilitator. Override on `council run`.
+max_output_tokens = 15000
+count_reasoning_tokens = false
+reasoning_tokens = 4096
+context_preflight = true
+max_rounds = 50
 # Per committed file, in MiB. Trusted user config or an explicit profile can
 # select 1 through 64. Larger files need Semantiscan's streaming passage API.
 git_source_max_mib = 8

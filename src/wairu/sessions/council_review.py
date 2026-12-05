@@ -181,6 +181,18 @@ class CouncilReview:
             self._verify_citation_policy()
         elif {"citation_policy", "citation_base_version"} & self.opened.keys():
             raise ValueError("Recorded citation policy requires its council protocol")
+        if generation := self.opened.get("generation_policy"):
+            from wairu.sessions.council import council_generation_policy
+
+            cap = self.opened.get("generation_output_limit")
+            roster = self.opened.get("roster_preview")
+            if (not isinstance(generation, dict) or set(generation) != {
+                    "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight",
+                } or generation != council_generation_policy(**generation)
+                or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
+                or (roster is not None and (roster.get("generation_policy") != generation
+                                            or roster.get("output_token_limit") != cap))):
+                raise ValueError("Recorded council generation limits differ from the admitted request")
         if "citation_offset_policy" in self.opened and (
             self.opened["citation_offset_policy"] != CITATION_OFFSET_POLICY or not self.opened.get("source_packet")
         ):
@@ -669,7 +681,8 @@ class CouncilReview:
         if "evidence_requests" in self.opened:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
-                    "workflow", "finding_review", "poll", "decision_method", "blind_swarm", "citation_policy"):
+                    "workflow", "finding_review", "poll", "decision_method", "blind_swarm", "citation_policy",
+                    "generation_policy", "generation_output_limit"):
             if key in self.opened:
                 result[key] = self.opened[key]
         for key in ("budget", "spend"):

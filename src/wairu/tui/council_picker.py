@@ -41,7 +41,7 @@ from wairu.repl.route_picker import (
     close_provider_draft, prepare_provider_selection, provider_choices, route_candidates,
 )
 from wairu.repl.startup_route import prepare_saved_worker_route, read_named_routes
-from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
+from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, council_generation_policy, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS, METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs,
@@ -390,9 +390,14 @@ class CouncilPicker:
         self.custom()
 
     def choose_rounds(self):
+        ceiling = self.section.get("max_rounds", MAX_COUNCIL_ROUNDS)
+        if type(ceiling) is not int or not 1 <= ceiling <= MAX_COUNCIL_ROUNDS:
+            self.menu("Number of rounds", [("Back", self.custom)],
+                      details=f"Set council max_rounds between 1 and {MAX_COUNCIL_ROUNDS} in the profile.")
+            return
         self.menu(
             "Number of rounds",
-            [(str(n), partial(self.set_rounds, n)) for n in range(1, MAX_COUNCIL_ROUNDS + 1)]
+            [(str(n), partial(self.set_rounds, n)) for n in range(1, ceiling + 1)]
             + [("Back", self.custom)],
         )
 
@@ -1154,6 +1159,7 @@ class CouncilPicker:
                 guarded_stream=guarded_stream, order=order, knowledge=knowledge,
                 quorum=quorum, decision_method=method, bind_destinations=True if method else None,
                 require_citations=self.require_citations,
+                generation_policy=council_generation_policy(settings=self.section),
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
@@ -1173,6 +1179,10 @@ class CouncilPicker:
                 lines.append(format_quorum(quorum))
             if self.require_citations:
                 lines.append("Rationale citations required · each vote needs a verified source quote")
+            generation = report["generation_policy"]
+            lines.append(f"Answer allowance · {generation['max_output_tokens']:,} tokens per request")
+            if not generation["count_reasoning_tokens"]:
+                lines.append(f"Separate reasoning where supported · {generation['reasoning_tokens']:,} tokens")
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":

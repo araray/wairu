@@ -91,6 +91,74 @@ def test_blind_council_keeps_dissent_and_unknown_usage(tmp_path, monkeypatch):
     assert provider.closed
 
 
+def test_council_request_pins_output_limit_before_voting(tmp_path, monkeypatch):
+    seats = ["one=p:m1", "two=q:m2"]
+    outcomes = {"p:m1#p": ("A", "m1"), "q:m2#q": ("A", "m2")}
+    preview, client = run_council(tmp_path, monkeypatch, seats, outcomes,
+                                  "--preview-roster", "--max-output-tokens", "4096")
+    assert preview.exit_code == 0, preview.output
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["output_token_limit"] == 4096 and not client.calls
+
+    changed, client = run_council(tmp_path, monkeypatch, seats, outcomes,
+                                  "--expect-roster", roster["sha256"], "--max-output-tokens", "8192")
+    assert changed.exit_code != 0 and not client.calls
+
+    result, client = run_council(tmp_path, monkeypatch, seats, outcomes,
+                                 "--expect-roster", roster["sha256"], "--max-output-tokens", "4096")
+    assert result.exit_code == 0, result.output
+    assert len(client.calls) == 2 and all(call[2]["max_tokens"] == 4096 for call in client.calls)
+
+
+def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(tmp_path, monkeypatch):
+    from llmcore.models import Message, Role
+
+    contexts = {}
+
+    class NativeProvider:
+        def get_supported_parameters(self, model):
+            return {"max_tokens": {}, "thinking_token_budget": {}}
+
+        async def count_rendered_chat_tokens(self, messages, model, **options):
+            contexts[model] = json.loads(messages[-1].content)
+            return SimpleNamespace(input_tokens=1000 if model == "m1" else 4000, context_window=12000)
+
+    class Client(Provider):
+        def get_provider(self, name):
+            return NativeProvider()
+
+        async def preview_context_for_chat(self, brief, *, system_message, local_only, **options):
+            assert local_only and options["enable_rag"] is False
+            return {"prepared_messages": [Message(role=Role.SYSTEM, content=system_message).model_dump(),
+                                          Message(role=Role.USER, content=brief).model_dump()],
+                    "final_token_count": 950, "max_tokens_for_model": 12000}
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    (tmp_path / "first.txt").write_text("Evidence for the first seat only.\n")
+    (tmp_path / "second.txt").write_text("Evidence for the second seat only.\n")
+    client = Client({"p:m1": ("A", "m1"), "q:m2": ("A", "m2")})
+
+    async def create(*args, **kwargs):
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    result = CliRunner().invoke(app, [
+        "council", "run", "--question", "Choose a release gate", "--option", "A", "--option", "B",
+        "--seat", "first=p:m1", "--seat", "second=q:m2", "--source-workspace",
+        "--cite", "first=first.txt:1-1", "--cite", "second=second.txt:1-1",
+        "--max-output-tokens", "10000", "--reasoning-tokens", "2000",
+    ])
+
+    assert result.exit_code == 0, (result.stdout, result.exception)
+    assert [source["source"] for source in contexts["m1"]["source_passages"]] == ["first.txt"]
+    assert [source["source"] for source in contexts["m2"]["source_passages"]] == ["second.txt"]
+    limits = {target: (kwargs["max_tokens"], kwargs["thinking_token_budget"]) for _, target, kwargs in client.calls}
+    assert limits == {"p:m1": (11000, 1833), "q:m2": (8000, 1333)}
+    memo = json.loads(result.stdout)
+    assert [row["request_context"]["basis"] for row in memo["seats"]] == ["provider_tokenizer", "provider_tokenizer"]
+
+
 def test_twenty_seat_council_seals_and_reopens_five_rounds(tmp_path, monkeypatch):
     from wairu.sessions.council_history import read_recorded_council_roster
     from wairu.sessions.journal import default_journal

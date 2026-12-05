@@ -926,12 +926,13 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
-    decision_method=None, quorum=None, require_citations=False,
+    decision_method=None, quorum=None, require_citations=False, generation_policy=None,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
-    limit = available = None
+    limit = generation_policy["max_output_tokens"] if generation_policy else None
+    available = workspace_limit = None
     if guarded_stream and not budget:
         raise ValueError("Guarded council streaming requires --budget")
     if budget:
@@ -939,7 +940,10 @@ async def preview_roster(
         ledger = BudgetLedger(journal or default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         available = balance["available"]
-        seats, moderator, limit = await prepare_managed_council(llm, seats, moderator, balance["output_token_limit"])
+        workspace_limit = balance["output_token_limit"]
+        seats, moderator, limit = await prepare_managed_council(
+            llm, seats, moderator, workspace_limit, requested_limit=limit,
+        )
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                          require_citations=require_citations)
             if selectors or decision_method else None)
@@ -952,6 +956,7 @@ async def preview_roster(
         bind_destinations=bind_destinations, order=order, knowledge=knowledge,
         evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
         quorum=quorum, live_efforts=await council_effort_catalogs(llm, seats, moderator), require_citations=require_citations,
+        generation_policy=generation_policy, workspace_output_limit=workspace_limit,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -1043,7 +1048,13 @@ async def consult_options(
     swarm_edit: str | None = None,
     minimum_votes: int | None = None,
     required_seat: list[str] | None = None,
+    max_output_tokens: int | None = None,
+    count_reasoning_tokens: bool | None = None,
+    reasoning_tokens: int | None = None,
+    context_preflight: bool | None = None,
 ) -> dict:
+    from wairu.sessions.council import council_generation_policy
+
     worktrees = None
     policy = None
     custom_quorum = {
@@ -1132,6 +1143,11 @@ async def consult_options(
             if rounds < 2:
                 raise ValueError("--facilitator requires at least two rounds")
             moderator = Seat.from_spec("facilitator=" + facilitator)
+    round_ceiling = (council_config or {}).get("max_rounds", MAX_COUNCIL_ROUNDS)
+    if type(round_ceiling) is not int or not 1 <= round_ceiling <= MAX_COUNCIL_ROUNDS:
+        raise ValueError(f"[wairu.council] max_rounds must be between 1 and {MAX_COUNCIL_ROUNDS}")
+    if not 1 <= rounds <= round_ceiling:
+        raise ValueError(f"This profile allows up to {round_ceiling} council rounds")
     order = selected.order if selected else council_order("concurrent" if order is None else order, moderator, rounds)
     knowledge = selected.knowledge if selected else council_knowledge(
         "previous-round" if knowledge is None else knowledge, order,
@@ -1232,6 +1248,13 @@ async def consult_options(
                 evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
         if evidence_preview["sha256"] != expected_evidence:
             raise CouncilEvidenceChanged("Council evidence changed since preview. Run --preview-roster again.")
+    generation_policy = None
+    # Worktree review uses the token assumptions in its already pinned roster.
+    if policy is None:
+        generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight,
+                                                      settings=council_config)
+    elif any(value is not None for value in (max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight)):
+        raise ValueError("The pinned worktree reviewer roster supplies its output limits")
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -1254,7 +1277,7 @@ async def consult_options(
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
                 bind_destinations=bind_destinations, order=order,
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
-                quorum=quorum, require_citations=require_citations,
+                quorum=quorum, require_citations=require_citations, generation_policy=generation_policy,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -1301,6 +1324,7 @@ async def consult_options(
         evidence_requests=evidence_requests, decision_method=decision_method,
         require_citations=require_citations,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
+        **(generation_policy or {}),
     )
     with writer.claim() if writer else nullcontext():
         if not policy or not await asyncio.to_thread(_has_council, writer):
@@ -2044,6 +2068,20 @@ def run(
     seat_seconds: int = typer.Option(
         120, "--seat-timeout", min=1, help="Seconds per seat per round."
     ),
+    max_output_tokens: int | None = typer.Option(
+        None, "--max-output-tokens", min=1, help="Answer token allowance per request. Default: 15000."
+    ),
+    count_reasoning_tokens: bool | None = typer.Option(
+        None, "--count-reasoning-tokens/--separate-reasoning-tokens",
+        help="Use a shared generation cap or a separate reasoning allowance on supported models."
+    ),
+    reasoning_tokens: int | None = typer.Option(
+        None, "--reasoning-tokens", min=1, help="Separate reasoning allowance per request. Default: 4096."
+    ),
+    context_preflight: bool | None = typer.Option(
+        None, "--context-preflight/--no-context-preflight",
+        help="Check prepared seat context before generation and use supported server tokenizers."
+    ),
     budget: str | None = typer.Option(
         None,
         "--budget",
@@ -2568,7 +2606,8 @@ async def council_command(
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "and --guarded-stream for supported budgeted seats are available. "
+            "and --guarded-stream for supported budgeted seats are available. Use --max-output-tokens, "
+            "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
             "Use /council show ID to get the active round and its pause command. "
             "Use --require-citations with a source passage for every voting seat. "
             "Use /council watch ID for a live activity snapshot. "

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import Counter
 
-MAX_COUNCIL_ROUNDS = 8
+from wairu.config import load_default_config
+
+MAX_COUNCIL_ROUNDS = load_default_config()["wairu"]["council"]["max_rounds"]
 
 
 def council_quorum(policy: dict, seats: list[str]) -> dict:

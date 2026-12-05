@@ -175,6 +175,7 @@ def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, 
             "--config", str(profile), "council", "run", "--question", "Fixture council question?",
             "--option", "A", "--option", "B", "--seat", f"claude=anthropic/{CLAUDE}",
             "--seat", f"reviewer=openai/{GPT}", "--facilitator", f"anthropic/{CLAUDE}", "--max-rounds", "2",
+            "--max-output-tokens", "1200",
             "--trace-file", str(trace_path), "--trace-context",
         ]
         if not prepared_only:
