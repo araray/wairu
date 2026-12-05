@@ -1128,8 +1128,10 @@ class REPLSession:
         if reloading:
             await self.check_profile_reload()
             target_session = self.session_id
-        elif self._record_coding_turns:
-            pending = await self._pending_recorded_turn()
+        else:
+            self.check_conversation_switch()
+            if self._record_coding_turns:
+                pending = await self._pending_recorded_turn()
         if not await self._save_session():
             raise ValueError("Could not save the current conversation. It is still open.")
         self.fresh_conversation = FreshConversation(

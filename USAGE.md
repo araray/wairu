@@ -7446,7 +7446,9 @@ its messages in memory for the lifetime of the terminal view.
 
 - `/new` opens an empty conversation in the same terminal. It keeps the
   current provider, model, effort, engine and persona. The previous
-  conversation and any parked turn can still be reopened.
+  conversation and any parked turn can still be reopened. Send or clear
+  staged images and resolve any unrecorded `/queue` entries before switching.
+  Recorded follow-ups stay with their original conversation.
 - `/rewind [TURN] [--name NAME]` opens a new branch immediately after a settled
   reply in the current recorded conversation. In AVUI, run `/rewind`, highlight
   a turn to preview its prompt and reply, then press Enter. The classic terminal

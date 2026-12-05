@@ -187,6 +187,7 @@ async def test_waiting_followups_fence_an_in_place_history_switch(tmp_path, monk
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
     session = REPLSession(session_id="first", record_turns=recorded)
+    session._session_dir.mkdir(parents=True, exist_ok=True)
     if recorded:
         session.recorded_followup_queue().add(uuid4().hex, "Prompt for the original conversation")
     else:
@@ -202,8 +203,13 @@ async def test_waiting_followups_fence_an_in_place_history_switch(tmp_path, monk
     if recorded:
         session.select_conversation(selected)
         assert session.session_selection == selected
+        await session.start_fresh_conversation()
+        assert session.fresh_conversation.previous_session == "first"
         assert session.recorded_followup_queue().entries()[0].text == "Prompt for the original conversation"
     else:
         with pytest.raises(ValueError, match="Unrecorded queued prompts"):
             session.select_conversation(selected)
         assert session.session_selection is None
+        with pytest.raises(ValueError, match="Unrecorded queued prompts"):
+            await session.start_fresh_conversation()
+        assert session.fresh_conversation is None

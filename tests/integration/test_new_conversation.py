@@ -3,6 +3,7 @@
 import json
 import stat
 import sys
+from base64 import b64decode
 from pathlib import Path
 from threading import Lock
 
@@ -45,6 +46,7 @@ def test_new_conversation_keeps_the_route_and_leaves_history_reopenable(tmp_path
     script = Script()
     workspace = tmp_path / "checkout"
     workspace.mkdir()
+    (workspace / "draft.gif").write_bytes(b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"))
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
@@ -74,6 +76,23 @@ def test_new_conversation_keeps_the_route_and_leaves_history_reopenable(tmp_path
                 peer.terminal(prompt)
             peer.send(b'/export-md "first conversation.md"\r')
             peer.terminal(b"Exported 2 messages")
+            if backend == "classic":
+                peer.terminal(prompt)
+            peer.send(b"/image draft.gif\r")
+            peer.terminal(b"1 staged image" if backend == "avui" else b"Attached draft.gif")
+            if backend == "classic":
+                peer.terminal(prompt)
+            peer.send(b"/new\r")
+            refusal = b"Clear staged images with /image clear"
+            assert peer.terminal(refusal, b"Starting a fresh one", b"Started a fresh conversation") == refusal
+            if backend == "classic":
+                peer.terminal(prompt)
+            peer.send(b"/image list\r")
+            peer.terminal(b"1. image/gif")
+            if backend == "classic":
+                peer.terminal(prompt)
+            peer.send(b"/image clear\r")
+            peer.terminal(b"Cleared staged images")
             if backend == "classic":
                 peer.terminal(prompt)
             peer.send(b"/new\r")

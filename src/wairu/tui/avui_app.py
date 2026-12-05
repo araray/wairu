@@ -1551,6 +1551,7 @@ class WairuAvui:
         if not saved and source in ("remove", "clear"):
             if source == "clear" and not text:
                 self.session.remove_staged_image(None)
+                self._show_report("Cleared staged images.")
             elif source == "remove" and text.isascii() and text.isdecimal() and len(text) <= 3:
                 self.session.remove_staged_image(int(text))
             else:
