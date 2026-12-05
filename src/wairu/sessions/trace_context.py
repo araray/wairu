@@ -9,7 +9,7 @@ from collections import Counter, defaultdict, deque
 PUBLIC_TOOLS = frozenset({
     "read_file", "read_file_lines", "read_file_ranges", "write_file", "patch_file", "patch_files", "edit_file", "list_dir", "glob", "grep",
     "run_command", "read_saved_command", "read_saved_text", "search_code", "index_code", "get_context", "task", "batch_task",
-    "agent_swarm",
+    "agent_council", "agent_swarm",
     "delegate_review",
     "start_terminal", "send_terminal", "signal_terminal",
     "start_managed_job", "read_managed_job", "wait_managed_job", "stop_managed_job",

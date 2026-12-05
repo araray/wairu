@@ -22,11 +22,12 @@ from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_timing import inspect_trace_timing
 
 
-def test_metadata_follow_projects_catalog_decision_hook_and_invocation_time(tmp_path):
+@pytest.mark.parametrize("name,visible", [("private-tool", "other"), ("agent_council", "agent_council")])
+def test_metadata_follow_projects_catalog_decision_hook_and_invocation_time(tmp_path, name, visible):
     path = tmp_path / "capture.jsonl"
     recorder = TraceRecorder(path)
     with recorder.attempt(schemas=3, feedback=1, staged=2):
-        call = recorder.propose("private-tool", catalog="resolved")
+        call = recorder.propose(name, catalog="resolved")
         recorder.tool_event("effect.started", call, hook={
             "phase": "pre_tool", "state": "passed", "allowed": True, "elapsed_ns": 200, "exit_code": 0,
         })
@@ -36,7 +37,7 @@ def test_metadata_follow_projects_catalog_decision_hook_and_invocation_time(tmp_
     assert TraceMetadataFollower(path, frames.append).poll_metadata().terminal
     proposal, start, result = [frame for frame in frames if frame.get("call") == call]
     assert proposal["catalog"] == "resolved"
-    assert all(frame["tool"] == "other" for frame in (proposal, start, result))
+    assert all(frame["tool"] == visible for frame in (proposal, start, result))
     assert start["hook"]["elapsed_ns"] == 200
     assert "invocation_ns" not in start and result["invocation_ns"] >= 0
     assert "private-tool" not in json.dumps(frames)
