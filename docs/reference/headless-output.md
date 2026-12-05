@@ -1,0 +1,166 @@
+# Headless output and exit codes
+
+Reference for `wairu -p` / `wairu-next -p` output in `text`, `json`, and
+`jsonl` formats. Use this page when you parse Wairu from a script, CI job, or
+another agent. For a task-oriented walkthrough, see
+[Automate Wairu from scripts and CI](../guides/headless-automation.md).
+
+Sources of truth: `src/wairu/cli/commands/print_cmd.py`,
+`src/wairu/cli/headless_jsonl.py`, and the exit constants listed below. Field
+lists here describe what the current branch emits; treat unknown fields and
+unknown frame types as additive and ignore them.
+
+## Choosing a format
+
+| `--output-format` | stdout | Use when |
+|---|---|---|
+| `text` (default) | Final assistant text only | Humans, shell pipelines |
+| `json` | One JSON object after the turn ends | Scripts that need one result |
+| `jsonl` | Versioned progress frames, then one `result` frame | Agents and dashboards that follow progress or need recovery coordinates |
+
+Diagnostics, the recorded turn ID line, and recovery hints go to **stderr** in
+every format. Do not parse stderr as JSON.
+
+## `json`: the single result object
+
+A completed Lite turn prints one object. Core fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `response` | string | Final assistant text. Replaced by the validated JSON fields when `--response-schema` is used (see `structured_response`). |
+| `engine` | string | `"lite"` or `"darwin"`. |
+| `session_id` | string | Session the turn used. Recorded headless stalls use `headless-<turn_id>`. |
+| `turns` | integer | Always `1` for a headless run. |
+| `tokens_used` | integer | Settled model tokens. Can be `0` when coverage is incomplete. |
+| `tokens_used_source` | string | Recorded turns only: `settled_requests`, `saved_session`, or `unavailable`. |
+| `tool_calls` | array | One summary per call: `name`, `approved`, `ok` (plus outcome details on newer turns). |
+
+Conditional fields (present only when they apply):
+
+| Field | Meaning |
+|---|---|
+| `tool_stop` | Why the coding loop stopped tools: `repeated_tool_failure`, `repeated_mixed_tool_round`, `repeated_failure_cycle`, `repeated_unchanged_reads`, `repeated_read_cycle`. Pairs with exit 6. |
+| `local_tool_stop_at` | Journal sequence of the recorded stall receipt. |
+| `tool_round_limit_reached` | The turn hit `--max-tool-rounds` / `max_tool_rounds`. A boundary, not a verdict. |
+| `output_truncated`, `truncated_tool_stream` | The saved answer ended at an output limit. Pairs with exit 8. |
+| `completion_issue` | `empty_response` or `empty_tool_synthesis`. Pairs with exit 8. |
+| `required_check` | Result of `--require-check`: status, command digest, shell receipt sequence and exit code when available. |
+| `structured_response`, `response_validation` | Present with `--response-schema`. |
+| `verified_completion` | A stalled turn whose verifier evidence shows completion; exits 0. |
+| `iterations`, `terminal_mode`, `termination_reason` | Darwin turns (`--engine darwin`). Reasons include `model_attempt_limit`, `deadline`, `limits_unavailable`, `operator_interrupt`. |
+| `reported_fees_usd`, `fee_calls`, `estimated_cost_usd`, `budget_cost_usd` | Darwin fee accounting when the provider reports it. |
+
+Early-exit objects are smaller and carry a `state` instead of `response`:
+
+```jsonl
+{"turn_id": "TURN_ID", "state": "provider_outcome_unknown", "detail": "...", "recovery": {"action": "retry_provider", "through_seq": 42}}
+{"state": "provider_credentials_required", "credential_required": {"provider": "openrouter", "environment_variable": "OPENROUTER_API_KEY"}, "detail": "..."}
+{"turn_id": "TURN_ID", "state": "paused", "pause": {"pause_seq": 57}}
+```
+
+The values above are placeholders. Always branch on the exit code first,
+then on `state`.
+
+## `jsonl`: the frame stream
+
+Every line on stdout is one JSON object:
+
+```json
+{"version": 1, "seq": 1, "type": "start", "mode": "print"}
+```
+
+| Envelope field | Meaning |
+|---|---|
+| `version` | Frame schema version. Currently `1`. Reject other major versions. |
+| `seq` | Per-invocation counter starting at 1. Not a journal cursor. |
+| `type` | Frame kind (table below). |
+| `turn_id` | Added once a recorded turn is known. |
+| `at` | On recorded frames: the journal sequence of the receipt. Use it as the `--at` cursor for `turn` commands. |
+| `replayed` | `true` when the frame re-reports a receipt committed before this invocation (for example after `--resume-turn`). Replay never re-executes the effect. |
+
+The first frame is `start` with `mode` set to `print`, `resume`, or
+`preview`. A complete stream ends with a `result` frame. If the stream ends
+early, check the process exit status and inspect the recorded turn when
+you have its ID.
+
+### Frame types
+
+| Family | Types | Join keys |
+|---|---|---|
+| Lifecycle | `start`, `turn.opened`, `turn.paused`, `turn.resumed`, `turn.cancelled`, `result` | `turn_id` |
+| Model | `model.started`, `model.progress`, `model.settled`, `model.retry_scheduled`, `model.preflight_refused`, `model.context_rejected`, `model.context_retry_prepared`, `model.context_retry_stopped`, `response.delta`, `response.repair_requested` | `(turn_id, attempt_at)`; `model.started.at` equals the later `attempt_at` |
+| Tools | `tool.proposed`, `tool.approval_requested`, `tool.approval`, `tool.started`, `tool.progress`, `tool.shell_progress`, `tool.settled`, `tool.activity`, `tool.hook.started`, `tool.hook.settled`, `tools.rejected`, `tools.stalled`, `tools.stall_closed` | `(turn_id, step, call_id)` |
+| Context | `context.pressure`, `context.feedback_compacted`, `context.feedback_offloaded`, `context.memory_recall`, plus headless compaction events | `step` |
+| Checks | `check.checkpoint`, `check.reminder`, `check.finish` | `step` |
+| Programs | `program.admitted` | |
+| Swarm (with `--swarm`) | `swarm.batch.*`, `swarm.member.*`, `swarm.turn.*`, `swarm.model.*`, `swarm.tool.*`, `swarm.tools.*`, `swarm.reads.checked`, `swarm.context.*`, `swarm.replay_unavailable` | `batch_id`, `worker_turn_id`, `at`, `generation` |
+
+Notes:
+
+- `response.delta` frames are previews from supported streams. The final
+  answer is `result.result.response`.
+- A resumed turn can emit an earlier `model.started` frame with
+  `replayed: true`. Count a live model start only when replay is false.
+- `tool.activity` is the unrecorded / Darwin progress form; recorded Lite uses
+  `tool.started` and `tool.settled`.
+- `tool.settled` carries `executed`, `ok`, and failure summaries such as
+  `invalid_args`, `denied`, `stale_target`, `execution_failed`, `timeout`.
+  Shell results add `exit_code` and `timed_out` when available.
+- `tool.approval_requested` includes `request_id` only when the turn uses
+  `--review-tools`.
+- Frames carry counts and identifiers, not prompt or tool bodies. Use
+  `wairu turn show TURN --events` or a private trace for contents.
+
+### The `result` frame
+
+| Field | Present when | Meaning |
+|---|---|---|
+| `status` | always | See the exit-code table. |
+| `exit_code` | always | Same value the process returns. |
+| `result` | exit 0, 1, 4, 6, 7, 8, 9, and 130 without cancellation | The same payload as `json` output. |
+| `replayed` | with `result` or cancellation | Whether the payload was replayed from the journal. |
+| `state`, `detail`, `recovery` | `status: "unsettled"` | `recovery` is `{"action": "retry_provider", "through_seq": N}` when a pinned resend is offered; pass `N` to `--retry-provider-at`. |
+| `credential_required` | exit 3 with a known missing key | Provider instance and environment variable name. |
+| `approval` | exit 5 | The workflow approval offer to decide before resuming. |
+| `cancellation` | `status: "cancelled"` | Stop receipt. |
+| `pause` | `status: "paused"` | Pause receipt including `pause_seq`. |
+
+## Exit codes
+
+| Code | `jsonl` `status` | Meaning | Typical next step |
+|---|---|---|---|
+| 0 | `ok` | Turn completed. | Read `response`. |
+| 1 | `error` or `unsettled` | Runtime validation error, empty prompt, turn failure, or an unsettled recorded turn. | If `unsettled`, inspect `state` and `recovery`; see [Recover a turn](../guides/recover-a-turn.md). |
+| 2 | (no frames) | CLI usage error raised before the run: unknown command or option, or a rejected flag combination (for example `--swarm` without `-p`). Nothing is printed on stdout. | Read stderr; check `wairu-next --help`. |
+| 3 | `provider_unavailable` | Provider or llmcore unavailable, including missing credentials. | Fix credentials ([Providers and secrets](../guides/providers-and-secrets.md)), then rerun or resume. |
+| 4 | `invalid_response` | Answer failed `--response-schema` after one correction. | Inspect `response_validation`. |
+| 5 | `approval_required` | A recorded coding program needs a workflow approval. | `wairu workflow approval ...`, decide, then `--resume-turn`. |
+| 6 | `stalled` | Coding loop stopped repeated or unchanged tool work (`tool_stop`). | `wairu trace loops --turn TURN_ID`. |
+| 7 | `invalid_tool_proposal` | Model kept proposing malformed tool calls. | Change model or route; inspect `wairu turn tools TURN_ID`. |
+| 8 | `incomplete` | Saved answer is incomplete (output limit, blank synthesis). | Raise `max_output_tokens` or rerun. |
+| 9 | `required_check_failed` | `--require-check` lacks a qualifying successful exit. | Read `required_check`. |
+| 10 | `paused` | A recorded headless turn paused (`wairu turn pause`). | `wairu --resume-turn TURN_ID`. |
+| 130 | `interrupted` or `cancelled` | Ctrl-C or `wairu turn cancel`. | Effects already settled stay in the workspace. |
+
+A broken stdout pipe while writing JSONL turns an otherwise successful run
+into exit 1.
+
+## Recorded turn ID
+
+With recording enabled (`--record-turn`, or any flag that implies it such as
+`--require-check`, `--swarm`, `--review-tools`, `--allow-questions`,
+`--allow-steering`, `--pin-task`, `--council-preset`), Wairu writes
+
+```text
+Recorded coding turn TURN_ID
+```
+
+to stderr, and JSONL frames carry `turn_id`. Persist that ID: every recovery
+command takes it.
+
+## Related
+
+- [CLI reference](cli.md) for every flag and its preconditions.
+- [AI agent operating guide](../AGENT_GUIDE.md) for safe automation patterns.
+- [USAGE: Follow a headless turn as JSONL](../../USAGE.md#follow-a-headless-turn-as-jsonl)
+  for the full narrative, including timing and context fields.

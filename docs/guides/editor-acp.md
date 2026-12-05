@@ -1,0 +1,88 @@
+# Use Wairu from an ACP editor
+
+> **Conditional feature.** `wairu acp` needs the `acp` extra
+> (`pip install -e ".[acp]"`, which installs `agent-client-protocol`). Without
+> it the command prints `Install Wairu with the acp extra to use this command.`
+> and exits 2. There is no `acp serve` subcommand.
+
+`wairu acp` runs Wairu as an [Agent Client Protocol](https://agentclientprotocol.com/)
+v1 agent on stdio. The editor sends prompts; Wairu runs **recorded Lite**
+turns, streams text, shows tool status, and asks the editor for one-time
+permission on gated tools.
+
+## Register the agent
+
+Use absolute paths. Example for Zed's `agent_servers` setting (paths are
+placeholders):
+
+```json
+{
+  "agent_servers": {
+    "Wairu": {
+      "type": "custom",
+      "command": "/absolute/path/to/venv/bin/wairu-next",
+      "args": ["--config", "/absolute/path/to/profile.toml", "acp", "--workspace", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+- `--workspace DIR` binds the process to that checkout (default: the
+  editor's working directory).
+- Global options such as `--config` go **before** `acp`.
+- Model, tools, and hooks come from the Wairu profile, not the editor.
+
+Optional launch flags: `--edit-handoff` (the editor applies and saves
+approved edits; Wairu verifies the saved bytes), `--trace-dir DIR` plus
+`--trace-context`, `--trace-http`, `--trace-http-bodies MINUTES`,
+`--trace-workers`.
+
+## What the editor can send
+
+| Input | Notes |
+|---|---|
+| Text | Ordinary prompt. |
+| Images | PNG, JPEG, GIF, WebP as base64 blocks; up to 8 images and 10 MiB decoded per prompt. Needs a vision route. |
+| File mentions / resource links | Resolved inside the workspace; opened only through normal tools and permissions. |
+| Embedded text | Used verbatim, including unsaved buffer changes. Text and resources share a 32 KiB prompt limit. |
+
+## Recovery commands typed in the editor
+
+Send these as their own prompts in the original editor session:
+
+| Prompt | Does |
+|---|---|
+| `resume` | Continue an interrupted turn, reopen a pending approval or question, or run a ready background answer. |
+| `resume TURN_ID` | Run an exact prompt queued by a companion client. |
+| `recovery` | Refresh recovery coordinates for an unsettled request. |
+| `retry-provider TURN_ID CURSOR` | Authorize one resend (may be billed twice), then send `resume`. |
+| `archive-review`, then `archive TURN_ID CURSOR` | Abandon the interrupted turn and continue from verified history. |
+| `answer ID JSON` | Answer a recorded question when the editor has no form UI. |
+| `questions`, `question` | Browse background questions (with `background_questions = true`). |
+
+## Profile settings that matter for editors
+
+```toml
+[wairu.protocol]
+tool_loop = "coding"
+interactive_questions = true     # blocking questions (forms or text fallback)
+# background_questions = true    # let a turn finish while a question stays open
+# accept_attached_prompts = true # run prompts queued by a companion client
+```
+
+Use a profile without pre-tool or post-tool hooks for `--edit-handoff`.
+
+## For editor integrators
+
+- Wairu advertises its extensions under `agentCapabilities._meta` with the
+  `wairu.dev/` prefix.
+- `_meta["wairu.dev/responseSchema"]` on a fresh `session/prompt` requests a
+  validated JSON answer; the result carries
+  `_meta["wairu.dev/responseValidation"]`.
+- `_meta["wairu.dev/trace"].file` names the trace capture when `--trace-dir`
+  is set.
+- Editors that advertise `"wairu.dev/versionedEdit": 1` and `fs.readTextFile`
+  receive `_wairu.dev/applyReviewedEdit` requests for approved edits.
+
+The full message shapes are in
+[USAGE: Run Wairu in an ACP editor](../../USAGE.md#run-wairu-in-an-acp-editor).

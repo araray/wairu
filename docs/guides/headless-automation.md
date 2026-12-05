@@ -1,0 +1,143 @@
+# Automate Wairu from scripts and CI
+
+`wairu -p` (or `wairu-next -p`) runs **one** agentic turn with no UI and
+exits. This guide shows safe patterns; the exact output contract is in
+[Headless output and exit codes](../reference/headless-output.md).
+
+## Pick a tool policy first
+
+Nobody is present to approve tools, so `--permission-mode` decides gated tools:
+
+| Mode | Gated tools that run |
+|---|---|
+| `deny-all` | None. Gated tools are removed from the catalog. Safest for review jobs. |
+| `default` | Low-risk tools plus those named in `--allowed-tools`. |
+| `allow-low` | Low-risk tools only. |
+| `approve-all` | All of them. Use only inside a disposable sandbox. |
+
+Persona tool allowlists and workspace policy still apply on top. A denied
+call does not crash the run: the model gets a "not approved" result and still
+answers. When an operator *is* available in another terminal, prefer
+`--review-tools` ([Recover a turn](recover-a-turn.md#approve-a-tool-call-from-another-terminal)).
+
+## Pattern 1: read-only review in CI
+
+```sh
+git diff origin/main...HEAD |
+  wairu-next -p "Review this diff for correctness bugs. List file:line and severity." \
+    --model INSTANCE:MODEL --permission-mode deny-all --output-format json > review.json
+wairu_exit=$?
+[ "$wairu_exit" -eq 0 ] || { echo "wairu exited $wairu_exit" >&2; exit "$wairu_exit"; }
+jq -r .response review.json
+```
+
+Piped stdin is appended to the prompt. Use `-p -` to read the whole prompt
+from stdin instead.
+
+## Pattern 2: fix and prove it with a required check
+
+```sh
+wairu-next -p "Fix the failing parser tests." \
+  --model INSTANCE:MODEL \
+  --allowed-tools read_file_lines,edit_file,run_command \
+  --require-check "python -m pytest -q tests/unit/test_parser.py" \
+  --max-tool-rounds 6 --reserve-check-round \
+  --output-format json > fix.json
+```
+
+`--require-check` records the turn and asks the model to run that exact
+command. The command still needs approval (here via `--allowed-tools
+run_command`). Exit **9** means the check never passed; the JSON
+`required_check` object says why (missing, denied, failed, timed out,
+inconsistent, superseded). `--reserve-check-round` keeps the last of the six
+rounds for the verifier.
+
+## Pattern 3: follow progress as JSONL
+
+```sh
+wairu-next --record-turn -p "Audit src/ for unsafe subprocess calls." \
+  --model INSTANCE:MODEL --permission-mode deny-all --output-format jsonl > run.jsonl
+```
+
+A minimal Python consumer that tolerates new frame types:
+
+```python
+import json, subprocess, sys
+
+proc = subprocess.Popen(
+    ["wairu-next", "--record-turn", "-p", "Audit src/ for unsafe subprocess calls.",
+     "--permission-mode", "deny-all", "--output-format", "jsonl"],
+    stdout=subprocess.PIPE, text=True,
+)
+turn_id, result = None, None
+for line in proc.stdout:
+    frame = json.loads(line)
+    if frame.get("version") != 1:
+        sys.exit("unsupported frame version")
+    turn_id = frame.get("turn_id", turn_id)
+    kind = frame["type"]
+    if kind == "tool.settled":
+        print(f"tool {frame['name']} ok={frame['ok']} at={frame['at']}", file=sys.stderr)
+    elif kind == "result":
+        result = frame
+code = proc.wait()
+if result is None:
+    sys.exit(f"stream ended without a result; inspect: wairu-next turn recovery {turn_id}")
+if result["status"] == "ok":
+    print(result["result"]["response"])
+else:
+    print(f"status={result['status']} exit={code} turn={turn_id}", file=sys.stderr)
+    sys.exit(code)
+```
+
+## Pattern 4: bounded spend
+
+```sh
+budget=$(wairu-next budget create --usd 2.00 | jq -r .budget_id)
+wairu-next -p "Summarize open TODOs by module." --record-turn --budget "$budget" \
+  --model INSTANCE:MODEL --permission-mode deny-all --output-format json
+wairu-next budget show "$budget" --by-workload
+```
+
+`budget create` prints the budget status as JSON: `budget_id`, `limit` and
+`available` (amounts in `nanoUSD`), and `output_token_limit` (default 1200,
+set with `--max-output-tokens`). Budgets live in the workspace journal and
+can be shared by turns, swarms, and councils.
+
+## Pattern 5: structured answers
+
+```sh
+wairu-next -p "Return the release risks." --record-turn \
+  --response-schema ./risks.schema.json --output-format json
+```
+
+The answer is validated against a local JSON Schema (Draft 2020-12). One
+correction step is allowed; exit **4** means it still failed.
+
+## Recorded vs unrecorded headless turns
+
+| | Unrecorded (`wairu -p`) | Recorded (`--record-turn` or implied) |
+|---|---|---|
+| Survives a crash | No | Yes: `--resume-turn TURN_ID` |
+| Turn ID | None | stderr `Recorded coding turn ID`, and `turn_id` in JSONL |
+| Steering, questions, review, pause, cancel | No | With `--allow-steering`, `--allow-questions`, `--review-tools`; pause/cancel always |
+| Inspect afterwards | Logs only | `wairu turn show/usage/diff/tools` |
+
+Resume in the **same workspace** with the **same profile and approval
+flags**. A finished turn replays its saved result without calling the model.
+
+## Preview before you spend
+
+```sh
+wairu-next --record-turn --model INSTANCE:MODEL --preview-context \
+  --output-format json -p "Verify the project and report the results."
+```
+
+Shows the resolved route, message and tool counts, reserves and context budget
+without sending a request. Add `--context-text` for bounded excerpts.
+
+## Related
+
+- [Recover a turn](recover-a-turn.md)
+- [AI agent operating guide](../AGENT_GUIDE.md)
+- [USAGE: Headless / Scripting Mode](../../USAGE.md#headless--scripting-mode)

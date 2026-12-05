@@ -1,0 +1,157 @@
+# Review with a Swarm, decide with a Council
+
+> **Status: experimental.** Swarm and Council are large, fast-moving
+> surfaces on the NEXT branch. Command names below are checked against the
+> current `--help`; option sets change. Run `wairu-next swarm run --help` and
+> `wairu-next council run --help` before scripting them.
+
+- A **swarm** runs independent reviewer workers in parallel. Each worker
+  gets one assignment, reads the workspace with built-in readers (read-only
+  unless you give it a managed worktree), and saves a report plus receipts of
+  exactly what it read.
+- A **council** sends one decision brief to several named seats (model
+  routes), collects independent ballots, and seals a decision memo that keeps
+  dissent. It can consume swarm findings and cited source passages as
+  evidence.
+
+![Swarm to Council evidence handoff: a swarm run produces worker reports and numbered read receipts in the journal; council run --preview-roster turns a selection of those findings and reads into an evidence packet with a digest; council run with --expect-evidence sends the pinned packet to independent seats; ballots are sealed into a decision memo that keeps dissent.](../diagrams/swarm-council-evidence.svg)
+
+*In words:* run a swarm, inspect its results, preview a council with the
+selected findings and reads, check the evidence digest, then run the council
+pinned to that digest. Workers never vote, and seats only see what you granted.
+
+## 1. Run a review swarm
+
+```sh
+wairu-next swarm run \
+  --template 'Review {{item}} for regressions. Cite file and line ranges.' \
+  --item src/parser.py --item src/formatter.py \
+  --model INSTANCE:MODEL
+```
+
+Other ways to assign work: repeat `--task TEXT`, give a JSON `--manifest`, or
+review Git changes with `--changes BASE..HEAD` / `--staged` / `--unstaged`.
+Useful options: one `--model` per assignment, `--role ROLE_ID` or
+`--member-role N=ROLE_ID`, `--budget ID`, `--stream`, `--member-timeout
+SECONDS`, `--require-read SIDE:PATH:FIRST-LAST`.
+
+For a fresh inline assignment, repeat `--require-workspace-read PATH:FIRST-LAST`
+to require exact inclusive ranges of live workspace files. For
+`--changes BASE..HEAD`, use `--require-read SIDE:PATH:FIRST-LAST` with
+`base` or `head`. Read receipts confirm the source a worker inspected.
+Check the worker's conclusions against that evidence before adopting them.
+
+In a profile that uses literal Swarm compaction, set
+`[wairu.swarm_compaction] required_read_excerpt_bytes` to keep verified
+required lines in the worker's context under an explicit byte budget. The
+host pins those lines to the source revision and read receipt, so a later
+file edit leaves the saved evidence intact.
+
+The command prints a JSON report including `batch_id`. Follow and read it:
+
+```sh
+wairu-next swarm list                         # recent batches (JSON)
+wairu-next swarm status BATCH_ID              # every member's last committed state
+wairu-next swarm watch BATCH_ID --json        # one JSON line per changed snapshot
+wairu-next swarm result BATCH_ID 1            # worker 1's saved report, paged
+wairu-next swarm reads BATCH_ID --help        # numbered file-read receipts
+wairu-next swarm brief BATCH_ID               # synthesis prompt with exact receipts
+wairu-next swarm usage BATCH_ID --text        # tokens, charges, holds
+```
+
+From inside a conversation, `/swarm launch ...` takes the same arguments and
+runs as a background job; `--swarm` gives a headless Lite turn the
+`agent_swarm` tool.
+
+### Recover a swarm
+
+```sh
+wairu-next swarm recovery BATCH_ID --text     # what can be resumed, without starting workers
+wairu-next swarm resume BATCH_ID --generation 1 --member 2
+wairu-next swarm resume BATCH_ID --generation 1 --failed
+wairu-next swarm stop BATCH_ID --member 2     # or --all
+```
+
+Add `--retry-unknown` only when you accept that an earlier request may
+already have run (and been billed).
+
+## 2. Consult a council
+
+A council needs a question, two or more options, and at least two
+uniquely-named seats (or a configured `--preset`):
+
+```sh
+wairu-next council run \
+  --question-file decision.md \
+  --option expand-first --option cutover \
+  --seat analyst=INSTANCE_A:MODEL_A --seat 'reviewer=INSTANCE_B:MODEL_B?effort=low' \
+  --record
+```
+
+The memo records every seat's vote, rationale, objections and token counts. A
+recommendation needs a majority of the whole roster *and* support from at
+least two distinct routes and model identities; ties stay unresolved.
+
+Useful options: `--max-rounds N` (later rounds see sealed ballots),
+`--facilitator ROUTE`, `--method single|self-critique|paired|facilitated`,
+`--seat-role NAME=ROLE_ID`, `--budget ID`, `--seat-timeout SECONDS` (default
+120), `--structured-ballots`, `--require-citations`.
+
+Set Council and provider deadlines separately. A provider transport can
+expire while the seat still has time. For a vLLM endpoint, adjust
+`timeout` in the provider instance's profile along with `--seat-timeout`.
+
+```sh
+wairu-next council list
+wairu-next council show COUNCIL_ID            # memo or partial seat receipts, no model call
+wairu-next council memo COUNCIL_ID --help     # export Markdown or JSON
+wairu-next council usage COUNCIL_ID
+wairu-next council resume COUNCIL_ID          # finish an interrupted owner-reviewed round
+```
+
+## 3. Hand swarm evidence to the council
+
+Preview first. Nothing is sent to a model:
+
+```sh
+wairu-next council run --preview-roster \
+  --question 'Does the evidence support the regression finding?' \
+  --option supported --option needs-verification \
+  --seat reader=INSTANCE_A:MODEL_A --seat skeptic=INSTANCE_B:MODEL_B \
+  --swarm-evidence BATCH_ID --member 1 --member 2
+```
+
+The preview shows seats, prices, and an `evidence_preview` whose `sha256`
+pins the exact packet. Run with the same flags plus both digests:
+
+```sh
+wairu-next council run ...same flags... \
+  --expect-roster ROSTER_SHA256 --expect-evidence EVIDENCE_SHA256 --record
+```
+
+If the selection, a cited source, or the roster changed since the preview,
+admission stops before any vote.
+
+Evidence options:
+
+| Option | Sends |
+|---|---|
+| `--swarm-evidence BATCH [--member N ...]` | Selected worker summaries and states to every seat. |
+| `--blind-swarm --finding BATCH:MEMBER@GENERATION` | Selected findings under anonymous IDs, in a per-seat order. |
+| `--cite SEAT=PATH:FIRST-LAST` | A line range from the selected Git commit (`--source-ref`) or, with `--source-workspace`, current bytes. |
+| `--cite-read SEAT=BATCH/READ_ID` | A worker's confirmed file read, verified against Git or the workspace. |
+| `--cite-required-reads SEAT=BATCH:MEMBER@GENERATION` | Only the checked ranges behind a required-read finding. |
+| `--cite-index`, `--cite-search`, `--cite-receipt`, `--cite-json` | Indexed chunks, ranked search hits, code search receipts, JSON pointers. |
+
+Worker findings stay labeled as **unverified claims** in the memo; cited
+passages carry path, revision, byte range and digest.
+
+## Related
+
+- [USAGE: Consult a model council](../../USAGE.md#consult-a-model-council)
+  and the swarm sections starting at
+  [Run exact swarm assignments](../../USAGE.md#run-exact-swarm-assignments).
+- Council design notes: [decision methods](../COUNCIL_DECISION_METHODS.md),
+  [polls](../COUNCIL_POLLS.md), [workgroups](../COUNCIL_WORKGROUPS.md),
+  [evidence requests](../COUNCIL_EVIDENCE_REQUESTS.md),
+  [usage and spending](../COUNCIL_USAGE.md).

@@ -1,0 +1,166 @@
+# Recover, approve and steer recorded work
+
+Recorded Lite turns keep model requests, tool proposals, approval decisions
+and settled outcomes in a private journal. Recovery reuses settled results
+and gives you a separate path for an effect whose outcome is unknown.
+
+![Recorded turn lifecycle: a prompt opens a turn; each step records a model request, tool proposals, approvals and results in the journal; the turn either closes with a result or stops at a recoverable boundary that you inspect with turn recovery and continue with --resume-turn, retry-provider, or archive.](../diagrams/recorded-turn-recovery.svg)
+
+A recorded turn alternates between model requests and tool work until it
+answers. Wairu records requests and approvals at admission and commits
+their outcomes as they settle. If the process stops, use `turn recovery`
+to see the last settled boundary and the available recovery actions.
+
+## Which work is recorded?
+
+| Surface | Recorded by default? | Turn on |
+|---|---|---|
+| `wairu-next run` (Lite) | Yes | `--no-record-turns` to opt out |
+| `wairu run` | Per profile (`[wairu.interactive] record_turns`) | `--record-turns` |
+| `wairu -p` / `wairu-next -p` | No | `--record-turn`, or any flag that implies it |
+| `wairu acp` | Yes (recorded Lite sessions) | |
+| Swarm batches, councils with `--record` | Yes | |
+
+Recovery commands must run in the **same workspace** (the resolved current
+directory) with the **same profile**.
+
+## Find the turn
+
+```sh
+wairu-next turn list                      # newest first, JSON
+wairu-next session list --pending         # conversations with unfinished turns
+wairu-next status --workspace             # conversations and headless work here
+```
+
+A headless run prints `Recorded coding turn TURN_ID` on stderr.
+
+## Look before you continue
+
+```sh
+wairu-next turn recovery TURN_ID          # next boundary, incomplete work, spending holds
+wairu-next turn show TURN_ID              # committed call states and through_seq
+wairu-next turn watch TURN_ID --once      # current cursor and activity
+wairu-next turn diff TURN_ID              # reviewed file changes and outcomes
+```
+
+Most control commands take `--at N`, the **journal cursor you reviewed**
+(`through_seq` in `turn show`). If the turn moved since you looked, the
+command is rejected and you re-read. Reuse `--command-id UUID` to retry a
+submission safely.
+
+## Common situations
+
+### The process died or the terminal closed
+
+```sh
+wairu-next run --continue                 # reopen the latest conversation here
+wairu-next run --resume-turn TURN_ID      # reopen one interactive turn
+wairu-next --resume-turn TURN_ID --output-format jsonl   # headless
+```
+
+Settled tool results are reused. Completed turns replay their saved result
+without contacting the provider.
+
+### The provider outcome is unknown
+
+The request may or may not have been processed (and billed). Wairu will not
+resend on its own. The process exits 1. JSON output carries
+`state: "provider_outcome_unknown"` and, when a pinned resend is possible,
+`recovery.through_seq`; the JSONL `result` frame adds `status: "unsettled"`.
+Text mode prints this hint on stderr:
+
+```text
+To retry the provider at this boundary, run with the same profile:
+  wairu --resume-turn TURN_ID --retry-provider-at THROUGH_SEQ
+Resending may incur a second provider charge.
+```
+
+Equivalent two-step form: `wairu-next turn retry-provider TURN_ID --at
+THROUGH_SEQ`, then `--resume-turn`. In the terminal: `/recovery`, then
+`/retry-provider CURSOR --resume`.
+
+### Approve a tool call from another terminal
+
+Start the run with `--review-tools` (optionally `--review-only TOOL,...`):
+
+```sh
+wairu-next -p "Implement and verify the change" --review-tools --output-format jsonl
+# second terminal, same workspace
+wairu-next turn approval TURN_ID                          # private arguments and diff preview
+wairu-next turn decide TURN_ID REQUEST_ID allow --at SEQUENCE
+wairu-next turn decide TURN_ID REQUEST_ID deny --at SEQUENCE --reason "Add a depth limit first"
+```
+
+`--review-tools` cannot be combined with `--permission-mode deny-all`.
+
+### Answer a question the model asked
+
+Start with `--allow-questions`, then:
+
+```sh
+wairu-next turn question TURN_ID
+wairu-next turn answer TURN_ID QUESTION_ID --at REVISION --choice CHOICE_ID
+wairu-next turn answer TURN_ID QUESTION_ID --at REVISION --text "Use the 2D board"
+printf '%s' '{"text":"Use the 2D board"}' | wairu-next turn answer TURN_ID QUESTION_ID --at REVISION --answer-file -
+```
+
+### Correct the model mid-run
+
+Start with `--allow-steering`, then:
+
+```sh
+printf '%s\n' 'Cover the invalid-input case before finishing.' |
+  wairu-next turn steer TURN_ID - --at SEQUENCE
+```
+
+Corrections join the next model request. Up to eight per turn, 4,096 UTF-8
+bytes each. In the terminal use `/steer TEXT`.
+
+### Pause or stop a headless turn
+
+```sh
+wairu-next turn pause TURN_ID --at SEQUENCE     # original process exits 10 (paused)
+wairu-next --resume-turn TURN_ID                 # continue later
+wairu-next turn cancel TURN_ID --at SEQUENCE    # original process exits 130 (cancelled)
+```
+
+Both work even if the owning process already exited.
+
+### An interrupted shell command or MCP call left an unknown effect
+
+```sh
+wairu-next turn resolve-shell --help
+wairu-next turn resolve-mcp --help
+```
+
+Inspect the workspace, then attach what you observed so the turn can
+continue without repeating the effect.
+
+### Give up on the turn but keep the conversation
+
+```sh
+wairu-next turn archive TURN_ID --session SESSION_ID --at SEQUENCE
+```
+
+The interrupted turn stays in the journal, workspace edits stay on disk, and
+the conversation continues from the verified pre-turn history. In the
+terminal: `/archive-review`, then `/archive CURSOR`.
+
+## Exit codes that mean "look at the journal"
+
+| Exit | Meaning | First command |
+|---|---|---|
+| 1 + `unsettled` | Unknown provider outcome or other recoverable state | `turn recovery TURN_ID` |
+| 6 | Tools stalled on repeated work | `trace loops --turn TURN_ID` |
+| 8 | Incomplete answer | `turn usage TURN_ID --attempts` |
+| 9 | Required check did not pass | `turn show TURN_ID` |
+| 10 | Paused | `--resume-turn TURN_ID` |
+| 130 | Interrupted or cancelled | `turn recovery TURN_ID` |
+
+## Related
+
+- [Headless output and exit codes](../reference/headless-output.md)
+- [Inspect context and traces](inspect-context-and-traces.md)
+- USAGE sections: [Review one tool call](../../USAGE.md#review-one-tool-call-in-a-headless-run),
+  [Pause](../../USAGE.md#pause-a-recorded-headless-turn),
+  [Stop](../../USAGE.md#stop-a-recorded-headless-turn).

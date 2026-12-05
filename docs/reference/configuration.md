@@ -1,0 +1,114 @@
+# Configuration reference
+
+How Wairu finds settings, where it keeps data, and the settings most
+operators change. The full commented list lives in
+[`src/wairu/config/default_config.toml`](../../src/wairu/config/default_config.toml),
+which `wairu init` copies to your user profile. The
+[USAGE configuration reference](../../USAGE.md#configuration-reference)
+has the long per-section table.
+
+## Layers and precedence
+
+For the CLI scope, later layers win:
+
+1. Packaged defaults (`src/wairu/config/default_config.toml`).
+2. User profile `~/.config/wairu/config.toml`.
+3. Explicit profile from `--config PATH` or `WAIRU_CONFIG`.
+
+The `runtime` and `mcp` scopes use the explicit profile instead of the user
+file when one is supplied. Optional workspace preferences in
+`.wairu/config.toml` sit between the packaged defaults and the trusted file
+layers, and only when `[wairu.project] workspace_settings = true`. They are
+limited to a few display and context keys.
+
+```sh
+wairu config path                                   # files in play
+wairu config show                                   # effective values with sources
+wairu config explain wairu.protocol.max_tool_rounds # one key and its contributors
+wairu config snapshot --scope runtime               # safe JSON snapshot (secrets redacted)
+wairu config validate
+```
+
+`config snapshot` and `config show` redact credential-like keys (API keys,
+tokens, headers, env blocks).
+
+## Where Wairu keeps data
+
+| Path | Contents |
+|---|---|
+| `~/.config/wairu/config.toml` | User profile. |
+| `$XDG_DATA_HOME/wairu/` (default `~/.local/share/wairu/`) | Data home. |
+| `…/wairu/journal/` | Private journal: recorded turns, conversations, swarms, councils, budgets. Records are scoped to the resolved working directory. |
+| `…/wairu/logs/wairu.log` | Log file; always written. |
+| `…/wairu/state/fly_state.json` | Default Fly checkpoint. |
+| `WAIRU.md` in the project | Project context injected into sessions started there (`wairu init` creates it; never overwritten). |
+
+Run commands that inspect recorded work (`turn`, `session`, `swarm`,
+`council`, `budget`) **from the same workspace** that created the work.
+
+## Settings most people change
+
+```toml
+[wairu]
+default_provider = "openrouter"         # instance name from [llmcore.providers.*]
+default_model = "vendor/model-id"       # placeholder; use your provider's exact ID
+
+[wairu.interactive]
+record_turns = true                     # recoverable Lite conversations (wairu-next defaults to on)
+tui = true
+tui_backend = "avui"                    # or "textual"
+# theme = "terminal"                    # terminal, dark, light, high-contrast
+
+[wairu.protocol]
+tool_loop = "coding"                    # "legacy" = single tool round
+# max_tool_rounds = 5
+# max_output_tokens = 8192              # per call in new unbudgeted recorded Lite turns
+# tool_schema_budget = 2304
+# stream_idle_seconds = 90
+# interactive_questions = true
+# background_questions = true
+# offload_shell_feedback = true
+
+[wairu.council]
+max_output_tokens = 15000
+reasoning_tokens = 4096
+structured_ballots = false
+line_citations = false
+```
+
+Provider endpoints and their default models live under
+`[llmcore.providers.INSTANCE]`. The shipped `llmcore.default_provider` is
+`ollama` (local, keyless). See [Providers and secrets](../guides/providers-and-secrets.md).
+
+## Section index
+
+| Section | Controls |
+|---|---|
+| `[wairu]` | Default provider/model for Wairu, log level, data dir. |
+| `[wairu.interactive]` | Terminal: full-screen client, backend, theme, recording, trace capture. |
+| `[wairu.protocol]` | Lite tool loop: rounds, output limits, streaming, checks and checkpoints, questions, feedback offload. |
+| `[wairu.compaction]` | Headless history compaction watermarks (`headless_threshold_tokens`, `headless_threshold_bytes`, `keep_recent`). |
+| `[wairu.context]` | Prompt bounding for the Lite loop. |
+| `[wairu.autonomous]`, `[wairu.darwin]`, `[wairu.solver]` | Fly and engine behavior, Darwin headless limits. |
+| `[wairu.council]`, `[wairu.coordination]` | Council generation policy; limits for the in-chat Council tool. |
+| `[wairu.budget]` | Usage warnings. |
+| `[wairu.hooks]`, `[wairu.moderation]`, `[wairu.router]`, `[wairu.model_tiers]` | Tool hooks, moderation gateway, model routing. |
+| `[wairu.persona]`, `[wairu.personas.NAME]` | Personas and tool allowlists. |
+| `[wairu.grimoire]`, `[wairu.grimoire.skills]` | Grimoire runes, rituals, skills. |
+| `[wairu.memory]`, `[wairu.semantiscan]`, `[wairu.research]` | Optional memory, retrieval, research ingestion. |
+| `[wairu.mcp.servers.NAME]`, `[wairu.mcp.serve]` | MCP client servers and server exposure. |
+| `[wairu.daemon]`, `[wairu.transcript]` | Daemon paths, transcript export. |
+| `[llmcore.*]` | Passed to llmcore: providers, storage, embeddings, agents. |
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `WAIRU_CONFIG` | Same as `--config`. |
+| `XDG_DATA_HOME` | Moves the data home (must be absolute). |
+| Provider key variables, e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY` | Provider credentials. `wairu auth list INSTANCE` shows the variable each instance reads. |
+| `EDITOR` | Used by `wairu config edit`. |
+
+Wairu sets `HF_HUB_DISABLE_PROGRESS_BARS`, `TQDM_DISABLE`,
+`TOKENIZERS_PARALLELISM`, and `TRANSFORMERS_NO_ADVISORY_WARNINGS` with
+`setdefault` at startup; export your own value to override.

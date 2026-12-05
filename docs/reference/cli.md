@@ -1,0 +1,141 @@
+# CLI reference
+
+Command map for the `feature/wairu-next` branch. Each entry is checked
+against `src/wairu/cli/main.py` and the installed `--help` output. For the
+exact options of any command, run `wairu-next COMMAND [SUBCOMMAND] --help`.
+That output is authoritative if it differs from this page.
+
+## Entry points
+
+`pyproject.toml` installs three console scripts:
+
+| Script | What it is |
+|---|---|
+| `wairu` | The CLI with the profile's own defaults. |
+| `wairu-next` | The same CLI with recorded Lite turns by default in the interactive terminal, plus scoped workspace instructions, batched reads and AVUI when stdin and stdout are TTYs. It falls back to the classic terminal if AVUI is unavailable. Use `--record-turn` to record a headless turn. |
+| `wairu-preview-check` | Self-check for the pinned preview bundle ([deploy/README.md](../../deploy/README.md)). |
+
+Running either CLI with no subcommand and no `-p` starts the interactive
+terminal (same as `run`).
+
+## Global options
+
+Place these **before** any subcommand. Options in the second group apply only
+to headless mode (`-p`) unless noted.
+
+### General
+
+| Option | Meaning |
+|---|---|
+| `-v`, `--version` | Print the version and exit. |
+| `-c`, `--config PATH` | Profile file. Also read from `WAIRU_CONFIG`. |
+| `-V`, `--verbose` / `--debug` | Echo INFO / DEBUG logs to the console. The log file is always written. |
+| `--provider INSTANCE` | Configured provider instance for headless or bare launch. |
+| `--model MODEL` | Model ID or `INSTANCE:MODEL`. |
+| `--effort LEVEL` | Reasoning effort for a new direct route: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (provider support varies). |
+| `--route NAME` | Launch with a route saved by `/model save NAME`. |
+| `--key-from-dotenv FILE VARIABLE` | Use one literal dotenv value as the selected provider's key for this launch. |
+| `--engine lite\|darwin\|auto` | Execution engine. Lite is the default. |
+| `--continue` / `--resume SESSION_ID` (`--session`, `-S`) | Reopen the latest or a named recorded conversation. Use alone, or after `run`. |
+
+`--effort`, `--route`, `--key-from-dotenv`, `--max-tool-rounds`,
+`--tool-schema-budget`, and `--require-check` are rejected before a
+subcommand; put them after `run` instead.
+
+### Headless (`-p`)
+
+| Option | Meaning |
+|---|---|
+| `-p`, `--print PROMPT` | Run one agentic turn and exit. `-` reads the prompt from stdin; other piped stdin is appended to the prompt. |
+| `--output-format text\|json\|jsonl` | See [Headless output](headless-output.md). |
+| `--permission-mode default\|allow-low\|deny-all\|approve-all` | Policy for approval-gated tools. |
+| `--allowed-tools A,B` | Tools to auto-approve under `default`. |
+| `--record-turn` | Record a recoverable Lite coding turn; prints `Recorded coding turn ID` on stderr. |
+| `--resume-turn TURN_ID` | Continue a recorded turn. Takes the prompt from the journal. |
+| `--retry-provider-at CURSOR` | With `--resume-turn`, authorize one resend at the reviewed cursor. |
+| `--review-tools` [`--review-only TOOLS`] | Wait for an operator decision on gated calls (`wairu turn decide`). |
+| `--allow-questions` | Let the turn ask blocking questions (`wairu turn answer`). |
+| `--allow-steering` | Accept corrections from `wairu turn steer`. |
+| `--pin-task` | Keep the original task in every later model request. |
+| `--require-check COMMAND` | Require a successful recorded shell exit for this exact command. |
+| `--reserve-check-round`, `--check-tail-lines N`, `--check-timeout SECONDS` | Tune the required check. |
+| `--response-schema PATH` | Validate the answer against a JSON Schema (Draft 2020-12). |
+| `--max-tool-rounds N` | Tool-capable steps for new Lite turns. `0` disables tools. |
+| `--tool-schema-budget TOKENS` | Cap tool schema tokens; extra tools are found with `find_tools`. |
+| `--budget ID` [`--pool NAME`] | Workspace spending limit for a new recorded turn. |
+| `--swarm` | Give the turn a read-only reviewer swarm tool (`agent_swarm`). |
+| `--swarm-retry 'BATCH --generation G [--member N]'` | Recover a headless swarm on `--resume-turn`. |
+| `--council-preset PRESET` + `--council-budget ID` (or `--budget`) | Give the turn a private Council tool (`agent_council`). |
+| `--preview-context` [`--context-text`] | Estimate the opening request without sending it. |
+| `--trace-file PATH` and `--trace-context`, `--trace-draft`, `--trace-http`, `--trace-http-bodies MIN`, `--trace-workers`, `--trace-worker-http-bodies MIN` | Private trace capture. |
+| `--image PATH` | Attach a local image (vision model needed). |
+
+Flags that imply recording: `--require-check`, `--swarm`,
+`--council-preset`, `--pin-task`, `--allow-steering`, `--review-tools`,
+`--allow-questions`, `--trace-draft`.
+
+> **Gotcha.** At the top level `-p` means `--print`. Under `run`, `fly`,
+> `research`, and `daemon`, `-p` means `--provider`.
+
+## Commands
+
+### Work with the agent
+
+| Command | Purpose | Key options |
+|---|---|---|
+| `run` | Interactive terminal (AVUI, Textual, or classic REPL). | `-p/--provider`, `-m/--model`, `--effort`, `--route`, `--tui/--no-tui`, `--tui-backend avui\|textual`, `--persona`, `--engine`, `--record-turns/--no-record-turns`, `--resume-turn`, `--continue`, `--resume`, `--require-check`, `--response-schema`, `--budget`, `--trace-dir` |
+| `fly GOAL` | Autonomous goal loop. | `-n/--max-iterations` (10), `--max-hours` (24), `--max-cost` (10 USD), `--engine`, `--resume`, `--dry-run`, `--skip-unknown-effect ID`, `--persona` |
+| `research TOPIC` | Research preset of `fly` with citations. | `--depth shallow\|medium\|deep`, `-o/--output`, `--evidence-output`, `--retain-artifacts` |
+| `verify-research RECEIPT` | Offline check of a research evidence receipt. | `--expect SHA256`, `--source SHA256=FILE` |
+| `acp` | ACP v1 agent on stdio for editors. Needs the `acp` extra. | `--workspace DIR`, `--edit-handoff`, `--trace-dir` |
+| `goal ACTION` | Legacy goals, or verified conversation goals with `--session`. | `run AT --session S --rounds N --route R --budget B`, `watch --session S [--json]` |
+| `daemon ACTION` | Background service: `start`, `stop`, `pause`, `resume`, `status`, `logs`, `systemd`. | `--goal`, `--worktree-handoffs`, `--workflow-schedules` |
+
+### Inspect and recover recorded work
+
+| Command | Purpose | Notable subcommands |
+|---|---|---|
+| `turn` | Recorded coding turns. | `list`, `show TURN [--events]`, `watch TURN [--once] [--json]`, `recovery TURN [--json]`, `approval`, `decide TURN REQ allow\|deny --at N`, `question`, `answer TURN Q --at N`, `steer TURN TEXT --at N`, `pause`/`cancel TURN --at N`, `retry-provider TURN --at N`, `archive TURN --session S --at N`, `usage`, `diff`, `tools`, `attempts`, `output`, `artifacts`, `receipt`, `handoff`, `resolve-shell`, `resolve-mcp`, `text`, `attach`, `compare`, `clean-output` |
+| `session` | Recorded conversations in this checkout. | `list [--pending]`, `search`, `show`, `browse --socket`, `rename`, `usage`, `usage-history`, `tool-profile`, `export`, `fork TURN`, `inspect`, `migrate`, `import` |
+| `trace ACTION [PATH ...]` | Private trace captures. | `show`, `follow`, `context`, `diff`, `timeline`, `loops --turn`, `tools`, `explain`, `http`, `body`, `wire-*`, `find --where`, `metrics`, `note(s)`, `export --profile shareable -o FILE`, `prune-bodies` |
+| `todos` | Durable task list. | `--session ID` or `--turn ID` |
+| `status` | Config, providers, workspace, Fly checkpoint. | `--providers`, `--provider I`, `--check-provider I[:M] [--check-chat] [--check-tools]`, `--account I`, `--workspace`, `--fly`, `--json` |
+
+### Multi-model review (experimental surfaces)
+
+| Command | Purpose | Notable subcommands |
+|---|---|---|
+| `swarm` | Read-only (and optional worktree) reviewer batches. | `run`, `status`, `watch`, `attach`, `list`, `result`, `brief`, `recovery`, `resume`, `request-retry`, `stop`, `stop-worker`, `address`, `steer`, `broadcast`, `usage`, `timeline`, `reads`, `presets`, `roles`, `board`, `capacity` (40+ total; see `wairu-next swarm --help`) |
+| `council` | Operator-selected model council with a sealed memo. | `run`, `show`, `list`, `watch`, `timeline`, `resume`, `review`, `pause`, `memo`, `ballots`, `rank`, `diff`, `compare`, `usage`, `poll`, `polls`, `workgroup(s)`, `requests`, `presets`, `roles`, `sources`, `index-register`, `index-search`, `discuss`, `plan`, `inspect`, `reads` |
+| `budget` | Workspace USD budgets shared by turns, swarms and councils. | `create --usd N`, `extend`, `show ID [--attempts] [--by-workload] [--by-route]`, `list`, `quote`, `reconcile` |
+
+### Setup and integration
+
+| Command | Purpose |
+|---|---|
+| `init [--force]` | Write `~/.config/wairu/config.toml`, and `WAIRU.md` when the directory looks like a project. |
+| `config [show\|explain KEY\|snapshot\|edit\|validate\|path] [--scope cli\|runtime\|mcp]` | Inspect the layered configuration. |
+| `auth list [INSTANCE] [--json]`, `auth add INSTANCE [--env-file F --env-var V]`, `auth remove INSTANCE` | Provider credential sources and keyring entries. |
+| `model endpoints`, `model endpoint-profile` | Model catalog and upstream endpoint selection. |
+| `plugin [list\|info\|enable\|disable] [NAME]` | Built-in plugins. |
+| `mcp ACTION` | MCP client servers (`list`, `add`, `remove`, `enable`, `disable`, `test`, `resources`, `templates`, `prompts`) and `serve [--sse\|--http HOST:PORT] [--allow TOOL]`. Needs the `mcp` extra. |
+| `host [--read-only] [--socket PATH]` | Local companion protocol on stdio or an owner-private Unix socket. |
+| `web --socket PATH [--port N] [--control]` | Loopback browser companion for a running host. |
+| `lsp OPERATION FILE [LINE CHAR]` | Query a configured language server; prints JSON. |
+| `index`, `jobs`, `artifact`, `workflow`, `worktree`, `goal-waiver` | Code index, persistent jobs, verified artifacts, typed Grimoire workflows, Git worktree assignments, portable goal waivers. |
+
+## Commands that do not exist
+
+These names appear plausible but return a usage error (exit 2) on this
+branch: `acp serve` (use `acp`), `swarm show` (use `swarm status`), `swarm
+retry` (use `swarm resume` or `swarm request-retry`), `council retry` (use
+`council resume --retry-request`), `council export` (use `council memo`),
+`turn review` / `turn retry` (use `turn decide` / `turn retry-provider`), and
+top-level `usage`, `models`, `providers` (use `turn usage`/`session usage`,
+`model endpoints`, `status --providers`).
+
+## Related
+
+- [Headless output and exit codes](headless-output.md)
+- [Configuration reference](configuration.md)
+- [USAGE.md](../../USAGE.md) for the long-form narrative of each command.
