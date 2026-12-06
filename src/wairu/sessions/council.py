@@ -2061,9 +2061,10 @@ async def deliberate(
 
     def schedule_for(ordinal: int) -> MemberSchedule | None:
         if scheduler is not None:
+            check_pause = check_council_admission if live else None
             return scheduler.bind(
                 writer.id, generation, ordinal, time.time() + seat_seconds,
-                check_admission=check_council_admission if live else None,
+                check_admission=check_pause, check_waiting=check_pause,
             )
         return None
 

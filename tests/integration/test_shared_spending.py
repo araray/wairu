@@ -3111,6 +3111,72 @@ async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_rou
         await client.close()
 
 
+async def test_council_pause_withdraws_seat_queued_behind_its_own_round(pinned_routes, monkeypatch):
+    from threading import Event
+
+    from wairu.cli.commands.council import consult_options, pause_options
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    config, calls = pinned_routes
+    journal, workspace = default_journal(), str(config.parent)
+    RouteScheduler(journal, workspace).set_route_limit("kimi", "kimi-fixture", 1)
+    entered, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    pause_committed = Event()
+    calls.stream_workers = True
+    calls.hold_worker_stream = ("", entered, release)
+    loop = asyncio.get_running_loop()
+    read_wait = RouteScheduler.waits_in_generation
+
+    def confirm_wait(self, *args):
+        blocked = read_wait(self, *args)
+        if blocked and not pause_committed.is_set():
+            loop.call_soon_threadsafe(waiting.set)
+            assert pause_committed.wait(8)
+        return blocked
+
+    monkeypatch.setattr(RouteScheduler, "waits_in_generation", confirm_wait)
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+    session = SimpleNamespace(_llmcore=client, llmcore_session_id="review-owner",
+                              _require_grimoire_runtime=bundled_runtime)
+
+    def tickets():
+        with journal.transaction() as db:
+            return db.execute("SELECT * FROM swarm_slots WHERE provider='kimi' ORDER BY seq").fetchall()
+
+    run = asyncio.create_task(consult_options(
+        question_file=None, question="Which design is verifiable?", seat=[f"one={KIMI}", f"two={KIMI}"],
+        option=["A", "B"], seat_seconds=30, rounds=2, record=False, facilitator=None,
+        budget=create("0.0001"), swarm=None, member=[], session=session, guarded_stream=True,
+        review_between_rounds=True,
+    ))
+    try:
+        async with asyncio.timeout(12):
+            await entered.wait()
+            await waiting.wait()
+        active, queued = await asyncio.to_thread(tickets)
+        assert (active["state"], queued["state"]) == ("active", "queued")
+        assert (active["batch"], active["generation"]) == (queued["batch"], queued["generation"])
+        await pause_options(council_id=active["batch"], number=1, revision=1, seal=0, session=session)
+        pause_committed.set()
+        async with asyncio.timeout(3):
+            while [row["state"] for row in await asyncio.to_thread(tickets)] != ["active", "cancelled"]:
+                await asyncio.sleep(.025)
+        assert len(calls) == 1 and not run.done()
+        release.set()
+        paused = await asyncio.wait_for(run, 12)
+        assert paused["status"] == "paused" and not paused["unconfirmed"]
+        assert sorted(row["status"] for row in paused["late"]) == ["schedule_denied", "voted"]
+        assert len(calls) == 1
+    finally:
+        pause_committed.set()
+        release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await client.close()
+
+
 @pytest.mark.parametrize(
     ("interrupt", "reviewed", "live_pause"),
     [(False, False, False), (True, False, False), (True, True, False), (False, True, True)],

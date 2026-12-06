@@ -227,10 +227,12 @@ class RouteScheduler:
     def bind(
         self, batch: str, generation: int, member: int, deadline: float, *,
         check_admission: Callable[[Connection], None] | None = None,
+        check_waiting: Callable[[Connection], None] | None = None,
         shared_only: bool = False,
     ) -> MemberSchedule:
         return MemberSchedule(
-            self, batch, generation, member, deadline, check_admission=check_admission, shared_only=shared_only,
+            self, batch, generation, member, deadline, check_admission=check_admission,
+            check_waiting=check_waiting, shared_only=shared_only,
         )
 
     def _reap_dead(self, db, batches, now):
@@ -270,13 +272,16 @@ class RouteScheduler:
                     GROUP BY r.capacity""",
                     (token, self.workspace, provider, model, owner.batch, owner.generation),
                 ).fetchone()
+                # Keep lease recovery on the transactional path for other generations.
+                waiting = bool(blockers and not blockers["elsewhere"]
+                               and (blockers["older"] or blockers["active"] >= blockers["capacity"]))
+                if waiting and owner.check_waiting is not None:
+                    owner.check_waiting(db)
+                return waiting
         except OperationalError as exc:
             if not _is_contention(exc):
                 raise
             return False
-        # Keep lease recovery on the transactional path for other generations.
-        return bool(blockers and not blockers["elsewhere"]
-                    and (blockers["older"] or blockers["active"] >= blockers["capacity"]))
 
     def poll(self, token, owner, provider, model) -> float | None:
         """Return the wait in seconds or zero after atomically claiming a slot."""
@@ -535,6 +540,7 @@ class MemberSchedule:
     member: int
     deadline: float
     check_admission: Callable[[Connection], None] | None = None
+    check_waiting: Callable[[Connection], None] | None = None
     shared_only: bool = False
     track_dispatch: bool = False
 
