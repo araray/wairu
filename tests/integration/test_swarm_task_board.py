@@ -266,3 +266,119 @@ def test_shared_task_claim_survives_parent_process_loss(tmp_path, monkeypatch):
         cli("swarm", "board", "revoke", board, *options)
         frozen = cli("swarm", "board", "history", board, "--after", str(final["at"]), *options)
         assert frozen["revoked"] and [event["kind"] for event in frozen["events"]] == ["board.revoked"]
+
+
+def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+    from wairu.sessions.swarm_tasks import update_task
+    from wairu.spec_board import import_spec_board
+    from wairu.spec_swarm import SPEC_TASK_PREAMBLE
+    from wairu.specflow import SpecSettings
+
+    workspace = tmp_path / "project"
+    spec = workspace / "specs/001-example"
+    spec.mkdir(parents=True)
+    (workspace / ".specify").mkdir()
+    (workspace / ".specify/feature.json").write_text('{"feature_directory":"specs/001-example"}')
+    (spec / "spec.md").write_text("# Example\nOriginal requirement.\nUnrelated requirement.\n")
+    (spec / "tasks.md").write_text("- [ ] T001 Check the first requirement.\n- [ ] T002 Follow up.\n")
+    parent = "spec-owner"
+    journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
+    verified = []
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            tools = {row["function"]["name"]: row["function"]["parameters"] for row in body.get("tools", ())}
+
+            def feedback(call):
+                result = fixture.native_feedback(messages, call)
+                return result[-1][1] if len(result) == 2 else None
+
+            if fixture.TITLE in json.dumps(messages) and not tools:
+                return "Pinned board fixture"
+            if "agent_swarm" in tools:
+                assert "board_tasks" in tools["agent_swarm"]["properties"]
+                if feedback("fresh-swarm"):
+                    return "The pinned task is submitted."
+                if stale := feedback("stale-swarm"):
+                    assert "selected task changed" in stale
+                    call_id, list_id = "fresh-swarm", "list-new"
+                else:
+                    call_id, list_id = "stale-swarm", "list-old"
+                if not (listing := feedback(list_id)):
+                    return list_id, "team_task_board", {}
+                ready, blocked = json.loads(listing)["tasks"]
+                assert ready["ready"] and ready["spec_task"]["id"] == "T001"
+                assert not blocked["ready"] and blocked["blocked_by"] == ["T001"]
+                return call_id, "agent_swarm", {"description": "Review the selected board task",
+                    "prompt_template": "{{item}}", "board_tasks": [{"id": ready["id"], "expected_revision": ready["revision"]}]}
+            assert "team_task_update" in tools
+            if submitted := feedback("submit"):
+                assert json.loads(submitted)["task"]["state"] == "submitted"
+                return "Checked the original requirement. GOAL_COMPLETE"
+            if claimed := feedback("claim"):
+                assert json.loads(claimed)["task"]["revision"] == 4
+                return "submit", "team_task_update", {"id": "T001", "expected_revision": 4, "action": "submit",
+                                                       "report": "Checked the original requirement."}
+            if refused := feedback("other-task"):
+                assert "limited to its offered task T001" in refused
+                return "claim", "team_task_update", {"id": "T001", "expected_revision": 3, "action": "claim"}
+            prompt = next(row["content"] for row in messages if row["role"] == "user")
+            assert "Your offered board task is T001 at revision 3" in prompt
+            assert "Unrelated requirement" not in prompt and "New checkout text" not in prompt
+            packet = json.loads(prompt.split(SPEC_TASK_PREAMBLE, 1)[1])
+            assert packet["sources"][0]["lines"] == ["Original requirement."]
+            verified.append(packet["task"]["id"])
+            return "other-task", "team_task_list", {"id": "T002"}
+
+    with fixture.serve(script := Script()) as address:
+        env, flags = fixture.configure("wairu", tmp_path, address)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        board = import_spec_board(journal, workspace, SpecSettings(), "speckit", None, parent, [],
+                                  source=["T001=specs/001-example/spec.md:2-2"], depends=["T002=T001"])["board"]
+        (spec / "spec.md").write_text("# Example\nNew checkout text.\nUnrelated requirement.\n")
+        entry = Path(sys.executable).with_name("wairu")
+        config = flags[:2]
+        budget = run([entry, *config, "budget", "create", "--usd", "1", "--max-output-tokens", "384"],
+                     env=env, cwd=workspace, capture_output=True, check=True, timeout=30)
+        budget_id = json.loads(budget.stdout)["budget_id"]
+        command = [entry, *config, "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
+                   "--model", fixture.MODEL, "--record-turns", "--session", parent]
+        with Peer(command, env, workspace, 120, tmp_path / "native-board.log") as peer:
+            peer.terminal(b"Enter sends")
+            grant = shlex.join(["/swarm", "on", "--guarded-stream", "--budget", budget_id,
+                                "--route", f"deepseek/{fixture.MODEL}", "--board", board])
+            peer.send(f"{grant}\r".encode())
+            peer.terminal(b"Local swarm on.")
+            peer.send(b"Use the pinned board task to verify the requirement.\r")
+            peer.terminal(b"/allow 1")
+            update_task(journal, str(workspace), parent, board, "T001", 1, "dependencies", depends=[])
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"/allow 2")
+            assert journal.streams(str(workspace), "swarm") == []
+            peer.send(b"/allow 2\r")
+            peer.terminal(b"The pinned task is submitted.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+    assert not script.failures and verified == ["T001"], script.failures
+    [batch] = journal.streams(str(workspace), "swarm")
+    roster = read_swarm(journal, str(workspace), batch["id"])
+    assert roster["spec_board"]["tasks"][0]["revision"] == 2 and roster["state"] == "completed"
+    [turn] = journal.streams(str(workspace), "coding")
+    reviews = [row["body"]["review_arguments"] for row in journal.events(str(workspace), "coding", turn["id"])
+               if row["kind"] == "approval.requested"]
+    assert [row["board_tasks"][0]["expected_revision"] for row in reviews] == [1, 2]
+    assert all("Original requirement." in row["assignments"][0] for row in reviews)
+    [report, dependent] = read_board(journal, str(workspace), parent, board)["tasks"]
+    assert report["state"] == "submitted" and report["revision"] == 5
+    assert report["owner"]["worker_id"] == f"{batch['id']}/1" and dependent["blocked_by"] == ["T001"]

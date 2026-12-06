@@ -203,6 +203,12 @@ class SwarmReceipts(JournalWriter):
                         read_failed_draft_in(db, self.workspace, seal, pin, publisher=publisher)
             if kind == "batch.opened" and "parent_effect" in body:
                 require_parent_effect(db, self, body["parent_effect"], opened=body)
+            if kind == "batch.opened" and "spec_board" in body:
+                from wairu.spec_board import offer_spec_board_launch
+
+                if "board_tasks" not in body.get("parent_effect", {}):
+                    raise ValueError("Spec board offers require an approved native parent")
+                offer_spec_board_launch(self.journal, db, self.workspace, body["spec_board"], body, worktrees)
             if kind == "batch.opened" and body.get("operator_submission", {}).get("version") == 2:
                 from wairu.sessions.tower_missions import require_launch_admission
 
@@ -1003,6 +1009,7 @@ def read_swarm(
         )} if "peer_group" in opened else {}),
         **({"task_board": board} if board is not None else {}),
         **({"spec_board": operator["spec_board"]} if operator and "spec_board" in operator else {}),
+        **({"spec_board": opened["spec_board"]} if "spec_board" in opened else {}),
         "batch_id": batch,
         "session_id": opened["session_id"],
         "description": opened["description"],

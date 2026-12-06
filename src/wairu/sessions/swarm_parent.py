@@ -146,6 +146,7 @@ def swarm_effect(turn, step, call, batch=None):
         "call_id": call["id"],
         "arguments_sha256": contract_digest(call["arguments"]),
         "scope_sha256": contract_digest(turn.opened["swarm_scope"]),
+        **({"board_tasks": call["arguments"]["board_tasks"]} if "board_tasks" in call["arguments"] else {}),
     }
 
 
@@ -265,6 +266,16 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
                 raise ValueError("The nested peer root differs from its approved roster")
         if opened.get("task_board") != scope.get("task_board"):
             raise ValueError("Task board differs from the recorded parent grant")
+        if "board_tasks" in effect or "spec_board" in opened:
+            from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
+            from wairu.spec_board import board_task_selection, validate_board_launch
+
+            binding = opened.get("spec_board")
+            validate_board_launch(binding, len(opened["items"]))
+            if (scope.get("task_proposals") != SPEC_BOARD_TASKS or not scope.get("task_board")
+                    or (binding["id"], binding["parent"]) != (scope["task_board"]["id"], receipt.parent)
+                    or board_task_selection(binding) != effect.get("board_tasks")):
+                raise ValueError("The spec roster differs from the parent-approved board task revisions")
         if any(opened.get(field) != scope.get(field) for field in ("worker_preset", "worker_preset_routes")):
             raise ValueError("Worker preset differs from the recorded parent grant")
     return started["seq"]

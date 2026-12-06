@@ -3185,6 +3185,7 @@ class REPLSession:
                 runtime=self._require_grimoire_runtime(),
                 worker_capture=self._worker_trace_capture(),
                 worker_compaction_config=self._wairu_config_section("swarm_compaction"),
+                spec_config=self._wairu_config_section("spec_workflows"),
             )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:

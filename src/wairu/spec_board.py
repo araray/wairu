@@ -8,7 +8,7 @@ from wairu.sessions.journal import JournalConflict, UninitializedJournal, contra
 from wairu.sessions.swarm_task_proposals import _publish
 from wairu.sessions.swarm_tasks import (
     MAX_SUBJECT_BYTES, MAX_TASKS, PROTOCOL, _append_task, _at_revision, _blockers, _board_in, _project, _tasks_in,
-    open_board_in, task_fields, validate_binding, validate_task_additions,
+    append_assignment, open_board_in, task_fields, validate_binding, validate_task_additions,
 )
 from wairu.spec_swarm import prepare_spec_tasks, spec_task_prompt
 from wairu.specflow import SpecError
@@ -106,21 +106,21 @@ def import_spec_board(journal, cwd, settings, framework, item, parent, task_ids,
     return {**plan, "sha256": digest, "state": "published", "board_at": at, "published": written, "reused": reused}
 
 
-def _board_assignments_in(db, workspace, parent, board, task_ids):
-    _board_in(db, workspace, parent, board, active=True)
+def _board_assignments_in(db, workspace, parent, board, task_ids, *, board_keys=False):
+    head = _board_in(db, workspace, parent, board, active=True)
     tasks = _tasks_in(db, board)
     packets, pins = [], []
     for key in task_ids:
-        task = tasks.get(_board_key(key), {})
+        task = tasks.get(key if board_keys else _board_key(key), {})
         source = task.get("spec_task")
-        if not source or source["task"]["id"] != key:
+        if not source or (not board_keys and source["task"]["id"] != key):
             raise SpecError("invalid_assignment", f"{key} is not an imported specification task on this board.")
         if task["state"] != "pending" or task.get("offer") or _blockers(tasks, task):
             raise SpecError("task_unavailable", f"{key} must be ready and unclaimed, with no assignment offer.")
         packet = {name: value for name, value in source.items() if name != "initial_depends"}
         packets.append(packet)
-        pins.append({"task": key, "revision": task["revision"], "sha256": contract_digest(packet)})
-    return packets, {"id": board, "parent": parent, "tasks": pins}
+        pins.append({"task": source["task"]["id"], "revision": task["revision"], "sha256": contract_digest(packet)})
+    return packets, {"id": board, "parent": parent, "tasks": pins}, head, tasks
 
 
 def read_board_assignments(journal, workspace, parent, board, framework, task_ids, limit):
@@ -128,10 +128,42 @@ def read_board_assignments(journal, workspace, parent, board, framework, task_id
         raise SpecError("invalid_assignment", f"Choose 1 to {limit} distinct stock task IDs with --task.")
     with journal.transaction() as db:
         db.execute("BEGIN")
-        packets, binding = _board_assignments_in(db, workspace, parent, board, task_ids)
+        packets, binding, _, _ = _board_assignments_in(db, workspace, parent, board, task_ids)
     if {packet["framework"] for packet in packets} != {framework} or len({packet["item"] for packet in packets}) != 1:
         raise SpecError("invalid_assignment", "Select tasks from the same item in the named framework.")
     return packets, binding
+
+
+def _native_keys(selection):
+    if (not isinstance(selection, list) or not 1 <= len(selection) <= MAX_TASKS
+            or any(not isinstance(row, dict) or row.keys() != {"id", "expected_revision"}
+                   or not isinstance(row["id"], str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", row["id"])
+                   or type(row["expected_revision"]) is not int or row["expected_revision"] < 1 for row in selection)):
+        raise SpecError("invalid_assignment", "Choose board tasks with their IDs and expected revisions.")
+    keys = [row["id"] for row in selection]
+    if len(keys) != len(set(keys)):
+        raise SpecError("invalid_assignment", "Choose distinct board task IDs.")
+    return keys
+
+
+def board_task_selection(binding):
+    return [{"id": _board_key(pin["task"]), "expected_revision": pin["revision"]} for pin in binding["tasks"]]
+
+
+def read_native_board_assignments(journal, workspace, parent, board, selection):
+    keys = _native_keys(selection)
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        packets, binding, _, _ = _board_assignments_in(db, workspace, parent, board, keys, board_keys=True)
+    if board_task_selection(binding) != selection:
+        raise SpecError("plan_changed", "A selected task changed. Read team_task_board again.")
+    return packets, binding
+
+
+def native_board_prompts(packets, binding, worktrees):
+    return [spec_task_prompt(packet, writer=bool(worktrees and worktrees[i]),
+                             offer=(row["id"], row["expected_revision"] + 1))
+            for i, (packet, row) in enumerate(zip(packets, board_task_selection(binding), strict=True))]
 
 
 def validate_board_launch(binding, size):
@@ -149,14 +181,28 @@ def validate_board_launch(binding, size):
 
 
 def require_spec_board_launch(db, workspace, binding, opening, worktrees):
-    packets, observed = _board_assignments_in(db, workspace, binding["parent"], binding["id"],
-                                             [pin["task"] for pin in binding["tasks"]])
+    packets, observed, head, tasks = _board_assignments_in(db, workspace, binding["parent"], binding["id"],
+                                                          [pin["task"] for pin in binding["tasks"]])
     if observed != binding:
         raise SpecError("plan_changed", "A selected board task revision changed before swarm admission.")
-    assignments = [spec_task_prompt(packet, writer=bool(worktrees and worktrees[i]))
-                   for i, packet in enumerate(packets)]
+    if "spec_board" in opening:
+        assignments = native_board_prompts(packets, binding, worktrees)
+    else:
+        assignments = [spec_task_prompt(packet, writer=bool(worktrees and worktrees[i]))
+                       for i, packet in enumerate(packets)]
     if opening.get("prompt_template") != "{{item}}" or opening["items"] != assignments:
         raise SpecError("plan_changed", "The swarm assignments differ from the imported board tasks.")
+    return head, tasks
+
+
+def offer_spec_board_launch(journal, db, workspace, binding, opening, worktrees):
+    head, tasks = require_spec_board_launch(db, workspace, binding, opening, worktrees)
+    effect = opening["parent_effect"]
+    origin = {name: effect[name] for name in ("turn", "step", "call_id")}
+    for ordinal, row in enumerate(board_task_selection(binding), 1):
+        task = _at_revision(tasks, row["id"], row["expected_revision"])
+        task["offer"] = {"worker_id": f"{effect['batch']}/{ordinal}", "coordinator": origin}
+        head["at"] = append_assignment(journal, db, workspace, binding["parent"], head, task)
 
 
 def _reconciled_board_entry(db, workspace, parent, board, key, expected, receipt):

@@ -7003,12 +7003,18 @@ class ToolDispatcher:
                         continue
 
             proposed_arguments = _lexical_search_arguments(tool_def, call["arguments"])
+            swarm_review = None
             if name == "agent_swarm" and type(tool_source) is LocalSwarm:
                 try:
                     validate_tool_arguments(proposed_arguments, tool_argument_schema(tool_def), label=name,
                                             schema_limits=True, schema_fields=True)
-                    tool_source.review_proposal(proposed_arguments)
-                except ValueError as exc:
+                    if "board_tasks" in proposed_arguments and (
+                            not receipts or not receipts.interactive or not receipts.step_scoped
+                            or not receipts.opened.get("swarm_scope")
+                            or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                        raise ValueError("Board-backed Swarm assignments require a recorded Lite conversation without tool hooks.")
+                    swarm_review = await asyncio.to_thread(tool_source.review_proposal, proposed_arguments)
+                except (ValueError, OSError, sqlite3.Error) as exc:
                     message = str(exc)
                     if isinstance(exc, _ArgumentSchemaError):
                         missing = [".".join(map(str, item["path"])) for item in exc.violations
@@ -7209,6 +7215,8 @@ class ToolDispatcher:
                     )
                 if council_review is not None:
                     context.review_arguments = council_review
+                if swarm_review is not None:
+                    context.review_arguments = swarm_review
                 preview = context.preview
                 if index_launch is not None:
                     context.review_arguments = index_review["index_job"]["arguments"]
@@ -7276,6 +7284,7 @@ class ToolDispatcher:
                         call, step, preview,
                         lambda: self._request_approval(tool_def, call["arguments"], context),
                         workspace_edits=workspace_edits, shell_profile=shell_profile, context=context,
+                        **({"review_arguments": swarm_review} if swarm_review is not None else {}),
                         **review_binding,
                     )
                 elif (receipts and receipts.step_scoped and tool_source is None

@@ -13257,6 +13257,15 @@ selected board revisions and writers require current matching specs.
 The worker receives the saved excerpts in its opening assignment. The
 batch is available under `wairu swarm status BATCH` after the board advances.
 
+In a recorded Lite conversation, enroll the imported board with
+`/swarm on --board BOARD --budget BUDGET --guarded-stream --route INSTANCE:MODEL`.
+Ask Wairu to use a ready spec task by ID. It can read `team_task_board`
+and propose `agent_swarm` with `board_tasks` and their current revisions.
+Approval shows the exact assignments. Wairu opens the batch and offers
+each task to the corresponding worker together. Workers can claim and
+submit their assigned task with `team_task_update`. An outstanding offer
+can be withdrawn from the board if the worker leaves it unclaimed.
+
 Review a verified writer draft with Council before integrating it.
 
 ```sh

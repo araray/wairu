@@ -210,6 +210,7 @@ class LocalSwarm:
         runtime=None,
         worker_capture=None,
         worker_compaction_config=None,
+        spec_config=None,
         worktree_catalog_digest=None,
         on_batch_receipt=None,
         on_worker_receipt=None,
@@ -219,6 +220,7 @@ class LocalSwarm:
         self._on_batch_receipt = on_batch_receipt
         self._on_worker_receipt = on_worker_receipt
         self._worker_compaction_config = worker_compaction_config or {}
+        self._spec_config = spec_config or {}
         self._worktree_catalog_digest = worktree_catalog_digest
         self.worker_compaction = None
         self.member_timeout_seconds: int | None = None
@@ -318,6 +320,7 @@ class LocalSwarm:
         member_timeout_seconds: int | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
+        from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
 
         if member_timeout_seconds is not None:
             check_member_timeout(member_timeout_seconds)
@@ -469,6 +472,18 @@ class LocalSwarm:
             description += f" Each reviewer has an operator-set time limit of {self.member_timeout_seconds} seconds."
         if self.task_board:
             description += f" Workers can claim and submit tasks on the enrolled board {self.task_board['id']}."
+        if self.task_proposals == SPEC_BOARD_TASKS:
+            description += " Use board_tasks with imported IDs and revisions from team_task_board for pinned assignments."
+            properties["board_tasks"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
+                "items": {"type": "object", "additionalProperties": False, "required": ["id", "expected_revision"],
+                          "properties": {"id": {"type": "string", "pattern": r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"},
+                                         "expected_revision": {"type": "integer", "minimum": 1}}},
+                "description": "One ready imported task per worker. Omit items, resume_agent_ids and fork. "
+                               "Omit prompt_template or use the literal {{item}}.",
+            }
+        else:
+            properties.pop("board_tasks", None)
         if self.worktree_grants:
             description += " Assign a granted worktree to a fresh item to authorize scoped file edits."
             properties["member_worktrees"] = {
@@ -493,6 +508,8 @@ class LocalSwarm:
             self._tool.parameters["required"] = ["description", "prompt_template", "items"]
             properties["items"]["minItems"] = 2
             properties.pop("resume_agent_ids", None)
+        if "board_tasks" in properties:
+            self._tool.parameters["required"] = ["description"]
         self.role_grants = tuple(pins.values()) if enabled else ()
         if self.role_grants and not profiles:
             properties["role"] = {
@@ -886,12 +903,50 @@ class LocalSwarm:
         if self.recorded_scope() != scope:
             raise ValueError("The recorded swarm grant changed")
 
-    @staticmethod
-    def review_proposal(arguments: dict[str, Any]) -> None:
+    def _board_launch(self, selection, *, description, template, items, continuations, fork, worktrees):
+        from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
+        from wairu.spec_board import native_board_prompts, read_native_board_assignments
+        from wairu.spec_swarm import require_current_board_writers, require_spec_prompt_sizes
+        from wairu.specflow import SpecSettings
+
+        if not self.task_board or self.task_proposals != SPEC_BOARD_TASKS:
+            raise ValueError("Enable an imported specification board in a recorded Lite conversation.")
+        if (items is not _OMITTED or template not in (None, ITEM) or continuations is not _OMITTED or fork is not False
+                or not isinstance(description, str) or not description.strip()):
+            raise ValueError("Use board_tasks with a description for fresh workers receiving their own board assignments.")
+        root = Path.cwd().resolve()
+        packets, binding = read_native_board_assignments(self.journal, str(root), self.dispatcher.session_id,
+                                                         self.task_board["id"], selection)
+        framework, item = packets[0]["framework"], packets[0]["item"]
+        if any((packet["framework"], packet["item"]) != (framework, item) for packet in packets):
+            raise ValueError("Select board tasks from the same specification item.")
+        assignments = [] if worktrees is _OMITTED else worktrees
+        if worktrees is not _OMITTED and (not isinstance(assignments, list) or len(assignments) != len(packets)
+                                         or any(value is not None and value not in self.worktree_grants for value in assignments)):
+            raise ValueError("Use one granted worktree ID or null per selected board task.")
+        settings = SpecSettings.from_config({"spec_workflows": self._spec_config})
+        if not settings.enabled:
+            raise ValueError("Enable Wairu's specification workflows for board-backed workers.")
+        writers = [packet["task"]["id"] for packet, assignment in zip(packets, assignments) if assignment]
+        if writers:
+            require_current_board_writers(root, settings, framework, packets, writers)
+        prompts = native_board_prompts(packets, binding, assignments)
+        require_spec_prompt_sizes(settings, prompts)
+        return binding, prompts
+
+    def review_proposal(self, arguments: dict[str, Any]) -> dict | None:
         """Check fresh and continued inputs before asking the owner to approve."""
+        if "board_tasks" in arguments:
+            binding, prompts = self._board_launch(
+                arguments["board_tasks"], description=arguments.get("description"), template=arguments.get("prompt_template"),
+                items=arguments.get("items", _OMITTED), continuations=arguments.get("resume_agent_ids", _OMITTED),
+                fork=arguments.get("fork", False), worktrees=arguments.get("member_worktrees", _OMITTED),
+            )
+            return {**arguments, "board": binding["id"], "assignments": prompts}
         _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
                        arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
                        minimum=1)
+        return None
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
         if not self.enabled:
@@ -1255,6 +1310,7 @@ class LocalSwarm:
         member_timeout_seconds: int | None = None,
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
+        board_tasks: object = _OMITTED,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -1300,8 +1356,17 @@ class LocalSwarm:
             return {"ok": False, "error": "Task boards require an approved swarm call from the recorded parent"}
         if nested_limit and (_parent_effect is None or workflow_review or nested_parent or goal_round):
             return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
+        spec_board = None
         try:
-            solo_allowed = _operator_submission is not None or goal_round or nested_parent or (
+            if board_tasks is not _OMITTED:
+                if not task_board or not _parent_effect or _parent_effect.get("board_tasks") != board_tasks:
+                    raise ValueError("An approved recorded parent must select the exact board tasks.")
+                spec_board, items = await asyncio.to_thread(
+                    self._board_launch, board_tasks, description=description, template=prompt_template,
+                    items=items, continuations=resume_agent_ids, fork=fork, worktrees=member_worktrees,
+                )
+                prompt_template = ITEM
+            solo_allowed = spec_board is not None or _operator_submission is not None or goal_round or nested_parent or (
                 workflow_review and workflow_review.get("discovery")
             )
             items, prompts, requests = _review_inputs(
@@ -1814,6 +1879,7 @@ class LocalSwarm:
                         **({"peer_group": group} if group else {}),
                         **({"peer_broadcast": PEER_BROADCAST_VERSION} if group else {}),
                         **({"task_board": task_board} if task_board else {}),
+                        **({"spec_board": spec_board} if spec_board is not None else {}),
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"wake_ancestry": wake_scope} if wake_scope else {}),

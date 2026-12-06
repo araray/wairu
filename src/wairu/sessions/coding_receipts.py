@@ -176,7 +176,7 @@ from wairu.sessions.tool_outcomes import (
     OPERATOR_DENIAL_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_OUTPUT_LIMIT_POLICIES, WORKER_SYNTHESIS_POLICIES,
     allow_tool_proposal_repair, compact_search_feedback, cycle_round, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, normalize_denial_reason, output_limited_answer, shell_result_summary, stalled_tool_response,
-    repeated_failure_cycle, successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok,
+    repeated_failure_cycle, successful_shell_feedback, tool_error_summary, tool_failure,
     valid_local_text_result, valid_tool_proposal_issue,
     worker_synthesis_signal,
 )
@@ -3899,9 +3899,10 @@ class CodingReceipts(JournalWriter):
 
     async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
                                    swarm_job=None, swarm_message=None, workspace_edits=False, shell_profile=None,
-                                   context=None) -> bool:
+                                   context=None, review_arguments=None) -> bool:
         request, saved = await self._offer_approval(call, step, preview, index_job=index_job, managed_job=managed_job,
-                                                    swarm_job=swarm_job, swarm_message=swarm_message)
+                                                    swarm_job=swarm_job, swarm_message=swarm_message,
+                                                    review_arguments=review_arguments)
         key = self.call_key(step, call["id"])
         if key in self.approvals:
             return self.approvals[key]["approved"]

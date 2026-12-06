@@ -24,8 +24,9 @@ from wairu.sessions.swarm_tasks import (
     validate_task_additions,
 )
 
-PROTOCOL = 3
-SUPPORTED_PROTOCOLS = (1, 2, PROTOCOL)
+SPEC_BOARD_TASKS = 4
+PROTOCOL = SPEC_BOARD_TASKS
+SUPPORTED_PROTOCOLS = (1, 2, 3, PROTOCOL)
 _PROPOSAL_VERSION = 1
 _CATEGORY = "swarm-task-proposals"
 _ID = re.compile(r"[a-f0-9]{32}")
@@ -77,7 +78,7 @@ ASSIGN_TASK = ToolDefinition(
 
 
 def lead_tools(version):
-    if version == 3:
+    if version in (3, SPEC_BOARD_TASKS):
         return (LEAD_BOARD, PROPOSE_TASKS, CREATE_TASKS, ASSIGN_TASK)
     if version == 2:
         return (LEAD_BOARD, PROPOSE_TASKS, CREATE_TASKS)
@@ -134,14 +135,19 @@ def _prepare(db, workspace, parent, board, arguments):
             "plan": _pin_plan(db, workspace, parent, arguments, tasks)}
 
 
-def _lead_view(db, workspace, parent, board, *, assignments):
+def _lead_view(db, workspace, parent, board, *, version):
     head = _board_in(db, workspace, parent, board)
     tasks = _tasks_in(db, board)
     fields = ("id", "subject", "depends", "state", "revision")
-    if assignments:
+    if version >= 3:
         fields += ("offer", "ready", "blocked_by")
-    rows = [{key: task[key] for key in fields if key in task}
-            for task in (_project(tasks, row) for row in tasks.values())]
+    rows = []
+    for task in tasks.values():
+        current = _project(tasks, task)
+        row = {key: current[key] for key in fields if key in current}
+        if version >= SPEC_BOARD_TASKS and (source := task.get("spec_task")):
+            row["spec_task"] = {"id": source["task"]["id"], "framework": source["framework"], "item": source["item"]}
+        rows.append(row)
     return {**head, "tasks": rows, "approved_plan": accepted_criteria_in(db, workspace, parent)}
 
 
@@ -181,7 +187,7 @@ async def record_lead_call(receipts, step, call, definition):
                 return _prepare(db, workspace, parent, board, arguments)
             if arguments:
                 raise ValueError("team_task_board takes no arguments")
-            return _lead_view(db, workspace, parent, board, assignments=version >= 3)
+            return _lead_view(db, workspace, parent, board, version=version)
 
     captured = await asyncio.to_thread(read)
     proposal = None

@@ -235,7 +235,7 @@ def append_assignment(journal, db, workspace, parent, head, task):
                    OR (json_extract(NEW.body,'$.state')!='pending' AND json_type(NEW.body,'$.offer') IS NOT NULL)))
         BEGIN SELECT RAISE(ABORT,'Task assignment requires an offer-aware Wairu worker'); END""")
     action = "offer" if "offer" in task else "withdraw"
-    _append_task(journal, db, workspace, parent, head, task, f"assignment/{action}/{task['id']}/{task['revision']}")
+    return _append_task(journal, db, workspace, parent, head, task, f"assignment/{action}/{task['id']}/{task['revision']}")
 
 
 def assign_task(journal, workspace, parent, board, key, expected, worker_id):
@@ -359,10 +359,15 @@ def _worker_in(db, worker, *, active):
         raise JournalConflict("This worker position was superseded")
     binding = worker.task_board
     validate_binding(binding)
+    assigned = None
+    if spec_board := manifest.get("spec_board"):
+        from wairu.spec_board import board_task_selection
+
+        assigned = board_task_selection(spec_board)[worker.member - 1]["id"]
     return _board_in(db, worker.workspace, worker.parent, binding["id"], active=active), {
         "worker_id": identity, "batch": worker.batch, "member": worker.member,
         "generation": worker.generation, "origin": worker.origin,
-    }
+    }, assigned
 
 
 def _worker_change(tasks, arguments, position, invocation):
@@ -394,7 +399,7 @@ def _worker_change(tasks, arguments, position, invocation):
     return task
 
 
-def _worker_list(head, tasks, arguments, worker_id):
+def _worker_list(head, tasks, arguments, worker_id, *, assigned=None):
     if (not isinstance(arguments, dict) or arguments.keys() - {"id", "ready"}
         or ("ready" in arguments and type(arguments["ready"]) is not bool)
         or ("id" in arguments and "ready" in arguments)):
@@ -407,6 +412,8 @@ def _worker_list(head, tasks, arguments, worker_id):
         return {**head, "task": _project(tasks, tasks[key], worker_id)}
     rows = []
     for task in tasks.values():
+        if assigned is not None and task["id"] != assigned:
+            continue
         item = _project(tasks, task, worker_id)
         if not arguments.get("ready") or item["ready"]:
             rows.append({key: value for key, value in item.items() if key in {
@@ -425,15 +432,21 @@ async def record_board_call(turn, step, call, definition):
     if not any(saved == call for saved in proposal["calls"]) or call["name"] != definition.name:
         raise ValueError("The task tool differs from its recorded native proposal")
 
+    def scope(db):
+        head, position, assigned = _worker_in(db, worker, active=write)
+        if assigned is not None and isinstance(arguments, dict) and arguments.get("id", assigned) != assigned:
+            raise ValueError(f"This worker's board access is limited to its offered task {assigned}.")
+        return head, position, assigned
+
     def prepare():
         with journal.transaction() as db:
             db.execute("BEGIN")
-            head, position = _worker_in(db, worker, active=write)
+            head, position, assigned = scope(db)
             tasks = _tasks_in(db, head["id"])
             if write:
                 change = _worker_change(tasks, arguments, position, invocation)
                 return {"board": head["id"], "task": _project(tasks, change)}, change
-            return _worker_list(head, tasks, arguments, position["worker_id"]), None
+            return _worker_list(head, tasks, arguments, position["worker_id"], assigned=assigned), None
 
     payload, change = await asyncio.to_thread(prepare)
     worktree = None
@@ -442,7 +455,7 @@ async def record_board_call(turn, step, call, definition):
         change["submission"]["worktree"] = worktree
 
     def admit(db):
-        head, position = _worker_in(db, worker, active=write)
+        head, position, _ = scope(db)
         turn.check_spend(BudgetLedger(journal, worker.workspace), proposal["spend"], db=db)
         if write:
             tasks = _tasks_in(db, head["id"])
