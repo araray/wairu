@@ -19,6 +19,7 @@ SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_SYNTHESIS = "saved_synthesis"
 SAVED_READ_CHECK = "saved_read_check"
 SAVED_FINDING_CHECK = "saved_finding_check"
+SAVED_DRAFT_CHECK = "saved_draft_check"
 WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
 WORKER_FEEDBACK_PENDING = "worker_feedback_pending"
 WORKER_REPLY_PENDING = "worker_reply_pending"
@@ -117,6 +118,8 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 def needs_replay_authority(member):
     if (member.get("result") or {}).get("timed_out") is True:
         return True
+    if member.get("dispatch_state") == SAVED_DRAFT_CHECK:
+        return False
     if (member["state"] == "started"
             and member.get("dispatch_state") not in {
                 "before_first_request", SAVED_TOOL_REQUEST, SAVED_SYNTHESIS, SAVED_READ_CHECK, SAVED_FINDING_CHECK,

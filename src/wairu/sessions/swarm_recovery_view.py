@@ -8,6 +8,7 @@ from uuid import UUID
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_DRAFT_CHECK,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
@@ -69,6 +70,9 @@ def _worker_action(roster, member):
     ):
         action = "resume"
         reason = "Resume from the saved reply with a turn to collect the missing required reads."
+    elif member.get("dispatch_state") == SAVED_DRAFT_CHECK:
+        action = "resume"
+        reason = "The model reply is settled. Resume the isolated draft check and deliver its feedback."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."

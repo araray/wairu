@@ -567,7 +567,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
-@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch", "resume", "target-advanced"])
+@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked"])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
@@ -584,10 +584,11 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "commit", "-qm", "base")
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
-    check_base = case in {"base", "watch", "target-advanced"}
+    check_base = case in {"base", "watch", "target-advanced", "draft-blocked"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     limit = 1 if case == "follow" else 2
     count = tmp_path / "check-count.txt"
+    reading, release_read = threading.Event(), threading.Event()
     secret = "sk-" + "fixture_base_check_secret_1234567890"
     gate_script = (
         f"check_number = len(Path({str(count)!r}).read_text().splitlines())\n"
@@ -634,6 +635,9 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     assert self.base_check["counters"] == {"faults_rejected": 0}
                     assert "[REDACTED]" in self.base_check["stderr"]
                     assert count.read_text().splitlines() == ["checked"]
+                if case == "draft-blocked":
+                    reading.set()
+                    assert release_read.wait(20)
                 return "read", "read_file_lines", {"path": "source.txt"}
             if step == 1:
                 read = json.loads(fixture.native_feedback(messages, "read")[-1][1])
@@ -791,6 +795,47 @@ main()
             trace = run("swarm", "timeline", started["batch_id"])
             [entry] = [row for row in trace["worker_events"] if "base_check" in row]
             assert entry["base_check"]["run"] == script.base_check["run"] and entry["base_check"]["state"] == "failed"
+        elif case == "draft-blocked":
+            blocked_check = """
+from wairu.cli.main import main
+from wairu.sessions import swarm_draft_checks as checks
+
+original = checks._check_round
+def block_draft(turn, step, *args, **kwargs):
+    if step == 1:
+        raise ValueError("fixture interrupted local draft check")
+    return original(turn, step, *args, **kwargs)
+
+checks._check_round = block_draft
+main()
+"""
+            journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(fixture.invoke, sys.executable,
+                                      ["-B", "-c", blocked_check, *flags[:2], *request], env, origin, 45)
+                try:
+                    assert reading.wait(20)
+                    [active] = run("swarm", "list")
+                    batch = active["id"]
+                    parent = read_swarm(journal, str(origin), batch)["session_id"]
+                    run("swarm", "steer", batch, "Keep the pinned verifier.", "--member", "1",
+                        "--generation", "1", "--parent", parent)
+                finally:
+                    release_read.set()
+                code, expired, output, error = pending.result(timeout=45)
+            assert code == 0 and not expired and not script.failures, (error, output, script.failures)
+            stopped = json.loads(output)
+            [member] = stopped["members"]
+            assert member["result"]["recovery_state"] == "draft_check_unavailable"
+            assert member["messages"][0]["state"] == "delivered"
+            assert len(script.requests) == 2 and count.read_text().splitlines() == ["checked"]
+            recovery = run("swarm", "recovery", batch)
+            assert recovery["workers"][0]["retry_unknown"] is False
+            assert "draft check" in recovery["workers"][0]["reason"]
+            started = run("swarm", "resume", batch, "--generation", "1", "--member", "1",
+                          "--at", str(recovery["through_seq"]))
+            assert len(script.requests) == 3
+            assert (checkout / "source.txt").read_text() == "verified\n"
         elif case == "resume":
             interrupted = run(*request)
             [member] = interrupted["members"]

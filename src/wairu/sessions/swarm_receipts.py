@@ -39,6 +39,7 @@ from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
+    SAVED_DRAFT_CHECK,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
@@ -529,6 +530,55 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 member["dispatch_state"] = boundary
 
 
+def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_count):
+    candidates = [
+        member for member in members
+        if member["state"] == "failed" and member.get("worktree")
+        and member["result"].get("recovery_state") == "draft_check_unavailable"
+    ]
+    if not candidates:
+        return
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        for member in candidates:
+            ordinal = member["ordinal"]
+            result = member["result"]
+            iterations = result.get("iterations")
+            if type(iterations) is not int or iterations <= 0:
+                continue
+            worker = RecordedWorker(
+                journal, workspace, opened["session_id"], batch, ordinal,
+                member.get("generation", 1), member["stream_origin"], None, None,
+                forked=bool(opened.get("fork")) or ordinal <= source_count,
+            )
+            if result.get("session_id") != worker.session:
+                continue
+            turn = worker.turn_id(iterations - 1)
+            saved = db.execute(
+                """SELECT 1 FROM streams s JOIN events tail ON tail.stream=s.id AND tail.seq=s.tail
+                   WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn' AND s.id=?
+                     AND tail.kind='recovery.blocked' AND json_extract(tail.body,'$.state')=?
+                     AND NOT EXISTS(SELECT 1 FROM streams WHERE id=?)""",
+                (workspace, worker.parent, turn, "draft_check_unavailable", worker.turn_id(iterations)),
+            ).fetchone()
+            if not saved:
+                continue
+            attempts = db.execute(
+                """SELECT kind, seq, json_extract(body,'$.step') AS step,
+                          json_extract(body,'$.attempt_sequence') AS original
+                   FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.settled','attempt.reconciled')
+                   ORDER BY seq""",
+                (turn,),
+            ).fetchall()
+            if len(attempts) % 2 == 0 and all(
+                start["kind"] == "attempt.started" and reply["kind"] in {"attempt.settled", "attempt.reconciled"}
+                and start["step"] == reply["step"]
+                and (reply["kind"] == "attempt.settled" or reply["original"] == start["seq"])
+                for start, reply in zip(attempts[::2], attempts[1::2], strict=True)
+            ):
+                member["dispatch_state"] = SAVED_DRAFT_CHECK
+
+
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:
     marker = body.get("guarded_peer_effects")
     has_peers = bool(body.get("peer_messages") or body.get("peer_group"))
@@ -812,6 +862,8 @@ def read_swarm(
         _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
     if checkpoint:
         _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction)
+        if operator:
+            _mark_saved_draft_checks(journal, workspace, batch, opened, members, len(sources))
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
         accepts_messages = state == "open"
