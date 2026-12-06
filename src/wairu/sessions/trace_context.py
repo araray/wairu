@@ -804,6 +804,13 @@ def preparation_source_delta(before, after):
             if after.get(key, 0) != before.get(key, 0)}
 
 
+def preparation_truncated_input(observed, changes=()):
+    """Interpret older llmcore observations using their typed preparation evidence."""
+    if observed is True and changes and all(action in _HANDOFF_SOURCES for action, _, _ in changes):
+        return False
+    return observed
+
+
 def context_packing_rows(packing):
     rows = []
     if budget := packing.get("estimated_budget"):
@@ -812,9 +819,11 @@ def context_packing_rows(packing):
             headroom = budget["available_context_tokens"] - budget["final_token_count"]
             values.append(f"headroom {headroom:,}")
         rows.append(("Estimated context tokens", " · ".join(values)))
-    if "truncation_observed" in packing:
-        rows.append(("Preparation truncated input", "Yes" if packing["truncation_observed"] else "No"))
-    if preparation := packing.get("preparation"):
+    preparation = packing.get("preparation") or {}
+    truncated = preparation_truncated_input(packing.get("truncation_observed"), preparation.get("changes"))
+    if truncated is not None:
+        rows.append(("Preparation truncated input", "Yes" if truncated else "No"))
+    if preparation:
         if sources := preparation["source_counts"]:
             rows.append(("Prepared message sources", " · ".join(
                 f"{_SOURCE_LABELS[key]} {count:,}" for key, count in sources.items()

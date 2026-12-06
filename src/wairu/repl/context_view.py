@@ -2,6 +2,8 @@
 
 from collections import Counter
 
+from wairu.sessions.trace_context import preparation_truncated_input
+
 
 def _route_label(provider, instance, model):
     provider = provider or "unknown provider"
@@ -39,7 +41,7 @@ def format_saved_context(details, observed_at):
     route = _route_label(details["provider"], details.get("configured_instance"), details["model"])
     rows = [f"Saved context · local estimate · {route}", f"Observed {observed_at}", _window_row(details)]
     if details["context_truncation_applied"]:
-        rows.append("Context was shortened to fit the message budget")
+        rows.append("The saved preparation reports context shortening")
     rows.append("Use /context DRAFT to preview the next prompt or /context --text DRAFT for excerpts.")
     rows.append("Use /context --recovery to inspect recorded context decisions.")
     return "\n".join(rows)
@@ -129,7 +131,9 @@ def _context_fit(details):
     remaining = details["available_context_tokens"] - details["final_token_count"]
     if remaining < 0:
         return f"Local · Window {details['max_context_length']:,} · {-remaining:,} tokens over budget"
-    history = "context shortened" if details.get("context_truncation_applied") else "context fits"
+    evidence = details.get("preparation_evidence") or {}
+    shortened = preparation_truncated_input(details.get("context_truncation_applied"), evidence.get("changes"))
+    history = "context shortened" if shortened else "context fits"
     return f"Local · Window {details['max_context_length']:,} · {remaining:,} tokens left · {history}"
 
 
@@ -243,8 +247,8 @@ def _context_rows(details, *, preview):
         rows.append("Sources · " + ", ".join(f"{count} {source}" for source, count in sources.items()))
     for action, source, count in evidence.get("changes", ()):
         rows.append(f"{action.replace('_', ' ').capitalize()} · {count} {source}")
-    if details.get("context_truncation_applied"):
-        rows.append("Context was shortened to fit the message budget")
+    if preparation_truncated_input(details.get("context_truncation_applied"), evidence.get("changes")):
+        rows.append("Context was shortened during preparation")
     return rows
 
 

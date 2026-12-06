@@ -9,7 +9,9 @@ from typer.testing import CliRunner
 from wairu.sessions import trace
 from wairu.sessions.trace import inspect_trace, inspect_trace_command
 from wairu.sessions.trace_ancestry import inspect_ancestry
-from wairu.sessions.trace_context import compare_contexts, context_progression, format_context_diff, validate_manifest
+from wairu.sessions.trace_context import (
+    compare_contexts, context_packing_rows, context_progression, format_context_diff, validate_manifest,
+)
 
 
 def manifest(messages, tools, *, total=None, omitted=None, budget=None, truncated=None):
@@ -134,6 +136,24 @@ def test_compare_equal_messages_with_different_assembly_sources():
     after["preparation"]["positions"] = ["private-path"]
     with pytest.raises(ValueError, match="Invalid context preparation coverage"):
         validate_manifest(after)
+
+
+def test_packing_distinguishes_legacy_handoff_flags_from_actual_truncation():
+    packing = {"truncation_observed": True,
+               "preparation": {"source_counts": {"compacted_history": 1, "compacted_active_history": 1},
+                               "changes": [["history_handoff", "history", 7],
+                                           ["active_history_handoff", "tool_exchange", 2]]}}
+    rows = context_packing_rows(packing)
+    assert ("Preparation truncated input", "No") in rows
+    assert ("Context packing", "Replaced by active-turn handoff · 2 messages · native tool exchange") in rows
+    assert packing["truncation_observed"] is True
+
+    packing["preparation"]["changes"].append(["late_budget", "retrieval", 1])
+    assert ("Preparation truncated input", "Yes") in context_packing_rows(packing)
+    assert context_packing_rows({"truncation_observed": True}) == [("Preparation truncated input", "Yes")]
+    assert ("Preparation truncated input", "Yes") in context_packing_rows({
+        "truncation_observed": True, "preparation": {"source_counts": {"history": 1}, "changes": []},
+    })
 
 
 def write_context_trace(path, *, preparation=False, run="f" * 32):
