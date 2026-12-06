@@ -35,6 +35,8 @@ def private_council_limits(config, preset):
         preset.get("facilitator") or preset.get("quorum") or preset.get("knowledge") == "latest"
     ):
         raise ValueError("Consultation uses independent or previous-round findings with no facilitator or quorum")
+    if preset.get("seat_memory") and mode != "consultation":
+        raise ValueError("A preset with owner-taught memory requires private Council consultation mode.")
     allowed = limits["council_tool_requests_per_call"]
     if preset["max_model_calls"] > allowed:
         raise ValueError(f"The selected Council can make up to {preset['max_model_calls']} requests. "
@@ -50,6 +52,7 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         option_chars=limits["council_tool_option_chars"], max_findings=limits["council_tool_max_findings"],
         finding_chars=limits["council_tool_finding_chars"],
         mode=limits["council_tool_mode"],
+        owner_memory=bool(preset.get("seat_memory")),
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     return LocalCouncilConsult(session_id=session_id, admission=admission, consult=consult,
@@ -130,7 +133,8 @@ def admission_from_scope(scope):
         if (not isinstance(launch, dict) or set(launch) != {"preset", "seat_seconds", "generation_policy"}
                 or type(launch["seat_seconds"]) is not int or launch["seat_seconds"] < 1
                 or not isinstance(launch["generation_policy"], dict) or not isinstance(launch["preset"], dict)
-                or launch["preset"].get("sha256") != admission.preset_sha256):
+                or launch["preset"].get("sha256") != admission.preset_sha256
+                or bool(launch["preset"].get("seat_memory")) != admission.owner_memory):
             raise ValueError("Invalid private Council launch settings")
     return admission
 
@@ -181,6 +185,7 @@ def _check_opening(turn, call, effect, opened):
             or opened.get("question") != question or opened.get("options") != ([] if consultation else list(options))
             or opened.get("consultation") != consultation
             or opened.get("budget_id") != admission.budget_id
+            or bool((opened.get("preset") or {}).get("seat_memory")) != admission.owner_memory
             or (opened.get("preset") or {}).get("sha256") != admission.preset_sha256
             or (opened.get("roster_preview") or {}).get("sha256") != admission.roster_sha256):
         raise ValueError("The saved private Council opening differs from its parent admission")

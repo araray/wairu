@@ -6351,7 +6351,7 @@ additional model requests for advice arriving near the end of the review.
 
 #### Teach a persona across sessions
 
-Create a memory space for a published conversation persona. Copy the space
+Create a memory space for a published persona. Copy the space
 ID from the create command and the lesson ID from teach or list.
 
 ```text
@@ -6379,6 +6379,39 @@ at the end of `withdraw`) to retry a write under the same identity. Set
 `memory_top_k`, `memory_max_bytes`, and `memory_lesson_max_bytes` in
 `[wairu.coordination.participants]` to tune recall and lesson limits.
 Persona memory requires a Semantiscan build with persona support.
+
+#### Recall lessons in a private Council
+
+Teach the persona from the workspace where you will consult it. The
+persona needs a `council_vote` mode for its Council seat. Put its selector
+and memory space in your Council preset.
+
+```toml
+[wairu.council.presets.release]
+revision = 1
+max_rounds = 2
+seats = ["analyst=INSTANCE:MODEL", "observer=INSTANCE:MODEL"]
+
+[wairu.council.presets.release.roles]
+analyst = "persona:ID@SHA256"
+
+[wairu.council.presets.release.seat_memory]
+top_k = 3
+max_bytes = 4096
+
+[wairu.council.presets.release.seat_memory.spaces]
+analyst = "SPACE_ID"
+```
+
+Enable it in a recorded Lite session with
+`/council tool on release --budget ID --consultation`. Headless sessions use
+`--council-preset release --council-budget ID` with
+`[wairu.coordination] council_tool_mode = "consultation"`.
+The main assistant receives the Council ID and `owner_review` status.
+Inspect the owner report with `/council show ID` or `wairu council memo ID`.
+Each memory-enabled seat sees its own relevant lessons. Other seats can
+discuss ordinary earlier findings. The report shows which revisions each
+memory-enabled seat used.
 
 ### Review a council between rounds
 

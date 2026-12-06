@@ -1281,6 +1281,10 @@ async def deliberate(
 
     if previous:
         consultation = previous.opened.get("consultation")
+    admitted_preset = previous.opened.get("preset") if previous else preset
+    memory_policy = (admitted_preset or {}).get("seat_memory")
+    if memory_policy and not (consultation and private_call and writer and budget_id):
+        raise ValueError("Council seat memory requires a budgeted, recorded private consultation.")
     if consultation is not None and (
         not valid_consultation(consultation) or private_call is None or writer is None or options
         or facilitator or quorum or evidence or source_packet or evidence_requests or poll or workflow_effect or finding_review
@@ -1452,6 +1456,22 @@ async def deliberate(
         raise ValueError("Guarded council streaming requires a shared budget")
     if scheduled and writer is None:
         raise ValueError("Scheduled council streaming requires a coordination journal")
+    seat_memories = {}
+    if memory_policy:
+        from wairu.sessions.council_memory import (
+            CouncilMemory,
+            check_council_memory_spaces,
+            council_memory_policy,
+        )
+
+        if council_memory_policy(memory_policy, admitted_preset["roles"]) != memory_policy:
+            raise ValueError("The Council memory limits differ from the admitted preset.")
+        if not previous:
+            await asyncio.to_thread(check_council_memory_spaces, writer.journal, writer.workspace, memory_policy, roles)
+        seat_memories = {
+            name: CouncilMemory(writer.journal, writer.workspace, roles[name]["persona"], space, memory_policy)
+            for name, space in memory_policy["spaces"].items()
+        }
     bind_decision_destinations = bool((poll and budget_id) or decision_method)
     # SQLite canonicalizes journal keys. Bind the wire encoding so a restored challenge
     # or swarm packet produces the same bytes as its first delivery.
@@ -1464,7 +1484,8 @@ async def deliberate(
 
     def share_prior(records):
         if consultation:
-            material["previous_findings"] = bounded_findings(records, consultation, redact=False)
+            shareable = [record for record in records if record["seat"] not in seat_memories]
+            material["previous_findings"] = bounded_findings(shareable, consultation, redact=False)
         else:
             material["previous_round"] = ballot_projection(records)
 
@@ -1573,6 +1594,7 @@ async def deliberate(
     returned = {}
     return_sequences = {}
     previous_starts = {}
+    previous_memory_starts = {}
     carried = {}
     prior_agenda = None
     prior_facilitator_start = None
@@ -1650,6 +1672,11 @@ async def deliberate(
             )
         attempts = previous.attempt_numbers()
         reused = previous.reused_late_ballots()
+        if seat_memories:
+            previous_memory_starts = {
+                event["body"]["seat"]: event["body"] for event in previous.pending_events()
+                if event["kind"] == "seat.started" and event["body"]["seat"] in seat_memories
+            }
         for event in previous.eligible_events():
             if event["kind"] in {"seat.returned", "seat.carried"}:
                 row = event["body"]["record"]
@@ -1993,11 +2020,11 @@ async def deliberate(
             )
         return None
 
-    async def guard_for(owner: str) -> BudgetGuard | None:
+    async def guard_for(owner: str, *, admission_check=None) -> BudgetGuard | None:
         if budget_id:
             return await asyncio.to_thread(
                 ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}",
-                **({"check_admission": check_council_admission} if managed and live else {}),
+                check_admission=admission_check or (check_council_admission if managed and live else None),
             )
         return None
 
@@ -2011,8 +2038,10 @@ async def deliberate(
         seat: Seat, brief: str, number: int, peer_ballots: list[dict] | None = None,
         voting_order_sequence: int | None = None,
     ) -> dict | None:
-        brief_digest = hashlib.sha256(brief.encode()).hexdigest()
-        check_voter_brief(seat.name, brief_digest, peer_ballots, voting_order_sequence)
+        memory = seat_memories.get(seat.name)
+        if memory is None:
+            brief_digest = hashlib.sha256(brief.encode()).hexdigest()
+            check_voter_brief(seat.name, brief_digest, peer_ballots, voting_order_sequence)
         if seat.name in returned:
             return returned[seat.name]
         if seat.name in carried:
@@ -2027,7 +2056,39 @@ async def deliberate(
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
-            guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
+            pins = []
+            memory_changed = False
+            if memory:
+                prior = recovered.start["body"] if recovered else previous_memory_starts.get(seat.name)
+                if prior:
+                    pins = prior["memory_selection"]
+                if not recovered:
+                    try:
+                        brief, pins = await asyncio.to_thread(
+                            memory.prepare, brief, question, pins if prior else None, sort_keys=sort_brief_keys,
+                        )
+                    except ValueError:
+                        memory_changed = True
+                brief_digest = prior["brief_sha256"] if prior and (recovered or memory_changed) else hashlib.sha256(
+                    brief.encode(),
+                ).hexdigest()
+                if prior and brief_digest != prior["brief_sha256"]:
+                    raise ValueError("The recorded Council seat memory brief changed.")
+
+            def admit_memory(db):
+                nonlocal memory_changed
+                if live:
+                    check_council_admission(db)
+                private_call.require_current(db, writer.workspace)
+                try:
+                    memory.require_current(db, pins)
+                except ValueError:
+                    memory_changed = True
+                    raise
+
+            guard = await guard_for(
+                f"round/{number}/seat/{seat.name}{suffix}", admission_check=admit_memory if memory else None,
+            )
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             admitted = {key: source_packet["entries"][key] for key in source_ids} if source_packet else None
             role = roles.get(seat.name)
@@ -2038,6 +2099,7 @@ async def deliberate(
                 **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
                 **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote else {}),
                 **({"source_entries": source_ids} if source_packet else {}),
+                **({"memory_selection": pins} if memory else {}),
             }
             if recovered:
                 reply = recovered.for_start(opening, revision, attempt)
@@ -2047,7 +2109,7 @@ async def deliberate(
                     return None
                 seat_system = system + "\n\n" + role["instructions"] if role else system
                 trace_inputs = None
-                if trace and trace.captures_council_inputs and type(started) is int:
+                if trace and not memory and trace.captures_council_inputs and type(started) is int:
                     from wairu.sessions.trace_council_inputs import blind_finding_basis, council_input_basis
 
                     try:
@@ -2067,17 +2129,25 @@ async def deliberate(
                             options, source_ids, with_requests=evidence_requests, can_assess=can_assess,
                             line_citations=line_citations, require_citations=require_citations, line_entries=line_entries,
                         )
-                reply = await _ask(
-                    llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
-                    output_limit=output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy=generation_policy,
-                    schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
-                    provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
-                                      if writer else None),
-                    started_at=started if writer else None,
-                    response_format=response_format,
-                    trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
-                                 "attempt": attempt, "seat": ordinals[seat.name]},
-                )
+                if memory_changed:
+                    reply = {"requested": seat.target, "resolved": None, "usage": None, "status": "memory_changed"}
+                else:
+                    reply = await _ask(
+                        llm, seat, brief, seat_system, seat_seconds, guard, trace=None if memory else trace,
+                        guarded_stream=guarded_stream,
+                        output_limit=output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy=generation_policy,
+                        schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
+                        provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
+                                          if writer else None),
+                        started_at=started if writer else None,
+                        response_format=response_format,
+                        trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
+                                     "attempt": attempt, "seat": ordinals[seat.name]},
+                    )
+                if memory_changed:
+                    reply = {**reply, "status": "memory_changed"}
+                elif memory and reply["status"] == "returned" and not guard.admissions:
+                    reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
             if reply["status"] == "accounting_pending":
                 return None
             if consultation:
@@ -2099,6 +2169,9 @@ async def deliberate(
                     record["worktree_delivery"]["focused_paths"] = focus["included_paths"]
             if role:
                 record.update(role_id=role["id"], role_sha256=role["sha256"], system_sha256=role["system_sha256"])
+            if memory:
+                record["findings_audience"] = "owner"
+                record["memory_admitted"] = pins if recovered or guard.admissions else []
             if source_packet:
                 record["source_delivery"] = {
                     "status": "returned"
@@ -2409,6 +2482,7 @@ async def deliberate(
             returned.clear()
             return_sequences.clear()
             previous_starts.clear()
+            previous_memory_starts.clear()
             carried.clear()
             attempts.clear()
             prior_agenda = None

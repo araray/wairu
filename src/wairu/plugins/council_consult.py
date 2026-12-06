@@ -45,6 +45,7 @@ class CouncilConsultAdmission:
     max_findings: int = 16
     finding_chars: int = 512
     mode: str = "decision"
+    owner_memory: bool = False
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -58,6 +59,8 @@ class CouncilConsultAdmission:
             raise ValueError("Council admission requires a monotonic expiry and explicit approval policy.")
         if self.mode not in ("decision", "consultation"):
             raise ValueError("Choose decision or consultation for the private Council mode.")
+        if type(self.owner_memory) is not bool or (self.owner_memory and self.mode != "consultation"):
+            raise ValueError("Owner persona memory needs an exploratory private consultation.")
         for value, minimum in (
             (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
@@ -74,6 +77,8 @@ class CouncilConsultAdmission:
         fields.pop("expires_at")
         if self.mode == "decision":
             fields.pop("mode")
+        if not self.owner_memory:
+            fields.pop("owner_memory")
         return fields
 
     def consultation(self, labels: tuple[str, ...]) -> dict | None:
@@ -181,7 +186,8 @@ class LocalCouncilConsult:
             if contract_digest({"question": question, "options": sorted(options)}) in self._requests:
                 raise ValueError("This consultation already used its admitted request.")
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
-                    "roster": admission.roster_sha256}
+                    "roster": admission.roster_sha256,
+                    **({"findings_audience": "owner"} if admission.owner_memory else {})}
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
         with self._lock:
@@ -241,7 +247,8 @@ class LocalCouncilConsult:
             self._in_flight = True
         try:
             if effect is not None:
-                return await self._recorded_consult(admission, question, options, effect, self._can_publish)
+                report = await self._recorded_consult(admission, question, options, effect, self._can_publish)
+                return _consultation_result(report, options, admission) if admission.owner_memory else report
             if self._consult is None:
                 raise LookupError("No live Council consultation is available for this session.")
             report = await self._consult(admission, question, options)
@@ -291,6 +298,8 @@ def _consultation_result(report: dict, options: tuple[str, ...], admission: Coun
     council_id = report.get("council_id") if isinstance(report, dict) else None
     if not isinstance(council_id, str) or not _COUNCIL_ID.fullmatch(council_id):
         raise ValueError("Council service did not return a recorded consultation ID.")
+    if admission.owner_memory:
+        return {"council_id": council_id, "mode": admission.mode, "status": "owner_review"}
     if contract := admission.consultation(options):
         seats = report.get("seats")
         if report.get("schema") != CONSULTATION_SCHEMA or report.get("consultation") != contract or not isinstance(seats, list):

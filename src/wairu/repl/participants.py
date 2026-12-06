@@ -159,16 +159,22 @@ async def _memory_command(session, participants, arguments):
         return _MEMORY_HELP
     journal, workspace = participants.journal, participants.workspace
     if verb == "create" and scope.startswith("persona:") and ROLE_REFERENCE.fullmatch(scope) and not detail:
-        runtime = _runtime(session)
-        bound = await asyncio.to_thread(bind_coordination_role, runtime, runtime.grimoire, scope, "conversation")
-        persona = persona_receipt(bound)["persona"]
+        from grimoire.exceptions import GrimoireError
 
         def create():
+            catalog = persona_catalog(_runtime(session))
+            identity, _, digest = scope.removeprefix("persona:").partition("@")
+            try:
+                persona = catalog.get_persona(identity)
+            except GrimoireError as exc:
+                raise ValueError(str(exc)) from exc
+            if persona.retired or (digest and digest != persona.sha256):
+                raise ValueError("Choose a current persona revision to create its memory space.")
             with journal.transaction(write=True) as db:
-                return create_participant_memory(db, workspace, persona)
+                space = create_participant_memory(db, workspace, {"id": persona.persona_id, "origin": catalog.origin})
+            return f"Created memory space {space} for {persona.draft.display_name} in this workspace."
 
-        space = await asyncio.to_thread(create)
-        return f"Created memory space {space} for {persona['name']} in this workspace."
+        return await asyncio.to_thread(create)
     if verb not in {"teach", "list", "correct", "withdraw"} or not re.fullmatch(r"[a-f0-9]{32}", scope):
         raise ValueError(_MEMORY_HELP)
     if verb == "list" and not detail:

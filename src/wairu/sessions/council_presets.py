@@ -35,6 +35,7 @@ class CouncilPreset:
     order: str = "concurrent"
     knowledge: str = "previous-round"
     quorum: dict | None = None
+    seat_memory: dict | None = None
 
     @property
     def roles(self) -> dict[str, str]:
@@ -47,6 +48,7 @@ class CouncilPreset:
             **({"order": self.order} if self.order != "concurrent" else {}),
             **({"knowledge": self.knowledge} if self.knowledge != "previous-round" else {}),
             **({"quorum": council_quorum(self.quorum, [s.name for s in self.seats])} if self.quorum else {}),
+            **({"seat_memory": self.seat_memory} if self.seat_memory else {}),
             "seats": [f"{s.name}={s.route_spec}" for s in self.seats],
             "max_rounds": self.rounds,
             **({"facilitator": self.facilitator.route_spec} if self.facilitator else {}),
@@ -93,7 +95,8 @@ def restore_preset(snapshot: dict) -> CouncilPreset:
     """Read the complete preset contract frozen by a host admission."""
     name = snapshot["name"]
     fields = {
-        key: snapshot[key] for key in ("revision", "seats", "max_rounds", "roles", "order", "knowledge", "quorum")
+        key: snapshot[key]
+        for key in ("revision", "seats", "max_rounds", "roles", "order", "knowledge", "quorum", "seat_memory")
         if key in snapshot
     }
     if snapshot["facilitator"] is not None:
@@ -190,7 +193,7 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
     if name not in preset_names(section):
         raise ValueError(f"Unknown council preset {name!r}")
     entry = section["presets"][name]
-    fields = {"revision", "seats", "max_rounds", "facilitator", "roles", "order", "knowledge", "quorum"}
+    fields = {"revision", "seats", "max_rounds", "facilitator", "roles", "order", "knowledge", "quorum", "seat_memory"}
     if not isinstance(entry, dict) or entry.keys() - fields:
         raise ValueError(f"Invalid fields in council preset {name!r}")
     revision, specs, rounds = entry.get("revision"), entry.get("seats"), entry.get("max_rounds", 1)
@@ -216,7 +219,12 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
     order = council_order(entry.get("order", "concurrent"), facilitator, rounds)
     knowledge = council_knowledge(entry.get("knowledge", "previous-round"), order)
     quorum = council_quorum(entry["quorum"], [s.name for s in seats]) if "quorum" in entry else None
+    memory = None
+    if "seat_memory" in entry:
+        from wairu.sessions.council_memory import council_memory_policy
+
+        memory = council_memory_policy(entry["seat_memory"], selected_roles)
     return CouncilPreset(
         name, revision, seats, rounds, facilitator, tuple(selected_roles.items()), order=order, knowledge=knowledge,
-        quorum=quorum,
+        quorum=quorum, seat_memory=memory,
     )

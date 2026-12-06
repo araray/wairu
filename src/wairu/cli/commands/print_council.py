@@ -38,6 +38,7 @@ async def prepare_print_council(llmcore, runtime, receipts, session_id, config, 
         guarded_stream=guarded, workspace=workspace, journal=journal,
         order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum, generation_policy=generation,
         consultation=limits["council_tool_mode"] == "consultation",
+        seat_memory=preset.seat_memory,
     )
 
     async def consult(grant, question, options, effect=None, authorize=None):

@@ -33,7 +33,15 @@ async def add_call(self, kind, step, identifier, **body):
 
 async def record_event(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
-    if kind == boundary == 'seat.returned':
+    if boundary == 'memory.withdraw' and kind == 'seat.started' and body.get('memory_selection'):
+        from wairu.sessions.participant_memory import owner_participant_memory
+
+        [pin] = body['memory_selection']
+        with self.journal.transaction(write=True) as db:
+            owner_participant_memory(db, self.workspace, os.environ['WAIRU_FIXTURE_MEMORY_SPACE']).change(
+                'withdraw', operation='withdraw', lesson=pin['id'], expected_revision=pin['revision'],
+            )
+    if kind == 'seat.returned' and boundary in ('seat.returned', 'memory.withdraw'):
         os.kill(os.getpid(), signal.SIGKILL)
     if kind == boundary == 'approval.decided' and body.get('approved') is True:
         os.kill(os.getpid(), signal.SIGKILL)
@@ -46,12 +54,20 @@ main()
 
 
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
-                                               ("seat.returned", "decision"), ("seat.returned", "consultation")])
-def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mode):
-    explore = mode == "consultation"
+                                               ("seat.returned", "decision"), ("seat.returned", "consultation"),
+                                               ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory")])
+def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch, boundary, mode):
+    memory = mode == "owner-memory"
+    memory_withdrawn = boundary == "memory.withdraw"
+    cut_at_seat_return = boundary in {"seat.returned", "memory.withdraw"}
+    explore = mode != "decision"
+    if memory:
+        pytest.importorskip("semantiscan.memory.persona")
     deliverables = ["Failure mode", "Verification"]
     rounds = 2 if explore else 1
     answer = "Both recorded roles discussed recovery." if explore else "Both recorded seats preferred SQLite."
+    affected = "ORCHID-QUEUE"
+    revised = "COBALT-QUEUE"
 
     class Model:
         def __init__(self):
@@ -64,7 +80,10 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mo
             messages = body["messages"]
             if feedback := fixture.native_feedback(messages, "council-call"):
                 report = json.loads(feedback[-1][1])
-                if explore:
+                if memory:
+                    assert report == {"council_id": report["council_id"], "mode": "consultation", "status": "owner_review"}
+                    assert affected not in json.dumps(messages) and revised not in json.dumps(messages)
+                elif explore:
                     assert report["mode"] == mode and report["status"] == "consulted"
                     assert report["deliverables"] == deliverables and "votes" not in report
                     findings = report["role_findings"]
@@ -81,9 +100,26 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mo
             if explore:
                 content = messages[-1]["content"]
                 assert '"options"' not in content
-                if self.ballots > 2:
+                statement = "Interrupted writes lose data."
+                if memory:
+                    brief = json.loads(content)
+                    analyst = any("Analyze durable storage." in row["content"] for row in messages if row["role"] == "system")
+                    second_round = "previous_findings" in brief
+                    prior_findings = brief.get("previous_findings", [])
+                    assert {row["seat"] for row in prior_findings} == ({"reviewer"} if second_round else set())
+                    assert affected not in json.dumps(prior_findings) and revised not in json.dumps(prior_findings)
+                    if not analyst:
+                        assert "private_owner_taught_lessons" not in brief
+                        assert affected not in content and revised not in content
+                    else:
+                        assert second_round or not memory_withdrawn
+                        [lesson] = brief["private_owner_taught_lessons"]
+                        assert lesson["revision"] == (2 if second_round and not memory_withdrawn else 1)
+                        statement = revised if second_round else affected
+                        assert statement in lesson["text"]
+                elif self.ballots > 2:
                     assert all(term in content for term in ('"previous_findings"', '"analyst"', '"reviewer"'))
-                return json.dumps({"findings": {name: {"finding": "Interrupted writes lose data.",
+                return json.dumps({"findings": {name: {"finding": statement,
                                                        "uncertainty": "Disk guarantees vary.", "objection": "More dependencies.",
                                                        "verification": "Test recovery.", "brief_quote": "storage format"}
                                                 for name in deliverables}})
@@ -106,12 +142,53 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mo
         with config.open("a") as profile:
             profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                           '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
-                          f'[wairu.coordination]\ncouncil_tool_mode="{mode}"\n'
+                          f'[wairu.coordination]\ncouncil_tool_mode="{"consultation" if explore else "decision"}"\n'
                           f'[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\norder="fixed"\n'
                           f'seats=["analyst=deepseek:{fixture.MODEL}","reviewer=deepseek:{fixture.MODEL}"]\n')
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(project))
         budget = ledger.create(1_000_000, 256)
+        if memory:
+            from grimoire import Grimoire
+            from grimoire.models import MessageBlock, MessageRole, Spell
+            from grimoire.personas import PersonaDraft
+            from grimoire.store.repo import GrimoireRepo
+
+            from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+            from wairu.sessions.coordination_roles import persona_catalog
+            from wairu.sessions.council_roles import BALLOT
+            from wairu.sessions.participant_memory import (
+                create_participant_memory,
+                owner_participant_memory,
+            )
+
+            pack = tmp_path / "roles"
+            pack.mkdir()
+            GrimoireRepo.load(pack).write_spell(Spell(
+                id="review/storage", name="Storage analyst", version="1.0.0",
+                attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": BALLOT, "effects": []}},
+                raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Analyze durable storage.")],
+            ))
+            catalog = Grimoire(pack).persona_catalog()
+            persona = catalog.publish_persona(PersonaDraft.model_validate({
+                "display_name": "Storage analyst",
+                "modes": [{"purpose": "council_vote", "role_id": "review/storage", "output": BALLOT}],
+            }), operation_id="publish")
+            origin = persona_catalog(build_grimoire_runtime({"user_repo_path": str(pack)})).origin
+            monkeypatch.setenv("HOME", env["HOME"])
+            with journal.transaction(write=True) as db:
+                space = create_participant_memory(db, str(project), {"id": persona.persona_id, "origin": origin})
+                taught = owner_participant_memory(db, str(project), space).change(
+                    "teach", operation="teach", text=f"Use {affected} to validate the storage format.",
+                )
+            with config.open("a") as profile:
+                profile.write(
+                    '\n[wairu.council.presets.release.roles]\n'
+                    f'analyst="persona:{persona.persona_id}@{persona.sha256}"\n'
+                    '[wairu.council.presets.release.seat_memory.spaces]\n'
+                    f'analyst="{space}"\n'
+                    f'[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
+                )
         common = [*flags[:2], "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL,
                   "--allowed-tools", "agent_council", "--output-format", "json"]
         cli = Path(sys.executable).with_name("wairu")
@@ -123,7 +200,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mo
 
         invoke(sys.executable, ["-B", "-c", CUT, *common, "--print", "Consult the release Council.",
                                 "--council-preset", "release", "--council-budget", budget],
-               expected=-signal.SIGKILL, cut_env={**env, "WAIRU_FIXTURE_COUNCIL_CUT": boundary})
+               expected=-signal.SIGKILL, cut_env={**env, "WAIRU_FIXTURE_COUNCIL_CUT": boundary,
+                                                 **({"WAIRU_FIXTURE_MEMORY_SPACE": space} if memory_withdrawn else {})})
         [stream] = journal.streams(str(project), "coding")
         parent = stream["id"]
         turn = CodingReceipts(journal, str(project), parent)
@@ -134,6 +212,13 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mo
         approval_at = turn.approval_sequences[turn.call_key(0, call["id"])]
         prior = ledger.status(budget, attempts=True)["attempts"]
         assert len(prior) == model.ballots == (1 if boundary == "seat.returned" else 0)
+        if memory:
+            with journal.transaction(write=True) as db:
+                owner_participant_memory(db, str(project), space).change(
+                    "teach" if memory_withdrawn else "correct", operation="after-cut",
+                    **({} if memory_withdrawn else {"lesson": taught.id, "expected_revision": 1}),
+                    text=f"Use {revised} to validate the storage format.",
+                )
 
         before_requests = len(model.requests)
         pending = invoke(cli, [*common, "--resume-turn", parent], expected=1)
@@ -148,16 +233,29 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mo
         report = invoke(cli, resumed)
         assert report["council_id"] == child
         if explore:
-            assert [row["status"] for row in report["rounds"]] == ["consulted"] * rounds
+            assert [row["status"] for row in report["rounds"]] == [
+                "partial" if memory_withdrawn else "consulted", "consulted",
+            ]
             exported = invoke(cli, [*flags[:2], "council", "memo", child, "--format", "json"])
             assert exported["source"]["id"] == child
-            assert [len(row["role_findings"]) for row in exported["rounds"]] == [4, 4]
+            assert [len(row["role_findings"]) for row in exported["rounds"]] == [2 if memory_withdrawn else 4, 4]
+            if memory:
+                assert (affected in json.dumps(exported["rounds"][0])) is not memory_withdrawn
+                assert revised in json.dumps(exported["rounds"][1])
+                trained = [round_["seats"][0] for round_ in report["rounds"]]
+                assert [row["findings_audience"] for row in trained] == ["owner", "owner"]
+                assert [row["status"] for row in trained] == [
+                    "memory_changed" if memory_withdrawn else "consulted", "consulted",
+                ]
+                assert [[pin["revision"] for pin in row["memory_admitted"]] for row in trained] == (
+                    [[], [1]] if memory_withdrawn else [[1], [2]]
+                )
         else:
             assert report["votes"] == {"SQLite": 2, "JSON": 0}
         assert ledger.status(budget, attempts=True)["attempts"][:len(prior)] == prior
-        assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2 * rounds
+        assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2 * rounds - memory_withdrawn
         events = journal.events(str(project), "council", child)
-        if boundary != "seat.returned":
+        if not cut_at_seat_return:
             assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
         else:
             resumed_starts = [event for event in events

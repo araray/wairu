@@ -971,7 +971,7 @@ async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
     decision_method=None, quorum=None, require_citations=False, generation_policy=None,
-    max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False,
+    max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False, seat_memory=None,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -994,6 +994,14 @@ async def preview_roster(
                          line_citations=(generation_policy or {}).get("line_citations", False), consultation=consultation)
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
+    if seat_memory:
+        if not consultation or not budget:
+            raise ValueError("A preset with owner-taught memory requires a budgeted private consultation.")
+        from wairu.sessions.council_memory import check_council_memory_spaces
+
+        await asyncio.to_thread(
+            check_council_memory_spaces, ledger.journal, ledger.workspace, seat_memory, roles,
+        )
     decision_prompts = None
     if decision_method:
         decision_prompts = reviewer_prompts_digest(base, facilitator_system(runtime, order) if moderator else None)
@@ -1222,6 +1230,8 @@ async def consult_options(
         "previous-round" if knowledge is None else knowledge, order,
     )
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
+    if selected and selected.seat_memory and not consultation:
+        raise ValueError("A preset with owner-taught memory requires private Council consultation mode.")
     focused_paths = worktree_focus(worktree_focus_paths or [], {voter.name for voter in seats})
     quorum = selected.quorum if selected else (
         council_quorum(custom_quorum, [voter.name for voter in seats]) if custom_quorum else None
@@ -1371,6 +1381,7 @@ async def consult_options(
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                 quorum=quorum, require_citations=require_citations, generation_policy=generation_policy,
                 max_parallel=max_parallel, consultation=consultation is not None,
+                seat_memory=selected.seat_memory if selected else None,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -2439,6 +2450,11 @@ def format_memo(report: dict) -> str:
         from wairu.sessions.council_consultation import bounded_findings
 
         lines = [f"Council consultation · {report['status']}", report["question"]]
+        for seat in report["seats"]:
+            if seat.get("findings_audience") == "owner":
+                refs = ", ".join(f"{row['id']}@{row['revision']}" for row in seat["memory_admitted"])
+                state = seat["status"].replace("_", " ")
+                lines.append(f"{seat['seat']} · owner-only findings · {state} · recalled {refs or 'none'}")
         for finding in bounded_findings(report["seats"], contract):
             lines.extend((f"{finding['seat']} · {finding['deliverable']}", finding["finding"],
                           f"Uncertainty · {finding['uncertainty']}", f"Objection · {finding['objection']}",

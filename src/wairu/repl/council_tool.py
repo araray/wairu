@@ -37,7 +37,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             consent = "automatic" if grant.automatic else "approve each call"
             seconds = max(0, round(grant.expires_at - time.monotonic()))
             return (f"Private Council tool · {grant.mode} · {remaining} calls left · {seconds}s "
-                    f"· budget {grant.budget_id} · {consent}.")
+                    f"· budget {grant.budget_id} · {consent}."
+                    + (" Findings stay in the owner's Council report." if grant.owner_memory else ""))
         return "No private Council calls available. Use /council tool on PRESET --budget ID."
     if arguments == ["off"]:
         if prior is not None:
@@ -116,4 +117,5 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     consent = "automatic within this named budget" if automatic else "approve each consultation"
     return (f"Private Council tool enabled · {preset.name} · {source.admission.mode} · "
             f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
-            f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off.")
+            f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off."
+            + (" Findings stay in the owner's Council report." if source.admission.owner_memory else ""))

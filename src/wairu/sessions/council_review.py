@@ -488,11 +488,28 @@ class CouncilReview:
             or any(opened.get(key) for key in ("quorum", "source_packet", "citation_policy", "decision_method"))
         ):
             raise ValueError("Invalid recorded private Council consultation opening")
+        memory_policy = (opened.get("preset") or {}).get("seat_memory")
+        private_seats = (memory_policy or {}).get("spaces", {})
+        selections = {}
         rounds = []
         for event in self.events[1:]:
             kind, body = event["kind"], event["body"]
-            if kind == "seat.returned" and body["record"]["status"] == "consulted":
-                validate_findings(body["record"].get("findings"), contract, question)
+            if kind == "seat.started" and body["seat"] in private_seats:
+                pins = body.get("memory_selection")
+                if not isinstance(pins, list) or len(pins) > memory_policy["top_k"]:
+                    raise ValueError("Invalid recorded Council memory selection")
+                selections[body["round"], body["seat"], body.get("attempt", 1)] = pins
+            elif kind == "seat.returned":
+                row = body["record"]
+                if row["seat"] in private_seats:
+                    chosen = selections.get((body["round"], row["seat"], row.get("attempt", 1)))
+                    admitted = row.get("memory_admitted")
+                    if (chosen is None or row.get("findings_audience") != "owner"
+                            or admitted not in ([], chosen)
+                            or (row["status"] == "consulted" and admitted != chosen)):
+                        raise ValueError("Council finding differs from its private memory admission")
+                if row["status"] == "consulted":
+                    validate_findings(row.get("findings"), contract, question)
             elif kind == "round.sealed":
                 decision = body["decision"]
                 expected = consultation_round(question, contract, decision["seats"])
