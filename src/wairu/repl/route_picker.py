@@ -172,7 +172,9 @@ def model_preview(session, provider: str, model: str, *, draft_client=None) -> t
     features = _model_capabilities(card)
     capabilities = f"Card lists {', '.join(features)}" if features else "Capabilities unknown"
 
-    pricing = card.pricing
+    tariff = getattr(llm, "get_chat_tariff_card", None)
+    pricing_card = tariff(instance, model) if tariff else card
+    pricing = pricing_card.pricing if pricing_card is not None else None
     rates = pricing.per_million_tokens if pricing else None
     price = "Base token rates unknown"
     if rates is not None:
@@ -214,21 +216,30 @@ def _model_inventory(
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     current_instances = set(llm.get_available_providers()) if llm is not None else set()
     if provider not in current_instances:
-        from llmcore.model_cards import get_model_card_registry
-
         inventory = configured_providers(session) if configured is None else configured
         if provider not in inventory:
             raise ValueError("Unknown provider instance. Configure it in llmcore or select one with /provider.")
         entry = inventory[provider]
-        registry = get_model_card_registry()
         adapter = entry.get("type") or provider
+        if llm is not None and callable(getattr(llm, "list_model_cards", None)):
+            list_cards = llm.list_model_cards
+            lookup = llm.get_model_card
+        else:
+            from llmcore.model_cards import get_model_card_registry
+
+            registry = get_model_card_registry()
+            lookup = registry.get
+
+            def list_cards(*, provider_name):
+                return registry.list_cards(provider=provider_name)
+
         cards_by_id = {card.model_id: card for name in dict.fromkeys((adapter, provider))
-                       for card in registry.list_cards(provider=name)}
+                       for card in list_cards(provider_name=name)}
         cards = list(cards_by_id.values())
         default = entry.get("default_model")
 
         def find_card(model):
-            return registry.get(provider, model) or (registry.get(adapter, model) if adapter != provider else None)
+            return lookup(provider, model) or (lookup(adapter, model) if adapter != provider else None)
     else:
         _, instance = _provider(llm, provider)
         if listing := getattr(llm, "list_chat_model_cards", None):

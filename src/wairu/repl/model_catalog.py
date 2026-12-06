@@ -303,11 +303,13 @@ def _advertised_efforts(metadata) -> tuple[str, ...] | None:
                  if (levels is None or effort in levels) and (effort != "none" or not mandatory))
 
 
-def _text_models(details, namespaces, *, native_openrouter):
-    from llmcore.model_cards import get_model_card_registry
+def _text_models(details, namespaces, *, native_openrouter, card_summaries=None):
+    if card_summaries is None:
+        from llmcore.model_cards import get_model_card_registry
 
-    registry = get_model_card_registry()
-    cards = {card.model_id: card for namespace in namespaces for card in registry.list_cards(provider=namespace)}
+        registry = get_model_card_registry()
+        card_summaries = (card for namespace in namespaces for card in registry.list_cards(provider=namespace))
+    cards = {card.model_id: card for card in card_summaries}
     models = {}
     metadata = {}
     for row in details:
@@ -374,7 +376,12 @@ async def _fetch(name, settings, *, client=None, session_keys=None):
             else:
                 details = await instance.get_models_details()
         namespaces = dict.fromkeys((adapter, adapter_name(instance), name))
-        return _text_models(details, namespaces, native_openrouter=adapter == "openrouter" and not custom_openrouter)
+        listing = getattr(client, "list_chat_model_cards", None)
+        cards = listing(runtime) if listing is not None and runtime is not None else None
+        return _text_models(
+            details, namespaces, native_openrouter=adapter == "openrouter" and not custom_openrouter,
+            card_summaries=cards,
+        )
 
 
 def native_openrouter_catalog_settings(instance) -> dict | None:

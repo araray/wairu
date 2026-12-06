@@ -556,9 +556,13 @@ def council_roster(
                     voting_routes.add((offer["instance"], offer["model"]))
             continue
         if hasattr(llm, "get_chat_model_card"):
-            card = llm.get_chat_model_card(llm.get_provider(seat.instance), seat.model)
+            instance = llm.get_provider(seat.instance)
+            card = llm.get_chat_model_card(instance, seat.model)
+            tariff = getattr(llm, "get_chat_tariff_card", None)
+            pricing_card = tariff(instance, seat.model) if tariff else card
         else:
             card = get_card(seat.adapter, seat.model) if get_card else None
+            pricing_card = card
         if card and card.model_type not in TEXT_COUNCIL_TYPES:
             raise ValueError(f"{seat.target} has a {card.model_type} card and cannot join a text council")
         if seat.openrouter_quote:
@@ -567,8 +571,10 @@ def council_roster(
             quote = OpenRouterTextQuote.from_record(seat.openrouter_quote)
         else:
             try:
-                quote = SpendQuote.from_card(card.provider if card else seat.adapter, seat.model, card,
-                                             generation["max_output_tokens"])
+                quote = SpendQuote.from_card(
+                    pricing_card.provider if pricing_card else seat.adapter,
+                    seat.model, pricing_card, generation["max_output_tokens"],
+                )
             except SpendError:
                 quote = None
         rows.append({

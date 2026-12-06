@@ -78,7 +78,8 @@ async def capture_opening_draft(
 
             provider, model = route.instance, route.model
             adapter = client.get_provider(provider)
-            card = client.get_chat_model_card(adapter, model)
+            tariff = getattr(client, "get_chat_tariff_card", client.get_chat_model_card)
+            card = tariff(adapter, model)
             guard = enrollment["spend_guard"]
             quote = SpendQuote.from_card(card.provider if card else adapter.get_name(), model, card, guard.output_limit)
             input_limit = quote.input_limit

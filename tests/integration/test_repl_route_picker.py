@@ -598,6 +598,10 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
 
 @pytest.mark.parametrize("degraded_startup", [False, True])
 async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path, monkeypatch, degraded_startup):
+    from llmcore.routing.reservations import SpendError
+
+    from wairu.repl.route_picker import model_picker_options, model_preview
+
     model = "team/unknown-chat"
     requests = []
     listing_available = True
@@ -624,10 +628,21 @@ async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path
         startup = "offline-startup" if degraded_startup else "gateway"
         config = setup_workspace(tmp_path, monkeypatch, base, startup=startup, name="gateway",
                                  adapter="vllm", model=model)
+        config.write_text(config.read_text().replace('type="vllm"\n', 'type="vllm"\ntransport="httpx"\n', 1))
+        cards = tmp_path / "cards"
+        cards.mkdir()
+        for provider, window, vision in (("vllm", 8192, True), ("second", 12288, False)):
+            (cards / f"{provider}.json").write_text(json.dumps({
+                "provider": provider, "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": window},
+                "capabilities": {"vision": vision},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
         with config.open("a") as file:
-            file.write(f'\n[providers.second]\ntype="vllm"\nbase_url="{base}/second/v1"\n'
+            file.write(f'\n[providers.second]\ntype="vllm"\ntransport="httpx"\nbase_url="{base}/second/v1"\n'
                        'api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\n')
             file.write('\n[providers.unavailable]\ntype="openrouter"\napi_key_env_var="WAIRU_CONTEXT_MISSING_KEY"\n')
+            file.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
         monkeypatch.delenv("WAIRU_CONTEXT_MISSING_KEY", raising=False)
         session = REPLSession(config_path=config, provider=startup, enable_tui=False)
         await session.initialize()
@@ -639,7 +654,7 @@ async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path
                 assert (route.provider, route.model) == ("gateway", model)
             else:
                 previous = current_route(session)
-                assert "Window 4,096 tokens" in await session.inspect_context("Preview this draft.")
+                assert "Window 8,192 tokens" in await session.inspect_context("Preview this draft.")
                 assert not requests
                 await session.process_input("/provider refresh gateway")
                 assert current_route(session) == previous
@@ -647,6 +662,16 @@ async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path
             assert "Window 32,768 tokens" in await session.inspect_context("Preview this draft.")
 
             second = session._llmcore.get_provider("second")
+            assert second.get_max_context_length(model) == 12288
+            assert model_picker_options(session, "gateway", card_only=True)[0][model] == ("vision",)
+            assert model_picker_options(session, "second", card_only=True)[0][model] == ()
+            assert "Base token rates unknown" in model_preview(session, "gateway", model)
+            assert any("Card base USD/1M tokens" in line for line in model_preview(session, "second", model))
+            with pytest.raises(SpendError, match="No supported USD text tariff"):
+                session._llmcore.preview_chat_target(f"gateway:{model}", guarded_output_tokens=100, guarded_stream=True)
+            assert session._llmcore.preview_chat_target(
+                f"second:{model}", guarded_output_tokens=100, guarded_stream=True,
+            ).spec() == f"second:{model}#second"
             default = second.default_model
             await session.process_input("/provider refresh second")
             assert session.provider == "gateway"
