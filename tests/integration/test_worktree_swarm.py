@@ -1833,6 +1833,9 @@ main()
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, "updated")
         assert (origin / "owned.txt").read_text() == source
         if mode == "literal":
+            from wairu.sessions.swarm_compaction import DEFAULT_CONTINUATION_TOKENS
+
+            config.write_text(config.read_text().split("\n[wairu.swarm_compaction]", 1)[0] + "\n")
             script.following = True
             agent = recovered["members"][0]["agent_id"]
             code, expired, output, error = fixture.invoke(
@@ -1849,7 +1852,7 @@ main()
             assert code == 0 and not expired, error
             [pressure] = [row for row in json.loads(output)["worker_events"] if row["kind"] == "context.pressure"]
             assert pressure["outcome"] == "compacted" and pressure["exact_read_pages"] == 1
-            assert pressure["watermark_tokens"] == 1500
+            assert pressure["watermark_tokens"] == DEFAULT_CONTINUATION_TOKENS
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])

@@ -1617,10 +1617,11 @@ class LocalSwarm:
                 schedule = self._can_schedule()
                 compaction = None
                 compaction_policy = self.worker_compaction
-                if native_stream and not self._worker_compaction_config:
-                    from wairu.sessions.swarm_compaction import streaming_worker_compaction_policy
+                buffered_writer_follow = bool(_operator_submission and writers and worker_checkpoint)
+                if (native_stream or buffered_writer_follow) and not self._worker_compaction_config:
+                    from wairu.sessions.swarm_compaction import default_worker_compaction_policy
 
-                    compaction_policy = streaming_worker_compaction_policy(self.dispatcher._llmcore)
+                    compaction_policy = default_worker_compaction_policy(self.dispatcher._llmcore)
                 if nested_parent:
                     compaction = _delegating_worker.compaction if _delegating_worker.nested_compaction else None
                 elif _wake_request:
