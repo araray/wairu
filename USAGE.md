@@ -6436,8 +6436,9 @@ ordinary review profiles. The owner reads the results with
 `wairu swarm result BATCH --member N`. The main assistant receives an
 `owner_review` receipt for a batch containing a memory-enabled worker.
 Independent workers and background result tools cannot retrieve its
-private findings. The run disables peer messaging, delegation and
-worker steering. Launch a fresh review when a change to a pinned lesson
+private findings. Readers stay inside the workspace, with the private
+journal and worker session store outside it. The run disables peer
+messaging, delegation, and steering. Launch a fresh review when a change to a pinned lesson
 blocks recovery.
 
 ### Review a council between rounds

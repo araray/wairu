@@ -336,14 +336,16 @@ class LocalSwarm:
                 raise ValueError("A swarm preset supplies its own routes and roles for independent read-only workers")
             routes, roles = preset_routes, preset_roles
             if any("memory" in profile for profile in profiles.values()):
-                from wairu.sessions.swarm_memory import check_worker_memory_profiles
+                from wairu.sessions.swarm_memory import check_worker_memory_profiles, require_separate_worker_storage
                 from wairu.sessions.tool_dispatch import supports_request_guidance
 
                 if (not guarded_streams or not budget_id or not self.dispatcher.coding_loop
                         or not supports_request_guidance(self.dispatcher._llmcore)
-                        or any((allow_peers, peer_group, task_board, nested_reviewers, accept_worker_wakes))):
+                        or any((allow_peers, peer_group, task_board, nested_reviewers, accept_worker_wakes, code_index))):
                     raise ValueError("Persona memory needs independent guarded Lite workers with a workspace budget.")
-                check_worker_memory_profiles(self.journal, str(Path.cwd().resolve()), profiles, self.runtime)
+                workspace = str(Path.cwd().resolve())
+                require_separate_worker_storage(self.journal, workspace, self.dispatcher._llmcore)
+                check_worker_memory_profiles(self.journal, workspace, profiles, self.runtime)
         elif worker_preset_routes is not None:
             raise ValueError("Saved worker routes require a swarm preset")
         default_route = None
@@ -1470,7 +1472,9 @@ class LocalSwarm:
                     operator_manifest, self.journal, receipt.workspace, receipt.id, submission=_operator_submission,
                 ):
                     return {"ok": True, "batch_id": receipt.id, "reused": True}
-                scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                scoped, policy = await asyncio.to_thread(
+                    self.plugin.review_scope, **({"workspace_only": receipt.workspace} if memory_requested else {}),
+                )
                 if (_operator_submission and _operator_submission.readers is not None
                         and policy["readers"] != _operator_submission.readers):
                     raise ValueError("The approved background reader scope changed")
@@ -1995,7 +1999,14 @@ class LocalSwarm:
                 reviewed_at = retry_request["reviewed_at"] if retry_request is not None else reviewed_at
                 if reviewed_at is not None and reviewed_at != roster["through_seq"]:
                     raise ValueError("The reviewed roster has changed")
-                scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                if manifest.get("member_memory"):
+                    from wairu.sessions.swarm_memory import require_separate_worker_storage
+
+                    require_separate_worker_storage(self.journal, receipt.workspace, self.dispatcher._llmcore)
+                scoped, policy = await asyncio.to_thread(
+                    self.plugin.review_scope,
+                    **({"workspace_only": receipt.workspace} if manifest.get("member_memory") else {}),
+                )
                 if index_grant := reviewed_index(manifest):
                     if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
                         raise ValueError("The active persona does not grant code search")

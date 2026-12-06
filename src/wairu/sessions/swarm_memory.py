@@ -2,6 +2,7 @@
 
 import json
 import re
+from pathlib import Path
 
 from wairu.config import load_default_config
 from wairu.sessions.participant_memory import bound_participant_memory
@@ -36,6 +37,15 @@ def check_worker_memory_profiles(journal, workspace, profiles, runtime):
                 bound_participant_memory(db, workspace, {"id": persona.id, "origin": persona.origin}, policy["space"])
 
 
+def require_separate_worker_storage(journal, workspace, client):
+    settings = client.get_runtime_config("storage.session")
+    state_paths = [journal.path]
+    if (path := settings.get("path")) and path != ":memory:":
+        state_paths.append(Path(path).expanduser())
+    if any(path.resolve().is_relative_to(Path(workspace)) for path in state_paths):
+        raise ValueError("Choose a workspace outside Wairu's journal and worker session storage.")
+
+
 def select_worker_memory(journal, workspace, profiles, names, packets, prompts):
     selected = {}
     with journal.transaction() as db:
@@ -59,7 +69,7 @@ def member_memory(manifest, member):
     return {"space": profile["memory"]["space"], "persona": role["persona"], "pins": selections[str(member)]}
 
 
-def validate_member_memory(manifest, names, packets, *, continued):
+def validate_member_memory(manifest, names, packets, *, continued, workspace):
     from wairu.sessions.swarm_presets import worker_profiles
 
     profiles = worker_profiles(manifest["worker_preset"]) if "worker_preset" in manifest else {}
@@ -75,6 +85,14 @@ def validate_member_memory(manifest, names, packets, *, continued):
                                             "task_board", "fork", "member_worktrees", "wake_request"))
     ):
         raise ValueError("Owner memory requires independent guarded read-only workers.")
+    if selected:
+        policy = manifest.get("policy", {})
+        readers = policy.get("readers", {})
+        if (policy.get("memory_workspace") != workspace or policy.get("research") or not readers
+                or any(not roots or any(".." in Path(root).parts or not Path(root).is_relative_to(workspace)
+                                        for root in roots)
+                       for roots in readers.values())):
+            raise ValueError("Owner memory requires a pinned workspace-only reader scope.")
     for ordinal, policy in admitted.items():
         if not packets[int(ordinal) - 1].get("persona"):
             raise ValueError("A worker memory space needs its admitted persona.")

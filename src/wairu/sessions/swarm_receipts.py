@@ -101,7 +101,7 @@ class SwarmReceipts(JournalWriter):
             routes = manifest_routes(body)
             continued = len(continuation_records(body))
             profiles = manifest_worker_profiles(body, routes, packets, continued)
-            validate_member_memory(body, profiles, packets, continued=continued)
+            validate_member_memory(body, profiles, packets, continued=continued, workspace=self.workspace)
             if "worker_transport" in body and (
                 body["worker_transport"] != GUARDED_WORKER_TRANSPORT or not body.get("budget_id")
                 or body.get("route_schedule") != 1 or body.get("member_control") != 1
@@ -723,7 +723,7 @@ def read_swarm(
     links = successors(journal, batch, workspace)
     sources = continuation_records(opened)
     profiles = manifest_worker_profiles(opened, routes, packets, len(sources))
-    validate_member_memory(opened, profiles, packets, continued=len(sources))
+    validate_member_memory(opened, profiles, packets, continued=len(sources), workspace=workspace)
     verifications = (operator or {}).get("member_verifications", {})
     for member in members:
         pos = member["ordinal"]

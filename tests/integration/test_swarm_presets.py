@@ -253,6 +253,10 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             for member in roster["members"][1:]:
                 assert set(member["role"]["reader_tools"]) == {"glob", "grep", "read_file_lines"}
         if private:
+            [opened] = journal.events(str(workspace), "swarm", roster["batch_id"], limit=1)
+            policy = opened["body"]["policy"]
+            assert policy["memory_workspace"] == str(workspace)
+            assert all(roots == [str(workspace)] for roots in policy["readers"].values())
             private_members = roster["members"][1:]
             assert all(row["results_audience"] == "owner" and "transcript" not in row["result"] for row in private_members)
             assert all(marker in row["result"]["summary"] for row in private_members)

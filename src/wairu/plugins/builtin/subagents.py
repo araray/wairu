@@ -510,7 +510,7 @@ class SubagentsPlugin(WairuPlugin):
             and getattr(self._llmcore, "supports_guarded_chat_pools", False) is True
         )
 
-    def review_scope(self) -> tuple[list, dict[str, Any]]:
+    def review_scope(self, *, workspace_only: str | None = None) -> tuple[list, dict[str, Any]]:
         """Capture the concrete readers, roots and budgets for this admission."""
         from wairu.plugins.builtin.files import FilesPlugin
         from wairu.plugins.builtin.shell import ShellPlugin
@@ -539,6 +539,23 @@ class SubagentsPlugin(WairuPlugin):
                     reader.allowed_dirs = list(roots)
                     bounded.append((replace(definition, handler=getattr(reader, definition.name)), source))
             scoped = bounded
+        if workspace_only is not None:
+            workspace = Path(workspace_only).resolve()
+            bounded = []
+            for definition, source in scoped:
+                if definition.execution_target == "remote":
+                    continue
+                reader = copy(definition.handler.__self__)
+                allowed = [Path(root).expanduser().resolve() for root in reader.allowed_dirs]
+                roots = [
+                    str(root if root.is_relative_to(workspace) else workspace)
+                    for root in allowed or [workspace]
+                    if root.is_relative_to(workspace) or workspace.is_relative_to(root)
+                ]
+                if roots:
+                    reader.allowed_dirs = sorted(set(roots))
+                    bounded.append((replace(definition, handler=getattr(reader, definition.name)), source))
+            scoped = bounded
         policy = {
             "readers": {
                 td.name: sorted(
@@ -553,7 +570,9 @@ class SubagentsPlugin(WairuPlugin):
             "cost_limit": self._max_cost,
             "parallel": self._max_parallel,
         }
-        if self._research_tools:
+        if workspace_only is not None:
+            policy["memory_workspace"] = str(workspace)
+        elif self._research_tools:
             from wairu.plugins.builtin.web import WebPlugin
 
             research = scope_tool_entries(

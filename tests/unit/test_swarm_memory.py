@@ -1,4 +1,5 @@
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,3 +48,33 @@ async def test_withdrawal_after_swarm_request_preparation_fences_spending(tmp_pa
     with pytest.raises(ValueError, match="memory changed before dispatch"):
         await guard.admit("first-attempt", quote)
     assert guard.admissions == 0 and ledger.status(budget, attempts=True)["attempts"] == []
+
+
+async def test_private_worker_readers_intersect_the_workspace(tmp_path, monkeypatch):
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    allowed = workspace / "src"
+    allowed.mkdir()
+    homework = tmp_path / "private"
+    homework.mkdir()
+    log = homework / "teacher.log"
+    log.write_text("The synthetic lesson identifies the canary.")
+    (allowed / "linked.log").symlink_to(log)
+    (allowed / "visible.txt").write_text("The visible release test checks routing.")
+    monkeypatch.chdir(workspace)
+    files = FilesPlugin({"allowed_dirs": [str(allowed), str(homework)]})
+    await files.initialize()
+    subagents = SubagentsPlugin()
+    await subagents.initialize()
+    entries = [(tool, None) for tool in files.get_tools()]
+    subagents._parent_dispatcher = SimpleNamespace(list_tool_entries=lambda: entries, tool_allowlist=None)
+    scoped, policy = subagents.review_scope(workspace_only=str(workspace))
+    assert policy["readers"]["grep"] == [str(allowed)]
+    [grep] = [tool.handler for tool, _ in scoped if tool.name == "grep"]
+    assert "outside allowed directories" in (await grep(path=str(homework), pattern="synthetic"))["error"]
+    assert "outside allowed directories" in (await grep(path=str(allowed / "linked.log"), pattern="synthetic"))["error"]
+    inside = await grep(path=str(allowed), pattern="visible")
+    assert "visible.txt" in str(inside) and "synthetic" not in str(inside)
