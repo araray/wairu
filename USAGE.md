@@ -5810,8 +5810,11 @@ limit, enter a workspace budget ID from `wairu budget create`. **Preview council
 lists each seat’s configured instance, underlying adapter, model and price per
 attempt. A budgeted brief also offers a **Transport** toggle for guarded text
 streaming. The three counts distinguish voting seats, configured routes and
-adapter/model pairs. Two instances serving the same model can appear as two
-routes. Final agreement also checks the model reported by each response.
+configured model IDs. Council checks the serving identity when sealing the
+ballots. For vLLM, aliases with the same endpoint catalog root and parent
+count as one identity. When the catalog cannot confirm the selected and
+reported model, the ballot remains visible and contributes no model identity
+to the diversity requirement.
 
 Use Tab to focus the scrollable brief. **Edit brief** returns to the question and
 alternatives. **Start recorded vote** submits the displayed roster. **Edit run

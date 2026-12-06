@@ -15,6 +15,7 @@ from wairu.sessions.council_blind import (
     passage_protocol,
     validate_blind_swarm,
 )
+from wairu.sessions.council_catalog import VLLM_IDENTITY_POLICY
 from wairu.sessions.council_consultation import (
     CONSULTATION_SCHEMA, consultation_round, valid_consultation, validate_findings,
 )
@@ -218,6 +219,8 @@ class CouncilReview:
             raise ValueError("Recorded citation policy requires its council protocol")
         if "consultation" in self.opened:
             self._verify_consultation()
+        if self.opened.get("model_identity_policy", VLLM_IDENTITY_POLICY) != VLLM_IDENTITY_POLICY:
+            raise ValueError("Unknown recorded council model identity policy")
         if "citation_offset_policy" in self.opened and (
             self.opened["citation_offset_policy"] != CITATION_OFFSET_POLICY or not self.opened.get("source_packet")
         ):

@@ -1562,6 +1562,61 @@ def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, 
     assert memo["support"]["A"] == {"distinct_routes": 3, "distinct_model_identities": 2, "route_only_seats": ["third"]}
 
 
+@pytest.mark.parametrize(("second_root", "reported_model", "models"), [
+    ("/private/cache/weights", "latest", 1),
+    ("/private/cache/independent-weights", "latest", 2),
+    ("/private/cache/independent-weights", "unlisted", 1),
+    (None, "latest", 1),
+])
+def test_vllm_ballots_count_catalog_models_instead_of_wire_aliases(tmp_path, monkeypatch, second_root, reported_model, models):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    class Endpoint:
+        shared_chat_model_card_namespace = "vllm"
+
+        def __init__(self):
+            self.reads = 0
+
+        async def get_models_details(self):
+            self.reads += 1
+            return [
+                SimpleNamespace(id="fast", metadata={"root": "/private/cache/weights", "parent": None}),
+                SimpleNamespace(id="latest", metadata={"root": second_root, "parent": None}),
+            ]
+
+    def served(model, reported):
+        ballot = json.dumps({
+            "choice": "A", "rationale": "Verified scope", "strongest_objection": "Cost", "verification": "Run tests",
+        })
+        return ballot, SimpleNamespace(
+            provider="lan", configured_instance="lan", model=model, reported_model=reported,
+            prompt_tokens=10, completion_tokens=5, total_tokens=15,
+        )
+
+    endpoint = Endpoint()
+    monkeypatch.setattr(Provider, "get_provider", lambda self, name: endpoint, raising=False)
+    run, provider = run_council(tmp_path, monkeypatch, ["first=lan/fast", "second=lan/latest"], {
+        "lan:fast": lambda *_: served("fast", "fast"),
+        "lan:latest": lambda *_: served("latest", reported_model),
+    }, "--record")
+    assert run.exit_code == 0, (run.output, run.exception)
+    assert "/private/cache" not in run.stdout
+    memo = json.loads(run.stdout)
+    assert memo["votes"]["A"] == 2 and memo["recommendation"] == ("A" if models == 2 else None)
+    assert memo["support"]["A"]["distinct_routes"] == 2
+    assert memo["support"]["A"]["distinct_model_identities"] == models
+    identities = [r["vllm_model_identity_sha256"] for r in memo["seats"]]
+    assert identities[0] and len(identities[0]) == 64
+    if reported_model == "unlisted" or second_root is None:
+        assert identities[1] is None and memo["support"]["A"]["unverified_model_identity_seats"] == ["second"]
+    else:
+        assert (identities[0] == identities[1]) == (models == 1)
+    replay = CliRunner().invoke(app, ["council", "show", memo["council_id"]])
+    assert json.loads(replay.stdout) == memo
+    assert endpoint.reads == 1 and len(provider.calls) == 2
+
+
 def moderator_reply(material, target, challenges, *, provider="p", instance="p"):
     model = target.partition(":")[2]
     usage = SimpleNamespace(provider=provider, model=model, configured_instance=instance,

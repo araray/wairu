@@ -32,6 +32,7 @@ from wairu.sessions.council_blind import (
     scoped_linked_ballots,
     validate_blind_swarm,
 )
+from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY, attach_vllm_identity, vllm_council_catalogs
 from wairu.sessions.council_findings import checked_links, has_checked_grants, validate_checked_grants
 from wairu.sessions.council_decision import (
     MAX_COUNCIL_ROUNDS,
@@ -1595,6 +1596,12 @@ async def deliberate(
             seats, facilitator = pinned, moderator
     if not replay_only:
         _require_ballot_routes(llm, seats, generation_policy)
+    catalog_policy = previous.opened.get("model_identity_policy") if previous else None
+    catalog_identities = {}
+    if not replay_only and not consultation and (previous is None or catalog_policy == VLLM_IDENTITY_POLICY):
+        catalog_identities = await vllm_council_catalogs(llm, seats, timeout=seat_seconds)
+        if previous is None and catalog_identities:
+            catalog_policy = VLLM_IDENTITY_POLICY
     revision = 1
     first_round = 1
     returned = {}
@@ -1951,6 +1958,7 @@ async def deliberate(
                 **({"workflow": workflow_effect} if workflow_owned else {}),
                 **({"finding_review": finding_review} if finding_owned else {}),
                 **({"transport": transport} if transport else {}),
+                **({"model_identity_policy": catalog_policy} if catalog_policy else {}),
                 **(
                     {
                         "owner_parent": writer.parent,
@@ -2156,6 +2164,8 @@ async def deliberate(
                     reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
             if reply["status"] == "accounting_pending":
                 return None
+            if not recovered and catalog_policy == VLLM_IDENTITY_POLICY:
+                attach_vllm_identity(reply, seat, catalog_identities)
             if consultation:
                 record = {"seat": seat.name, **_record_findings(reply, consultation, question)}
             else:
@@ -2573,11 +2583,14 @@ def summarize_round(
             "distinct_model_identities": gate["distinct_model_identities"],
             "route_only_seats": [r["seat"] for r in agreeing if not r.get("reported_model")],
         }
+        unverified = [row["seat"] for row in agreeing if VLLM_IDENTITY in row and not row[VLLM_IDENTITY]]
+        if unverified:
+            support[option]["unverified_model_identity_seats"] = unverified
         if quorum:
             support[option].update(votes_short=max(0, minimum - votes[option]),
                                    missing_required_seats=gate["missing_required_seats"])
         diverse = gate["distinct_routes"] >= 2 and gate["distinct_model_identities"] >= 2
-        if (pooled or quorum) and votes[option] >= minimum and not diverse:
+        if (pooled or quorum or any(VLLM_IDENTITY in row for row in agreeing)) and votes[option] >= minimum and not diverse:
             support[option]["diversity_shortfall"] = True
         if not gate["failed_checks"]:
             recommendation = option

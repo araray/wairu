@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 
 from wairu.config import load_default_config
+from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY
 
 MAX_COUNCIL_ROUNDS = load_default_config()["wairu"]["council"]["max_rounds"]
 
@@ -114,10 +115,13 @@ def method_calls(method: str | None, seat_index: int, rounds: int) -> int:
     return 1 if method == "paired" and seat_index == 1 else rounds
 
 
-def model_identity(record: dict) -> tuple[str, str]:
+def model_identity(record: dict) -> tuple[str, str] | None:
     adapter, _, model = record["resolved"].partition(":")
     if proof := record.get("openrouter_spend"):
         return "openrouter", proof.get("billed_model") or record.get("reported_model") or model
+    if VLLM_IDENTITY in record:
+        proof = record[VLLM_IDENTITY]
+        return (VLLM_IDENTITY_POLICY, proof) if proof else None
     return adapter, record.get("reported_model") or model
 
 
@@ -125,7 +129,7 @@ def voting_support(agreeing: list[dict], minimum: int, required: list[str]) -> d
     """Evaluate the ordinary voting rules with a fixed roster quorum."""
     seats = {row["seat"] for row in agreeing}
     routes = len({row["resolved"] for row in agreeing})
-    models = len({model_identity(row) for row in agreeing})
+    models = len({identity for row in agreeing if (identity := model_identity(row)) is not None})
     missing = [seat for seat in required if seat not in seats]
     checks = {
         "minimum_votes": len(agreeing) >= minimum,
@@ -162,7 +166,8 @@ def sealed_recommendation_sensitivity(decision: dict, *, seat_ids: dict) -> dict
 
     by_model: dict[tuple[str, str], list[str]] = {}
     for row in agreeing:
-        by_model.setdefault(model_identity(row), []).append(row["seat"])
+        if (identity := model_identity(row)) is not None:
+            by_model.setdefault(identity, []).append(row["seat"])
 
     def omit(seats: list[str]) -> dict:
         support = voting_support([row for row in agreeing if row["seat"] not in seats], minimum, required)
@@ -174,7 +179,7 @@ def sealed_recommendation_sensitivity(decision: dict, *, seat_ids: dict) -> dict
     route_sizes = Counter(row["resolved"] for row in agreeing)
     smallest_loss = min(count - minimum + 1,
                         count - max(route_sizes.values()),
-                        count - max(map(len, by_model.values())))
+                        sum(map(len, by_model.values())) - max(map(len, by_model.values())))
     return {
         "status": "available", "minimum_votes": minimum,
         "minimum_omitted_seats": 1 if required else smallest_loss,
@@ -234,7 +239,7 @@ def method_failure(method: str, number: int, records: list[dict], agenda: dict |
     valid = [row for row in records if row["status"] in ("voted", "abstained")]
     if not valid or len(valid) != len(records):
         return "required_assessment_missing"
-    if method == "paired" and number == 1 and len({model_identity(row) for row in valid}) != 2:
+    if method == "paired" and number == 1 and len({model_identity(row) for row in valid} - {None}) != 2:
         return "paired_models_not_distinct"
     return None
 

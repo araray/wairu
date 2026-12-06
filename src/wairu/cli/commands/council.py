@@ -2690,6 +2690,8 @@ def format_memo(report: dict) -> str:
                     lines.append(f"{option} · awaiting support from {', '.join(missing)}")
             if support.get("diversity_shortfall"):
                 lines.append(f"{option} has enough votes with insufficient distinct model identities.")
+            if unverified := support.get("unverified_model_identity_seats"):
+                lines.append(f"{option} · model identity unavailable for {', '.join(unverified)}")
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")
     if spend := report.get("spend"):
         lines.append(spend_line(spend))

@@ -1297,7 +1297,7 @@ class CouncilPicker:
             possible = "possible " if "all_candidates_total_nusd" in report else ""
             lines.append(
                 f"{report['voting_seats']} voting seats · {report['distinct_voting_routes']} configured routes"
-                f" · {report['distinct_adapter_models']} {possible}adapter/model identities"
+                f" · {report['distinct_adapter_models']} {possible}configured model IDs"
             )
             if all(row.get("destination_revision") or (
                 row.get("candidates") and all(offer.get("destination_revision") for offer in row["candidates"])
