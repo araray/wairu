@@ -56,16 +56,29 @@ def _valid_checkpoint(checkpoint):
     )
 
 
-def worker_settlement(binding, result, *, draft_failure=None):
+def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=False):
     checkpoint = result.get("worktree_checkpoint")
     expected_outcome = True
+    incomplete = result.get("incomplete_draft")
     if draft_failure is not None:
         from wairu.sessions.swarm_draft_checks import valid_failed_draft
 
         if (not valid_failed_draft(draft_failure) or draft_failure != result.get("failed_draft")
-                or checkpoint is not None or result.get("timed_out")):
+                or checkpoint is not None or result.get("timed_out") or "incomplete_draft" in result):
             raise ValueError("The writer's sealed failed draft changed")
         checkpoint, expected_outcome = draft_failure["checkpoint"], False
+    elif "incomplete_draft" in result:
+        from wairu.sessions.swarm_draft_checks import valid_verified_draft
+
+        if (not allow_incomplete or not isinstance(incomplete, dict)
+                or incomplete.keys() != {"checkpoint", "verification"}
+                or not valid_verified_draft(incomplete["verification"])
+                or checkpoint is not None or "verified_draft" in result or "failed_draft" in result
+                or result.get("timed_out")
+                or type(result.get("worktree_writes")) is not int or result["worktree_writes"] < 0
+                or (not result["worktree_writes"] and incomplete["checkpoint"] != binding.get("checkpoint"))):
+            raise ValueError("The writer's checked, incomplete draft is available only for continuation")
+        checkpoint, expected_outcome = incomplete["checkpoint"], False
     head = binding.get("checkpoint", {}).get("head", binding["base"])
     if (result.get("ok") is not expected_outcome or result.get("cancelled") or result.get("recovery_state")
         or not result.get("transcript") or not _valid_checkpoint(checkpoint) or checkpoint["head"] != head):
@@ -180,7 +193,7 @@ def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifi
         BEGIN SELECT RAISE(ABORT,'This batch requires its original worktree binding'); END""")
 
 
-def _settled_worktree(db, source, *, draft_failure=None):
+def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False):
     prior_batch, prior_member = member_ref(source["source_id"])
     opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (prior_batch,)).fetchone()
     settled = db.execute(
@@ -194,7 +207,9 @@ def _settled_worktree(db, source, *, draft_failure=None):
     previous = prior[prior_member - 1] if 0 < prior_member <= len(prior) else None
     if not previous:
         raise ValueError("The original writer has no settled assignment")
-    return previous, worker_settlement(previous, json.loads(settled["body"])["result"], draft_failure=draft_failure), manifest
+    result = json.loads(settled["body"])["result"]
+    checkpoint = worker_settlement(previous, result, draft_failure=draft_failure, allow_incomplete=allow_incomplete)
+    return previous, checkpoint, manifest, "incomplete_draft" in result
 
 
 def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):
@@ -204,7 +219,7 @@ def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):
         if not db.execute("SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category='swarm'",
                           (prior_batch, workspace, parent)).fetchone():
             raise ValueError("The preceding goal worker is outside this workspace or session")
-        previous, checkpoint, manifest = _settled_worktree(db, source)
+        previous, checkpoint, manifest, _ = _settled_worktree(db, source)
         if previous["assignment"] != assignment or manifest["worktree_catalog"] != catalog:
             raise ValueError("The preceding goal writer's assignment or tool catalog changed")
     result = manager.continue_worker(previous, checkpoint)
@@ -215,11 +230,13 @@ def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):
 
 def _transfer_worktree(db, batch, member, binding, source, *, fresh=False, draft_failure=None, operator=False):
     prior_batch, prior_member = member_ref(source["source_id"])
-    previous, checkpoint, _ = _settled_worktree(db, source, draft_failure=draft_failure)
+    previous, checkpoint, _, incomplete = _settled_worktree(
+        db, source, draft_failure=draft_failure, allow_incomplete=operator and not fresh,
+    )
     if {k: v for k, v in previous.items() if k != "checkpoint"} != {k: v for k, v in binding.items() if k != "checkpoint"}:
         raise ValueError("The continued writer's worktree assignment changed")
     current = binding["checkpoint"]
-    if fresh or draft_failure is not None:
+    if fresh or draft_failure is not None or incomplete:
         matches = checkpoint == current
     else:
         matches = checkpoint["content_sha256"] == current["content_sha256"]

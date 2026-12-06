@@ -165,7 +165,8 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
         text = strip_worker_control_tokens(text) if cutoff else stalled_tool_response(stall, text)
     elif not text:
         raise ValueError("The saved worker answer is empty")
-    elif result["ok"] or (saved and result.get("failed_draft") and text != result.get("summary")):
+    elif result["ok"] or (saved and (result.get("failed_draft") or result.get("incomplete_draft"))
+                         and text != result.get("summary")):
         # A passing-check gate can reject the model's completion after its transcript is sealed.
         completed = worker_completion(text)
         text = completed if completed == result.get("summary") else token_regex(GOAL_COMPLETE).sub("", text).strip()

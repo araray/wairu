@@ -135,8 +135,11 @@ class SwarmReceipts(JournalWriter):
             if kind == "member.result":
                 verify_member_read_result(db, self, body)
                 result = body["result"]
-                if "verified_draft" in result or result.get("failed_draft"):
-                    from wairu.sessions.swarm_draft_checks import passing_draft_in, read_failed_draft_in
+                checked = "verified_draft" in result or "incomplete_draft" in result
+                if checked or result.get("failed_draft"):
+                    from wairu.sessions.swarm_draft_checks import (
+                        inherited_incomplete_draft_in, passing_draft_in, read_failed_draft_in,
+                    )
 
                     opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                     manifest = json.loads(opening["body"])
@@ -144,13 +147,22 @@ class SwarmReceipts(JournalWriter):
                     if not (pin := admitted_draft_check(manifest, ordinal)):
                         raise ValueError("A draft verdict requires an admitted writer check")
                     binding = member_worktrees(manifest)[ordinal - 1]
-                    if "verified_draft" in result:
-                        checkpoint = worker_settlement(binding, result)
+                    if checked:
+                        incomplete = "incomplete_draft" in result
+                        checkpoint = worker_settlement(binding, result, allow_incomplete=incomplete)
+                        verdict = result["incomplete_draft"]["verification"] if incomplete else result["verified_draft"]
                         start = db.execute("SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
                                            (self.id, f"{self.generation}:start-{ordinal}")).fetchone()
                         origin = json.loads(start["body"]).get("stream_origin") if start else None
-                        if (type(origin) is not int or result.get("failed_draft")
-                                or passing_draft_in(db, self, ordinal, origin, pin) != (checkpoint, result["verified_draft"])):
+                        if incomplete and not result["worktree_writes"]:
+                            inherited = (continuation_records(manifest) or [])
+                            matches = (ordinal <= len(inherited)
+                                       and inherited_incomplete_draft_in(db, self.workspace, inherited[ordinal - 1])
+                                       == result["incomplete_draft"])
+                        else:
+                            matches = (type(origin) is int
+                                       and passing_draft_in(db, self, ordinal, origin, pin) == (checkpoint, verdict))
+                        if result.get("failed_draft") or not matches:
                             raise ValueError("The writer's verification differs from its settled draft")
                     elif seal := result.get("failed_draft"):
                         worker_settlement(binding, result, draft_failure=seal)
@@ -838,6 +850,13 @@ def read_swarm(
                     if not worktrees or not worktrees[body["ordinal"] - 1] or not admitted_draft_check(opened, body["ordinal"]):
                         raise ValueError("A failed draft requires an admitted writer recheck")
                     worker_settlement(worktrees[body["ordinal"] - 1], result, draft_failure=result["failed_draft"])
+                if "incomplete_draft" in result:
+                    check = admitted_draft_check(opened, body["ordinal"])
+                    if not worktrees or not worktrees[body["ordinal"] - 1] or not check:
+                        raise ValueError("An incomplete draft requires an admitted writer check")
+                    worker_settlement(worktrees[body["ordinal"] - 1], result, allow_incomplete=True)
+                    if result["incomplete_draft"]["verification"]["check"] != check["check"]:
+                        raise ValueError("The incomplete draft differs from the admitted writer check")
                 member["state"] = (
                     "cancelled"
                     if result.get("cancelled")

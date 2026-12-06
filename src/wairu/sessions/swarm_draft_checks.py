@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, contract_digest
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
@@ -329,6 +330,28 @@ def verified_checkpoint(checkout, receipt, member, origin, source):
             if checked == checkpoint and manager._ref(ref) == verification["draft_commit"]:
                 return checkpoint, verification
     raise ValueError("The current draft has no passing result for the selected check")
+
+
+def inherited_incomplete_draft_in(db, workspace, source):
+    """Read the exact predecessor's continuation-only seal."""
+    batch, ordinal = member_ref(source["source_id"])
+    row = db.execute("""SELECT e.kind, e.body, e.digest FROM streams s
+        JOIN events e ON e.stream=s.id AND e.kind='member.result'
+        WHERE s.workspace=? AND s.category='swarm' AND s.id=? AND e.command=?""",
+        (workspace, batch, f"{source['generation']}:result-{ordinal}")).fetchone()
+    if row:
+        return _event_body(row, label="incomplete draft predecessor")["result"].get("incomplete_draft")
+    return None
+
+
+def inherited_incomplete_draft(checkout, workspace, source):
+    manager = checkout.worktrees
+    with manager.coordinator.claim(wait_seconds=10):
+        with manager.journal.transaction() as db:
+            seal = inherited_incomplete_draft_in(db, workspace, source)
+        if seal is not None and manager.worker_checkpoint(checkout.binding) != seal["checkpoint"]:
+            raise ValueError("The checked, incomplete draft changed without a recorded edit")
+    return seal
 
 
 def with_draft_check(turn, step, calls, results, *, historical=False):

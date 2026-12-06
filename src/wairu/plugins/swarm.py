@@ -1046,7 +1046,8 @@ class LocalSwarm:
                 return replace(resolved, listed_effort=True)
         return resolved
 
-    async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, verifications=None):
+    async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, verifications=None,
+                             operator=False):
         sources, routes, items, packets = [], [], [], []
         writers = {}
         batches = {}
@@ -1095,7 +1096,8 @@ class LocalSwarm:
                 if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
                     raise ValueError("Continue a writer under its original transport and budget")
                 draft = (verifications or {}).get(str(position), {}).get("draft_failure")
-                writers[position] = (binding, worker_settlement(binding, result, draft_failure=draft), manifest)
+                checkpoint = worker_settlement(binding, result, draft_failure=draft, allow_incomplete=operator)
+                writers[position] = (binding, checkpoint, manifest, "incomplete_draft" in result)
             service = result.get("last_service") or {}
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
                 raise ValueError("Source worker has no confirmed configured serving instance")
@@ -1157,15 +1159,18 @@ class LocalSwarm:
         )
         catalog = worktree_scope[1]
         bindings = [None] * count
-        for ordinal, (binding, previous, manifest) in writers.items():
+        for ordinal, (binding, previous, manifest, incomplete) in writers.items():
             if catalog != manifest["worktree_catalog"]:
                 raise ValueError("The continued writer's worktree tool catalog changed")
             if manifest.get("worker_checkpoint", {}).get("store") != worker_store:
                 raise ValueError("The continued writer's session store changed")
-            bindings[ordinal - 1] = await asyncio.to_thread(
+            continued_binding = await asyncio.to_thread(
                 manager.continue_worker, binding, previous,
-                source=operator_sources[ordinal - 1] if operator_sources else None,
+                source=operator_sources[ordinal - 1] if operator_sources and not incomplete else None,
             )
+            if incomplete and continued_binding["checkpoint"] != previous:
+                raise ValueError("The checked, incomplete draft changed before the follow-up")
+            bindings[ordinal - 1] = continued_binding
         for ordinal, assignment in enumerate(fresh, continued + 1):
             if goal_handoff:
                 bindings[ordinal - 1] = await asyncio.to_thread(
@@ -1487,7 +1492,7 @@ class LocalSwarm:
                     try:
                         sources, prior_routes, prior_items, packets, writers = await self._continuations(
                             receipt, requests, policy, budget_id, scoped,
-                            verifications=verifications,
+                            verifications=verifications, operator=_operator_submission is not None,
                         )
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return {"ok": False, "error": str(exc)}
@@ -1549,7 +1554,7 @@ class LocalSwarm:
                 if _operator_submission and writers:
                     from wairu.sessions.worktree_verifiers import continue_profile_draft_pin
 
-                    for ordinal, (_, _, previous) in writers.items():
+                    for ordinal, (_, _, previous, _) in writers.items():
                         position = str(ordinal)
                         if position in verifications:
                             continue
@@ -2640,6 +2645,22 @@ class LocalSwarm:
             if draft_check and result and result.ok and not result.transcript:
                 result.ok = False
                 result.error = "The checked writer has no settled transcript"
+            if (ordinal in continued_checks and sources and sources[position - 1] and result and result.transcript
+                    and not result.worktree_writes and not result.recovery_state and not result.cancelled
+                    and not result.timed_out):
+                from wairu.sessions.swarm_draft_checks import inherited_incomplete_draft
+
+                try:
+                    result.incomplete_draft = await asyncio.to_thread(
+                        inherited_incomplete_draft, checkout, receipt.workspace, sources[position - 1],
+                    )
+                    if result.incomplete_draft and result.ok:
+                        result.ok = False
+                        result.error = "The incomplete draft needs a new passing edit before it can be delivered"
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    result.ok = False
+                    result.error = "The writer could not retain its checked draft"
+                    logging.getLogger(__name__).debug("No inherited checked draft: %s", exc)
             if result and result.ok and result.transcript and checkout:
                 try:
                     if draft_check and (ordinal not in continued_checks or result.worktree_writes):
@@ -2661,16 +2682,22 @@ class LocalSwarm:
                         result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
             if (draft_check and result and not result.ok and result.transcript and not result.recovery_state
+                    and not result.incomplete_draft
                     and not result.cancelled and not result.timed_out):
-                from wairu.sessions.swarm_draft_checks import seal_failed_draft
+                from wairu.sessions.swarm_draft_checks import seal_failed_draft, verified_checkpoint
 
                 try:
                     inherited = (verifications or {}).get(str(ordinal), {}).get("draft_failure")
                     result.failed_draft = await asyncio.to_thread(
                         seal_failed_draft, recorded_workers[position - 1], result.iterations, inherited=inherited,
                     )
+                    if result.failed_draft is None and result.worktree_writes:
+                        checkpoint, verification = await asyncio.to_thread(
+                            verified_checkpoint, checkout, receipt, ordinal, stream_origins[ordinal], draft_check,
+                        )
+                        result.incomplete_draft = {"checkpoint": checkpoint, "verification": verification}
                 except (OSError, ValueError, sqlite3.Error, StopBeforeDispatch) as exc:
-                    logging.getLogger(__name__).debug("No settled failed draft: %s", exc)
+                    logging.getLogger(__name__).debug("No continuable checked draft: %s", exc)
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
                 **({"deadline": stop_at} if stop_at is not None else {}),

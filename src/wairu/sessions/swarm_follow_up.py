@@ -42,6 +42,7 @@ def can_follow_review(row, *, allow_failed_draft=False):
     return (row.get("state") in {"completed", "failed"}
             and bool(result.get("transcript"))
             and (not row.get("worktree") or bool(result.get("worktree_checkpoint"))
+                 or bool(result.get("incomplete_draft"))
                  or (allow_failed_draft and bool(result.get("failed_draft"))))
             and not row.get("continued_as") and not row.get("stop_requested_at")
             and all(message["state"] in ("delivered", "withdrawn") for message in row.get("messages", ())))
@@ -202,6 +203,8 @@ def _bind_verifier(journal, workspace, reviewer, run_id, recheck):
     _, _, row, pin = reviewer
     if not (worktree := row.get("worktree")):
         raise ValueError("Verifier feedback requires a continued writable worker")
+    if row["result"].get("incomplete_draft"):
+        raise ValueError("Follow the incomplete draft directly to reuse its passing check")
     draft = row["result"].get("failed_draft")
     if draft:
         if not recheck or run_id != draft["failure"]["run"]:
@@ -255,6 +258,8 @@ def writer_failure_choices(journal, workspace, ref):
     _, _, settled, pin = _settled_reviewer(journal, workspace, member["agent_id"], allow_failed_draft=True)
     if pin != saved_reviewer(member).pin:
         raise ValueError("The writer advanced. Open its latest result to choose a failed check.")
+    if settled["result"].get("incomplete_draft"):
+        return saved_reviewer(settled), []
     if draft := settled["result"].get("failed_draft"):
         from wairu.sessions.swarm_draft_checks import read_failed_draft_in
 

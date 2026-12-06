@@ -595,6 +595,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
 
 @pytest.mark.parametrize("case", [
     "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
+    "incomplete",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -614,7 +615,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
     inherit = case in {"inherit", "inherit-rebased"}
     parallel_target = case in {"target-advanced", "inherit-rebased"}
-    check_base = inherit or parallel_target or case in {"base", "watch", "draft-blocked"}
+    check_base = inherit or parallel_target or case in {"base", "watch", "draft-blocked", "incomplete"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     limit = 1 if case == "follow" else 2
     count = tmp_path / "check-count.txt"
@@ -686,6 +687,9 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     assert passing["counters"] == {"faults_rejected": 9}
                     assert any("Recorded base check" in (message.get("content") or "") and self.base_check["run"] in message["content"]
                                for message in messages)
+                    if case == "incomplete":
+                        self.passing = passing
+                        return "The first edit passed.\n\nNEEDS_ESCALATION: There is still a second requested edit."
                     return "Ten faults rejected. GOAL_COMPLETE"
                 self.failed = edit["draft_check"]
                 assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
@@ -694,6 +698,21 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                     "new_string": "verified", "expected_revision": edit["revision"]}
                 return "Candidate ready. GOAL_COMPLETE"
+            if case == "incomplete":
+                if step in (3, 4):
+                    assert "Wairu runs the pinned draft check candidate after successful edits." in messages[-1]["content"]
+                if step == 3:
+                    return "The prior edit is in the worktree. GOAL_COMPLETE"
+                if step == 4:
+                    return "continue-read", "read_file_lines", {"path": "source.txt"}
+                if step == 5:
+                    read = json.loads(fixture.native_feedback(messages, "continue-read")[-1][1])
+                    return "continue-edit", "patch_file", {"path": "source.txt", "old_string": "verified\n",
+                                                            "new_string": "verified\n\n", "expected_revision": read["revision"]}
+                assert step == 6
+                edit = json.loads(fixture.native_feedback(messages, "continue-edit")[-1][1])
+                assert edit["draft_check"]["state"] == "passed"
+                return "Ten faults rejected. GOAL_COMPLETE"
             if inherit:
                 if step in (3, 4):
                     assert "Wairu runs the pinned draft check candidate after successful edits." in messages[-1]["content"]
@@ -915,6 +934,34 @@ main()
             (checkout / "source.txt").write_text("incomplete\n")
             settled = run(*follow, "--recheck")
             assert settled["members"][0]["agent_id"] == member["agent_id"]
+        elif case == "incomplete":
+            result = member["result"]
+            seal = result["incomplete_draft"]
+            assert member["state"] == "failed" and seal["verification"]["run"] == script.passing["run"]
+            assert not {"worktree_checkpoint", "verified_draft", "failed_draft"}.intersection(result)
+            assert "Follow the incomplete draft directly" in run(
+                "swarm", "follow", member["agent_id"], "Continue the draft",
+                "--verification", script.passing["run"], status=2,
+            )
+            assert "successful writer" in run("swarm", "commit", started["batch_id"], "1", "--json", status=2)
+            agent = member["agent_id"]
+            (checkout / "source.txt").write_text("changed\n")
+            assert "settled worker's files" in run("swarm", "follow", agent, "Describe the current draft", status=2)
+            assert len(script.requests) == 3
+            (checkout / "source.txt").write_text("verified\n")
+
+            no_edit = run("swarm", "follow", agent, "Describe the current draft")
+            [advice] = no_edit["members"]
+            assert advice["state"] == "failed" and advice["agent_id"] == agent
+            assert advice["result"]["incomplete_draft"] == seal
+            assert advice["result"]["worktree_writes"] == 0
+            assert "successful writer" in run("swarm", "commit", no_edit["batch_id"], "1", "--json", status=2)
+            assert count.read_text().splitlines() == ["checked", "checked"]
+
+            settled = run("swarm", "follow", agent, "Make the second edit and verify the draft")
+            [finished] = settled["members"]
+            assert finished["agent_id"] == agent and finished["worktree"]["assignment"] == assignment
+            assert finished["result"]["verified_draft"]["run"] != seal["verification"]["run"]
         else:
             settled = started
         assert settled["state"] == "completed"
@@ -934,8 +981,8 @@ main()
         }))
         replay = run("swarm", "run", "--manifest", str(manifest), "--request-id", request[-1])
         assert replay["submission_reused"] and replay["batch_id"] == started["batch_id"]
-        assert len(script.requests) == (6 if case == "follow" else 3 if check_base else 5)
-        assert count.read_text().splitlines() == ["checked", "checked"]
+        assert len(script.requests) == (7 if case == "incomplete" else 6 if case == "follow" else 3 if check_base else 5)
+        assert count.read_text().splitlines() == ["checked"] * (3 if case == "incomplete" else 2)
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()

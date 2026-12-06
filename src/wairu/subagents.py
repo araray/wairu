@@ -173,6 +173,7 @@ class SubagentResult:
     worktree_writes: int | None = None
     failed_draft: dict[str, Any] | None = None
     verified_draft: dict[str, Any] | None = None
+    incomplete_draft: dict[str, Any] | None = None
     cancelled: bool = False
     recovery_state: str | None = None
     timed_out: bool = False
@@ -206,6 +207,8 @@ class SubagentResult:
             payload["failed_draft"] = self.failed_draft
         if self.verified_draft is not None:
             payload["verified_draft"] = self.verified_draft
+        if self.incomplete_draft is not None:
+            payload["incomplete_draft"] = self.incomplete_draft
         if self.last_service is not None:
             payload["last_service"] = self.last_service
         if self.cancelled:

@@ -462,6 +462,10 @@ def worker_result_ref(batch: str, ordinal: int, attempt: dict) -> WorkerResultRe
 
 def worker_result_text(result: dict) -> str:
     sections = [result["summary"]] if result.get("summary") else []
+    if incomplete := result.get("incomplete_draft"):
+        verdict = incomplete["verification"]
+        sections.append(f"Draft check {verdict['check']} passed at {verdict['draft_commit'][:12]}. "
+                        "Follow this writer to continue the incomplete assignment.")
     if result.get("error"):
         sections.append(f"Error\n{result['error']}")
     return _CONTROL.sub("", "\n\n".join(sections).replace("\r\n", "\n"))
