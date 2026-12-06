@@ -7,6 +7,7 @@ import json
 import re
 from uuid import UUID
 
+from wairu.sessions.council_catalog import VLLM_IDENTITY
 from wairu.sessions.council_consultation import CONSULTATION_SCHEMA, EXPLANATIONS, bounded_findings
 from wairu.sessions.council_decision import (
     METHODS,
@@ -524,6 +525,10 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["finish_reason"] = finish
         if route := row.get("resolved"):
             vote["resolved_route"] = route
+        if VLLM_IDENTITY in row:
+            vote[VLLM_IDENTITY] = row[VLLM_IDENTITY]
+            if reported := row.get("reported_model"):
+                vote["reported_model"] = reported
         if ballot:
             vote["ballot"] = {key: ballot[key] for key in _VOTE_TEXT}
         if usage := row.get("usage"):
@@ -647,6 +652,12 @@ def format_council_memo(report: dict) -> str:
             lines.append(label)
             if route := vote.get("resolved_route"):
                 lines.append(f"  - **Served by** {_md(route)}")
+            if VLLM_IDENTITY in vote:
+                identity = vote[VLLM_IDENTITY]
+                basis = f"vLLM catalog `{identity[:12]}`" if identity else "vLLM catalog identity unavailable"
+                if reported := vote.get("reported_model"):
+                    basis += f" · response {_md(reported)}"
+                lines.append(f"  - **Model identity** {basis}")
             if failure := vote.get("provider_failure"):
                 lines.append(f"  - {format_provider_failure(failure)}")
             if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):

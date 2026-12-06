@@ -1614,6 +1614,16 @@ def test_vllm_ballots_count_catalog_models_instead_of_wire_aliases(tmp_path, mon
         assert (identities[0] == identities[1]) == (models == 1)
     replay = CliRunner().invoke(app, ["council", "show", memo["council_id"]])
     assert json.loads(replay.stdout) == memo
+    if second_root == "/private/cache/weights":
+        flags = ["council", "memo", memo["council_id"], "--format", "json"]
+        private = CliRunner().invoke(app, flags)
+        shareable = CliRunner().invoke(app, [*flags, "--shareable"])
+        assert private.exit_code == shareable.exit_code == 0
+        assert all(
+            seat["vllm_model_identity_sha256"] == identities[0]
+            for seat in json.loads(private.stdout)["rounds"][0]["seats"]
+        )
+        assert identities[0] not in shareable.stdout
     assert endpoint.reads == 1 and len(provider.calls) == 2
 
 
