@@ -10,7 +10,9 @@ from uuid import uuid4
 import pytest
 
 from benchmarks import replacement as fixture
+from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.private_council import council_effect
 from wairu.sessions.spending import BudgetLedger
 
 CUT = """
@@ -33,6 +35,8 @@ async def record_event(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
     if kind == boundary == 'seat.returned':
         os.kill(os.getpid(), signal.SIGKILL)
+    if kind == boundary == 'approval.decided' and body.get('approved') is True:
+        os.kill(os.getpid(), signal.SIGKILL)
     return sequence
 
 CodingReceipts.add_call = add_call
@@ -41,7 +45,7 @@ main()
 """
 
 
-@pytest.mark.parametrize("boundary", ["effect.started", "seat.returned"])
+@pytest.mark.parametrize("boundary", ["approval.decided", "effect.started", "seat.returned"])
 def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
     class Model:
         def __init__(self):
@@ -99,15 +103,21 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
                expected=-signal.SIGKILL, cut_env={**env, "WAIRU_FIXTURE_COUNCIL_CUT": boundary})
         [stream] = journal.streams(str(project), "coding")
         parent = stream["id"]
-        [effect] = [event for event in journal.events(str(project), "coding", parent)
-                    if "private_council" in event["body"].get("proof", {})]
-        child = effect["body"]["proof"]["private_council"]["child"]
+        turn = CodingReceipts(journal, str(project), parent)
+        turn.load()
+        [call] = turn.steps[0]["calls"]
+        child = council_effect(turn, 0, call)["child"]
+        assert bool(turn.effects) is (boundary != "approval.decided")
+        approval_at = turn.approval_sequences[turn.call_key(0, call["id"])]
         prior = ledger.status(budget, attempts=True)["attempts"]
         assert len(prior) == model.ballots == (1 if boundary == "seat.returned" else 0)
 
         before_requests = len(model.requests)
         pending = invoke(cli, [*common, "--resume-turn", parent], expected=1)
         assert f"wairu council resume {child} --parent-turn {parent}".encode() in pending
+        [effect] = [event for event in journal.events(str(project), "coding", parent)
+                    if "private_council" in event["body"].get("proof", {})]
+        assert effect["body"].get("private_council_approval_at") == (approval_at if boundary == "approval.decided" else None)
         assert invoke(cli, [*flags[:2], "council", "resume", child, "--parent-turn", uuid4().hex], expected=2)
         assert len(model.requests) == before_requests
 
@@ -117,7 +127,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
         assert ledger.status(budget, attempts=True)["attempts"][:len(prior)] == prior
         assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2
         events = journal.events(str(project), "council", child)
-        if boundary == "effect.started":
+        if boundary != "seat.returned":
             assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
         else:
             [resumed_start] = [event for event in events

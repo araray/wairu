@@ -15,7 +15,7 @@ from wairu.plugins.council_consult import (
 )
 from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.sources import ToolSource
-from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, decide_interactive_approval
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.private_council import (
     CouncilDeliveryRevoked, admit_owner_resume, council_effect, require_parent_effect, unopened_private_council,
@@ -65,6 +65,45 @@ def decision(options):
 
 async def unexpected_call(*_):
     pytest.fail("Admission was bypassed.")
+
+
+@pytest.mark.parametrize("approved", [True, False])
+async def test_interactive_recovery_stages_only_the_exact_reviewed_council(admission, tmp_path, approved):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    launch = {"preset": {"sha256": admission.preset_sha256}, "seat_seconds": 60, "generation_policy": {}}
+    source = LocalCouncilConsult(session_id=admission.session_id, admission=admission, consult=unexpected_call,
+                                 recorded_consult=unexpected_call, clock=lambda: 5, recorded_launch=launch)
+    scope = source.recorded_scope()
+    turn = CodingReceipts(journal, workspace, parent=admission.session_id)
+    await turn.open_interactive(llmcore_session_id=admission.session_id, private_council_scope=scope)
+    call = {"name": COUNCIL_CONSULT_TOOL, "id": "reviewed", "arguments": REQUEST}
+    await turn.add("attempt.settled", "0", step=0, calls=[call])
+    assert turn.private_council_approval_cursor(0, call) is None
+    request, _ = await turn._offer_approval(call, 0, None)
+    allowed = decide_interactive_approval(journal, workspace, turn.id, turn.parent, request["request_id"],
+                                         turn.tail, approved)
+    turn.load()
+    assert turn.private_council_approval_cursor(0, call) == (allowed["sequence"] if approved else None)
+    assert turn.private_council_approval_cursor(0, {**call, "arguments": {**REQUEST, "question": "Another question"}}) is None
+    if not approved:
+        return
+
+    catalog = LocalCouncilConsult.recovery_catalog(scope)
+    dispatcher = ToolDispatcher(None, admission.session_id, sources=[catalog])
+    effect = council_effect(turn, 0, call)
+    with pytest.raises(UnsettledTurn, match=effect["child"]):
+        await dispatcher._recorded_call(
+            turn, 0, call, dispatcher.list_tool_entries(), None, advertised_names={COUNCIL_CONSULT_TOOL},
+            tools_executed=[], pending_approvals=[],
+        )
+    turn.load()
+    [projected] = turn.status()["calls"]
+    assert projected["private_council"] == effect["child"]
+    assert projected["private_council_approval_at"] == allowed["sequence"]
+    assert not journal.streams(workspace, "council")
+    pending = unopened_private_council(journal, workspace, turn.parent, effect["child"])
+    assert pending.question == REQUEST["question"] and pending.admission.budget_id == admission.budget_id
 
 
 async def test_unopened_council_resume_checks_ownership_and_refuses_prior_spending(admission, tmp_path):

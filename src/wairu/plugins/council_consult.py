@@ -106,6 +106,10 @@ class LocalCouncilConsult:
         """Identity of this live grant for recorded tool policy checks."""
         return self._activation_id
 
+    @property
+    def recovery_only(self) -> bool:
+        return self._recovery_only
+
     def recorded_scope(self) -> dict | None:
         with self._lock:
             admission = self._live_admission()

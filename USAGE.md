@@ -5603,6 +5603,11 @@ Council, `/council resume ID` uses the saved preset, token settings and seat
 timeout. It checks the original budget for prior attempts before opening the
 child. The conversation needs an explicit resume command for this case.
 
+If the approval committed before the effect receipt, resume the parent first.
+Wairu restores the child ID from that approval and shows the continuation
+command. This step makes zero Council requests. Run the displayed command to
+start the original child, then resume the parent again for the result.
+
 For a headless Lite turn, select the Council and its workspace budget on the command line.
 
 ```sh

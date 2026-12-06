@@ -6515,6 +6515,28 @@ class ToolDispatcher:
             executed.append(result)
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
+        elif (type(source) is LocalCouncilConsult and source.recovery_only
+              and isinstance(receipts, CodingReceipts)
+              and (approval_at := receipts.private_council_approval_cursor(step, call)) is not None):
+            scope = receipts.opened["private_council_scope"]
+            if (source.activation_id != scope["activation"] or not self._is_tool_allowed(call["name"])
+                    or call["name"] not in (advertised_names or ())
+                    or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                raise UnsettledTurn("contract_changed", "Current policy blocks the saved private Council approval")
+            if receipts.budget_id:
+                await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+            effect = council_effect(receipts, step, call)
+            await receipts.add_call(
+                "effect.started", step, call_id, call_id=call_id, proof={"private_council": effect},
+                private_council_approval_at=approval_at,
+            )
+            if recorder:
+                recorder.tool_event("effect.started", ref, journal_seq=receipts.effect_sequences[key], step=step,
+                                    tool=call["name"], proposal_sequence=receipts.step_sequences[step],
+                                    approval_sequence=approval_at)
+            result = {"tool_name": call["name"], "call_id": call_id,
+                      **await self._recorded_private_council_call(receipts, step, call, effect)}
+            executed.append(result)
         else:
             with capture_provider_tool_usage(call["name"]) as provider_usage:
                 (result,) = await self._execute_tool_round(

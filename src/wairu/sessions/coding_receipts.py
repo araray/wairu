@@ -2073,6 +2073,8 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body.get("step"), body["call_id"])
             proof = body.get("proof")
             request = self.requests.get(key) or {}
+            if "private_council_approval_at" in body and not (isinstance(proof, dict) and "private_council" in proof):
+                raise ValueError("A recovered Council approval requires its exact private effect")
             if isinstance(proof, dict) and "local_shell" in proof and (
                 key in self.effects or key in self.results or not matches_local_shell(self, body.get("step"), key, proof)
             ):
@@ -2111,6 +2113,11 @@ class CodingReceipts(JournalWriter):
                         or not (scope["automatic"] or self.approvals.get(key, {}).get("approved") is True)
                         or proof != {"private_council": council_effect(self, step, call)}):
                     raise ValueError("Invalid recorded private Council invocation")
+                if "private_council_approval_at" in body and (
+                    type(body["private_council_approval_at"]) is not int
+                    or body["private_council_approval_at"] != self.private_council_approval_cursor(step, call)
+                ):
+                    raise ValueError("The recovered private Council differs from its saved approval")
             if isinstance(proof, dict) and "swarm" in proof:
                 effect = proof["swarm"]
                 call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
@@ -3808,6 +3815,23 @@ class CodingReceipts(JournalWriter):
                      if call["id"] == request["call_id"] and call["name"] == request["tool"]
                      and contract_digest(call["arguments"]) == request["arguments_sha256"]), None)
 
+    def private_council_approval_cursor(self, step, call) -> int | None:
+        scope = self.opened.get("private_council_scope", {})
+        if (not self.step_scoped or self.stream_category != "coding" or "launch" not in scope
+                or self.closed or self.cancelled or self.archive_request
+                or call not in self.steps.get(step, {}).get("calls", ())):
+            return None
+        key = self.call_key(step, call["id"])
+        decision = self.approvals.get(key, {})
+        sequence = self.approval_sequences.get(key)
+        if (call["name"] != "agent_council" or decision.get("approved") is not True
+                or sequence is None or sequence <= self.step_sequences.get(step, sequence)):
+            return None
+        if request := self.requests.get(key):
+            if self._reviewed_call(request) != call or not self._matches_review_decision(request, decision, sequence):
+                return None
+        return sequence
+
     @staticmethod
     def _matches_review_decision(request, decision, sequence):
         return (
@@ -4261,6 +4285,8 @@ class CodingReceipts(JournalWriter):
                     item["swarm_batch"] = swarm["batch"]
                 if private_council := proof.get("private_council"):
                     item["private_council"] = private_council["child"]
+                    if approval_at := self.effects[key].get("private_council_approval_at"):
+                        item["private_council_approval_at"] = approval_at
                 if program := proof.get("program"):
                     item["program_workflow"] = program["workflow"]
                 if offer := proof.get("editor_handoff"):
