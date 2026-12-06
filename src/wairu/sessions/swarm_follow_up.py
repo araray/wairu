@@ -209,7 +209,9 @@ def _bind_verifier(journal, workspace, reviewer, run_id, recheck):
         failure = _source_draft_check(journal, workspace, pin)
     else:
         checkpoint = row["result"]["worktree_checkpoint"]
-        failure, _ = Worktrees(journal, Path(workspace)).failed_writer_check(worktree["assignment"], checkpoint, run_id)
+        failure, _ = Worktrees(journal, Path(workspace)).failed_writer_check(
+            worktree["assignment"], checkpoint, run_id, source=pin,
+        )
     return {"verification": failure, **({"recheck": True} if recheck else {}), **({"draft_failure": draft} if draft else {})}
 
 
@@ -262,7 +264,7 @@ def writer_failure_choices(journal, workspace, ref):
             evidence = read_failed_draft_in(db, workspace, draft, check)
         return saved_reviewer(settled), [(draft, {**draft["failure"], **evidence["diagnostics"]})]
     checks = Worktrees(journal, Path(workspace)).failed_writer_checks(
-        worktree["assignment"], settled["result"]["worktree_checkpoint"],
+        worktree["assignment"], settled["result"]["worktree_checkpoint"], source=pin,
     )
     return saved_reviewer(settled), [(seal, _verifier_feedback(seal, outcome)) for seal, outcome in checks]
 

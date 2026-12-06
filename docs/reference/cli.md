@@ -116,6 +116,12 @@ that leaves the checkout unchanged reuses its checkpoint without rerunning
 the check. Select an explicit failed run with `--verification RUN_ID --recheck`
 to check edits against that run's verifier.
 
+If the target branch advances, save the writer's changes on the assignment
+branch with `swarm commit` and apply the preview from `worktree rebase ASSIGNMENT`.
+The same writer can continue from the recorded rebased checkout. Run
+`worktree verify-profile` against the new base and head to collect the
+verifier result for that candidate.
+
 ### Setup and integration
 
 | Command | Purpose |

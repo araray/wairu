@@ -1144,7 +1144,7 @@ class LocalSwarm:
         return sources, routes, items, packets, writers
 
     async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store, *, target=None,
-                                    goal_handoff=None, goal_baseline=None):
+                                    goal_handoff=None, goal_baseline=None, operator_sources=None):
         from wairu.subagents import subagent_system_prompt
 
         if not (self.guarded_streams or worker_store):
@@ -1162,7 +1162,10 @@ class LocalSwarm:
                 raise ValueError("The continued writer's worktree tool catalog changed")
             if manifest.get("worker_checkpoint", {}).get("store") != worker_store:
                 raise ValueError("The continued writer's session store changed")
-            bindings[ordinal - 1] = await asyncio.to_thread(manager.continue_worker, binding, previous)
+            bindings[ordinal - 1] = await asyncio.to_thread(
+                manager.continue_worker, binding, previous,
+                source=operator_sources[ordinal - 1] if operator_sources else None,
+            )
         for ordinal, assignment in enumerate(fresh, continued + 1):
             if goal_handoff:
                 bindings[ordinal - 1] = await asyncio.to_thread(
@@ -1529,6 +1532,7 @@ class LocalSwarm:
                     checkout_mounts, worktree_scope, worktree_manifest = await self._worktree_assignments(
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
                         target=target, goal_handoff=_goal_handoff, goal_baseline=_goal_baseline,
+                        operator_sources=sources if _operator_submission and not tower_launch else None,
                     )
                 fresh_draft_checks = {}
                 continued_draft_checks = {}

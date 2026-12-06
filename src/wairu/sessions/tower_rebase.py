@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_worktrees import worker_settlement
 from wairu.sessions.tower_landing import (
     _abort_checkout,
@@ -128,6 +129,59 @@ def rebased_submission(tower, assignment, source):
                 and tower.worktrees._ref(result["retained"]) == result["before"]):
             return result
     return None
+
+
+def standalone_writer_rebase(db, common, assignment, source, checkpoint, head):
+    """Link a writer's exact published result to a later standalone rebase."""
+    batch, member = member_ref(source["source_id"])
+    generation = source["generation"]
+    result = db.execute(
+        """SELECT e.seq, s.workspace FROM events e JOIN streams s ON s.id=e.stream
+           WHERE s.id=? AND s.category='swarm' AND e.command=? AND e.kind='member.result'""",
+        (batch, f"{generation}:result-{member}"),
+    ).fetchone()
+    if not result:
+        return None
+    receipt = result["seq"]
+    stream = uuid5(NAMESPACE_URL, f"wairu:swarm-commit:{batch}:{member}:{generation}:{receipt}").hex
+    commit = db.execute(
+        """SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+           WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-commit'
+             AND e.kind='swarm.commit_settled'""",
+        (stream, common, assignment),
+    ).fetchone()
+    if not commit:
+        return None
+    operation = json.loads(commit["body"])
+    writer = {"batch": batch, "member": member, "generation": generation}
+    if operation["source"] != {
+        **writer, "workspace": result["workspace"], "receipt": receipt, "checkpoint": checkpoint,
+    }:
+        return None
+    rows = db.execute(
+        """SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+           WHERE s.workspace=? AND s.parent=? AND s.category=? AND e.kind=?
+             AND json_extract(e.body, '$.proposal.scope')='worktree'
+             AND json_extract(e.body, '$.proposal.writer.batch')=?
+             AND json_extract(e.body, '$.proposal.writer.member')=?
+             AND json_extract(e.body, '$.proposal.writer.generation')=?""",
+        (common, assignment, _CATEGORY, _SETTLED, batch, member, generation),
+    )
+    rebases = (json.loads(row["body"]) for row in rows)
+    by_head = {rebase["head"]: rebase for rebase in rebases}
+    if head not in by_head:
+        return None
+    rebased = by_head[head]["checkpoint"]
+    refs = [(operation["ref"], operation["head"])]
+    visited = set()
+    while head != operation["head"]:
+        if head in visited or head not in by_head:
+            return None
+        visited.add(head)
+        rebase = by_head[head]
+        refs.extend(((rebase["ref"], head), (rebase["retained"], rebase["before"])))
+        head = rebase["before"]
+    return rebased, refs
 
 
 def _idle_writer(db, tower, assignment, owner):

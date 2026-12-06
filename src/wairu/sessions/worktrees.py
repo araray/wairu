@@ -766,7 +766,30 @@ class Worktrees:
             raise ValueError("The worktree changed during inspection")
         return {"version": 1, "head": head, "content_sha256": content}
 
-    def continue_worker(self, binding: dict, previous: dict) -> dict:
+    def _writer_rebase_checkpoint(self, assignment, source, previous, head):
+        if source is None or head is None or head == previous["head"]:
+            return None
+        from wairu.sessions.tower_rebase import standalone_writer_rebase
+
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            replay = standalone_writer_rebase(db, self.workspace, assignment, source, previous, head)
+        if replay is None:
+            return None
+        checkpoint, refs = replay
+        if any(self._ref(ref) != revision for ref, revision in refs):
+            raise ValueError("The writer's recorded rebase proof changed")
+        return checkpoint
+
+    def continue_worker(self, binding: dict, previous: dict, *, source=None) -> dict:
+        if source is not None:
+            _, head, _ = self._live_tree(binding, status=False)
+            rebased = self._writer_rebase_checkpoint(binding["assignment"], source, previous, head)
+            if rebased is not None:
+                current = {**binding, "checkpoint": rebased}
+                if self.worker_checkpoint(current) != rebased:
+                    raise ValueError("The checkout differs from the writer's rebased files")
+                return current
         checkpoint = self.worker_checkpoint(binding, advance=True)
         if checkpoint["content_sha256"] != previous["content_sha256"]:
             raise ValueError("The checkout differs from the settled worker's files")
@@ -806,18 +829,18 @@ class Worktrees:
                 raise ValueError("Choose a finished passing or failing verifier run for this assignment")
             return _check_verifiers(events, base, head, [run["seq"] for run in selected], required=False, approving=False)
 
-    def failed_writer_check(self, assignment, checkpoint, run_id):
+    def failed_writer_check(self, assignment, checkpoint, run_id, *, source=None):
         """Prove that a failed check applies to the settled, committed writer result."""
-        [check] = self.failed_writer_checks(assignment, checkpoint, run_id=run_id)
+        [check] = self.failed_writer_checks(assignment, checkpoint, run_id=run_id, source=source)
         return check
 
-    def failed_writer_checks(self, assignment, checkpoint, *, run_id=None):
+    def failed_writer_checks(self, assignment, checkpoint, *, run_id=None, source=None):
         with self.coordinator.claim(wait_seconds=10):
             events = self._events(assignment)
             manifest = events[0]["body"]
             if not (profile := manifest.get("verification_profile")):
                 raise ValueError("Verifier feedback requires a pinned profile for the writer's worktree")
-            base, head, _, _ = self._committed_submission(manifest, checkpoint)
+            base, head, _, _ = self._committed_submission(manifest, checkpoint, source=source)
             run_ids = [run_id] if run_id is not None else [
                 check["run"] for check in _profile_verification(events, profile, base, head)["checks"]
                 if check["state"] == "failed"
@@ -834,7 +857,7 @@ class Worktrees:
             "required": bool(manifest.get("require_verification")),
         }
 
-    def _committed_submission(self, manifest, checkpoint):
+    def _committed_submission(self, manifest, checkpoint, *, source=None):
         base = self._ref(manifest["target"])
         _, head, _ = self._live_tree(manifest, status=False)
         if not base or not head:
@@ -842,6 +865,7 @@ class Worktrees:
         self._check_revisions(manifest, base, head)
         self._check_ancestry(manifest, base, head)
         paths, touched = self._changed_paths(manifest, base, head)
+        checkpoint = self._writer_rebase_checkpoint(manifest["assignment"], source, checkpoint, head) or checkpoint
         current = self.worker_checkpoint({**manifest, "common": self.workspace, "checkpoint": checkpoint}, advance=True)
         if current["head"] != head or current["content_sha256"] != checkpoint["content_sha256"]:
             raise ValueError("The current checkout differs from the submitted files")

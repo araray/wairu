@@ -574,7 +574,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
 
 
 @pytest.mark.parametrize("case", [
-    "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit",
+    "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -592,7 +592,9 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "commit", "-qm", "base")
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
-    check_base = case in {"base", "watch", "target-advanced", "draft-blocked", "inherit"}
+    inherit = case in {"inherit", "inherit-rebased"}
+    parallel_target = case in {"target-advanced", "inherit-rebased"}
+    check_base = inherit or parallel_target or case in {"base", "watch", "draft-blocked"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     limit = 1 if case == "follow" else 2
     count = tmp_path / "check-count.txt"
@@ -649,7 +651,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 return "read", "read_file_lines", {"path": "source.txt"}
             if step == 1:
                 read = json.loads(fixture.native_feedback(messages, "read")[-1][1])
-                if case == "target-advanced":
+                if parallel_target:
                     (origin / "parallel.txt").write_text("independent delivery\n")
                     fixture.git(origin, "add", "parallel.txt")
                     fixture.git(origin, "commit", "-qm", "Land a sibling assignment")
@@ -672,7 +674,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                     "new_string": "verified", "expected_revision": edit["revision"]}
                 return "Candidate ready. GOAL_COMPLETE"
-            if case == "inherit":
+            if inherit:
                 if step in (3, 4):
                     assert "Wairu runs the pinned draft check candidate after successful edits." in messages[-1]["content"]
                     if step == 3:
@@ -918,7 +920,7 @@ main()
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()
         review_base = base
-        if case == "target-advanced":
+        if parallel_target:
             blocked = run("worktree", "verify-profile", assignment, "--base", base, "--head", head, status=2)
             assert "Target advanced" in blocked
             review_base = fixture.git(origin, "rev-parse", "HEAD").strip()
@@ -931,10 +933,17 @@ main()
         if check_base:
             assert committed["checks"][0]["counters"] == {"faults_rejected": 9}
         assert (origin / "source.txt").read_text() == "original\n"
-        if case == "inherit":
+        if inherit:
             agent = settled["members"][0]["agent_id"]
             checked = count.read_text().splitlines()
-            advice = run("swarm", "follow", agent, "Explain the next change without editing", "--request-id", uuid.uuid4().hex)
+            ask = ("swarm", "follow", agent, "Explain the next change without editing", "--request-id", uuid.uuid4().hex)
+            if parallel_target:
+                sibling = checkout / "parallel.txt"
+                sibling.write_text("unrecorded workspace edit\n")
+                assert "differs from the writer's rebased files" in run(*ask, status=2)
+                assert len(script.requests) == 3
+                sibling.write_text("independent delivery\n")
+            advice = run(*ask)
             assert advice["state"] == "completed"
             result = advice["members"][0]["result"]
             assert result["worktree_checkpoint"]["head"] == head

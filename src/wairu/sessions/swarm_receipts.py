@@ -233,7 +233,8 @@ class SwarmReceipts(JournalWriter):
             if worktrees:
                 reserve_worktrees(db, self.id, worktrees, body.get("continuations", []),
                                   goal_handoff=body.get("goal_worktree_handoff"),
-                                  verifications=verifications)
+                                  verifications=verifications,
+                                  operator=body.get("operator_submission", {}).get("version") == 4)
             if kind == "batch.opened" and "worker_transport" in body:
                 ensure_stop_table(db)
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_worker_transport BEFORE INSERT ON events

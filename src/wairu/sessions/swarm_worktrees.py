@@ -155,7 +155,7 @@ def member_worktrees(manifest):
     return bindings
 
 
-def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifications=None):
+def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifications=None, operator=False):
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_worktree_owners (
         assignment TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL
     )""")
@@ -165,7 +165,9 @@ def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifi
         if binding and "checkpoint" in binding:
             source = goal_handoff if goal_handoff is not None else sources[member - 1]
             draft = (verifications or {}).get(str(member), {}).get("draft_failure")
-            _transfer_worktree(db, batch, member, binding, source, fresh=goal_handoff is not None, draft_failure=draft)
+            _transfer_worktree(
+                db, batch, member, binding, source, fresh=goal_handoff is not None, draft_failure=draft, operator=operator,
+            )
         elif binding and not db.execute(
             "INSERT INTO swarm_worktree_owners VALUES (?,?,?) ON CONFLICT DO NOTHING",
             (binding["assignment"], batch, member),
@@ -211,13 +213,22 @@ def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):
     return result
 
 
-def _transfer_worktree(db, batch, member, binding, source, *, fresh=False, draft_failure=None):
+def _transfer_worktree(db, batch, member, binding, source, *, fresh=False, draft_failure=None, operator=False):
     prior_batch, prior_member = member_ref(source["source_id"])
     previous, checkpoint, _ = _settled_worktree(db, source, draft_failure=draft_failure)
     if {k: v for k, v in previous.items() if k != "checkpoint"} != {k: v for k, v in binding.items() if k != "checkpoint"}:
         raise ValueError("The continued writer's worktree assignment changed")
-    if (checkpoint["content_sha256"] != binding["checkpoint"]["content_sha256"]
-            or ((fresh or draft_failure is not None) and checkpoint != binding["checkpoint"])):
+    current = binding["checkpoint"]
+    if fresh or draft_failure is not None:
+        matches = checkpoint == current
+    else:
+        matches = checkpoint["content_sha256"] == current["content_sha256"]
+        if not matches and operator:
+            from wairu.sessions.tower_rebase import standalone_writer_rebase
+
+            replay = standalone_writer_rebase(db, binding["common"], binding["assignment"], source, checkpoint, current["head"])
+            matches = bool(replay and replay[0] == current)
+    if not matches:
         raise ValueError("The continued writer's checkout does not match its sealed result")
     if not db.execute(
         "UPDATE swarm_worktree_owners SET batch=?, member=? WHERE assignment=? AND batch=? AND member=?",
