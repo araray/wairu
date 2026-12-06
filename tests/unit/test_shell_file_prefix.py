@@ -2,12 +2,51 @@
 
 import asyncio
 import io
+import json
 import threading
-from pathlib import Path
+from contextlib import contextmanager
 
 import pytest
 
+from wairu.plugins.builtin import shell
 from wairu.plugins.builtin.shell import ShellPlugin
+from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.tool_dispatch import format_tool_result_content
+from wairu.sessions.tool_outcomes import valid_local_text_result
+from wairu.spec_scope import scope_for_admission, scoped_spec_turn
+
+
+async def test_spec_read_supplies_exact_edit_revision_only_for_complete_editable_text(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "artifact"
+    plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)], "max_read_size": 16})
+    await plugin.initialize()
+    scope = scope_for_admission({
+        "framework": "speckit", "item": "specs/test", "purpose": "implementation", "root": str(tmp_path),
+    })
+
+    @scoped_spec_turn
+    async def read(plugin, *, spec_workflow_scope):
+        return await plugin.read_file(str(path))
+
+    original = "café\r\nend \r\n"
+    raw = original.encode()
+    path.write_bytes(raw)
+    result = await read(plugin, spec_workflow_scope=scope)
+    assert valid_local_text_result(result)
+    assert not valid_local_text_result({**result, "revision": byte_revision(b"other")})
+    feedback = format_tool_result_content({"tool_name": "read_file", "success": True, "result": result})
+    assert json.loads(feedback) == {
+        "revision": byte_revision(raw), "revision_status": "complete", "size": len(raw), "content": original,
+    }
+    assert await read(plugin, spec_workflow_scope={**scope, "version": 2}) == {
+        "content": "café\nend \n", "size": len(raw),
+    }
+    for raw, status in [(b"x" * 17, "truncated"), (b"x" * 65, "truncated"), (b"\xff", "not_editable")]:
+        path.write_bytes(raw)
+        result = await read(plugin, spec_workflow_scope=scope)
+        assert valid_local_text_result(result)
+        assert result["revision"] is None and result["revision_status"] == status
 
 
 @pytest.mark.parametrize("limit", [-3, -1, 0, 1, 7, 65535, 65536, 65537, 10**30])
@@ -44,13 +83,15 @@ async def test_short_preview_uses_only_a_prefix_and_reports_its_open_file_size(t
             reads.append(size)
             return size
 
-    def open_text(self, mode, **options):
-        assert self == path and mode == "r"
-        return io.TextIOWrapper(io.BufferedReader(ReplacedFile(self, "rb")), **options)
+    @contextmanager
+    def open_canonical(target):
+        assert target == path
+        with io.BufferedReader(ReplacedFile(target, "rb")) as stream:
+            yield stream
 
     plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)], "max_read_size": 2})
     await plugin.initialize()
-    monkeypatch.setattr(Path, "open", open_text)
+    monkeypatch.setattr(shell, "open_canonical_file", open_canonical)
     assert await plugin.read_file(str(path)) == {
         "content": "😀\n\n... (truncated at 2 chars)", "size": total,
     }
@@ -65,11 +106,12 @@ async def test_cancelled_preview_stops_before_another_chunk(tmp_path, monkeypatc
     waiting, release, closed = (threading.Event() for _ in range(3))
     sizes = []
     event_thread = threading.get_ident()
-    original_open = Path.open
 
     class BlockedText:
+        def __init__(self, binary, **options):
+            self.stream = io.TextIOWrapper(binary, **options)
+
         def __enter__(self):
-            self.stream = original_open(path, "r", encoding="utf-8", errors="replace")
             return self
 
         def read(self, size):
@@ -83,7 +125,7 @@ async def test_cancelled_preview_stops_before_another_chunk(tmp_path, monkeypatc
             self.stream.close()
             closed.set()
 
-    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: BlockedText())
+    monkeypatch.setattr(shell, "TextIOWrapper", BlockedText)
     plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)], "max_read_size": 1_000_000})
     await plugin.initialize()
     task = asyncio.create_task(plugin.read_file(str(path)))

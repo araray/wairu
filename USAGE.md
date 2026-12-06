@@ -13199,8 +13199,10 @@ verifier or unavailable or stale evidence for the delivered files. JSON
 keeps the original process exit under `required_check`. Reopening a closed
 turn returns its saved result. Use `spec status` for the current files.
 
-For artifact edits, Wairu's tool schema requires `expected_revision`. Use
-the revision returned by `read_file_lines` or use `absent` to create a file.
+For artifact edits, Wairu's tool schema requires `expected_revision`. Copy
+the revision from a complete `read_file` result or from `read_file_lines`.
+Use `read_file_lines` for bounded ranges when the whole file exceeds the
+read limit. Use `absent` to create a file.
 
 Add `--trace-http` with `--trace-file` to inspect supported provider
 exchanges. `--trace-http-bodies MINUTES` retains the private wire bodies

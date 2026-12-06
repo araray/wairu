@@ -27,7 +27,9 @@ from typing import Any, ClassVar
 
 from wairu.credentials import provider_command_environment
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.plugins.lexical_search import SearchSkip, snapshot_text
 from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
+from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision, decode_editable
 from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
 from wairu.sessions.local_process import BASH_PATH, MAX_OUTPUT_TAIL_LINES, shell_command_argv, valid_output_tail_lines
 from wairu.sessions.local_process import (
@@ -67,6 +69,17 @@ class LocalTextRead(dict):
     def __init__(self, content: str, size: int, source: Path):
         super().__init__(content=content, size=size)
         self.source = source
+
+
+def _text_read_result(content: str, size: int, path: Path, *,
+                      revision_status: str | None = None, revision: str | None = None) -> dict:
+    if observe_text_read_source.get():
+        result = LocalTextRead(content, size, path)
+    else:
+        result = {"content": content, "size": size}
+    if revision_status is not None:
+        result.update(feedback_format=REVISIONED_TEXT_FEEDBACK, revision_status=revision_status, revision=revision)
+    return result
 
 
 class ShellPlugin(WairuPlugin):
@@ -226,13 +239,15 @@ class ShellPlugin(WairuPlugin):
         Returns:
             Dict with ``content`` (str) and ``size`` (int), or ``error``.
         """
+        from wairu.spec_scope import spec_revisioned_reads
+
         stop = Event()
         try:
-            return await asyncio.to_thread(self._read_file_prefix, path, stop)
+            return await asyncio.to_thread(self._read_file_prefix, path, stop, revisioned=spec_revisioned_reads())
         finally:
             stop.set()
 
-    def _read_file_prefix(self, path: str, stop: Event) -> dict[str, Any]:
+    def _read_file_prefix(self, path: str, stop: Event, *, revisioned: bool = False) -> dict[str, Any]:
         try:
             file_path = resolve_workspace_path(path, self.allowed_dirs)
 
@@ -243,6 +258,25 @@ class ShellPlugin(WairuPlugin):
                 return {"error": f"Not a file: {path}"}
 
             limit = self.max_read_size
+            revision_status = "unavailable" if revisioned else None
+            if revisioned and limit >= 0:
+                try:
+                    payload = snapshot_text(file_path, 4 * limit, stop)
+                except SearchSkip as exc:
+                    reason = str(exc)
+                    if reason == "changed_during_search":
+                        return {"error": "File changed during the read. Read it again.", "error_code": "stale_target"}
+                    revision_status = {"too_large": "truncated", "binary": "not_editable"}.get(reason, "unavailable")
+                else:
+                    try:
+                        text = decode_editable(payload)
+                    except ValueError:
+                        revision_status = "not_editable"
+                    else:
+                        if len(text) > limit:
+                            return _text_read_result(text[:limit], len(payload), file_path, revision_status="truncated")
+                        return _text_read_result(text, len(payload), file_path, revision_status="complete",
+                                                 revision=byte_revision(payload))
             # Read one extra character to distinguish an exact fit from truncation.
             # Older negative limits used Python's suffix slice and need the full text.
             remaining = limit + 1
@@ -264,9 +298,7 @@ class ShellPlugin(WairuPlugin):
             content = "".join(parts)
             if len(content) > limit:
                 content = content[:limit] + f"\n... (truncated at {limit} chars)"
-            if observe_text_read_source.get():
-                return LocalTextRead(content, file_size, file_path)
-            return {"content": content, "size": file_size}
+            return _text_read_result(content, file_size, file_path, revision_status=revision_status)
 
         except Exception as e:
             logger.error("read_file failed for %s: %s", path, e)

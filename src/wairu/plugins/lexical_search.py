@@ -245,7 +245,7 @@ def snapshot_text(path: Path, limit: int, stop: Event) -> bytes:
             raise SearchSkip("not_regular")
         if before.st_size > limit:
             raise SearchSkip("too_large")
-        payload = stream.read(limit + 1)
+        payload = stream.read(before.st_size + 1)
         if stop.is_set():
             raise asyncio.CancelledError
         after = os.fstat(stream.fileno())

@@ -73,6 +73,7 @@ from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import guard_directory_retry, observe_write_images
+from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
@@ -2033,6 +2034,9 @@ def _format_result_value(tool_name: str, result: Any) -> str:
         Human-readable string representation.
     """
     if isinstance(result, dict):
+        if tool_name == "read_file" and result.get("feedback_format") == REVISIONED_TEXT_FEEDBACK:
+            fields = ("revision", "revision_status", "size", "content")
+            return json.dumps({key: result.get(key) for key in fields}, ensure_ascii=False, separators=(",", ":"))
         if (
             tool_name in {"web_fetch", "research_read", "research_report_page"}
             and result.get("feedback_format") == RESEARCH_EVIDENCE_FEEDBACK

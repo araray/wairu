@@ -17,6 +17,7 @@ WRITE_TOOLS = frozenset({"patch_file", "edit_file", "patch_files", "write_file"}
 _SCOPE = ContextVar("wairu_spec_scope", default=None)
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}|absent")
 REVISION_SCHEMA_SCOPE_VERSION = 2
+REVISION_READ_SCOPE_VERSION = 3
 _SCOPE_FIELDS = frozenset({"version", "root", "files", "directories"})
 _CHECKPOINT_FIELDS = frozenset({"check_after_rounds", "check_checkpoint_command", "checkpoints"})
 
@@ -34,13 +35,14 @@ def scope_for_admission(admission: dict) -> dict:
             files.append(".specify/feature.json")
     elif purpose == "implementation":
         directories.append(".")
-    return {"version": REVISION_SCHEMA_SCOPE_VERSION, "root": admission["root"],
+    return {"version": REVISION_READ_SCOPE_VERSION, "root": admission["root"],
             "files": files, "directories": directories}
 
 
 def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | None = None) -> None:
     if (not isinstance(scope, dict) or scope.keys() - {"required_check", "verification_item"} != _SCOPE_FIELDS
-            or type(scope["version"]) is not int or scope["version"] not in (1, REVISION_SCHEMA_SCOPE_VERSION)
+            or type(scope["version"]) is not int
+            or scope["version"] not in (1, REVISION_SCHEMA_SCOPE_VERSION, REVISION_READ_SCOPE_VERSION)
             or not isinstance(scope["root"], str) or not Path(scope["root"]).is_absolute()):
         raise ValueError("Invalid recorded spec workflow scope.")
     root = Path(scope["root"])
@@ -94,17 +96,27 @@ def spec_tool_allowed(name: str) -> bool:
     return scope_tool_allowed(_SCOPE.get(), name)
 
 
+def spec_revisioned_reads() -> bool:
+    scope = _SCOPE.get()
+    return scope is not None and scope["version"] == REVISION_READ_SCOPE_VERSION
+
+
 def spec_tool_definition(tool):
     """Advertise the revision binding the spec scope already requires."""
     scope = _SCOPE.get()
-    if scope is None or scope["version"] != REVISION_SCHEMA_SCOPE_VERSION:
+    if scope is None or scope["version"] < REVISION_SCHEMA_SCOPE_VERSION:
         return tool
     if tool.name == "read_file":
-        return replace(tool, description=tool.description + " Use read_file_lines to obtain the revision for an edit.")
+        advice = (
+            " A complete editable read supplies a byte revision for edits. Use read_file_lines for bounded pages."
+            if spec_revisioned_reads() else " Use read_file_lines to obtain the revision for an edit."
+        )
+        return replace(tool, description=tool.description + advice)
     if tool.name in WRITE_TOOLS and "expected_revision" in tool.parameters:
+        reader = "read_file or read_file_lines" if spec_revisioned_reads() else "read_file_lines"
         parameter = {**tool.parameters["expected_revision"], "required": True,
                      "pattern": r"^(?:sha256:[a-f0-9]{64}|absent)$",
-                     "description": 'Copy the exact revision from read_file_lines. Use "absent" for creation.'}
+                     "description": f'Copy the exact revision from {reader}. Use "absent" for creation.'}
         parameter.pop("default", None)
         return replace(tool, parameters={**tool.parameters, "expected_revision": parameter})
     return tool
@@ -141,6 +153,8 @@ def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local:
         paths = [arguments.get("path", ".")]
         if write and (not isinstance(arguments.get("expected_revision"), str)
                       or not _REVISION.fullmatch(arguments["expected_revision"])):
+            if spec_revisioned_reads():
+                return 'Copy a read_file or read_file_lines revision into expected_revision, or use "absent" for creation.'
             if scope["version"] == REVISION_SCHEMA_SCOPE_VERSION:
                 return 'Copy the revision from read_file_lines into expected_revision, or use "absent" for a new file.'
             return "Read the current file revision or specify absent when creating a file."

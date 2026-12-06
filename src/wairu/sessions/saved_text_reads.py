@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 
 from wairu.plugins.base import ToolDefinition
+from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 
@@ -229,6 +230,9 @@ def offloaded_file_feedback(turn, step, call_id):
     sequence = turn.result_sequences[turn.call_key(step - 1, call_id)]
     path = execution["local_text_source"]
     fields = {"path": path, "saved_text": _selector(turn, "file_feedback", sequence), "available_bytes": len(full)}
+    result = execution["result"]
+    if result.get("feedback_format") == REVISIONED_TEXT_FEEDBACK:
+        fields.update(revision=result["revision"], revision_status=result["revision_status"])
     policy = file_feedback_policy(turn.opened)
     earlier = _matching_file_result(turn, step, feedback, path) if policy == COMPACT_FILE_FEEDBACK_POLICY else None
     if earlier is not None:

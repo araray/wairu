@@ -23,6 +23,9 @@ class EditReadLocation:
     basis: str
 
 
+REVISIONED_TEXT_FEEDBACK = "revisioned_text_v1"
+
+
 def byte_revision(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 

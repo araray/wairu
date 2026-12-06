@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
+from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import required_check_summary
@@ -573,8 +574,21 @@ def local_read_round(calls, results, *, order_independent=False) -> str | None:
 
 def valid_local_text_result(payload) -> bool:
     """Recognize the built-in text reader's successful payload."""
-    return (isinstance(payload, dict) and payload.keys() == {"content", "size"}
-            and isinstance(payload["content"], str) and type(payload["size"]) is int and payload["size"] >= 0)
+    if (not isinstance(payload, dict) or not isinstance(payload.get("content"), str)
+            or type(payload.get("size")) is not int or payload["size"] < 0):
+        return False
+    if payload.keys() == {"content", "size"}:
+        return True
+    if (payload.keys() != {"content", "size", "feedback_format", "revision", "revision_status"}
+            or payload["feedback_format"] != REVISIONED_TEXT_FEEDBACK):
+        return False
+    if payload["revision_status"] != "complete":
+        return payload["revision"] is None and payload["revision_status"] in ("truncated", "not_editable", "unavailable")
+    try:
+        data = payload["content"].encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return b"\0" not in data and len(data) == payload["size"] and byte_revision(data) == payload["revision"]
 
 
 def repeated_local_reads(step: int, rounds: list[str]) -> dict | None:
