@@ -293,8 +293,12 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
         assert (origin / "existing.txt").read_text() == "base\n"
 
 
-@pytest.mark.parametrize("retry", [True, False], ids=["tool-limit", "owner-blocker"])
-def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, retry):
+@pytest.mark.parametrize(("reason", "retry"), [
+    ("Tool round limit reached before edit could be applied.", True),
+    ("Tool round limit reached — the assigned patch still needs to be applied.", True),
+    ("An owner decision is required.", False),
+], ids=["tool-limit", "tool-limit-with-dash", "owner-blocker"])
+def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, reason, retry):
     from benchmarks import replacement as fixture
 
     origin = tmp_path / "origin"
@@ -320,7 +324,6 @@ def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path,
             if pair := fixture.native_feedback(messages, "read"):
                 if not body.get("tools"):
                     assert (writer / "source.txt").read_text() == "original\n"
-                    reason = "Tool round limit reached before edit could be applied." if retry else "An owner decision is required."
                     return f"I inspected the source.\nNEEDS_ESCALATION: {reason}"
                 return "edit", "patch_file", {
                     "path": "source.txt", "old_string": "original", "new_string": "edited",
