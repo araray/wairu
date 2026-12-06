@@ -1462,6 +1462,7 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
         invites = f"{selector} --route aa-kimi:moonshot-v1-8k --budget {budget}"
         command(reader, "reader", f"/participants invite trained {invites} --memory {space}", b"Invited @trained")
         command(reader, "reader", f"/participants invite ordinary {invites}", b"Invited @ordinary")
+        command(reader, "reader", "/participants list", b"private memory")
         command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
         command(reader, "reader", f"@ordinary {query}", b"Use incremental changes.")
         command(reader, "reader", f"/participants memory correct {space} {lesson}@1 {corrected}", b"accepted")

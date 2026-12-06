@@ -6368,7 +6368,8 @@ The same local owner can reopen the space from a new session in the same
 workspace. Publishing a new revision of the same persona preserves its
 identity. Add `--memory` on each invitation that should recall lessons.
 Wairu sends relevant lessons to that invitation's configured model and
-keeps its replies private to the owner. Private replies are excluded from
+keeps its replies private to the owner. Use `/participants list` to check
+which invitations have a memory space. Private replies are excluded from
 `--deliver`, `/participants use`, and other participants' reply chains.
 
 Corrections require the current lesson revision. Withdrawal removes the

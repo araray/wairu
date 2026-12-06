@@ -251,6 +251,7 @@ async def participants_command(session, arguments):
         return "\n".join(
             f"@{alias} · {member['persona']['name']} · revision {member['persona']['revision']} "
             f"· {member['limits']['calls'] - state.calls[member['membership_id']]} calls left"
+            + (f" · private memory {member['memory_space']}" if "memory_space" in member else "")
             for alias in sorted(state.members) if (member := state.active(alias, participants.clock()))
         ) or "No invited participants. Use /participants personas to list available personas."
     if verb == "history":
