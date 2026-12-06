@@ -5617,6 +5617,22 @@ opening context preview shows the eligible tool without sending a model request.
 If the child has sealed its memo, `--resume-turn TURN_ID` with the original
 approval settings feeds that memo into the waiting headless turn.
 
+For an unfinished headless child, use the Council ID and parent turn ID from
+the recovery message. Run both commands from the original workspace with
+the original configuration profile.
+
+```sh
+wairu council resume COUNCIL_ID --parent-turn TURN_ID
+wairu --resume-turn TURN_ID --allowed-tools agent_council
+```
+
+The Council command resumes the already approved effect, including a child
+whose journal had yet to open. It keeps the brief, roster and budget and
+reuses settled votes. For an unconfirmed seat request, inspect
+`wairu council show COUNCIL_ID` and explicitly authorize a retry at the
+reported cursor with `--retry-unknown-at`. Reuse the parent turn's original
+route and approval options for the second command.
+
 To ask one model to facilitate the discussion, add a second round and give the
 facilitator an exact route. This also works from a running classic or AVUI session.
 

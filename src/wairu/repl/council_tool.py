@@ -15,26 +15,15 @@ def _consultation_options(session, question, options, budget, preset, seat_secon
 
 async def resume_unopened_council(session, pending, **trace_options):
     from wairu.cli.commands.council import consult_options
-    from wairu.sessions.council import council_generation_policy
-    from wairu.sessions.council_presets import restore_preset
+    from wairu.sessions.private_council import restore_private_launch
 
-    if pending.launch is None:
-        raise ValueError("This recorded Council call predates recovery before opening")
     if session.active_engine != "lite":
         raise ValueError("Reopen the original recorded turn in Lite to resume its private Council")
-    launch = pending.launch
-    preset = restore_preset(launch["preset"])
+    preset, seat_seconds, generation = restore_private_launch(pending)
     members = (*preset.seats, *([preset.facilitator] if preset.facilitator else []))
-    generation = {"structured_ballots": False, "line_citations": False, **launch["generation_policy"]}
-    try:
-        valid_generation = council_generation_policy(**generation) == launch["generation_policy"]
-    except TypeError as exc:
-        raise ValueError("The saved private Council generation policy changed") from exc
-    if not valid_generation:
-        raise ValueError("The saved private Council generation policy changed")
     return await consult_options(
         **_consultation_options(session, pending.question, pending.options, pending.admission.budget_id,
-                                preset, launch["seat_seconds"], members),
+                                preset, seat_seconds, members),
         expected_roster=pending.admission.roster_sha256, private_call=pending.call, **generation, **trace_options,
     )
 

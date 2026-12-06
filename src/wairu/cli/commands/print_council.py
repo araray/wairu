@@ -9,7 +9,12 @@ from wairu.sessions.council import council_generation_policy, deliberate
 from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS
 from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
 from wairu.sessions.journal import JournalWriter, default_journal
-from wairu.sessions.private_council import PrivateCouncilCall, private_council_limits, private_council_source
+from wairu.sessions.private_council import (
+    PrivateCouncilCall,
+    private_council_limits,
+    private_council_source,
+    restore_private_launch,
+)
 
 
 async def prepare_print_council(llmcore, runtime, receipts, session_id, config, selector, budget, settings, coordination):
@@ -50,3 +55,21 @@ async def prepare_print_council(llmcore, runtime, receipts, session_id, config, 
             )
 
     return private_council_source(session_id, budget, snapshot, roster, limits, consult, generation)
+
+
+async def resume_unopened_print_council(writer, pending, config, grimoire, trace_file, **trace_options):
+    from wairu.cli.commands.council import _drive, _has_council
+
+    preset, seat_seconds, generation = restore_private_launch(pending)
+    guarded = any(seat.pool_name for seat in preset.seats) or bool(preset.facilitator and preset.facilitator.pool_name)
+    with writer.claim():
+        if await asyncio.to_thread(_has_council, writer):
+            return None
+        return await _drive(
+            None, config, grimoire, list(preset.seats), writer, trace_file, **trace_options,
+            question=pending.question, options=list(pending.options), seat_seconds=seat_seconds, rounds=preset.rounds,
+            evidence=None,
+            budget_id=pending.admission.budget_id, facilitator=preset.facilitator, preset=pending.launch["preset"],
+            expected_roster=pending.admission.roster_sha256, role_selectors=preset.roles, guarded_stream=guarded,
+            order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum, private_call=pending.call, **generation,
+        )

@@ -1,0 +1,131 @@
+"""Resume private Council effects through the installed headless CLI."""
+
+import json
+import signal
+import sys
+import threading
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from benchmarks import replacement as fixture
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.spending import BudgetLedger
+
+CUT = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import JournalWriter
+
+boundary = os.environ['WAIRU_FIXTURE_COUNCIL_CUT']
+add = CodingReceipts.add_call
+record = JournalWriter.record
+
+async def add_call(self, kind, step, identifier, **body):
+    await add(self, kind, step, identifier, **body)
+    if kind == boundary == 'effect.started' and 'private_council' in body.get('proof', {}):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+async def record_event(self, command, kind, body, **kwargs):
+    sequence = await record(self, command, kind, body, **kwargs)
+    if kind == boundary == 'seat.returned':
+        os.kill(os.getpid(), signal.SIGKILL)
+    return sequence
+
+CodingReceipts.add_call = add_call
+JournalWriter.record = record_event
+main()
+"""
+
+
+@pytest.mark.parametrize("boundary", ["effect.started", "seat.returned"])
+def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+            self.ballots = 0
+
+        def answer(self, body):
+            messages = body["messages"]
+            if feedback := fixture.native_feedback(messages, "council-call"):
+                report = json.loads(feedback[-1][1])
+                assert report["votes"] == {"SQLite": 2, "JSON": 0}
+                assert set(report) == {"council_id", "recommendation", "votes", "role_findings"}
+                return "Both recorded seats preferred SQLite."
+            if any(tool["function"]["name"] == "agent_council" for tool in body.get("tools", ())):
+                return "council-call", "agent_council", {"question": "Choose a storage format.",
+                                                         "options": ["SQLite", "JSON"]}
+            self.ballots += 1
+            return json.dumps({"choice": "SQLite", "rationale": "Stable transactional writes.",
+                               "strongest_objection": "More dependencies.", "verification": "Test recovery."})
+
+    model = Model()
+    project = tmp_path / "project"
+    project.mkdir()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        cards = tmp_path / "cards"
+        (cards / "deepseek").mkdir(parents=True)
+        (cards / "deepseek" / f"{fixture.MODEL}.json").write_text(json.dumps({
+            "provider": "deepseek", "model_id": fixture.MODEL, "model_type": "chat",
+            "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+            "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+        }))
+        with config.open("a") as profile:
+            profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+                          '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
+                          '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
+                          f'seats=["analyst=deepseek:{fixture.MODEL}","reviewer=deepseek:{fixture.MODEL}"]\n')
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(project))
+        budget = ledger.create(1_000_000, 256)
+        common = [*flags[:2], "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL,
+                  "--allowed-tools", "agent_council", "--output-format", "json"]
+        cli = Path(sys.executable).with_name("wairu")
+
+        def invoke(program, args, *, expected=0, cut_env=None):
+            code, expired, output, error = fixture.invoke(program, args, cut_env or env, project, 45)
+            assert code == expected and not expired and not model.failures, (output, error, model.failures)
+            return output + error if expected else json.loads(output)
+
+        invoke(sys.executable, ["-B", "-c", CUT, *common, "--print", "Consult the release Council.",
+                                "--council-preset", "release", "--council-budget", budget],
+               expected=-signal.SIGKILL, cut_env={**env, "WAIRU_FIXTURE_COUNCIL_CUT": boundary})
+        [stream] = journal.streams(str(project), "coding")
+        parent = stream["id"]
+        [effect] = [event for event in journal.events(str(project), "coding", parent)
+                    if "private_council" in event["body"].get("proof", {})]
+        child = effect["body"]["proof"]["private_council"]["child"]
+        prior = ledger.status(budget, attempts=True)["attempts"]
+        assert len(prior) == model.ballots == (1 if boundary == "seat.returned" else 0)
+
+        before_requests = len(model.requests)
+        pending = invoke(cli, [*common, "--resume-turn", parent], expected=1)
+        assert f"wairu council resume {child} --parent-turn {parent}".encode() in pending
+        assert invoke(cli, [*flags[:2], "council", "resume", child, "--parent-turn", uuid4().hex], expected=2)
+        assert len(model.requests) == before_requests
+
+        resumed = [*flags[:2], "council", "resume", child, "--parent-turn", parent]
+        report = invoke(cli, resumed)
+        assert report["council_id"] == child and report["votes"] == {"SQLite": 2, "JSON": 0}
+        assert ledger.status(budget, attempts=True)["attempts"][:len(prior)] == prior
+        assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2
+        events = journal.events(str(project), "council", child)
+        if boundary == "effect.started":
+            assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
+        else:
+            [resumed_start] = [event for event in events
+                               if event["kind"] == "seat.started" and "private_resumed_from" in event["body"]]
+            assert resumed_start["body"]["seat"] == "reviewer"
+
+        result = invoke(cli, [*common, "--resume-turn", parent])
+        assert result["turn_id"] == parent and result["response"] == "Both recorded seats preferred SQLite."
+        requests = len(model.requests)
+        assert invoke(cli, [*common, "--resume-turn", parent]) == result
+        assert len(model.requests) == requests

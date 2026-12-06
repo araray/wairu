@@ -6646,7 +6646,8 @@ class ToolDispatcher:
         child = effect["child"]
         can_resume = state == "open" or "launch" in receipts.opened["private_council_scope"]
         if not receipts.interactive:
-            continuation = f" Inspect with wairu council show {child}." if state == "open" else ""
+            continuation = (f" Run wairu council resume {child} --parent-turn {receipts.id},"
+                            f" then wairu --resume-turn {receipts.id}." if can_resume else "")
         else:
             continuation = (f" Inspect with /council show {child}. Run /council resume {child}, then /resume-turn."
                             if can_resume else "")

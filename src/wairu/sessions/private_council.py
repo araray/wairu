@@ -179,7 +179,8 @@ def admit_owner_resume(writer, saved):
     effect = saved.opened["private_council"]
     if effect["child"] != writer.id or writer.parent != f"session/{effect['parent']}":
         raise ValueError("Resume the private Council from its original conversation")
-    turn = CodingReceipts(writer.journal, writer.workspace, effect["turn"], parent=effect["parent"])
+    parent = "" if effect.get("headless") else effect["parent"]
+    turn = CodingReceipts(writer.journal, writer.workspace, effect["turn"], parent=parent)
     grant = PrivateCouncilCall(effect, resumed_from=saved.events[-1]["seq"])
     with writer.journal.transaction() as db:
         db.execute("BEGIN")
@@ -204,7 +205,7 @@ class UnopenedPrivateCouncil:
     launch: dict | None
 
 
-def unopened_private_council(journal, workspace, owner, child):
+def unopened_private_council(journal, workspace, owner, child, *, parent_turn=None):
     """Find a pending recorded call whose child stream has never opened."""
     from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
     from wairu.sessions.journal import UninitializedJournal
@@ -214,12 +215,14 @@ def unopened_private_council(journal, workspace, owner, child):
             db.execute("BEGIN")
             if db.execute("SELECT 1 FROM streams WHERE id=?", (child,)).fetchone() is not None:
                 return None
-            if not (parent := pending_interactive_in(db, workspace, owner)):
+            parent = parent_turn if parent_turn is not None else pending_interactive_in(db, workspace, owner)
+            if parent is None:
                 return None
             if db.execute(
-                """SELECT 1 FROM events WHERE stream=? AND kind='effect.started'
-                   AND json_extract(body, '$.proof.private_council.child')=? LIMIT 1""",
-                (parent, child),
+                """SELECT 1 FROM streams s JOIN events e ON e.stream=s.id
+                   WHERE s.id=? AND s.workspace=? AND s.category='coding' AND s.parent=?
+                     AND e.kind='effect.started' AND json_extract(e.body, '$.proof.private_council.child')=? LIMIT 1""",
+                (parent, workspace, owner, child),
             ).fetchone() is None:
                 return None
             turn = CodingReceipts(journal, workspace, parent, parent=owner)
@@ -228,6 +231,8 @@ def unopened_private_council(journal, workspace, owner, child):
                 effect = (receipt.get("proof") or {}).get("private_council")
                 if key in turn.results or effect is None or effect["child"] != child:
                     continue
+                if bool(effect.get("headless")) != (parent_turn is not None):
+                    raise ValueError("This private Council uses a different parent invocation")
                 step = effect["step"]
                 call = turn.steps[step]["calls"][effect["position"] - 1]
                 scope = turn.opened["private_council_scope"]
@@ -239,6 +244,24 @@ def unopened_private_council(journal, workspace, owner, child):
     except (FileNotFoundError, UninitializedJournal):
         return None
     return None
+
+
+def restore_private_launch(pending: UnopenedPrivateCouncil):
+    """Reopen the frozen preset and generation options shared by both clients."""
+    from wairu.sessions.council import council_generation_policy
+    from wairu.sessions.council_presets import restore_preset
+
+    if pending.launch is None:
+        raise ValueError("This recorded Council call predates recovery before opening")
+    launch = pending.launch
+    generation = {"structured_ballots": False, "line_citations": False, **launch["generation_policy"]}
+    try:
+        valid_generation = council_generation_policy(**generation) == launch["generation_policy"]
+    except TypeError as exc:
+        raise ValueError("The saved private Council generation policy changed") from exc
+    if not valid_generation:
+        raise ValueError("The saved private Council generation policy changed")
+    return restore_preset(launch["preset"]), launch["seat_seconds"], generation
 
 
 def recorded_council_result(turn, step, call, effect):

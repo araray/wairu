@@ -1599,14 +1599,36 @@ async def resume_options(
     reuse_late_ballots: bool = False,
     retry_request: int | None = None,
     review_unknown: bool = False,
+    parent_turn: str | None = None,
     session=None,
     config=None,
+    grimoire=None,
 ) -> dict:
     """Recover the already admitted round, preserving every sealed owner boundary."""
     if retry_request is not None and (retry_unknown_at is None or pause_seq is not None):
         raise ValueError("--retry-request requires --retry-unknown-at and a resume without --pause-seq")
     if reuse_late_ballots and pause_seq is None:
         raise ValueError("--reuse-late-ballots requires the observed --pause-seq")
+    trace_options = {"trace_context": trace_context, "trace_http": trace_http, "trace_http_bodies": trace_http_bodies}
+    writer = None
+    if parent_turn is not None:
+        if session is not None or uuid.UUID(parent_turn).hex != parent_turn:
+            raise ValueError("Use the recorded headless turn ID with --parent-turn")
+        if trace_file is None and any(trace_options.values()):
+            raise ValueError("Council trace options require --trace-file")
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        writer = JournalWriter(journal, workspace, f"session/headless-{parent_turn}", "council", council_id)
+        pending = await asyncio.to_thread(
+            unopened_private_council, journal, workspace, "", council_id, parent_turn=parent_turn,
+        )
+        if pending is not None:
+            if retry_unknown_at is not None or pause_seq is not None or review_unknown:
+                raise ValueError("This Council has no seat or pause cursor yet. Resume it by ID and parent turn.")
+            from wairu.cli.commands.print_council import resume_unopened_print_council
+
+            report = await resume_unopened_print_council(writer, pending, config, grimoire, trace_file, **trace_options)
+            if report is not None:
+                return report
     if (owner := getattr(session, "session_id", None)) and (pending := await asyncio.to_thread(
         unopened_private_council, default_journal(), str(Path.cwd().resolve()), owner, council_id,
     )):
@@ -1621,8 +1643,8 @@ async def resume_options(
     )
     return await _continue_council(
         council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
-        trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
-        retry_request=retry_request, review_unknown=review_unknown,
+        **trace_options, pinned_writer=writer, retry_request=retry_request, review_unknown=review_unknown,
+        headless_parent_turn=parent_turn,
     )
 
 
@@ -1668,7 +1690,7 @@ async def _close_council(
 async def _continue_council(
     council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, pinned_writer=None, retry_request=None,
-    review_unknown=False,
+    review_unknown=False, headless_parent_turn=None,
 ):
     if trace_context and trace_file is None:
         raise ValueError("--trace-context requires --trace-file")
@@ -1683,7 +1705,12 @@ async def _continue_council(
     # Read and validate the stream before creating a lease for this identifier.
     initial = await asyncio.to_thread(CouncilReview.read, writer)
     private_effect = initial.opened.get("private_council")
-    if private_effect:
+    if headless_parent_turn is not None:
+        if (not private_effect or private_effect.get("headless") is not True
+                or private_effect["turn"] != headless_parent_turn
+                or private_effect["parent"] != f"headless-{headless_parent_turn}"):
+            raise ValueError("This Council does not belong to the supplied headless parent turn")
+    elif private_effect:
         if private_effect.get("headless") or getattr(session, "session_id", None) != private_effect["parent"]:
             raise ValueError("Resume the private Council from its original conversation")
         parent = f"session/{session.session_id}"
@@ -1916,6 +1943,7 @@ def pause(
 def resume(
     ctx: typer.Context,
     council_id: str,
+    parent_turn: str | None = typer.Option(None, "--parent-turn", help="Resume the private Council of this headless turn."),
     retry_unknown_at: int | None = typer.Option(
         None,
         "--retry-unknown-at",
@@ -1940,8 +1968,10 @@ def resume(
 ) -> None:
     """Finish an interrupted owner-reviewed round or display its existing decision boundary."""
     try:
+        cfg = ctx.obj or {}
         report = asyncio.run(
-            resume_options(**ctx.params, config=(ctx.obj or {}).get("config_path"))
+            resume_options(**ctx.params, config=cfg.get("config_path"),
+                           grimoire=cfg.get("early_config", {}).get("wairu", {}).get("grimoire", {}))
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
