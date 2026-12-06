@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from wairu.spec_scope import scope_for_admission
 from wairu.specflow import SpecError, SpecSettings, emit_json, resolve_project
 
 _SLUG = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
@@ -30,7 +31,7 @@ class Workflow:
 _OPEN_SPEC = (
     ("explore", "explore", "project_review", "Explore the problem using existing specifications. Present options and open questions."),
     ("new", "new-change", "create", "Create the change scaffold and its .openspec.yaml metadata using the admitted stock schema."),
-    ("propose", "propose", "create", "Create the change metadata, proposal, delta specifications, design, and task list. Stop at the plan."),
+    ("propose", "propose", "create", "Create the change metadata, proposal, delta specifications, design, and task list. Give each new capability an authored Purpose section. Stop at the plan."),
     ("continue", "continue-change", "artifact", "Author the next ready missing artifact in the stock dependency order."),
     ("ff", "ff-change", "artifact", "Author the remaining planning artifacts in dependency order."),
     ("apply", "apply-change", "implementation", "Work through the selected tasks. Check off each task after its implementation is verified."),
@@ -126,10 +127,11 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
         if (data := project.read(Path(name))) is not None:
             sources = [*sources, {"path": name, "bytes": len(data), "sha256": sha256(data).hexdigest()}]
     ready = workflow.scope != "transaction" and not compatibility["unsupported"]
-    return {"schema": "wairu.spec.context/v1", "framework": workflow.framework, "action": workflow.action,
-            "root": str(project.root), "item": item.as_posix() if item else None,
-            "purpose": workflow.scope, "ready": ready, "sources": sources, "request": request,
-            "unsupported": compatibility["unsupported"]}
+    admission = {"schema": "wairu.spec.context/v1", "framework": workflow.framework, "action": workflow.action,
+                 "root": str(project.root), "item": item.as_posix() if item else None,
+                 "purpose": workflow.scope, "ready": ready, "sources": sources, "request": request,
+                 "unsupported": compatibility["unsupported"]}
+    return {**admission, "scope": scope_for_admission(admission)}
 
 
 def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:

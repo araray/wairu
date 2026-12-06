@@ -27,7 +27,7 @@ variables:
 Use Wairu's native tools and the current user-granted workspace policy.
 The context below identifies the project, the selected item, and the available artifacts.
 Read the specific files you need and retain their upstream layout and unaffected content.
-Supply the exact file revision when editing. Use expected_revision "absent" with
+Use read_file_lines to get the exact revision before editing. Use expected_revision "absent" with
 patch_file to create a file and its parent directories.
 For a project review, return findings without making changes. For planning, write only
 the relevant change or feature artifacts. Implementation can also edit the associated code.

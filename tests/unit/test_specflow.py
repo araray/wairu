@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from wairu.cli.commands.spec import app
 from wairu.repl.commands import REPLCommandHandler
+from wairu.spec_archive import bulk_archive
 from wairu.spec_scope import scope_for_admission, scoped_spec_turn, spec_call_error
 from wairu.spec_workflows import WORKFLOWS, prepare, workflow_for, workflow_prompt
 from wairu.specflow import SpecError, SpecSettings, initialize, inspect_item, status, task_counts
@@ -150,3 +151,20 @@ async def test_spec_scope_accepts_the_actual_revision_format(tmp_path, monkeypat
         )
 
     assert await edit(None, spec_workflow_scope=scope_for_admission(admission)) is None
+
+
+def test_bulk_archive_preflight_refuses_overlapping_targets(tmp_path, monkeypatch):
+    write(tmp_path, "openspec/config.yaml", "schema: spec-driven\n")
+    calls = []
+
+    def preview(_cwd, _settings, change, **options):
+        calls.append((change, options.get("apply")))
+        return {"state": "ready", "sha256": change,
+                "plan": {"item": change, "targets": {"openspec/specs/health/spec.md": None}}}
+
+    monkeypatch.setattr("wairu.spec_archive.archive", preview)
+    first = bulk_archive(tmp_path, SpecSettings(), ["health-a", "health-b"])
+    assert first["state"] == "overlap"
+    with pytest.raises(SpecError, match="overlapping specifications"):
+        bulk_archive(tmp_path, SpecSettings(), ["health-a", "health-b"], apply=first["sha256"])
+    assert [application for _, application in calls] == [None, None, None, None]

@@ -4,7 +4,6 @@ from pathlib import Path
 
 import typer
 
-from wairu.spec_scope import scope_for_admission
 from wairu.spec_workflows import prepare, workflow_for, workflow_prompt
 from wairu.specflow import (
     SpecError,
@@ -75,10 +74,22 @@ def show(ctx: typer.Context, framework: str, item: str | None = typer.Argument(N
 
 @app.command()
 def validate(ctx: typer.Context, framework: str, item: str | None = typer.Argument(None),
+             upstream: str | None = typer.Option(None, "--upstream", help="Use this installed OpenSpec executable."),
              json_output: bool = typer.Option(False, "--json")):
     """Check a selected item's native structure and artifact readability."""
     try:
-        snapshot = inspect_item(Path.cwd(), _settings(ctx), framework, item)
+        settings = _settings(ctx)
+        if upstream:
+            from wairu.spec_archive import validate_with_openspec
+
+            if framework != "openspec":
+                raise SpecError("unsupported_action", "Upstream validation is available for OpenSpec changes.")
+            report = validate_with_openspec(Path.cwd(), settings, item, executable=upstream)
+            typer.echo(emit_json(report))
+            if not report["valid"]:
+                raise typer.Exit(1)
+            return
+        snapshot = inspect_item(Path.cwd(), settings, framework, item)
     except (SpecError, OSError, ValueError) as exc:
         _error(exc, json_output)
     selected = snapshot["items"][0]
@@ -114,6 +125,74 @@ def init_project(ctx: typer.Context, framework: str, json_output: bool = typer.O
     ))
 
 
+@app.command("archive")
+def archive_change(ctx: typer.Context, change: str, upstream: str | None = typer.Option(None, "--upstream"),
+                   skip_specs: bool = typer.Option(False, "--skip-specs"),
+                   apply: str | None = typer.Option(None, "--apply"),
+                   timeout: int = typer.Option(45, "--timeout", min=1),
+                   json_output: bool = typer.Option(False, "--json")):
+    """Preview or apply a stock archive using the installed OpenSpec CLI."""
+    from wairu.spec_archive import archive
+
+    try:
+        result = archive(Path.cwd(), _settings(ctx), change, executable=upstream,
+                         skip_specs=skip_specs, apply=apply, timeout=timeout)
+    except (SpecError, OSError, ValueError) as exc:
+        _error(exc, json_output)
+    if json_output or result["state"] != "ready":
+        typer.echo(emit_json(result))
+    else:
+        plan = result["plan"]
+        typer.echo(f"Archive {change} · OpenSpec {plan['upstream_version']} · {plan['root']}")
+        for path in plan["targets"]:
+            typer.echo(f"  {path}")
+        if plan["tasks"] is not None:
+            typer.echo(f"Tasks remaining · {plan['tasks']['remaining']}")
+        typer.echo(f"Apply the reviewed archive with --apply {result['sha256']}.")
+    if result["state"] == "check_upstream":
+        raise typer.Exit(1)
+
+
+@app.command("sync")
+def sync_change(ctx: typer.Context, change: str, upstream: str | None = typer.Option(None, "--upstream"),
+                apply: str | None = typer.Option(None, "--apply"),
+                timeout: int = typer.Option(45, "--timeout", min=1),
+                json_output: bool = typer.Option(False, "--json")):
+    """Preview or apply canonical OpenSpec changes and retain the active change."""
+    from wairu.spec_archive import sync
+
+    try:
+        result = sync(Path.cwd(), _settings(ctx), change, executable=upstream, apply=apply, timeout=timeout)
+    except (SpecError, OSError, ValueError) as exc:
+        _error(exc, json_output)
+    if json_output or result["state"] != "ready":
+        typer.echo(emit_json(result))
+    else:
+        for change in result["plan"]["specs"]:
+            typer.echo(change["path"])
+        typer.echo(f"Apply the reviewed sync with --apply {result['sha256']}.")
+    if result["state"] == "check_patch":
+        raise typer.Exit(1)
+
+
+@app.command("bulk-archive")
+def bulk_archive_changes(ctx: typer.Context, changes: list[str] | None = typer.Argument(None),
+                         upstream: str | None = typer.Option(None, "--upstream"),
+                         apply: str | None = typer.Option(None, "--apply"),
+                         timeout: int = typer.Option(45, "--timeout", min=1)):
+    """Review or archive multiple active changes, with overlap detection."""
+    from wairu.spec_archive import bulk_archive
+
+    try:
+        result = bulk_archive(Path.cwd(), _settings(ctx), changes or [], executable=upstream,
+                              apply=apply, timeout=timeout)
+    except (SpecError, OSError, ValueError) as exc:
+        _error(exc, True)
+    typer.echo(emit_json(result))
+    if result["state"] == "check_upstream":
+        raise typer.Exit(1)
+
+
 @app.command()
 def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Argument(""),
         item: str | None = typer.Option(None, "--item"),
@@ -137,7 +216,7 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
     raise typer.Exit(print_command(
         prompt, config=options.get("config_path"), early_config=options.get("early_config"),
         provider=provider, model=model, route=route, engine="lite", record_turn=True,
-        spec_workflow_scope=scope_for_admission(admission),
+        spec_workflow_scope=admission["scope"],
         review_tools=review_tools, output_format="json" if json_output else "text",
         allowed_tools=",".join(allow_tool) if allow_tool else None,
         trace_file=trace_file, trace_context=trace_file is not None,

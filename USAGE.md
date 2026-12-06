@@ -12950,6 +12950,46 @@ documentation for those keys.
 | `WAIRU_CONFIG` | Path to the config file |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_API_KEY` / `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` / … | Provider API keys |
 
+## Spec-driven workflows
+
+From an OpenSpec or Spec Kit project, use `wairu spec status` to see the
+current change or feature, its artifacts, and task progress. Use
+`wairu spec init openspec` or `wairu spec init speckit` to initialize the
+minimal stock layout in a new project.
+
+In the classic or AVUI terminal, use `/opsx:propose Add service health`,
+`/opsx:apply service-health`, or `/speckit.plan`. Use `/spec status` to
+check the selected item. Use `--item` when choosing a particular change
+or feature.
+
+```bash
+wairu spec status --json
+wairu spec context speckit plan --item 001-service-health
+wairu spec run speckit plan --item 001-service-health --review-tools
+wairu spec run openspec apply --item service-health --allow-tool patch_file
+```
+
+The context command displays the artifact revisions and tool scope before
+sending any request. Workflow turns use the Lite file tools with the
+existing approval policy. The recorded scope follows the turn across
+recovery. Planning writes stay within the selected artifacts. Use a
+regular Wairu turn or your project's existing verifier for shell commands.
+
+OpenSpec 2.3.0 can optionally validate and merge the same stock artifacts
+through Wairu. Point `--upstream` to the installed executable or use the
+configured shell PATH for sync and archive.
+
+```bash
+wairu spec validate openspec service-health --upstream /path/to/openspec --json
+wairu spec sync service-health --upstream /path/to/openspec
+wairu spec archive service-health --upstream /path/to/openspec
+```
+
+Sync previews canonical spec edits while retaining the change. Archive
+previews the move and any spec updates. Repeat the chosen command with its
+displayed `--apply` digest. Bulk archive reports overlapping canonical
+targets so you can review those changes individually.
+
 ## Troubleshooting
 
 **No LLM providers configured** — set at least one provider API key in the

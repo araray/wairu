@@ -3404,7 +3404,7 @@ class REPLCommandHandler:
 
     @command(
         "spec",
-        options=("status", "detect", "list", "show", "context", "init", "run", "help"),
+        options=("status", "detect", "list", "show", "context", "init", "run", "sync", "archive", "bulk-archive", "help"),
         help="Inspect and run OpenSpec and Spec Kit workflows.",
     )
     async def _cmd_spec(self, args: str) -> bool:
@@ -3429,6 +3429,8 @@ class REPLCommandHandler:
             elif action == "init" and len(fields) == 1:
                 result = await asyncio.to_thread(initialize, Path.cwd(), settings, fields[0])
                 output = f"Created {result['created'][0]}" if result["created"] else f"{fields[0]} already initialized."
+            elif action in {"sync", "archive", "bulk-archive"}:
+                return await self._run_spec_transaction(action, fields, settings)
             elif action in {"context", "run"} and len(fields) >= 2:
                 name, operation, *rest = fields
                 return await self._run_spec_workflow(workflow_for(name, operation), rest, preview=action == "context")
@@ -3453,12 +3455,13 @@ class REPLCommandHandler:
     async def _run_spec_workflow(self, workflow, fields, *, preview=False, alias=False) -> bool:
         from wairu.spec_workflows import prepare, workflow_prompt
         from wairu.specflow import SpecError, SpecSettings, emit_json, resolve_project
-        from wairu.spec_scope import scope_for_admission
 
         try:
             settings = SpecSettings.from_config(getattr(self.session, "_config", None) or {})
             if alias and not settings.aliases:
                 raise SpecError("disabled_alias", "Use /spec run to select a workflow.")
+            if workflow.scope == "transaction" and not preview:
+                return await self._run_spec_transaction(workflow.action, fields, settings)
             selector = None
             if fields and fields[0] == "--item":
                 if len(fields) < 2:
@@ -3480,11 +3483,45 @@ class REPLCommandHandler:
                 runtime = getattr(self.session, "_grimoire_runtime", None)
                 prompt = workflow_prompt(workflow, admission, runtime)
                 label = f"/{workflow.names[0]}" + (f" {request}" if request else "")
-                await self.session._chat(label, model_prompt=prompt, spec_workflow_scope=scope_for_admission(admission))
+                await self.session._chat(label, model_prompt=prompt, spec_workflow_scope=admission["scope"])
         except (SpecError, OSError, ValueError) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
             if isinstance(exc, SpecError) and exc.candidates:
                 console.print(Text("Choices · " + " · ".join(exc.candidates)))
+        return True
+
+    async def _run_spec_transaction(self, action, fields, settings) -> bool:
+        from wairu.spec_archive import archive, bulk_archive, sync
+        from wairu.specflow import SpecError, emit_json, resolve_project
+
+        selectors, options = [], {}
+        iterator = iter(fields)
+        try:
+            for word in iterator:
+                if word in {"--apply", "--upstream"}:
+                    value = next(iterator, "")
+                    if not value or value.startswith("--"):
+                        raise SpecError("arguments", f"Supply a value for {word}.")
+                    options["apply" if word == "--apply" else "executable"] = value
+                elif word == "--skip-specs" and action == "archive":
+                    options["skip_specs"] = True
+                elif word.startswith("--"):
+                    raise SpecError("arguments", f"Unknown {action} option {word}.")
+                else:
+                    selectors.append(word)
+            if action == "bulk-archive":
+                result = await asyncio.to_thread(bulk_archive, Path.cwd(), settings, selectors, **options)
+            else:
+                if len(selectors) > 1:
+                    raise SpecError("arguments", f"Use one change with /opsx:{action}.")
+                project = await asyncio.to_thread(resolve_project, Path.cwd(), settings, "openspec")
+                change = await asyncio.to_thread(project.select_item, selectors[0] if selectors else None)
+                operation = archive if action == "archive" else sync
+                result = await asyncio.to_thread(operation, Path.cwd(), settings, change.name, **options)
+        except (SpecError, OSError, ValueError) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
+        else:
+            console.print(Text(emit_json(result)), soft_wrap=True)
         return True
 
     @command(
