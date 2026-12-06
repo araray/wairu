@@ -2490,12 +2490,13 @@ class REPLCommandHandler:
 
     @command(
         "participants",
-        options=("ask", "history", "invite", "leave", "list", "personas"),
+        options=("ask", "history", "invite", "leave", "list", "personas", "use"),
         help=("Invite and address read-only personas in this conversation.\n"
               "/participants personas    List conversation personas\n"
               "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID\n"
               "@NAME [--reply-to REPLY_ID] QUESTION    Ask an invited persona for advice\n"
               "/participants history [@NAME]    Reopen attributed replies\n"
+              "/participants use REPLY_ID[,REPLY_ID...] QUESTION    Use advice in a read-only assistant turn\n"
               "/participants leave @NAME    Close an invitation"),
     )
     async def _cmd_participants(self, args: str) -> bool:
@@ -2506,7 +2507,8 @@ class REPLCommandHandler:
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
         else:
-            console.print(Text(_escape_terminal_controls(response)))
+            if response is not None:
+                console.print(Text(_escape_terminal_controls(response)))
         return True
 
     @command(

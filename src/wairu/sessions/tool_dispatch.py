@@ -3449,6 +3449,7 @@ class ToolDispatcher:
         # the loop (fly/daemon heartbeats, monitors) for the whole connect.
         guarded_peers = bool(worker_turn and worker_turn.worker.peer_effects)
         planning = bool(receipts and receipts.planning)
+        advice_turn = bool(receipts and receipts.opened.get("participant_guidance"))
         plan_tool = None
         if planning:
             from wairu.sessions.session_plans import plan_proposal_tool, trusted_plan_read
@@ -3458,7 +3459,7 @@ class ToolDispatcher:
             plan_tool = plan_proposal_tool(receipts.session_profile)
         tool_entries = await asyncio.to_thread(
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
-            **({"local_only": True} if planning else {}),
+            **({"local_only": True} if planning or advice_turn else {}),
         )
         if receipts and (scope := receipts.opened.get("private_council_scope")):
             live_council = next((source for _, source in tool_entries if type(source) is LocalCouncilConsult), None)
@@ -3609,7 +3610,12 @@ class ToolDispatcher:
             scoped_shell = replace(shell, parameters=schema, description=description)
             tool_entries = [(scoped_shell if td is shell else td, source) for td, source in tool_entries]
         # Keep blocked definitions available for diagnosis if a model invents a call.
-        schema_budget = 0 if planning else (
+        if advice_turn:
+            from wairu.sessions.participant_guidance import participant_reader
+
+            tool_entries = [(td, source) for td, source in tool_entries if participant_reader(td, source)]
+            plan_tool = None
+        schema_budget = 0 if planning or advice_turn else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
         )
         if schema_budget > 0:
@@ -5025,6 +5031,17 @@ class ToolDispatcher:
                     guidance = f"{prior_guidance}\n\n{guidance}"
                 prepared_options = {**prepared_options, "request_guidance": guidance}
             worker_options = prepared_options if worker_turn and reactive else None
+            if selection := receipts.opened.get("participant_guidance"):
+                from wairu.sessions.participant_guidance import render_participant_guidance
+
+                if not supports_request_guidance(self._llmcore):
+                    raise UnsettledTurn("contract_changed", "Participant advice requires llmcore request-local guidance")
+                participant_text = render_participant_guidance(selection)
+                if prior_guidance := prepared_options.get("request_guidance"):
+                    participant_text = f"{prior_guidance}\n\n{participant_text}"
+                if len(participant_text.encode()) > MAX_GUIDANCE_BYTES:
+                    raise UnsettledTurn("context_instructions_overflow", "Participant advice and required guidance exceed the provider input allowance")
+                prepared_options = {**prepared_options, "request_guidance": participant_text}
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
@@ -6843,13 +6860,17 @@ class ToolDispatcher:
                 continue
 
             name = call["name"]
-            blocked = None
+            participant_read = bool(receipts and receipts.opened.get("participant_guidance"))
             if not self._is_tool_allowed(name):
                 blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
             elif self._tool_catalog_permission is not None and not self._tool_catalog_permission(tool_def):
                 blocked = f"Tool {name!r} requires approval unavailable in this headless run"
             elif advertised_names is not None and name not in advertised_names:
                 blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
+            elif participant_read:
+                from wairu.sessions.participant_guidance import participant_read_error
+
+                blocked = participant_read_error(tool_def, tool_source, call["arguments"], receipts.workspace)
             else:
                 blocked = spec_call_error(
                     name, call["arguments"], workspace=receipts.workspace if receipts is not None else Path.cwd(),
@@ -7420,7 +7441,7 @@ class ToolDispatcher:
                 ):
                     handler = tool_source.direct_handler(call["name"]) if tool_source else tool_def.handler
                     pure_worker_read = type(getattr(handler, "__self__", None)) in (FilesPlugin, ShellPlugin)
-            planning_read = bool(receipts and receipts.planning)
+            planning_read = participant_read or bool(receipts and receipts.planning)
             if planning_read:
                 from wairu.sessions.session_plans import trusted_plan_read
 

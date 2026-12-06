@@ -8,17 +8,23 @@ from pathlib import Path
 
 from wairu.config import load_default_config
 from wairu.sessions.coordination_roles import (
-    ROLE_REFERENCE, bind_coordination_role, catalog_personas, persona_catalog, persona_receipt,
+    ROLE_REFERENCE,
+    bind_coordination_role,
+    catalog_personas,
+    persona_catalog,
+    persona_receipt,
 )
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import default_journal
+from wairu.sessions.participant_guidance import prepare_participant_guidance
 from wairu.sessions.participants import ADVICE, ConversationParticipants, participant_alias
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
 _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID\n"
-    "/participants ask @NAME [--reply-to REPLY_ID] QUESTION | leave @NAME"
+    "/participants ask @NAME [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
+    "/participants use REPLY_ID[,REPLY_ID...] QUESTION"
 )
 
 
@@ -90,10 +96,25 @@ def _reply_text(result):
     return f"{label}\nReply {result['request_id']}{relation}\n{result['text']}{suffix}"
 
 
+async def participant_main_turn(session, arguments):
+    fields = arguments.split(maxsplit=1)
+    if len(fields) != 2 or fields[1].startswith(("/", "!")):
+        raise ValueError("Use /participants use REPLY_ID[,REPLY_ID...] QUESTION.")
+    limits = _limits(session)
+    guidance = await asyncio.to_thread(
+        prepare_participant_guidance, _conversation(session), fields[0].split(","),
+        max_replies=limits["guidance_max_replies"], max_bytes=limits["guidance_max_bytes"],
+    )
+    return await session._chat(fields[1], participant_guidance=guidance)
+
+
 async def participants_command(session, arguments):
     verb, rest = (arguments.split(maxsplit=1) + ["", ""])[:2]
     if verb in {"help", "--help"}:
         return _HELP
+    if verb == "use":
+        await participant_main_turn(session, rest)
+        return None
     participants = _conversation(session)
     if verb == "invite":
         return await _invite(session, participants, rest)

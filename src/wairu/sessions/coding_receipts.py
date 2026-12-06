@@ -674,6 +674,14 @@ class CodingReceipts(JournalWriter):
                 from wairu.spec_scope import validate_spec_scope
 
                 validate_spec_scope(body["spec_workflow_scope"], self.workspace, opening=body)
+            if "participant_guidance" in body:
+                from wairu.sessions.participant_guidance import validate_participant_guidance
+
+                if (self.stream_category != "coding" or not self.parent or
+                        {"spec_workflow_scope", "swarm_scope", "private_council_scope", "program_profile",
+                         "task_policy", "required_check"} & body.keys()):
+                    raise ValueError("Participant guidance requires a recorded read-only conversation turn.")
+                validate_participant_guidance(body["participant_guidance"])
             if "headless_local_stall" in body and (
                 self.stream_category != "coding" or self.parent or body.get("parent_session") or "response_schema" in body
                 or type(body["headless_local_stall"]) is not int or body["headless_local_stall"] != HEADLESS_LOCAL_STALL_POLICY
@@ -2070,6 +2078,8 @@ class CodingReceipts(JournalWriter):
         elif kind == "recovery.blocked":
             self.blocked = body
         elif kind == "effect.started":
+            if "participant_guidance" in self.opened:
+                raise ValueError("Participant advice turns are read-only.")
             key = self.call_key(body.get("step"), body["call_id"])
             proof = body.get("proof")
             request = self.requests.get(key) or {}
@@ -3169,6 +3179,10 @@ class CodingReceipts(JournalWriter):
         def require_idle(db):
             if pending := pending_interactive_in(db, self.workspace, self.parent):
                 raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
+            if selection := body.get("participant_guidance"):
+                from wairu.sessions.participant_guidance import bind_participant_guidance
+
+                bind_participant_guidance(db, self.journal, self.workspace, self.parent, selection)
             if reference_dirs is not None:
                 from wairu.sessions.reference_dirs import reference_dirs_in
 
@@ -4344,6 +4358,10 @@ class CodingReceipts(JournalWriter):
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
+            **({"participant_guidance": [
+                {key: row[key] for key in ("request_id", "alias", "membership_id", "sha256")}
+                for row in self.opened["participant_guidance"]["replies"]
+            ]} if "participant_guidance" in self.opened else {}),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
                 "bindings": self.program_profile["bindings"] if self.program_profile else [],

@@ -1209,6 +1209,9 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._open_route_picker, False, True)
         elif command.split(maxsplit=1)[:1] == ["/context"]:
             self.turn = asyncio.create_task(self._process(draft))
+        elif command.casefold().split(maxsplit=2)[:2] == ["/participants", "use"]:
+            self._append(TranscriptRole.USER, draft)
+            self._start_foreground_chat(self._process, draft)
         elif token == "skills" and len(parts := command.split(maxsplit=2)) > 1 and parts[1].lower() in {"pick", "run", "use"}:
             _, action, *args = parts
             arguments = args[0] if args else ""
@@ -5061,6 +5064,11 @@ class WairuAvui:
         try:
             if selected_skill is not None:
                 return await self.session._chat(draft, selected_skill=selected_skill)
+            fields = draft.split(maxsplit=2)
+            if [field.casefold() for field in fields[:2]] == ["/participants", "use"]:
+                from wairu.repl.participants import participant_main_turn
+
+                return await participant_main_turn(self.session, fields[2] if len(fields) == 3 else "")
             if draft.split(maxsplit=1)[:1] == ["/council"]:
                 await self._council(draft)
             elif draft.lstrip().startswith("/"):

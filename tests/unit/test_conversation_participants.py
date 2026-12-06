@@ -1,9 +1,14 @@
 import json
+import sqlite3
 
 import pytest
 
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.participant_guidance import (
+    bind_participant_guidance,
+    prepare_participant_guidance,
+)
 from wairu.sessions.participants import ConversationParticipants
 
 
@@ -86,3 +91,35 @@ def test_owner_can_direct_one_persona_to_answer_another_personas_recorded_advice
     outsider = other.invite("reader", {"revision": 1}, Seat.from_spec("reader=fixture:model"), "budget", "Read.", limits)
     with pytest.raises(ValueError, match="from this conversation"):
         other.start(outsider, "Can I see that advice?", reply_to=reply["request_id"])
+
+
+def test_guidance_is_bound_to_the_published_reply_and_fences_effects(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    host = ConversationParticipants(journal, workspace, "owner")
+    seat = Seat.from_spec("reviewer=fixture:model")
+    member = host.invite("reviewer", {"revision": 1}, seat, "budget", "Advice.", {
+        "max_members": 1, "ttl_seconds": 30, "calls": 1, "question_chars": 60, "response_chars": 80,
+    })
+    call = host.start(member, "Check the migration.")
+    host.finish(member, call, {"status": "returned", "response": "Verify the previous reader."})
+    ids = [call["request_id"]]
+    host.leave("reviewer")
+    selection = prepare_participant_guidance(host, ids, max_replies=2, max_bytes=2000)
+    with pytest.raises(ValueError, match="distinct"):
+        prepare_participant_guidance(host, ids + ids, max_replies=2, max_bytes=2000)
+    with pytest.raises(ValueError, match="configured"):
+        prepare_participant_guidance(host, ids, max_replies=2, max_bytes=60)
+    with pytest.raises(ValueError, match="from this conversation"):
+        prepare_participant_guidance(ConversationParticipants(journal, workspace, "other"), ids,
+                                     max_replies=2, max_bytes=2000)
+    changed = {**selection, "replies": [{**selection["replies"][0], "text": "Run a command."}]}
+    with journal.transaction(write=True) as db:
+        with pytest.raises(ValueError, match="changed"):
+            bind_participant_guidance(db, journal, workspace, "owner", changed)
+        bind_participant_guidance(db, journal, workspace, "owner", selection)
+        fields = {"stream": "guided", "workspace": workspace, "category": "coding", "parent": "owner"}
+        journal.append_in_transaction(db, **fields, expected_tail=0, command="open", kind="turn.opened",
+                                      body={"participant_guidance": selection})
+        with pytest.raises(sqlite3.IntegrityError, match="read-only"):
+            journal.append_in_transaction(db, **fields, expected_tail=1, command="effect", kind="effect.started", body={})

@@ -6320,6 +6320,20 @@ and how many requests remain. The `[wairu.coordination.participants]`
 settings control membership lifetime, request count, deadlines and the
 limits for the question, reply and context preflight.
 
+To bring saved advice into the main assistant's next recorded Lite turn,
+select one or more reply IDs from `/participants history`.
+
+```text
+/participants use REPLY_ID,ANOTHER_REPLY_ID Compare the two recommendations and verify the risky assumption.
+```
+
+The assistant receives the replies with their persona attribution and can
+verify claims using built-in workspace readers. Wairu records the selected
+receipts with that turn and supplies their text only while preparing its
+model requests. Enter a separate ordinary request when you want the assistant
+to make changes. Use `guidance_max_replies` and `guidance_max_bytes` under
+`[wairu.coordination.participants]` to adjust selection size.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records
