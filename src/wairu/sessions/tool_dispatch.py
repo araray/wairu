@@ -2167,6 +2167,7 @@ class ToolTurnResult:
     read_evidence: dict[str, Any] | None = None
     finding_evidence: dict[str, Any] | None = None
     draft_repair: dict[str, Any] | None = None
+    tool_rejection_code: str | None = None
 
 
 class ToolDispatcher:
@@ -4800,6 +4801,7 @@ class ToolDispatcher:
             pending_approvals=pending_approvals,
             structured_output=structured_output,
             tool_stop=stop,
+            tool_rejection_code=(tool_rejection.get("issue") or {}).get("code") if stop == TOOL_REJECTED else None,
             tool_round_limit_reached=limit_reached,
             output_truncated=output_truncated or bool(receipts and receipts.truncated_tool_stream),
         )

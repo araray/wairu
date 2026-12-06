@@ -452,8 +452,8 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         assert measured["total_tokens"] == 25
 
 
-@pytest.mark.parametrize("finish", ["length", "content_filter"])
-def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_path, monkeypatch, finish):
+@pytest.mark.parametrize(("finish", "cutoffs"), [("length", 1), ("length", 2), ("content_filter", 1)])
+def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_path, monkeypatch, finish, cutoffs):
     import llmcore
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
@@ -487,7 +487,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         def __init__(self):
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
-            self.cutoff_sent = False
+            self.cutoff_count = 0
             self.repaired = False
             self.read_snapshot = None
             self.correction_snapshot = None
@@ -503,15 +503,18 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
                 return "The assigned file was edited. GOAL_COMPLETE"
             if pair := fixture.native_feedback(messages, "read"):
                 revision = json.loads(pair[-1][1])["revision"]
-                if not self.cutoff_sent:
-                    self.cutoff_sent = True
-                    self.read_snapshot = self.watch()
+                if self.cutoff_count < cutoffs:
+                    if not self.cutoff_count:
+                        self.read_snapshot = self.watch()
+                    self.cutoff_count += 1
                     return cutoff_id, "patch_file", {
                         "path": "source.txt", "expected_revision": revision, "old_string": "original",
                         "new_string": "discarded edit",
                     }
                 assert finish == "length"
                 assert "output limit" in messages[-1]["content"]
+                if cutoffs == 2:
+                    assert "one small complete edit per tool call" in messages[-1]["content"]
                 assert "discarded edit" not in json.dumps(messages)
                 assert (writer / "source.txt").read_text() == "original\n"
                 self.correction_snapshot = self.watch()
@@ -543,7 +546,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
     [member] = roster["members"]
     repaired = finish == "length"
     assert not script.failures
-    assert script.cutoff_sent and script.repaired == repaired
+    assert script.cutoff_count == cutoffs and script.repaired == repaired
     assert member["state"] == ("completed" if repaired else "failed")
     assert member["result"]["worktree_writes"] == int(repaired)
     assert (writer / "source.txt").read_text() == ("edited\n" if repaired else "original\n")
@@ -553,7 +556,10 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
     assert read_group["step"] == 0 and read_group["settled"] == read_group["calls"] == 1
     [saved_read] = read_group["saved_results"]
     assert saved_read["tool"] == "read_file_lines" and saved_read["at"] > read_group["proposal_at"]
-    if repaired:
+    if repaired and cutoffs == 2:
+        assert member["result"]["iterations"] == 2
+        assert len(script.requests) == 5
+    elif repaired:
         [observed] = script.correction_snapshot["members"]
         activity = observed["activity"]
         assert activity["phase"] == "model_request"

@@ -75,7 +75,7 @@ from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
 from wairu.sessions.tool_outcomes import (
-    CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, max_output_tokens_from_config,
+    CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, max_output_tokens_from_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -793,6 +793,16 @@ class SubagentRunner:
                 break
             if turn.tool_stop:
                 result.summary = text
+                if (
+                    self._recorded_worker and self._checkout and turn.tool_stop == TOOL_REJECTED
+                    and turn.tool_rejection_code == "output_limit" and turns < iteration_limit
+                ):
+                    message = (
+                        f"{self._continuation}\n\nThe last tool proposal exceeded the output limit. "
+                        "Continue with one small complete edit per tool call. Read or change only the lines needed "
+                        "for that edit, then move to the next part and verify the result."
+                    )
+                    continue
                 result.error = turn.tool_stop
                 from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS
 
@@ -958,10 +968,13 @@ class SubagentRunner:
                             raise UnsettledTurn("draft_check_changed", "The recorded repair evidence changed")
                     dispatcher.usage_tally.begin_turn()
                     await dispatcher.restore_worker_usage(receipts)
+                    final_step = receipts.steps.get(max(receipts.steps, default=-1), {})
+                    issue = final_step.get("tool_rejection", {}).get("issue") or {}
                     return (ToolTurnResult(
                         response_text=receipts.closed["response"],
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
                         tool_stop=receipts.closed.get("tool_stop"),
+                        tool_rejection_code=issue.get("code"),
                         tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
                         output_truncated=receipts.closed.get("output_truncated", False),
                         read_evidence=receipts.closed.get("read_evidence"),
