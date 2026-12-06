@@ -293,12 +293,13 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
         assert (origin / "existing.txt").read_text() == "base\n"
 
 
-@pytest.mark.parametrize(("reason", "retry"), [
-    ("Tool round limit reached before edit could be applied.", True),
-    ("Tool round limit reached — the assigned patch still needs to be applied.", True),
-    ("An owner decision is required.", False),
-], ids=["tool-limit", "tool-limit-with-dash", "owner-blocker"])
-def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, reason, retry):
+@pytest.mark.parametrize(("reason", "retry", "recover"), [
+    ("Tool round limit reached before edit could be applied.", True, False),
+    ("Tool round limit reached — the assigned patch still needs to be applied.", True, False),
+    ("Cannot confirm the repair in this response. Need file edit access to add the regression.", True, True),
+    ("An owner decision is required.", False, False),
+], ids=["tool-limit", "tool-limit-with-dash", "recover-editor-claim", "owner-blocker"])
+def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, reason, retry, recover):
     from benchmarks import replacement as fixture
 
     origin = tmp_path / "origin"
@@ -325,6 +326,8 @@ def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path,
                 if not body.get("tools"):
                     assert (writer / "source.txt").read_text() == "original\n"
                     return f"I inspected the source.\nNEEDS_ESCALATION: {reason}"
+                if recover:
+                    assert "The tools for your original worktree are available in this iteration." in messages[-1]["content"]
                 return "edit", "patch_file", {
                     "path": "source.txt", "old_string": "original", "new_string": "edited",
                     "expected_revision": json.loads(pair[-1][1])["revision"],
@@ -345,9 +348,26 @@ def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path,
             return json.loads(out)
 
         assignment = command(["worktree", "create", str(writer), "--target", "main", "--owns", "source.txt"])
-        roster = command(["swarm", "run", "--task", "Edit the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
-                          "--worktree", f"1={assignment['assignment']}",
-                          "--member-role", "1=wairu/subagents/roles/worktree-coder"])
+        launch = ["swarm", "run", "--task", "Edit the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
+                  "--worktree", f"1={assignment['assignment']}", "--member-role", "1=wairu/subagents/roles/worktree-coder"]
+        if recover:
+            previous_host = (
+                "import wairu.subagents as workers\n"
+                "from wairu.cli.main import main\n"
+                "workers.worker_requested_file_edit_access = lambda reason: False\n"
+                "main()\n"
+            )
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", previous_host, "--config", str(config), *launch], env, origin, 60,
+            )
+            assert not expired and code == 0, (out + err).decode(errors="replace")
+            settled = json.loads(out)
+            assert settled["members"][0]["result"]["error"] == "subagent requested escalation"
+            assert len(script.requests) == 2
+            roster = command(["swarm", "resume", settled["batch_id"], "--generation", "1", "--member", "1"])
+            assert len(script.requests) == 4
+        else:
+            roster = command(launch)
     [member] = roster["members"]
     assert not script.failures
     assert member["state"] == ("completed" if retry else "failed")

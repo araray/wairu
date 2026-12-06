@@ -48,6 +48,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
+from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
 from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.signals import (
@@ -61,6 +62,7 @@ from wairu.sessions.signals import (
     worker_completion,
     worker_escalated_at_tool_limit,
     worker_escalation,
+    worker_requested_file_edit_access,
 )
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.stream_idle import stream_idle_seconds_from_config
@@ -73,6 +75,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import RecordedWorker
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
 from wairu.sessions.tool_outcomes import (
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, max_output_tokens_from_config,
@@ -691,6 +694,9 @@ class SubagentRunner:
                 )
         compaction = self._recorded_worker.compaction if self._recorded_worker else None
         focused_continuation = "continuation_threshold_tokens" in (compaction or {}).get("policy", {})
+        has_worktree_editor = self._checkout is not None and any(
+            tool.name in WORKTREE_EDITS or tool.name == PATCH_FILES for tool, _ in self._tool_entries
+        )
         hard_cap = iteration_limit + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
@@ -813,10 +819,15 @@ class SubagentRunner:
             complete = completion is not None
             escalation = worker_escalation(text)
             escalate = escalation is not None
+            reported_tool_limit = bool(escalation and worker_escalated_at_tool_limit(escalation))
+            reported_missing_editor = bool(
+                escalation and has_worktree_editor and not reported_tool_limit
+                and worker_requested_file_edit_access(escalation)
+            )
             continue_after_limit = (
                 escalation is not None and turn.tool_round_limit_reached is not None
                 and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY and turns < iteration_limit
-                and (not escalation or worker_escalated_at_tool_limit(escalation))
+                and (not escalation or reported_tool_limit or reported_missing_editor)
             )
             if continue_after_limit:
                 escalate = False
@@ -898,6 +909,9 @@ class SubagentRunner:
                     "wairu/subagents/continue_after_tool_limit",
                     continuation=message, assignment=self._initial_message(description),
                 )
+                if continue_after_limit and reported_missing_editor:
+                    message += ("\n\nThe tools for your original worktree are available in this iteration. "
+                                "Use the saved evidence to make the next small edit within your assigned paths.")
             if finding_instruction:
                 message = f"{message}\n\n{finding_instruction}"
 

@@ -45,6 +45,10 @@ _TOOL_LIMIT_ESCALATION_RE = re.compile(
     r"^(?:the )?tool[- ]round limit (?:was |has been )?reached(?:[.!](?:\s|$)|\s*[-–—:]\s*| before\b|$)",
     re.IGNORECASE,
 )
+_FILE_EDIT_ACCESS_RE = re.compile(
+    r"(?:^|[.!?]\s+)(?:I\s+)?need\s+file[- ]edit(?:ing)?\s+access(?=\s*(?:[.!?]|\bto\b|$))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -86,6 +90,11 @@ def worker_completion(text: str | None) -> str | None:
 def worker_escalated_at_tool_limit(reason: str) -> bool:
     """Recognize a worker reporting the host's tool round limit as its blocker."""
     return _TOOL_LIMIT_ESCALATION_RE.match(reason) is not None
+
+
+def worker_requested_file_edit_access(reason: str) -> bool:
+    """Identify a missing-editor claim from a worker's final escalation."""
+    return _FILE_EDIT_ACCESS_RE.search(reason) is not None
 
 
 def parse_control_signal(text: str | None) -> ControlSignal:
