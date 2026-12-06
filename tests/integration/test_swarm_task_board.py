@@ -334,6 +334,7 @@ def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
                 return "claim", "team_task_update", {"id": "T001", "expected_revision": 3, "action": "claim"}
             prompt = next(row["content"] for row in messages if row["role"] == "user")
             assert "Your offered board task is T001 at revision 3" in prompt
+            assert "Send each team_task_update as a standalone tool call." in prompt
             assert "Unrelated requirement" not in prompt and "New checkout text" not in prompt
             packet = json.loads(prompt.split(SPEC_TASK_PREAMBLE, 1)[1])
             assert packet["sources"][0]["lines"] == ["Original requirement."]

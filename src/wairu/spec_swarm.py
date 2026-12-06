@@ -108,8 +108,9 @@ def spec_task_prompt(packet, *, writer, offer=None):
     if offer:
         key, revision = offer
         instruction = (f"Your offered board task is {key} at revision {revision}. Claim it with team_task_update "
-                       "before working. If the revision changed, read the task first. Submit your report using the "
-                       f"current claimed revision when done. {instruction}")
+                       "before working. Send each team_task_update as a standalone tool call. If the revision changed, "
+                       "read the task first. Use the provided requirement excerpts and read additional files when they "
+                       f"are needed. Submit your report using the current claimed revision when done. {instruction}")
     return instruction + SPEC_TASK_PREAMBLE + json.dumps(packet, ensure_ascii=True, indent=2, sort_keys=True)
 
 

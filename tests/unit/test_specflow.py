@@ -55,8 +55,11 @@ def test_spec_board_publishes_the_new_board_and_graph_atomically(tmp_path, monke
 
 def test_board_swarm_pins_requirements_and_rechecks_tasks_at_admission(tmp_path):
     from wairu.sessions.journal import SessionJournal
-    from wairu.sessions.swarm_tasks import update_task
-    from wairu.spec_board import import_spec_board, require_spec_board_launch
+    from wairu.sessions.swarm_tasks import read_board, update_task
+    from wairu.spec_board import (
+        import_spec_board, native_board_prompts, offer_spec_board_launch, read_native_board_assignments,
+        require_spec_board_launch,
+    )
     from wairu.spec_swarm import prepare_spec_swarm
 
     root = tmp_path / "project"
@@ -78,6 +81,17 @@ def test_board_swarm_pins_requirements_and_rechecks_tasks_at_admission(tmp_path)
         prepare_spec_swarm(*prepare_args, ["T001"], **board_args, worktree=["T001=assignment"])
     with pytest.raises(SpecError, match="ready and unclaimed"):
         prepare_spec_swarm(*prepare_args, ["T002"], **board_args)
+
+    scope = (journal, str(root), "owner", report["board"])
+    packets, pin = read_native_board_assignments(*scope, [{"id": "T001", "expected_revision": 1}])
+    opening = {"spec_board": pin, "prompt_template": "{{item}}", "items": native_board_prompts(packets, pin, ()),
+               "parent_effect": {"batch": "a" * 32, "turn": "b" * 32, "step": 0, "call_id": "swarm"}}
+    initial = read_board(*scope)
+    with pytest.raises(sqlite3.IntegrityError, match="opening interrupted"):
+        with journal.transaction(write=True) as db:
+            offer_spec_board_launch(journal, db, str(root), pin, opening, ())
+            raise sqlite3.IntegrityError("opening interrupted after the offer")
+    assert read_board(*scope) == initial
 
     def verify_admission():
         with journal.transaction(write=True) as db:
