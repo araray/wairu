@@ -310,4 +310,10 @@ def recorded_swarm_result(journal, workspace, parent, effect):
         if (not isinstance(result, dict) or result.get("batch_id") != batch
             or result.get("generation") != body["generation"] or type(result.get("ok")) is not bool):
             raise ValueError("Invalid sealed recorded swarm result")
+        opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (batch,)).fetchone()
+        if json.loads(opened["body"]).get("member_memory"):
+            from wairu.sessions.swarm_memory import owner_swarm_feedback
+
+            if result != owner_swarm_feedback(result):
+                raise ValueError("The saved parent result exposes an owner-only Swarm.")
         return True, result

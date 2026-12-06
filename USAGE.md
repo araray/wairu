@@ -6413,6 +6413,33 @@ Each memory-enabled seat sees its own relevant lessons. Other seats can
 discuss ordinary earlier findings. The report shows which revisions each
 memory-enabled seat used.
 
+#### Recall lessons in a Swarm worker
+
+Teach a persona with a published `swarm_worker` mode. In the same
+workspace, choose its memory space in a named worker profile.
+
+```toml
+[wairu.swarm.presets.release.workers.trained]
+route = "INSTANCE:MODEL"
+role = "persona:ID@SHA256"
+
+[wairu.swarm.presets.release.workers.trained.memory]
+space = "SPACE_ID"
+top_k = 3
+max_bytes = 4096
+```
+
+Use `/swarm on --preset release --budget ID` in a recorded Lite session.
+Ask the agent to assign fresh reviews to the `trained` profile. The model
+route must support guarded native streaming. A preset can also include
+ordinary review profiles. The owner reads the results with
+`wairu swarm result BATCH --member N`. The main assistant receives an
+`owner_review` receipt for a batch containing a memory-enabled worker.
+Independent workers and background result tools cannot retrieve its
+private findings. The run disables peer messaging, delegation and
+worker steering. Launch a fresh review when a change to a pinned lesson
+blocks recovery.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records

@@ -45,7 +45,9 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
     roster = _admitted_roster(journal, jobs.workspace, binding)
     if roster is None:
         raise JobError("The background review has not been admitted")
-    _, attempt = select_worker_attempt(roster, member, generation)
+    worker, attempt = select_worker_attempt(roster, member, generation)
+    if worker.get("results_audience") == "owner":
+        raise JobError("This worker's finding is reserved for the owner. Inspect it with wairu swarm result.")
     ref = worker_result_ref(binding["batch"], member, attempt)
     if ref is None or attempt["state"] != "completed":
         raise JobError("This worker generation has no completed finding")
@@ -73,11 +75,13 @@ def _selected_status(journal, jobs, job_id, binding, generation, members):
         raise JobError("A selected member is outside the admitted swarm roster")
     for ordinal in members:
         member = roster["members"][ordinal - 1]
-        result = member.get("result") or {}
+        private = member.get("results_audience") == "owner"
+        result = {} if private else member.get("result") or {}
         report["members"].append({
             "ordinal": ordinal, "generation": member.get("generation", 1), "state": member["state"],
             "agent_id": member["agent_id"],
             **({"receipt": member["result_sequence"]} if "result_sequence" in member else {}),
+            **({"results_audience": "owner"} if private else {}),
             **{key: clip_swarm_text(result[key], cap) for key, cap in (("summary", 1536), ("recovery_state", 128))
                if isinstance(result.get(key), str) and result[key]},
         })

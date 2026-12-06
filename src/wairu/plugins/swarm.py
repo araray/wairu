@@ -275,7 +275,7 @@ class LocalSwarm:
                     },
                 },
             },
-            handler=self.run,
+            handler=self._model_run,
             requires_approval=True,
             risk_level="high",
             exclusive=True,
@@ -335,6 +335,15 @@ class LocalSwarm:
                     or (routes is not None and routes != preset_routes) or (roles is not None and roles != preset_roles)):
                 raise ValueError("A swarm preset supplies its own routes and roles for independent read-only workers")
             routes, roles = preset_routes, preset_roles
+            if any("memory" in profile for profile in profiles.values()):
+                from wairu.sessions.swarm_memory import check_worker_memory_profiles
+                from wairu.sessions.tool_dispatch import supports_request_guidance
+
+                if (not guarded_streams or not budget_id or not self.dispatcher.coding_loop
+                        or not supports_request_guidance(self.dispatcher._llmcore)
+                        or any((allow_peers, peer_group, task_board, nested_reviewers, accept_worker_wakes))):
+                    raise ValueError("Persona memory needs independent guarded Lite workers with a workspace budget.")
+                check_worker_memory_profiles(self.journal, str(Path.cwd().resolve()), profiles, self.runtime)
         elif worker_preset_routes is not None:
             raise ValueError("Saved worker routes require a swarm preset")
         default_route = None
@@ -449,6 +458,11 @@ class LocalSwarm:
         self._history = None
         properties = self._tool.parameters["properties"]
         description = _SWARM_DESCRIPTION
+        if any("memory" in profile for profile in profiles.values()):
+            description += (
+                " Assignments using an owner-memory profile return an owner_review receipt. "
+                "Their reports are available in the owner's Swarm results."
+            )
         if self.member_timeout_seconds is not None:
             description += f" Each reviewer has an operator-set time limit of {self.member_timeout_seconds} seconds."
         if self.task_board:
@@ -894,9 +908,17 @@ class LocalSwarm:
     async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         if tool_name != self._tool.name:
             raise LookupError("Unknown swarm tool")
+        return await self._model_run(**arguments)
+
+    async def _model_run(self, **arguments):
         if any(name.startswith("_") for name in arguments):
             raise ValueError("Internal swarm arguments are unavailable to the model")
-        return await self.run(**arguments)
+        result = await self.run(**arguments)
+        if result.get("results_audience") == "owner":
+            from wairu.sessions.swarm_memory import owner_swarm_feedback
+
+            return owner_swarm_feedback(result)
+        return result
 
     def _unavailable(self) -> str | None:
         if not self.enabled:
@@ -1319,6 +1341,8 @@ class LocalSwarm:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         worker_names = []
+        profiles = {}
+        memory_requested = False
         selected_workers = worker is not _OMITTED or member_workers is not _OMITTED
         if self.worker_preset:
             if any(value is not _OMITTED for value in (model, member_models, role, member_roles, member_worktrees)):
@@ -1336,6 +1360,9 @@ class LocalSwarm:
                 role_choices = [profiles[name]["role"] for name in worker_names]
                 if any(role_choices):
                     member_roles = role_choices
+                memory_requested = any("memory" in profiles[name] for name in worker_names)
+                if memory_requested and (requests or fork or workflow_review or goal_round or nested_parent or _wake_request):
+                    return {"ok": False, "error": "Owner-taught memory needs a fresh independent Swarm assignment."}
         elif selected_workers:
             return {"ok": False, "error": "Select a swarm preset before requesting named workers"}
         if requests and "resume_agent_ids" not in self._tool.parameters["properties"]:
@@ -1597,6 +1624,13 @@ class LocalSwarm:
                                 writer_tools=worktree_scope[0] if worktree_scope else (),
                             )
                     role_manifest = freeze_roles(packets, base, scoped)
+                member_memory_pins = {}
+                if memory_requested:
+                    from wairu.sessions.swarm_memory import select_worker_memory
+
+                    member_memory_pins = await asyncio.to_thread(
+                        select_worker_memory, self.journal, receipt.workspace, profiles, worker_names, packets, prompts,
+                    )
                 required_reads = None
                 if member_required_reads:
                     from wairu.sessions.swarm_evidence import bind_committed_required_reads, bind_required_reads
@@ -1681,7 +1715,7 @@ class LocalSwarm:
                 if _goal_deadline is not None:
                     deadline = min(deadline, _goal_deadline)
                 controls = self._can_stop_members()
-                steering = not (workflow_review or goal_round) and (guarded or self._can_steer())
+                steering = not (workflow_review or goal_round or memory_requested) and (guarded or self._can_steer())
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
                 group = wake_scope.get("native_group") if wake_scope else self.peer_group
@@ -1743,12 +1777,16 @@ class LocalSwarm:
                     version = SWARM_SCOPED_ROLES_VERSION
                 else:
                     version = SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1
+                launch_manifest = {
+                    **role_manifest, **preset_admission,
+                    **({"member_memory": member_memory_pins} if member_memory_pins else {}),
+                }
                 await receipt.record(
                     "open",
                     "batch.opened",
                     {
                         "version": version,
-                        **role_manifest,
+                        **launch_manifest,
                         **({"code_index_grant": index_reader.grant} if index_reader else {}),
                         **({"review_commits": commits, "review_source_receipts": REVIEW_SOURCE_RECEIPTS} if commits else {}),
                         **worktree_manifest,
@@ -1782,7 +1820,6 @@ class LocalSwarm:
                         **({"member_required_findings": member_required_findings}
                            if member_required_findings is not None else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
-                        **preset_admission,
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),
@@ -1812,6 +1849,7 @@ class LocalSwarm:
                     sources=sources,
                     packets=packets if role_manifest else None,
                     member_profiles=preset_admission.get("member_profiles"),
+                    memory_manifest=launch_manifest if member_memory_pins else None,
                     default_system=(worker_checkpoint["system"] if worker_checkpoint else
                                     _delegated_system or role_manifest.get("default_system")),
                     routes=routes,
@@ -1882,6 +1920,10 @@ class LocalSwarm:
                 if budget := roster.get("budget_id"):
                     ledger = BudgetLedger(self.journal, receipt.workspace)
                     result["budget"] = await asyncio.to_thread(ledger.status, budget)
+                if any(row.get("results_audience") == "owner" for row in roster["members"]):
+                    from wairu.sessions.swarm_memory import owner_swarm_feedback
+
+                    result = owner_swarm_feedback(result)
                 receipt.tail, receipt.generation = roster["through_seq"], roster["generation"]
                 await receipt.seal_recovered_parent(effect, result)
                 return result
@@ -2231,6 +2273,7 @@ class LocalSwarm:
                     sources=selected_sources if sources else None,
                     packets=packets,
                     member_profiles=[member.get("worker_profile") for member in selected] if "worker_preset" in manifest else None,
+                    memory_manifest=manifest if manifest.get("member_memory") else None,
                     default_system=(checkpoint["system"] if checkpoint else
                                     manifest.get("nested_system") or manifest.get("default_system")),
                     routes=routes,
@@ -2560,6 +2603,7 @@ class LocalSwarm:
         sources: list[dict | None] | None = None,
         packets: list[dict | None] | None = None,
         member_profiles: list[str | None] | None = None,
+        memory_manifest: dict | None = None,
         default_system: str | None = None,
         schedule: bool = False,
         history: dict[str, Any] | None = None,
@@ -2596,6 +2640,12 @@ class LocalSwarm:
         tower_plan: dict | None = None,
         tower_completed=None,
     ) -> dict[str, Any]:
+        from wairu.sessions.swarm_memory import member_memory, owner_swarm_feedback
+
+        memories = {
+            ordinal: binding for ordinal in ordinals
+            if memory_manifest and (binding := member_memory(memory_manifest, ordinal))
+        }
         state = "failed"
         parent_result = None
         scheduler = None
@@ -2633,6 +2683,7 @@ class LocalSwarm:
                 )
             if (
                 result
+                and ordinal not in memories
                 and not result.cancelled
                 and (result.last_service or {}).get("configured_instance")
             ):
@@ -2747,7 +2798,8 @@ class LocalSwarm:
                     task_board=task_board,
                     checkout=(checkouts or {}).get(ordinal),
                     tower_context=worker_context(tower_plan, ordinal),
-                    capture=self.worker_capture,
+                    capture=None if ordinal in memories else self.worker_capture,
+                    owner_memory=memories.get(ordinal),
                     compaction=worker_compaction,
                     required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),
                     finding_policy=(member_required_findings[ordinal - 1] if member_required_findings is not None else None),
@@ -2776,7 +2828,11 @@ class LocalSwarm:
                 for index, ordinal in enumerate(ordinals):
                     worker = recorded_workers[index] if recorded_workers else None
                     route = worker.route if worker else None
-                    check = worker.require_current if isinstance(route, MemberRoute) and route.openrouter_quote else None
+                    check = None
+                    if worker and worker.owner_memory is not None:
+                        check = worker.require_memory_dispatch
+                    elif isinstance(route, MemberRoute) and route.openrouter_quote:
+                        check = worker.require_current
                     guard = await asyncio.to_thread(
                         ledger.bind, budget_id, f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}",
                         check_admission=check,
@@ -2873,6 +2929,8 @@ class LocalSwarm:
             if budget_id:
                 result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
             result = {"batch_id": receipt.id, "generation": receipt.generation, **result}
+            if memory_manifest:
+                result["results_audience"] = "owner"
             if recorded_parent:
                 if receipt.generation == 1 and not any(row.get("recovery_state") for row in result.get("members", [])):
                     parent_result = result
@@ -2881,7 +2939,7 @@ class LocalSwarm:
                         read_swarm, self.journal, receipt.workspace, receipt.id, reconcile_stops=True,
                     )
                     parent_result = self._parent_report(roster, result)
-            return result
+            return owner_swarm_feedback(result) if memory_manifest and recorded_parent else result
         except TimeoutError:
             state = "timed_out"
             held = schedule and await asyncio.to_thread(read_dispatch_hold, self.journal, receipt.id) is not None
@@ -2903,12 +2961,16 @@ class LocalSwarm:
                 result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
             if recorded_parent and receipt.goal_at is None and not held and not result.get("unresolved_members"):
                 parent_result = result
-            return result
+            if memory_manifest:
+                result["results_audience"] = "owner"
+            return owner_swarm_feedback(result) if memory_manifest and recorded_parent else result
         except asyncio.CancelledError:
             state = "cancelled"
             raise
         finally:
             try:
+                if parent_result is not None and memory_manifest:
+                    parent_result = owner_swarm_feedback(parent_result)
                 await receipt.record("close", "batch.closed", {
                     "state": state, **({"coding_result": parent_result} if parent_result is not None else {}),
                 })

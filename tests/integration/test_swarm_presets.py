@@ -67,7 +67,7 @@ async def test_classic_swarm_picker_grants_the_exact_explorer_role(monkeypatch, 
     assert options == ("--member-timeout", "20")
 
 
-@pytest.mark.parametrize("guarded", [False, True], ids=["default-buffered", "mixed-guarded"])
+@pytest.mark.parametrize("guarded", [False, True, "owner-memory"], ids=["default-buffered", "mixed-guarded", "owner-memory"])
 def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -75,12 +75,23 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
     import replacement as fixture
     from replacement_swarm import FINAL, ITEMS, PROMPT, Peer, SwarmScript, exchange
 
+    private = guarded == "owner-memory"
+    if private:
+        pytest.importorskip("semantiscan.memory.persona")
+    marker = "VERMILION-DOVE-502"
     names = (["recovery", "regression", "regression"] if guarded else ["regression"] * len(ITEMS))
     assigned = dict(zip(ITEMS, names, strict=True))
     specialist = EXPLORE if guarded else REGRESSION
 
     class NamedReviews(SwarmScript):
         def answer_parent(self, messages, tools):
+            if private and self.parent:
+                aggregate = json.loads(exchange(messages, "q06_delegate", "agent_swarm"))
+                assert aggregate == {
+                    "batch_id": aggregate["batch_id"], "generation": 1, "ok": True, "status": "owner_review",
+                }
+                assert marker not in json.dumps(messages)
+                return FINAL
             answer = super().answer_parent(messages, tools)
             if isinstance(answer, tuple):
                 if guarded:
@@ -114,7 +125,14 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 raise ValueError("Recovery worker did not use its admitted system and route")
             elif "read_file" not in advertised:
                 raise ValueError("The unrestricted recovery role lost an admitted reader")
-            return super().answer_worker(path, messages, advertised)
+            answer = super().answer_worker(path, messages, advertised)
+            if private:
+                wire = json.dumps(messages)
+                assert (marker in wire) is (assigned[path] == "regression")
+                assert "send_peer_message" not in advertised and "agent_swarm" not in advertised
+                if assigned[path] == "regression" and isinstance(answer, str):
+                    return answer.replace("GOAL_COMPLETE", f"{marker}\nGOAL_COMPLETE")
+            return answer
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -126,17 +144,49 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         path = tmp_path / "wairu.toml"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        selector_role, memory_config = specialist, ""
+        if private:
+            from grimoire.personas import PersonaDraft
+
+            from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+            from wairu.sessions.coordination_roles import persona_catalog
+            from wairu.sessions.participant_memory import (
+                create_participant_memory,
+                owner_participant_memory,
+            )
+            from wairu.sessions.swarm_roles import SCOPED_REVIEW
+
+            pack = tmp_path / "roles"
+            catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(pack)}))
+            persona = catalog.publish_persona(PersonaDraft.model_validate({
+                "display_name": "Memory explorer",
+                "modes": [{"purpose": "swarm_worker", "role_id": specialist, "output": SCOPED_REVIEW}],
+            }), operation_id="publish")
+            selector_role = f"persona:{persona.persona_id}@{persona.sha256}"
+            monkeypatch.setenv("HOME", env["HOME"])
+            with journal.transaction(write=True) as db:
+                memory = create_participant_memory(
+                    db, str(workspace), {"id": persona.persona_id, "origin": catalog.origin},
+                )
+                owner_participant_memory(db, str(workspace), memory).change(
+                    "teach", operation="teach", text=f"Review audit item findings using reference {marker}.",
+                )
+            memory_config = (
+                f'\n[wairu.swarm.presets.audit.workers.regression.memory]\nspace="{memory}"\n'
+                f'[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
+            )
         with path.open("a") as config:
             config.write(
                 f'\n[providers.review-fast]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
                 f'base_url="{endpoint}/regression/v1"\ndefault_model="{fixture.MODEL}"\nthinking="disabled"\n'
                 '\n[wairu.swarm.presets.audit]\ndefault="regression"\n'
-                f'[wairu.swarm.presets.audit.workers.regression]\nroute="review-fast/{fixture.MODEL}"\nrole="{specialist}"\n'
+                f'[wairu.swarm.presets.audit.workers.regression]\nroute="review-fast/{fixture.MODEL}"\nrole="{selector_role}"\n'
                 f'[wairu.swarm.presets.audit.workers.recovery]\nroute="deepseek/{fixture.MODEL}"\nrole="{RECOVERY}"\n'
+                + memory_config
             )
         prefix = ["-c", "from wairu.cli.main import main; main()", "--config", str(path)]
         terminal = ["run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL]
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
 
         def cli(*args):
             code, expired, output, error = fixture.invoke(sys.executable, [*prefix, *args], env, workspace, 30)
@@ -147,7 +197,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             return Peer([sys.executable, *prefix, *args], env, workspace, 60, tmp_path / f"{label}.log")
 
         [preset] = cli("swarm", "presets", "audit")
-        assert preset["workers"][0]["role"].startswith(specialist + "@")
+        assert preset["workers"][0]["role"].partition("@")[0] == selector_role.partition("@")[0]
         selector = f"audit@{preset['sha256']}"
         options = ""
         if guarded:
@@ -202,5 +252,12 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             assert "reader_tools" not in roster["members"][0]["role"]
             for member in roster["members"][1:]:
                 assert set(member["role"]["reader_tools"]) == {"glob", "grep", "read_file_lines"}
+        if private:
+            private_members = roster["members"][1:]
+            assert all(row["results_audience"] == "owner" and "transcript" not in row["result"] for row in private_members)
+            assert all(marker in row["result"]["summary"] for row in private_members)
+            assert [[pin["revision"] for pin in row["memory_selection"]] for row in private_members] == [[1], [1]]
+            stored = journal.events(str(workspace), "coding", turn["id"])
+            assert marker not in json.dumps(stored)
         with tty("attached", "swarm", "attach", batch["id"]) as peer:
             peer.terminal(b"Worker preset audit")

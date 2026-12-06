@@ -44,7 +44,9 @@ def read_swarm_brief(journal, workspace, batch: str, members=(), *,
     elif members:
         selected = [select_worker_attempt(roster, *parse_worker_result_selector(member)) for member in members]
     else:
-        selected = [(member, member) for member in roster["members"]]
+        selected = [(member, member) for member in roster["members"] if member.get("results_audience") != "owner"]
+    if any(member.get("results_audience") == "owner" for member, _ in selected):
+        raise ValueError("Read owner-only findings with wairu swarm result.")
     positions = [(member["ordinal"], attempt.get("generation", 1)) for member, attempt in selected]
     if len(set(positions)) != len(positions):
         raise ValueError("Choose each member generation once.")

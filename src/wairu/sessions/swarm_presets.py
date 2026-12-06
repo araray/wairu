@@ -38,7 +38,7 @@ def resolve_swarm_preset(section, runtime, selector):
         raise ValueError("A swarm preset needs one to 128 named worker profiles")
     workers = []
     for worker, options in configured.items():
-        if not _name(worker) or not isinstance(options, dict) or options.keys() - {"route", "role"}:
+        if not _name(worker) or not isinstance(options, dict) or options.keys() - {"route", "role", "memory"}:
             raise ValueError(f"Invalid worker profile {worker!r}")
         route, role = canonical_worker_route(options.get("route")), options.get("role")
         if role is not None:
@@ -46,7 +46,12 @@ def resolve_swarm_preset(section, runtime, selector):
             if bound.descriptor.output == WORKTREE_ROLE:
                 raise ValueError("Swarm presets use read-only roles. Assign a coding role with an explicit worktree.")
             role = pinned_role_selector(bound)
-        workers.append({"name": worker, "route": route, "role": role})
+        profile = {"name": worker, "route": route, "role": role}
+        if "memory" in options:
+            from wairu.sessions.swarm_memory import worker_memory_policy
+
+            profile["memory"] = worker_memory_policy(options["memory"], role)
+        workers.append(profile)
     default = entry.get("default", workers[0]["name"])
     if not _name(default) or default not in configured:
         raise ValueError("The default swarm worker must name a configured profile")
@@ -94,12 +99,18 @@ def worker_profiles(preset):
         raise ValueError("Invalid recorded swarm preset")
     profiles = {}
     for profile in preset["workers"]:
-        if (not isinstance(profile, dict) or profile.keys() != {"name", "route", "role"}
+        if (not isinstance(profile, dict) or profile.keys() - {"name", "route", "role", "memory"}
+                or not {"name", "route", "role"} <= profile.keys()
                 or not _name(profile["name"]) or profile["name"] in profiles
                 or (profile["role"] is not None and (not isinstance(profile["role"], str)
                                                      or not PINNED_ROLE_REFERENCE.fullmatch(profile["role"])))):
             raise ValueError("Invalid recorded swarm worker profile")
         _route(profile["route"])
+        if "memory" in profile:
+            from wairu.sessions.swarm_memory import worker_memory_policy
+
+            if worker_memory_policy(profile["memory"], profile["role"]) != profile["memory"]:
+                raise ValueError("Recorded worker memory differs from the preset")
         profiles[profile["name"]] = profile
     if (preset["default"] not in profiles or
             preset["sha256"] != contract_digest({key: value for key, value in preset.items() if key != "sha256"})):

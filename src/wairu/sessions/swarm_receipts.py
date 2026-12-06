@@ -23,6 +23,7 @@ from wairu.sessions.swarm_nested import (
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_evidence import valid_read_evidence, verify_member_read_result
 from wairu.sessions.swarm_findings import findings_pass, member_finding_policy, valid_finding_report
+from wairu.sessions.swarm_memory import owner_swarm_feedback, validate_member_memory
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import (
     PEER_BROADCAST_VERSION,
@@ -98,7 +99,9 @@ class SwarmReceipts(JournalWriter):
             packets = manifest_roles(body)
             worktrees = member_worktrees(body)
             routes = manifest_routes(body)
-            manifest_worker_profiles(body, routes, packets, len(continuation_records(body)))
+            continued = len(continuation_records(body))
+            profiles = manifest_worker_profiles(body, routes, packets, continued)
+            validate_member_memory(body, profiles, packets, continued=continued)
             if "worker_transport" in body and (
                 body["worker_transport"] != GUARDED_WORKER_TRANSPORT or not body.get("budget_id")
                 or body.get("route_schedule") != 1 or body.get("member_control") != 1
@@ -208,6 +211,10 @@ class SwarmReceipts(JournalWriter):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
                 effect = manifest.get("parent_effect") or {}
+                if kind == "batch.closed" and manifest.get("member_memory"):
+                    projection = body["coding_result"]
+                    if projection != owner_swarm_feedback(projection):
+                        raise ValueError("The parent result exposes an owner-only Swarm.")
                 if kind == "batch.resumed":
                     if "owner_recovery" in body:
                         require_parent_effect(db, self, validate_owner_recovery(body, manifest), opened=manifest)
@@ -393,6 +400,9 @@ class SwarmReceipts(JournalWriter):
         # A previous coordinator can have closed the generation without a parent result.
         def verify(db):
             require_parent_effect(db, self, effect)
+            opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
+            if json.loads(opened["body"]).get("member_memory") and result != owner_swarm_feedback(result):
+                raise ValueError("The parent result exposes an owner-only Swarm.")
             supersede_queued_retries(db, self.id)
 
         event = {
@@ -713,6 +723,7 @@ def read_swarm(
     links = successors(journal, batch, workspace)
     sources = continuation_records(opened)
     profiles = manifest_worker_profiles(opened, routes, packets, len(sources))
+    validate_member_memory(opened, profiles, packets, continued=len(sources))
     verifications = (operator or {}).get("member_verifications", {})
     for member in members:
         pos = member["ordinal"]
@@ -728,6 +739,9 @@ def read_swarm(
             member["required_reads"] = requirements[pos - 1]
         if profiles and profiles[pos - 1]:
             member["worker_profile"] = profiles[pos - 1]
+        if str(pos) in opened.get("member_memory", {}):
+            member["results_audience"] = "owner"
+            member["memory_selection"] = opened["member_memory"][str(pos)]
         if packets and packets[pos - 1]:
             member["role"] = public_role(packets[pos - 1])
         if worktrees and worktrees[pos - 1]:

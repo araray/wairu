@@ -67,6 +67,9 @@ def bind_swarm_budget(requested: str | None, source: str | None) -> str | None:
 
 def swarm_finding(member):
     """Project the exact member fields used by the council evidence packet."""
+    if member.get("results_audience") == "owner":
+        return {"id": member["id"], "item": member["item"], "state": "owner_review",
+                "generation": member.get("generation", 1), "summary": None}
     result = member.get("result") or {}
     evidence = result.get("read_evidence") if member.get("result_sequence") is not None else None
     receipts = []

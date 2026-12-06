@@ -116,6 +116,7 @@ class RecordedWorker:
     native_stream: bool = False
     draft_check: dict | None = None
     continued_draft_check: bool = False
+    owner_memory: dict | None = None
 
     @property
     def review_depth(self) -> int:
@@ -154,6 +155,12 @@ class RecordedWorker:
     def stop_requested(self) -> bool:
         with self.journal.transaction() as db:
             return _stopped(db, self.batch, self.member, self.generation)
+
+    def require_memory_dispatch(self, db) -> None:
+        from wairu.sessions.swarm_memory import resolve_worker_memory
+
+        self.require_current(db)
+        resolve_worker_memory(db, self.workspace, self.owner_memory)
 
     def check_worktree_input(self) -> None:
         if self.checkout:
@@ -195,6 +202,11 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        if self.owner_memory is not None or "member_memory" in manifest:
+            from wairu.sessions.swarm_memory import member_memory
+
+            if self.owner_memory != member_memory(manifest, self.member):
+                raise ValueError("The worker's persona memory differs from admission.")
         if self.draft_check != admitted_draft_check(manifest, self.member):
             raise ValueError("The worker's draft check differs from admission")
         if self.continued_draft_check != (str(self.member) in manifest.get("continued_draft_checks", {})):
