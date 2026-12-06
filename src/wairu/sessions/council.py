@@ -868,13 +868,27 @@ async def _ask(
                 generation = _seat_generation(llm, seat, output_limit, generation_policy,
                                               guard.output_limit if guard is not None else None)
                 if generation_policy and generation_policy["context_preflight"]:
-                    generation, context = await asyncio.wait_for(
-                        _size_seat_generation(
-                            llm, seat, brief, system, generation, response_format=response_format,
-                            reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
-                        ),
-                        timeout=seat_seconds,
-                    )
+                    from llmcore.exceptions import ContextLengthError, RequiredContextOverflow
+
+                    try:
+                        generation, context = await asyncio.wait_for(
+                            _size_seat_generation(
+                                llm, seat, brief, system, generation, response_format=response_format,
+                                reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
+                            ),
+                            timeout=seat_seconds,
+                        )
+                    except ContextLengthError as exc:
+                        if isinstance(exc, RequiredContextOverflow):
+                            record["context_rejection"] = {
+                                "context_window": exc.limit, "required_input_tokens": exc.required_input,
+                                "input_token_allowance": exc.available_input,
+                            }
+                        elif exc.limit > 0 and exc.actual > 0:
+                            record["context_rejection"] = {
+                                "context_window": exc.limit, "reported_tokens": exc.actual,
+                            }
+                        raise
                     if context is not None:
                         record["request_context"] = context
                 if generation_policy:

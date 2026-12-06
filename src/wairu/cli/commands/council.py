@@ -2371,12 +2371,20 @@ def format_evidence_requests(rows: list[dict]) -> str:
 
 
 def _serving_route_lines(record: dict) -> list[str]:
+    lines = []
+    if context := record.get("context_rejection"):
+        if "required_input_tokens" in context:
+            detail = (f"{context['required_input_tokens']:,} required input tokens · "
+                      f"{context['input_token_allowance']:,} input allowance")
+        else:
+            detail = f"{context['reported_tokens']:,} reported tokens"
+        lines.append(f"  Context preflight · {detail} · {context['context_window']:,} window · generation skipped")
     if not (resolved := record.get("resolved")):
-        return []
+        return lines
     label = "Original serving route" if record.get("carried_from") else "Served by"
     instance = record.get("configured_instance")
     route = f"{instance} · {resolved}" if instance else resolved
-    lines = [f"  {label} {route}"]
+    lines.append(f"  {label} {route}")
     reported = record.get("reported_model")
     if reported and reported != resolved.partition(":")[2]:
         lines.append(f"  Provider-reported model · {reported}")

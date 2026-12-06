@@ -175,6 +175,50 @@ def test_council_explains_buffered_reply_cutoff(tmp_path, monkeypatch):
     assert other["status"] == "voted"
 
 
+def test_council_displays_preflight_budget_refusal_without_generation(tmp_path, monkeypatch):
+    from llmcore.exceptions import RequiredContextOverflow
+    from llmcore.models import Message, Role
+
+    from wairu.cli.commands.council import format_memo
+
+    class Client(Provider):
+        async def preview_context_for_chat(self, brief, *, model_name, system_message, local_only, **options):
+            if model_name == "small":
+                raise RequiredContextOverflow("small", 8192, 12000, 8100, 92, source="chat_request")
+            return {
+                "prepared_messages": [Message(role=Role.SYSTEM, content=system_message).model_dump(),
+                                      Message(role=Role.USER, content=brief).model_dump()],
+                "final_token_count": 12000, "max_tokens_for_model": 32000,
+            }
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    client = Client({"q:wide": ("A", "wide")})
+
+    async def create(*args, **kwargs):
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    runner = CliRunner()
+    result = runner.invoke(app, [
+        "council", "run", "--question", "Which route?", "--option", "A", "--option", "B",
+        "--seat", "limited=p:small", "--seat", "other=q:wide", "--context-preflight", "--record",
+    ])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    failed = report["seats"][0]
+    assert failed["context_rejection"] == {
+        "context_window": 8192, "required_input_tokens": 12000, "input_token_allowance": 8100,
+    }
+    assert failed["status"] == "failed" and [target for _, target, _ in client.calls] == ["q:wide"]
+    shown = runner.invoke(app, ["council", "show", report["council_id"]])
+    assert shown.exit_code == 0, shown.output
+    recorded = json.loads(shown.stdout)
+    assert recorded["seats"][0]["context_rejection"] == failed["context_rejection"]
+    formatted = format_memo(recorded)
+    assert "12,000 required input tokens" in formatted and "generation skipped" in formatted
+
+
 def test_council_request_pins_output_limit_before_voting(tmp_path, monkeypatch):
     seats = ["one=p:m1", "two=q:m2"]
     outcomes = {"p:m1#p": ("A", "m1"), "q:m2#q": ("A", "m2")}
