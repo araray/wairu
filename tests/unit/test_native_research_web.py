@@ -7,9 +7,10 @@ import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
-from llmcore.research import PassageAnchor
+from llmcore.research import PassageAnchor, PassagePage
 from llmcore.research.errors import SearchRouteNotPermitted, URLNotPermitted
 
 from wairu.plugins.builtin.web import WebPlugin
@@ -34,6 +35,40 @@ async def test_quote_uses_one_bounded_verification_batch():
         result = await web.research_quote(snapshot_id, extraction_id, "quote")
         assert result["status"] == "success"
         assert result["citations"][0]["exact"] == "quote"
+    finally:
+        await web.shutdown()
+
+
+async def test_research_read_requires_owned_store_and_bounds_the_verified_page():
+    web = WebPlugin({"research_page_max_chars": 3})
+    await web.initialize()
+    snapshot_id, extraction_id = "a" * 64, "b" * 64
+    anchor = PassageAnchor(snapshot_id, extraction_id, 5, 8, ((6, 12),), "😀ab", "", "", "c" * 64)
+    read = AsyncMock(return_value=PassagePage(anchor, 16, "d" * 64, "e" * 64, True))
+    client = SimpleNamespace(read_verified_passage=read)
+    try:
+        web.set_host_research(client)
+        assert "research_read" not in _tool_names(web)
+        assert (await web.research_read(snapshot_id, extraction_id))["status"] == "error"
+        web.set_host_research(SimpleNamespace(), owns_store=True)
+        assert "research_read" not in _tool_names(web)
+        web.set_host_research(client, owns_store=True)
+        assert "research_read" in _tool_names(web)
+        assert (await web.research_read(snapshot_id, extraction_id, start=True))["status"] == "error"
+        assert (await web.research_read("../bad", extraction_id))["status"] == "error"
+        read.assert_not_awaited()
+        result = await web.research_read(snapshot_id, extraction_id, start=5, max_chars=900)
+        read.assert_awaited_once_with(snapshot_id, extraction_id, start=5, limit=3)
+        assert result["status"] == "success" and result["untrusted_content"] is True
+        assert result["content"] == "😀ab" and result["next_start"] == 8
+        assert result["source_truncated"] is True and result["text_chars"] == 16
+        assert result["citation"] == {
+            "snapshot_id": snapshot_id, "extraction_id": extraction_id, "text_start": 5,
+            "text_end": 8, "byte_spans": ((6, 12),), "quote_sha256": "c" * 64,
+        }
+        read.side_effect = RuntimeError("/private/path/snapshot.db")
+        rejected = await web.research_read(snapshot_id, extraction_id)
+        assert rejected["status"] == "error" and "/private/path" not in rejected["error"]
     finally:
         await web.shutdown()
 

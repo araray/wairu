@@ -8107,10 +8107,18 @@ outbound disclosure and metered attempts.
 | `research_collect(queries, seeds)` | A bounded collection job and private draft with sources, leads, failures, disclosures and usage. |
 | `research_report(job_id)` | The current draft for a job owned by this session. |
 | `research_quote(snapshot_id, extraction_id, text)` | Verified exact quotations and offsets from a retained source. |
+| `research_read(snapshot_id, extraction_id, start, max_chars)` | A verified page from the retained extraction, with citation offsets and `next_start` for the next page. |
 
 Fetched text and search snippets are external data. Quote receipts identify
 the stored source and the exact match. Keep them with any feature claim
 that uses the source.
+
+Use `research_read` when the initial fetch exposes only the beginning of a
+source. Start at zero or a known offset in the retained text. Continue with
+`next_start` until it is null. Offsets count Unicode code points.
+`source_truncated` reports when the original fetch ended early.
+Set `research_page_max_chars` under `[wairu.plugins.web]` to limit each
+page. llmcore also applies the profile's `[research]` passage limit.
 
 Grant the host tools explicitly to Swarm reviewers through
 `[wairu.subagents]`. When `allow_tools` is set, it must include the
@@ -8119,7 +8127,7 @@ tool scope.
 
 ```toml
 [wairu.subagents]
-research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote"]
+research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read"]
 ```
 
 ### goal

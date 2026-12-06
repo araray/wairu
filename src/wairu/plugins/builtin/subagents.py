@@ -89,6 +89,8 @@ class SubagentsPlugin(WairuPlugin):
     tags: ClassVar[list[str]] = ["subagents", "delegation", "fan-out", "builtin"]
 
     async def initialize(self) -> None:
+        from wairu.plugins.builtin.web import HOST_RESEARCH_TOOLS
+
         self._enabled: bool = bool(self.config.get("enabled", False))
         self._max_parallel: int = self._as_positive_int(
             self.config.get("max_parallel"), _DEFAULT_MAX_PARALLEL
@@ -111,7 +113,7 @@ class SubagentsPlugin(WairuPlugin):
         if (
             not isinstance(research_tools, list)
             or any(not isinstance(name, str)
-                   or name not in {"web_search", "web_fetch", "research_collect", "research_report", "research_quote"}
+                   or name not in HOST_RESEARCH_TOOLS
                    for name in research_tools)
         ):
             raise ValueError("Swarm research_tools must name built-in host research tools")
@@ -574,6 +576,7 @@ class SubagentsPlugin(WairuPlugin):
             policy["memory_workspace"] = str(workspace)
         elif self._research_tools:
             from wairu.plugins.builtin.web import WebPlugin
+            from wairu.sessions.journal import contract_digest
 
             research = scope_tool_entries(
                 [
@@ -594,6 +597,11 @@ class SubagentsPlugin(WairuPlugin):
                 fingerprint = web.host_research_fingerprint()
             except Exception as exc:
                 raise ValueError("The Swarm host research policy could not be bound") from exc
+            if "research_read" in self._research_tools:
+                fingerprint = contract_digest({
+                    "host_research": fingerprint,
+                    "research_page_max_chars": web.research_page_max_chars,
+                })
             policy["research"] = {"tools": self._research_tools, "fingerprint": fingerprint}
             scoped.extend(research)
         return scoped, policy
