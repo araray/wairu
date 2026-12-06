@@ -7944,12 +7944,14 @@ class ToolDispatcher:
         from wairu.sessions.process_jobs import ProcessJobs, recorded_job_id
 
         tail_lines = call["arguments"].get("output_tail_lines", 0)
+        verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
         if (
             not receipts.step_scoped or receipts.stream_category != "coding" or not _is_builtin_shell(definition)
             or getattr(definition, "execution_target", None) == "remote"
             or receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved") is not True
             or str(Path.cwd().resolve()) != receipts.workspace
             or not valid_output_tail_lines(tail_lines)
+            or (not recover and "inputs" in verification)
         ):
             return None
         shell = definition.handler.__self__
@@ -8058,6 +8060,7 @@ class ToolDispatcher:
         saw_exit = False
         preview = None
         resource_usage = None
+        before_inputs = None
 
         def observe_output(fd, data):
             if preview is not None:
@@ -8085,10 +8088,15 @@ class ToolDispatcher:
             result = {"tool_name": "run_command", "call_id": call_id, **result}
             recover_command = cwd is not None and shell_receipt_allowed(self._llmcore, arguments["command"], result)
             task_digest = None
-            if workspace_matches and (item := receipts.opened.get("spec_workflow_scope", {}).get("verification_item")):
+            observed_inputs = None
+            if item:
                 from wairu.spec_verification import observe_verified_tasks
 
-                task_digest = await asyncio.to_thread(observe_verified_tasks, Path(receipts.workspace), item)
+                root = Path(receipts.workspace)
+                if inputs:
+                    after_inputs = await asyncio.to_thread(observe_check_inputs, root, inputs, task_path)
+                    observed_inputs = {"before": before_inputs, "after": after_inputs}
+                task_digest = await asyncio.to_thread(observe_verified_tasks, root, item)
             await receipts.add_call(
                 "tool.result", step, call_id,
                 result=result, executed=True,
@@ -8096,6 +8104,7 @@ class ToolDispatcher:
                 **({"resource_usage": resource_usage} if resource_usage is not None else {}),
                 **({"local_shell_workspace": str(cwd)} if recover_command else {}),
                 **({"spec_tasks_sha256": task_digest} if task_digest is not None else {}),
+                **({"spec_check_inputs": observed_inputs} if observed_inputs is not None else {}),
             )
 
         eligible = (
@@ -8103,6 +8112,12 @@ class ToolDispatcher:
             and receipts.approvals.get(key, {}).get("approved") is True
         )
         workspace_matches = eligible and str(Path.cwd().resolve()) == receipts.workspace
+        item = receipts.opened.get("spec_workflow_scope", {}).get("verification_item") if workspace_matches else None
+        inputs = item.get("inputs") if item else None
+        if inputs:
+            from wairu.spec_check_inputs import observe_check_inputs
+
+            task_path = f"{item['path']}/tasks.md"
         policy = receipts.opened.get("host_tool_validation")
         captured = CapturedTestTails() if eligible and policy in CAPTURED_TEST_COUNTS_POLICIES else None
         cwd = None
@@ -8124,6 +8139,8 @@ class ToolDispatcher:
             usage_token = shell_resource_usage.set(observe_usage if eligible else None)
             sample_token = shell_process_sample.set(getattr(preview, "observe_process_sample", None))
             try:
+                if inputs:
+                    before_inputs = await asyncio.to_thread(observe_check_inputs, Path(receipts.workspace), inputs, task_path)
                 result = await execute_tool(tool, arguments, retry_policy=retry_policy if not eligible else None)
             finally:
                 shell_process_sample.reset(sample_token)

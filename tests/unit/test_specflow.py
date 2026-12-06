@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 from wairu.cli.commands.spec import app
 from wairu.repl.commands import REPLCommandHandler
 from wairu.spec_archive import bulk_archive
+from wairu.spec_check_inputs import observe_check_inputs, valid_input_scope
 from wairu.spec_scope import scope_for_admission, scoped_spec_turn, spec_call_error
 from wairu.spec_workflows import WORKFLOWS, prepare, workflow_for, workflow_prompt
 from wairu.specflow import SpecError, SpecSettings, initialize, inspect_item, status, task_counts
@@ -18,6 +19,30 @@ def write(root: Path, path: str, text: str) -> None:
     file = root / path
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(text, encoding="utf-8")
+
+
+def test_verifier_fingerprint_fails_closed_on_excess_or_linked_inputs(tmp_path):
+    root = tmp_path / "project"
+    task_path = "openspec/changes/example/tasks.md"
+    write(root, task_path, "- [x] Verified\n")
+    binary = root / "fixture.dat"
+    binary.write_bytes(b"\x00\xff\x80")
+    scope = {"version": 1, "paths": ["fixture.dat"], "max_paths": 2, "max_bytes": 100, "seconds": 5}
+    assert valid_input_scope(scope)
+    original = observe_check_inputs(root, scope, task_path)
+    assert original and len(original) == 64
+    assert observe_check_inputs(root, {**scope, "max_paths": 1}, task_path) is None
+    assert observe_check_inputs(root, {**scope, "max_bytes": 2}, task_path) is None
+    assert observe_check_inputs(root, {**scope, "paths": []}, task_path) is None  # No Git inventory.
+    assert not valid_input_scope({**scope, "paths": ["../outside.dat"]})
+
+    binary.chmod(0o755)
+    assert observe_check_inputs(root, scope, task_path) != original
+    binary.unlink()
+    outside = tmp_path / "outside.dat"
+    outside.write_bytes(b"\x00\xff\x80")
+    binary.symlink_to(outside)
+    assert observe_check_inputs(root, scope, task_path) is None
 
 
 def test_stock_openspec_does_not_confuse_planning_and_implementation(tmp_path):

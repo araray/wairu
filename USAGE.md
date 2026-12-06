@@ -13177,6 +13177,22 @@ lack a passing receipt for the current `tasks.md` revision. The status shows the
 recorded exit and turn ID. JSON also includes the result receipt and whether the
 task file matches the bytes Wairu observed when the verifier finished.
 
+New checks also fingerprint the project input files before and after the
+command. The default covers tracked and unignored untracked Git working
+files under the project root, plus the selected `tasks.md`. To check a
+specific file selection, repeat `--check-path FILE` for source files, tests
+and configuration the verifier depends on. Use this option in a project
+without a Git inventory. Paths are literal and relative to the project.
+Configure the file count, bytes and scan time with `verification_max_paths`,
+`verification_max_bytes` and `verification_scan_seconds` in
+`[wairu.spec_workflows]`.
+
+Status keeps the actual verifier exit and separately shows whether the
+checked inputs still match. Edits during or after the check invalidate the
+freshness evidence. Verifier-generated files belong in ignored locations
+when using the Git scope. A new spec verifier stays attached until its
+recorded exit so the host can capture both observations.
+
 OpenSpec 2.3.0 can optionally validate and merge the same stock artifacts
 through Wairu. Point `--upstream` to the installed executable or use the
 configured shell PATH for sync and archive.

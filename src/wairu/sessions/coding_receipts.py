@@ -2497,6 +2497,15 @@ class CodingReceipts(JournalWriter):
                         or not self.opened.get("spec_workflow_scope", {}).get("verification_item")
                         or not valid_task_digest(body["spec_tasks_sha256"])):
                     raise ValueError("Spec task evidence needs a settled local verifier receipt")
+            if "spec_check_inputs" in body:
+                from wairu.spec_verification import valid_task_digest
+
+                item = self.opened.get("spec_workflow_scope", {}).get("verification_item", {})
+                inputs = body["spec_check_inputs"]
+                if ("shell_completion" not in body or foreground_job or "inputs" not in item
+                        or not isinstance(inputs, dict) or inputs.keys() != {"before", "after"}
+                        or any(value is not None and not valid_task_digest(value) for value in inputs.values())):
+                    raise ValueError("Spec input evidence needs a settled local verifier receipt")
             if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)
                     and "captured_test_counts" in payload):
                 from wairu.sessions.test_output import valid_captured_test_counts

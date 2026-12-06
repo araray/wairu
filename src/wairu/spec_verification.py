@@ -6,14 +6,16 @@ import re
 import sqlite3
 from pathlib import Path
 
-from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
+from wairu.spec_check_inputs import observe_check_inputs, valid_input_scope
 from wairu.specflow import FRAMEWORKS, SpecProject, SpecSettings
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def valid_verification_item(item: object) -> bool:
-    if (not isinstance(item, dict) or item.keys() != {"framework", "path", "max_task_bytes"}
+    if (not isinstance(item, dict) or item.keys() - {"inputs"} != {"framework", "path", "max_task_bytes"}
+            or ("inputs" in item and not valid_input_scope(item["inputs"]))
             or item["framework"] not in FRAMEWORKS or type(item["max_task_bytes"]) is not int
             or item["max_task_bytes"] < 1 or not isinstance(item["path"], str) or "\0" in item["path"]):
         return False
@@ -49,6 +51,7 @@ def attach_verifications(project: dict) -> None:
 
     journal = default_journal()
     workspace = project["root"]
+    pending = []
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -73,7 +76,11 @@ def attach_verifications(project: dict) -> None:
                 turn = CodingReceipts(journal, workspace, row["id"])
                 try:
                     turn.load_in(db, through=row["seq"])
-                    item["verification"] = _verified_tasks(turn, item)
+                    check, receipt = _verified_tasks(turn, item)
+                    item["verification"] = check
+                    scope = turn.opened["spec_workflow_scope"]["verification_item"].get("inputs")
+                    if scope is not None:
+                        pending.append((item, scope, receipt.get("spec_check_inputs", {})))
                 except (ValueError, KeyError, TypeError, OSError):
                     item["verification"] = {"turn_id": turn.id, "status": "unavailable",
                                             "checked_tasks_unverified": bool((item["tasks"] or {}).get("completed"))}
@@ -82,13 +89,32 @@ def attach_verifications(project: dict) -> None:
     except (sqlite3.Error, OSError, ValueError):
         project.setdefault("issues", []).append({"code": "verification_unavailable",
                                                  "message": "Could not read the local verifier journal."})
+    current = {}
+    for item, scope, observed in pending:
+        check = item["verification"]
+        check["inputs_basis"] = "selected_files" if scope["paths"] else "git_working_files"
+        revision = "unavailable"
+        before, after = observed.get("before"), observed.get("after")
+        if before is not None and after is not None:
+            if before != after:
+                revision = "changed_during_check"
+            else:
+                task_path = f"{item['path']}/tasks.md"
+                cache_key = contract_digest({"scope": scope, "task_path": task_path})
+                if cache_key not in current:
+                    current[cache_key] = observe_check_inputs(Path(workspace), scope, task_path)
+                if current[cache_key] is not None:
+                    revision = "matched" if current[cache_key] == after else "changed"
+            check["inputs_sha256"] = after
+        check["inputs_revision"] = revision
+        check["checked_tasks_unverified"] |= bool((item["tasks"] or {}).get("completed")) and revision != "matched"
 
 
-def _verified_tasks(turn, item: dict) -> dict:
+def _verified_tasks(turn, item: dict) -> tuple[dict, dict]:
     check = turn.closed["required_check"]
     receipt = check.get("result_sequence")
-    digest = next((turn.results[key].get("spec_tasks_sha256")
-                   for key, seq in turn.result_sequences.items() if receipt == seq), None)
+    observed = next((turn.results[key] for key, seq in turn.result_sequences.items() if receipt == seq), {})
+    digest = observed.get("spec_tasks_sha256")
     task_path = f"{item['path']}/tasks.md"
     current = next((row["sha256"] for row in item["artifacts"] if row["path"] == task_path), None)
     revision = "unavailable"
@@ -99,4 +125,4 @@ def _verified_tasks(turn, item: dict) -> dict:
         **({"tasks_sha256": digest} if digest is not None else {}),
         "checked_tasks_unverified": bool((item["tasks"] or {}).get("completed"))
         and (check["status"] != "passed" or revision != "matched"),
-    }
+    }, observed

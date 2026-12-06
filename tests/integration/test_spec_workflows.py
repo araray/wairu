@@ -3,6 +3,7 @@
 import hashlib
 import json
 import shlex
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -74,10 +75,13 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         assert len(model.requests) == total
 
 
-@pytest.mark.parametrize("framework,action,exit_code", [
-    ("openspec", "apply", 0), ("speckit", "implement", 0), ("openspec", "apply", 1),
+@pytest.mark.parametrize("framework,action,exit_code,changes_inputs", [
+    ("openspec", "apply", 0, False), ("speckit", "implement", 0, False), ("openspec", "apply", 1, False),
+    ("speckit", "implement", 0, True),
 ])
-def test_implementation_can_run_only_its_explicit_verifier(tmp_path, monkeypatch, framework, action, exit_code):
+def test_implementation_can_run_only_its_explicit_verifier(
+    tmp_path, monkeypatch, framework, action, exit_code, changes_inputs,
+):
     from wairu.specflow import SpecSettings, display_status, inspect_item, status
 
     project = tmp_path / "project"
@@ -95,10 +99,19 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, monkeypatch
     tasks = item / "tasks.md"
     tasks.write_text("- [x] Run verification.\n")
     revision = hashlib.sha256(tasks.read_bytes()).hexdigest()
+    app = project / "app.py"
+    app.write_text("VALUE = 42\n")
     (project / "verify.py").write_text(
-        "from pathlib import Path\nwith Path('verified').open('a') as f:\n    f.write('checked\\n')\n"
-        f"raise SystemExit({exit_code})\n"
+        "from pathlib import Path\nfrom app import VALUE\nassert VALUE == 42\n"
+        "with Path('verified').open('a') as f:\n    f.write('checked\\n')\n"
+        + ("Path('app.py').write_text('VALUE = 0\\n')\n" if changes_inputs else "")
+        + f"raise SystemExit({exit_code})\n"
     )
+    git_scope = framework == "openspec"
+    if git_scope:
+        (project / ".gitignore").write_text("verified\n")
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        subprocess.run(["git", "-C", str(project), "add", "--", "app.py"], check=True)
     command = f"{shlex.quote(sys.executable)} -B verify.py"
 
     class Model:
@@ -130,6 +143,8 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, monkeypatch
         launch = [*flags[:2], "spec", "run", framework, action, "Verify the project", "--item", item.name,
                   "--provider", "deepseek", "--model", fixture.MODEL, "--allow-tool", "run_command",
                   "--require-check", command, "--check-timeout", "5", "--json"]
+        if not git_scope:
+            launch += ["--check-path", "app.py", "--check-path", "verify.py"]
         code, expired, output, error = fixture.invoke(cli, launch, env, project, 45)
         assert code == (9 if exit_code else 0) and not expired and not model.failures, (output, error, model.failures)
         result = json.loads(output)
@@ -148,6 +163,9 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, monkeypatch
         [observation] = [event for event in events if "spec_tasks_sha256" in event["body"]]
         assert observation["seq"] == result["required_check"]["result_sequence"]
         assert observation["body"]["spec_tasks_sha256"] == revision
+        inputs = observation["body"]["spec_check_inputs"]
+        assert (inputs["before"] == inputs["after"]) is not changes_inputs
+        assert all(len(digest) == 64 for digest in inputs.values())
 
         code, expired, output, error = fixture.invoke(
             cli, [*flags[:2], "spec", "status", "--framework", framework, "--json"], env, project, 30,
@@ -158,7 +176,10 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, monkeypatch
         assert item_status["tasks"]["completed"] == 1
         assert item_status["verification"] == {
             **result["required_check"], "turn_id": result["turn_id"], "tasks_revision": "matched",
-            "tasks_sha256": revision, "checked_tasks_unverified": bool(exit_code),
+            "tasks_sha256": revision, "checked_tasks_unverified": bool(exit_code or changes_inputs),
+            "inputs_basis": "git_working_files" if git_scope else "selected_files",
+            "inputs_revision": "changed_during_check" if changes_inputs else "matched",
+            "inputs_sha256": inputs["after"],
         }
         assert f"Last verifier · {verdict}" in display_status({"projects": [project_status]})
 
@@ -172,6 +193,16 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, monkeypatch
         assert (project / "verified").read_text() == "checked\n"
 
         monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+        if not changes_inputs:
+            app.write_text("VALUE = -1\n")
+            stale = inspect_item(project, SpecSettings(), framework, item.name)["items"][0]["verification"]
+            assert stale["tasks_revision"] == "matched" and stale["inputs_revision"] == "changed"
+            assert stale["checked_tasks_unverified"]
+            app.write_text("VALUE = 42\n")
+            if git_scope:
+                (project / "new-source.py").write_text("VALUE = 0\n")
+                extended = inspect_item(project, SpecSettings(), framework, item.name)["items"][0]["verification"]
+                assert extended["inputs_revision"] == "changed"
         tasks.write_text("- [x] A different change to the checked task.\n")
         show = inspect_item(project, SpecSettings(), framework, item.name)
         assert show["items"][0]["verification"]["tasks_revision"] == "changed"

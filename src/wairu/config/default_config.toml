@@ -483,6 +483,9 @@ enabled = true
 aliases = true
 max_file_bytes = 131072
 max_items = 256
+verification_max_paths = 4096
+verification_max_bytes = 67108864
+verification_scan_seconds = 10
 
 [wairu.hooks]
 # Each hook is a shell command string (run through the shell) or an argv list

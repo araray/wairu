@@ -44,6 +44,9 @@ class SpecSettings:
     max_file_bytes: int = 131_072
     max_items: int = 256
     aliases: bool = True
+    verification_max_paths: int = 4096
+    verification_max_bytes: int = 67_108_864
+    verification_scan_seconds: int = 10
 
     @classmethod
     def from_config(cls, config) -> SpecSettings:
@@ -52,9 +55,13 @@ class SpecSettings:
             raise SpecError("invalid_config", "Set wairu.spec_workflows to a configuration table.")
         items = section.get("max_items", cls.max_items)
         file_bytes = section.get("max_file_bytes", cls.max_file_bytes)
-        if any(type(value) is not int or value < 1 for value in (items, file_bytes)):
+        verification = tuple(section.get(key, getattr(cls, key)) for key in (
+            "verification_max_paths", "verification_max_bytes", "verification_scan_seconds",
+        ))
+        if any(type(value) is not int or value < 1 for value in (items, file_bytes, *verification)):
             raise SpecError("invalid_config", "Set positive integer spec workflow read limits.")
-        return cls(section.get("enabled", True) is True, file_bytes, items, section.get("aliases", True) is True)
+        return cls(section.get("enabled", True) is True, file_bytes, items, section.get("aliases", True) is True,
+                   *verification)
 
 
 def _relative(root: Path, raw: str | Path) -> Path:
@@ -352,8 +359,17 @@ def display_status(snapshot: dict) -> str:
                 lines.append(f"    Last verifier · {required_check_summary(check)} · turn {check['turn_id']}")
                 if check.get("tasks_revision") == "changed":
                     lines.append("    tasks.md changed after the recorded check.")
+                message = {
+                    "changed": "Verifier inputs changed after the recorded check.",
+                    "changed_during_check": "Verifier inputs changed during the recorded check.",
+                    "unavailable": "Could not verify input freshness. Use --check-path for a bounded file selection.",
+                }.get(check.get("inputs_revision"))
+                if message:
+                    lines.append(f"    {message}")
                 if check.get("checked_tasks_unverified"):
-                    lines.append("    Checked tasks lack a passing receipt for this tasks.md revision.")
+                    lines.append("    Checked tasks lack a passing receipt for the current verified inputs."
+                                 if "inputs_revision" in check else
+                                 "    Checked tasks lack a passing receipt for this tasks.md revision.")
             lines.extend(f"    {artifact['path']}" for artifact in item["artifacts"])
             lines.extend(f"    {issue['code']} · {issue.get('message', issue.get('path', ''))}" for issue in item["issues"])
             if item["unsupported"]:
