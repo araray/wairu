@@ -168,3 +168,12 @@ def test_bulk_archive_preflight_refuses_overlapping_targets(tmp_path, monkeypatc
     with pytest.raises(SpecError, match="overlapping specifications"):
         bulk_archive(tmp_path, SpecSettings(), ["health-a", "health-b"], apply=first["sha256"])
     assert [application for _, application in calls] == [None, None, None, None]
+
+
+def test_speckit_creation_counts_unfinished_sequential_features_and_skips_timestamps(tmp_path):
+    write(tmp_path, ".specify/memory/constitution.md", "# Constitution\n")
+    write(tmp_path, "specs/20261206-121300-timestamp/spec.md", "# Feature\n")
+    (tmp_path / "specs/008-early-draft").mkdir()
+    workflow = workflow_for("speckit.specify")
+    result = prepare(tmp_path, SpecSettings(), workflow, "New reporting")
+    assert result["item"] == "specs/009-new-reporting"

@@ -11,6 +11,8 @@ from wairu.spec_scope import scope_for_admission
 from wairu.specflow import SpecError, SpecSettings, emit_json, resolve_project
 
 _SLUG = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+_SEQUENTIAL_FEATURE = re.compile(r"^(?![0-9]{8}-[0-9]{6}-)([0-9]{3,})-")
+_MAX_FEATURE_NUMBER = (1 << 63) - 1
 
 
 @dataclass(frozen=True)
@@ -92,9 +94,12 @@ def _new_item(project, selector: str | None, request: str) -> Path:
             raise SpecError("invalid_item", "Use a numbered feature name such as 004-status-export.")
         item = Path("specs") / selector
     else:
-        numbers = (int(path.name.split("-", 1)[0]) for path in paths
-                   if re.match(r"^[0-9]{3,}-", path.name))
-        item = Path("specs") / f"{max(numbers, default=0) + 1:03d}-{_slug(request)}"
+        prefixes = (_SEQUENTIAL_FEATURE.match(name) for name in project.directories(Path("specs")))
+        numbers = (int(prefix.group(1)) for prefix in prefixes if prefix)
+        number = max((candidate for candidate in numbers if candidate <= _MAX_FEATURE_NUMBER), default=0) + 1
+        if number > _MAX_FEATURE_NUMBER:
+            raise SpecError("feature_number_limit", "Choose an explicit feature identifier.")
+        item = Path("specs") / f"{number:03d}-{_slug(request)}"
     if item in paths or (project.root / item).exists() or (project.root / item).is_symlink():
         raise SpecError("item_exists", f"{item.as_posix()} already exists. Select its update or planning action.")
     return item
