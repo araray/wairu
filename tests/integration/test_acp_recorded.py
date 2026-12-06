@@ -27,6 +27,7 @@ from tests.integration.test_interactive_coding import (
     FRESH_ATTACHED,
     LOCAL_DRAFT,
     NEXT_PROMPT,
+    PREMATURE_ACP_COMPLETION,
     PROMPT,
     QUESTION_PROMPT,
     QUESTION_TEXT,
@@ -505,6 +506,7 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
         command = shlex.join([sys.executable, "verify.py"])
         if verification == "missing":
             command += " --exact"
+            (workspace / "acp-show-premature-completion").touch()
         journal = SessionJournal(workspace / ".local/share/wairu/journal")
         write_workspace_check(journal, str(workspace), command)
     client = EditorClient(workspace)
@@ -540,6 +542,13 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
     assert final == "Verified the edit."
     assert len(prefaces) == 3 and all(text == "Preparing a tool call. " for _, text in prefaces)
     assert all(identity.startswith(f"{turn.id}/attempt/") for identity, _ in prefaces)
+    starts = [update.session_update for _, update in client.updates if update.session_update in {
+        "agent_message_chunk", "tool_call",
+    }]
+    assert starts == ["agent_message_chunk", "tool_call"] * 3 + ["agent_message_chunk"] * (1 + len(verification_rows))
+    if verification == "missing":
+        assert turn.check_reminder_step is not None
+        assert any(step["text"] == PREMATURE_ACP_COMPLETION for step in turn.steps.values())
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     patch_call = next(tool.tool_call_id for tool in client.permissions if tool.title == "patch_file")
@@ -556,7 +565,8 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
         "agent_message_chunk", "tool_call",
     }]
     assert order == ["agent_message_chunk", "tool_call"] * 3 + ["agent_message_chunk"] * (1 + len(verification_rows))
-    assert not replay.permissions and (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    requests = 5 if verification == "missing" else 4
+    assert not replay.permissions and (workspace / "requests").read_text().splitlines() == ["request"] * requests
 
 
 async def test_acp_reports_unavailable_trace_without_interrupting_the_turn(workspace):
@@ -1210,6 +1220,13 @@ async def test_acp_reuses_a_saved_reply_before_resending(preauthorize, workspace
             await asyncio.wait_for(resumed.patch_ready.wait(), timeout=15)
             turn.load()
             assert turn.reconciled_attempts[1]["attempt_sequence"] == turn.provider_attempt["sequence"]
+            attempt_id = f"{turn.id}/attempt/{turn.provider_attempt['sequence']}"
+            [preface_at] = [index for index, (_, update) in enumerate(resumed.updates)
+                            if update.session_update == "agent_message_chunk" and update.message_id == attempt_id
+                            and update.content.text == "Preparing a tool call. "]
+            [tool_at] = [index for index, (_, update) in enumerate(resumed.updates)
+                         if update.session_update == "tool_call" and update.title == "patch_file"]
+            assert preface_at < tool_at
             assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
             assert (workspace / "answer.py").read_text() == "value = 1\n"
         finally:

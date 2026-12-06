@@ -4039,6 +4039,7 @@ class ToolDispatcher:
                 self.last_service = cached["swarm_service"]
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
             observation = None
+            deferred_check_text = False
             if saved:
                 response_text = self._activate_saved_reply(recovered)
             elif cached is None:
@@ -4083,8 +4084,10 @@ class ToolDispatcher:
                 self._observe_result_ids = tuple(pending_reads)
                 provisional_check = (check_tool is not None and check_step is None and bool(llmcore_tools)
                                      and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
-                self._suppress_model_text = (tool_stall is not None or response_schema is not None or checkpoint_round
-                                             or _round == redraft_step or provisional_check)
+                hidden_preview = tool_stall is not None or response_schema is not None or _round == redraft_step
+                # A verifier can supersede early answers. Release tool text after the group settles.
+                deferred_check_text = (checkpoint_round or provisional_check) and not hidden_preview
+                self._suppress_model_text = hidden_preview or deferred_check_text
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
@@ -4460,11 +4463,10 @@ class ToolDispatcher:
                     self._record_usage(meter, source=source, sample=model_usage)
                 elif usage_fields:
                     self._record_provider_usage_details(usage_fields)
-                if saved:
-                    if self._recorder:
-                        self._recorder.receipt("attempt.reconciled", receipts.tail)
-                    if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
-                        await self._emit_token(response_text)
+                if saved and self._recorder:
+                    self._recorder.receipt("attempt.reconciled", receipts.tail)
+                if (saved or deferred_check_text) and tool_calls and finish_reason == "tool_calls" and response_text:
+                    await self._emit_token(response_text)
             if not tool_calls:
                 if tool_rejection:
                     proposal_rejections[_round] = tool_rejection

@@ -48,6 +48,7 @@ LOCAL_DRAFT = "Finish the local draft."
 QUEUED_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWioAAAAASUVORK5CYII="
 FRESH_ATTACHED = "Handle this fresh attached prompt."
 STRUCTURED_ACP_PROMPT = "Return the fixture JSON null."
+PREMATURE_ACP_COMPLETION = "Premature completion claim before the required check."
 ACP_RESOURCE_PROMPT = "Review the embedded draft and its references."
 ACP_RESOURCE_FOLLOWUP = "Confirm which draft you reviewed."
 FIRST_STEER = "Include the verification result in your answer."
@@ -363,6 +364,9 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             calls = message.get("tool_calls") or []
             if not calls:
                 content = message.get("content", "")
+                if content == "Verified the edit." and (premature := root / "acp-show-premature-completion").exists():
+                    premature.unlink()
+                    content = PREMATURE_ACP_COMPLETION
                 limited = output_limit.is_file() and content == "Verified the edit."
                 yield event({"content": "Clipped first answer." if limited else content}, "length" if limited else "stop")
                 return

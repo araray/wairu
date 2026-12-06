@@ -346,8 +346,10 @@ class EditorTurn:
             await self.send_text(notice, message_id=f"{turn}/spec-verification/{index}")
 
     async def token(self, delta):
-        await self.sync_tools()
         attempt = self.receipts.provider_attempt
+        # Settled tool text precedes its tool start, as it does on replay.
+        if not attempt or attempt["step"] not in self.receipts.steps:
+            await self.sync_tools()
         message_id = f"{self.receipts.id}/attempt/{attempt['sequence']}" if attempt else None
         if self.stream_id != message_id:
             self.stream.clear()
