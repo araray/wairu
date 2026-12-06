@@ -268,7 +268,8 @@ def test_shared_task_claim_survives_parent_process_loss(tmp_path, monkeypatch):
         assert frozen["revoked"] and [event["kind"] for event in frozen["events"]] == ["board.revoked"]
 
 
-def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
+@pytest.mark.parametrize("checked_writer", [False, True])
+def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch, checked_writer):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -287,6 +288,7 @@ def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
     (spec / "spec.md").write_text("# Example\nOriginal requirement.\nUnrelated requirement.\n")
     (spec / "tasks.md").write_text("- [ ] T001 Check the first requirement.\n- [ ] T002 Follow up.\n")
     parent = "spec-owner"
+    assignment = None
     journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
     verified = []
 
@@ -320,13 +322,29 @@ def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
                 assert ready["ready"] and ready["spec_task"]["id"] == "T001"
                 assert not blocked["ready"] and blocked["blocked_by"] == ["T001"]
                 return call_id, "agent_swarm", {"description": "Review the selected board task",
-                    "prompt_template": "{{item}}", "board_tasks": [{"id": ready["id"], "expected_revision": ready["revision"]}]}
-            assert "team_task_update" in tools
+                    "prompt_template": "{{item}}", "board_tasks": [{"id": ready["id"], "expected_revision": ready["revision"]}],
+                    **({"member_worktrees": [assignment]} if checked_writer else {})}
             if submitted := feedback("submit"):
                 assert json.loads(submitted)["task"]["state"] == "submitted"
                 return "Checked the original requirement. GOAL_COMPLETE"
+            assert "team_task_update" in tools
             if claimed := feedback("claim"):
                 assert json.loads(claimed)["task"]["revision"] == 4
+                if checked_writer:
+                    if edit := feedback("writer-edit"):
+                        assert json.loads(edit)["draft_check"]["state"] == "passed"
+                    elif original := feedback("writer-read"):
+                        return "writer-edit", "patch_file", {
+                            "path": "example.txt", "old_string": "original", "new_string": "verified",
+                            "expected_revision": json.loads(original)["revision"],
+                        }
+                    elif denied := feedback("premature-submission"):
+                        assert "no passing result" in denied
+                        return "writer-read", "read_file_lines", {"path": "example.txt", "offset": 1, "limit": 2}
+                    else:
+                        return "premature-submission", "team_task_update", {
+                            "id": "T001", "expected_revision": 4, "action": "submit", "report": "Unverified draft.",
+                        }
                 return "submit", "team_task_update", {"id": "T001", "expected_revision": 4, "action": "submit",
                                                        "report": "Checked the original requirement."}
             if refused := feedback("other-task"):
@@ -336,8 +354,11 @@ def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
             assert "Your offered board task is T001 at revision 3" in prompt
             assert "Send each team_task_update as a standalone tool call." in prompt
             assert "Unrelated requirement" not in prompt and "New checkout text" not in prompt
-            packet = json.loads(prompt.split(SPEC_TASK_PREAMBLE, 1)[1])
+            task_data = prompt.split(SPEC_TASK_PREAMBLE, 1)[1]
+            packet, end = json.JSONDecoder().raw_decode(task_data)
             assert packet["sources"][0]["lines"] == ["Original requirement."]
+            if checked_writer:
+                assert "Wairu runs the pinned draft check candidate" in task_data[end:]
             verified.append(packet["task"]["id"])
             return "other-task", "team_task_list", {"id": "T002"}
 
@@ -346,18 +367,38 @@ def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         board = import_spec_board(journal, workspace, SpecSettings(), "speckit", None, parent, [],
                                   source=["T001=specs/001-example/spec.md:2-2"], depends=["T002=T001"])["board"]
-        (spec / "spec.md").write_text("# Example\nNew checkout text.\nUnrelated requirement.\n")
         entry = Path(sys.executable).with_name("wairu")
         config = flags[:2]
-        budget = run([entry, *config, "budget", "create", "--usd", "1", "--max-output-tokens", "384"],
-                     env=env, cwd=workspace, capture_output=True, check=True, timeout=30)
-        budget_id = json.loads(budget.stdout)["budget_id"]
+
+        def cli(*args, expected=0):
+            result = run([entry, *config, *args], cwd=workspace, env=env, capture_output=True, text=True, timeout=50)
+            assert result.returncode == expected, (args, result.stdout, result.stderr)
+            return json.loads(result.stdout) if not expected else result.stdout + result.stderr
+
+        if checked_writer:
+            (workspace / "example.txt").write_text("original\n")
+            fixture.git(workspace, "init", "-q", "-b", "main")
+            fixture.git(workspace, "config", "user.name", "fixture")
+            fixture.git(workspace, "config", "user.email", "fixture@example.invalid")
+            fixture.git(workspace, "add", ".")
+            fixture.git(workspace, "commit", "-qm", "fixture")
+            profile = tmp_path / "profile.toml"
+            verify = "from pathlib import Path; assert Path('example.txt').read_text() == 'verified\\n'"
+            profile.write_text(f'version=1\n[[checks]]\nname="candidate"\n'
+                               f'argv={json.dumps([sys.executable, "-B", "-c", verify])}\ntimeout_seconds=10\n')
+            assignment = cli("worktree", "create", str(tmp_path / "writer"), "--target", "main", "--owns", "example.txt",
+                             "--require-verification", "--verifier-profile", str(profile))["assignment"]
+        else:
+            (spec / "spec.md").write_text("# Example\nNew checkout text.\nUnrelated requirement.\n")
+        budget_id = cli("budget", "create", "--usd", "1", "--max-output-tokens", "384")["budget_id"]
         command = [entry, *config, "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
                    "--model", fixture.MODEL, "--record-turns", "--session", parent]
         with Peer(command, env, workspace, 120, tmp_path / "native-board.log") as peer:
             peer.terminal(b"Enter sends")
             grant = shlex.join(["/swarm", "on", "--guarded-stream", "--budget", budget_id,
-                                "--route", f"deepseek/{fixture.MODEL}", "--board", board])
+                                "--route", f"deepseek/{fixture.MODEL}", "--board", board,
+                                *(["--worktree", assignment, "--draft-check", f"{assignment}=candidate"]
+                                  if checked_writer else [])])
             peer.send(f"{grant}\r".encode())
             peer.terminal(b"Local swarm on.")
             peer.send(b"Use the pinned board task to verify the requirement.\r")
@@ -383,3 +424,31 @@ def test_parent_tool_offers_pinned_spec_task_atomically(tmp_path, monkeypatch):
     [report, dependent] = read_board(journal, str(workspace), parent, board)["tasks"]
     assert report["state"] == "submitted" and report["revision"] == 5
     assert report["owner"]["worker_id"] == f"{batch['id']}/1" and dependent["blocked_by"] == ["T001"]
+    if checked_writer:
+        [member] = roster["members"]
+        assert member["result"]["verified_draft"] == report["submission"]["worktree"]["draft_check"]
+        assert all(review["draft_checks"][assignment]["check"] == "candidate" for review in reviews)
+        selector = f"{batch['id']}/1@1"
+        council = cli("council", "run", "--spec-draft", selector, "--seat", f"reader=deepseek:{fixture.MODEL}",
+                      "--seat", f"checker=deepseek:{fixture.MODEL}", "--max-rounds", "1", "--preview-roster")
+        assert council["evidence_preview"]["swarm"]["draft"]["board_submission"]["revision"] == 5
+        board_args = (board, "T001", "5", "accept", "--parent", parent, "--reason", "Too early.")
+        assert "verified landing" in cli("swarm", "board", "update", *board_args, expected=2)
+        args = ("swarm", "commit", batch["id"], "1", "--generation", "1", "--json")
+        preview = cli(*args)
+        commit = cli(*args, "--apply", preview["sha256"])
+        revision_args = ("--base", preview["source"]["checkpoint"]["head"], "--head", commit["head"])
+        cli("worktree", "verify-profile", assignment, *revision_args)
+        review = cli("worktree", "review", assignment, *revision_args, "--reviewer", "fixture", "--decision", "approve")
+        land_args = ("worktree", "land", assignment, str(review["seq"]))
+        landing = cli(*land_args)
+        cli(*land_args, "--apply", landing["digest"])
+        reconcile = ("spec", "reconcile", selector)
+        plan = cli(*reconcile)
+        settled = cli(*reconcile, "--apply", plan["sha256"])
+        finish = ("spec", "board-complete", board, settled["sha256"], "--parent", parent, "--revision", "5")
+        assert cli(*finish)["task"]["revision"] == 6
+        assert cli(*finish)["reused"]
+        assert read_board(journal, str(workspace), parent, board)["tasks"][1]["ready"]
+        assert (workspace / "example.txt").read_text() == "verified\n"
+        assert (spec / "tasks.md").read_text().startswith("- [x] T001")

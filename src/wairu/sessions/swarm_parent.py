@@ -48,7 +48,8 @@ def validate_swarm_scope(scope, session):
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
-                "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds"}
+                "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
+                "board_draft_checks"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
@@ -83,6 +84,8 @@ def validate_swarm_scope(scope, session):
         if ("task_board" not in scope or type(scope["task_proposals"]) is not int
             or scope["task_proposals"] not in SUPPORTED_PROTOCOLS):
             raise ValueError("Task proposals require the recorded guarded board grant")
+    if "board_draft_checks" in scope:
+        validate_board_draft_grants(scope["board_draft_checks"], scope.get("worktree_grants"), scope.get("task_proposals"))
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
            for key in grants):
         raise ValueError("Invalid recorded swarm grants")
@@ -136,6 +139,21 @@ def validate_swarm_scope(scope, session):
             or any(not isinstance(item, str) or not item for item in history["message_ids"])
             or any(not isinstance(history[key], str) or not history[key] for key in ("digest", "provider", "model"))):
             raise ValueError("Invalid recorded swarm fork prefix")
+
+
+def validate_board_draft_grants(pins, grants, protocol):
+    from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
+    from wairu.sessions.worktree_verifiers import valid_profile_draft_pin
+
+    if (protocol != SPEC_BOARD_TASKS or not isinstance(pins, dict) or not pins or not grants
+            or pins.keys() - set(grants) or any(not valid_profile_draft_pin(pin) or pin["assignment"] != assignment
+                or pin["head"] != pin["base"] or "check_base" in pin for assignment, pin in pins.items())):
+        raise ValueError("Board draft checks require named profile checks on explicitly granted worktrees.")
+
+
+def board_draft_bindings(bindings, grants):
+    return {str(i): grants[row["assignment"]] for i, row in enumerate(bindings, 1)
+            if row and row["assignment"] in grants}
 
 
 def swarm_effect(turn, step, call, batch=None):
@@ -268,6 +286,7 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             raise ValueError("Task board differs from the recorded parent grant")
         if "board_tasks" in effect or "spec_board" in opened:
             from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
+            from wairu.sessions.swarm_worktrees import member_worktrees
             from wairu.spec_board import board_task_selection, validate_board_launch
 
             binding = opened.get("spec_board")
@@ -276,6 +295,9 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
                     or (binding["id"], binding["parent"]) != (scope["task_board"]["id"], receipt.parent)
                     or board_task_selection(binding) != effect.get("board_tasks")):
                 raise ValueError("The spec roster differs from the parent-approved board task revisions")
+            checks = board_draft_bindings(member_worktrees(opened), scope.get("board_draft_checks", {}))
+            if opened.get("fresh_draft_checks", {}) != checks:
+                raise ValueError("The board writer checks differ from the operator's recorded grant")
         if any(opened.get(field) != scope.get(field) for field in ("worker_preset", "worker_preset_routes")):
             raise ValueError("Worker preset differs from the recorded parent grant")
     return started["seq"]

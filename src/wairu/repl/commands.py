@@ -2550,7 +2550,8 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
-            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--code-index COLLECTION[@GENERATION]] | off\n"
+            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] "
+            "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
@@ -2818,6 +2819,7 @@ class REPLCommandHandler:
                 nested_reviewers = nested_depth = None
                 member_timeout = None
                 routes, roles, worktrees = [], [], []
+                draft_checks = {}
                 try:
                     while tokens:
                         option = tokens.pop(0)
@@ -2853,6 +2855,11 @@ class REPLCommandHandler:
                             roles.append(tokens.pop(0))
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
                             worktrees.append(tokens.pop(0))
+                        elif option == "--draft-check" and tokens and not tokens[0].startswith("-"):
+                            assignment, _, check = tokens.pop(0).partition("=")
+                            if not assignment or not check or assignment in draft_checks:
+                                raise ValueError("Use one --draft-check ASSIGNMENT=CHECK per managed worktree.")
+                            draft_checks[assignment] = check
                         else:
                             raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
                     preset = None
@@ -2867,6 +2874,16 @@ class REPLCommandHandler:
                     from wairu.sessions.swarm_task_proposals import PROTOCOL as PROPOSAL_PROTOCOL
                     from wairu.sessions.swarm_tasks import PROTOCOL as BOARD_PROTOCOL
 
+                    check_pins = None
+                    if draft_checks:
+                        from wairu.sessions.worktree_verifiers import pin_board_draft_checks
+                        from wairu.sessions.worktrees import Worktrees
+
+                        if not board or draft_checks.keys() - set(worktrees) or not swarm.dispatcher.supports_board_proposals():
+                            raise ValueError("Grant the managed worktree and a recorded board before selecting a draft check.")
+                        check_pins = await asyncio.to_thread(
+                            lambda: pin_board_draft_checks(Worktrees(swarm.journal, Path.cwd()), draft_checks),
+                        )
                     secondary = getattr(self.session, "worker_route", None)
                     if preset or (routes and secondary not in routes):
                         secondary = None
@@ -2876,6 +2893,7 @@ class REPLCommandHandler:
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),
                         **({"worktree_grants": worktrees} if worktrees else {}),
+                        **({"board_draft_checks": check_pins} if check_pins else {}),
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
                         **({"task_board": {"id": board, "version": BOARD_PROTOCOL}} if board else {}),

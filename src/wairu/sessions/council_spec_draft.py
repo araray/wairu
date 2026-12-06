@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
-from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.swarm_assignments import recorded_worker_prompt
 from wairu.sessions.swarm_draft_checks import passing_draft_in, valid_verified_draft
 from wairu.sessions.swarm_submissions import admitted_draft_check
@@ -45,6 +45,7 @@ def _task_assignment(opening, member):
         packet = json.loads(text)
     except (ValueError, RecursionError):
         raise ValueError("This writer has no recorded OpenSpec or Spec Kit assignment.") from None
+    board = opening.get("spec_board") or opening.get("operator_submission", {}).get("spec_board")
     if (not isinstance(packet, dict) or packet.keys() - {"schema"} != {"framework", "item", "task", "sources"}
             or packet.get("schema", SPEC_TASK_SCHEMA) != SPEC_TASK_SCHEMA
             or packet["framework"] not in ("openspec", "speckit")
@@ -52,10 +53,16 @@ def _task_assignment(opening, member):
             or not isinstance(packet["task"].get("id"), str) or not isinstance(packet["sources"], list)
             or not isinstance(packet["task"].get("label"), str) or type(packet["task"].get("checked")) is not bool
             or type(packet["task"].get("line")) is not int or packet["task"]["line"] < 1
-            or not _source_coordinates(packet["task"]) or not all(map(_source_range, packet["sources"]))
-            or opening.get("description") != f"{packet['framework']} tasks from {packet['item']}"):
+            or not _source_coordinates(packet["task"]) or not all(map(_source_range, packet["sources"]))):
         raise ValueError("This writer has no recorded OpenSpec or Spec Kit assignment.")
-    return packet, sha256(prompt.encode("utf-8")).hexdigest()
+    if board:
+        pin = board["tasks"][member - 1]
+        if (pin["task"], pin["sha256"]) != (packet["task"]["id"], contract_digest(packet)):
+            raise ValueError("The saved spec assignment differs from its board pin.")
+        board = {"id": board["id"], **pin}
+    elif opening.get("description") != f"{packet['framework']} tasks from {packet['item']}":
+        raise ValueError("This writer has no recorded OpenSpec or Spec Kit assignment.")
+    return packet, sha256(prompt.encode("utf-8")).hexdigest(), board
 
 
 def parse_spec_draft_selector(selector: str):
@@ -93,8 +100,15 @@ def read_spec_draft(selector: str, *, journal, workspace):
                 checkpoint, verdict,
             ):
                 raise ValueError("The saved writer result does not match its draft verifier.")
-            packet, assignment_sha256 = _task_assignment(opening, member)
-            board = opening.get("operator_submission", {}).get("spec_board")
+            packet, assignment_sha256, board = _task_assignment(opening, member)
+            submission = None
+            if "spec_board" in opening:
+                from wairu.spec_board import read_checked_submission
+
+                submission = read_checked_submission(
+                    db, workspace, owner.parent, board, batch=batch, member=member, generation=generation,
+                    before=before, worktree=binding["assignment"], checkpoint=checkpoint, check=verdict,
+                )
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded swarm journal in this workspace.") from None
 
@@ -107,7 +121,8 @@ def read_spec_draft(selector: str, *, journal, workspace):
             "member": member, "generation": generation, "receipt": receipt,
             "worktree": binding["assignment"], "base": base, "head": head,
             "assignment": packet, "assignment_sha256": assignment_sha256, "verification": verdict,
-            **({"board": {"id": board["id"], **board["tasks"][member - 1]}} if board else {}),
+            **({"board": board} if board else {}),
+            **({"board_submission": submission} if submission else {}),
         },
     }, opening.get("budget_id")
 

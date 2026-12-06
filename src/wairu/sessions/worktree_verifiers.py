@@ -277,6 +277,12 @@ def pin_profile_draft_check(manager, binding, check, *, check_base=False):
             "profile_sha256": digest, **({"check_base": True} if check_base else {})}
 
 
+def pin_board_draft_checks(manager, selections):
+    """Bind each operator-selected check to a fresh managed checkout."""
+    return {assignment: pin_profile_draft_check(manager, manager.bind_worker(assignment), name)
+            for assignment, name in selections.items()}
+
+
 def valid_profile_draft_pin(pin):
     return (isinstance(pin, dict) and pin.keys() - {"check_base"} == {"assignment", "base", "head", "check", "profile_sha256"}
             and pin.get("check_base", True) is True

@@ -1,5 +1,6 @@
 """Publish revision-pinned stock specification tasks on a native swarm board."""
 
+import json
 import re
 from collections import defaultdict
 from uuid import NAMESPACE_URL, uuid5
@@ -205,6 +206,25 @@ def offer_spec_board_launch(journal, db, workspace, binding, opening, worktrees)
         head["at"] = append_assignment(journal, db, workspace, binding["parent"], head, task)
 
 
+def read_checked_submission(db, workspace, parent, board, *, batch, member, generation, before, worktree, checkpoint, check):
+    key = _board_key(board["task"])
+    rows = db.execute("""SELECT e.seq,e.body FROM streams s JOIN events e ON e.stream=s.id
+        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-tasks' AND e.kind='task.changed'
+          AND e.rowid<? AND json_extract(e.body,'$.id')=? AND json_extract(e.body,'$.state')='submitted'
+          AND json_extract(e.body,'$.owner.batch')=? AND json_extract(e.body,'$.owner.member')=?
+          AND json_extract(e.body,'$.owner.generation')=? ORDER BY e.seq DESC LIMIT 1""",
+        (board["id"], workspace, parent, before, key, batch, member, generation))
+    row = rows.fetchone()
+    if row:
+        task = json.loads(row["body"])
+        submission = task["submission"]
+        sealed = submission.get("worktree", {})
+        if (sealed.get("assignment"), sealed.get("checkpoint"), sealed.get("draft_check")) == (worktree, checkpoint, check):
+            return {"sequence": row["seq"], "revision": task["revision"],
+                    **{field: submission[field] for field in ("turn", "step", "call_id")}}
+    raise ValueError("The verified writer has no matching sealed board submission.")
+
+
 def _reconciled_board_entry(db, workspace, parent, board, key, expected, receipt):
     head = _board_in(db, workspace, parent, board)
     tasks = _tasks_in(db, board)
@@ -220,7 +240,15 @@ def _reconciled_board_entry(db, workspace, parent, board, key, expected, receipt
     if head["revoked"]:
         raise ValueError("This task board has been revoked")
     task = _at_revision(tasks, key, expected)
-    if task["state"] != "pending" or task.get("offer") or _blockers(tasks, task):
+    if saved := source.get("board_submission"):
+        submission = task.get("submission", {})
+        owner = task.get("owner", {})
+        if (source["board"]["id"] != board or task["state"] != "submitted" or current["revision"] != saved["revision"]
+                or any(owner.get(field) != source[field] for field in ("batch", "member", "generation"))
+                or any(submission.get(field) != saved[field] for field in ("turn", "step", "call_id"))
+                or submission.get("worktree", {}).get("draft_check") != source["verification"]):
+            raise SpecError("task_conflict", "This task differs from the verified writer's sealed board submission.")
+    elif task["state"] != "pending" or task.get("offer") or _blockers(tasks, task):
         raise JournalConflict("Only a ready, unclaimed task without an offer can be completed from a landing.")
     return head, tasks, task, False
 
@@ -270,5 +298,10 @@ def complete_spec_board_task(journal, cwd, settings, board, parent, expected, di
                         "landing": receipt["landing"]["digest"], "target_head": target_head,
                     },
                 })
+                if source.get("board_submission"):
+                    task["decision"]["verification"] = {
+                        "state": "passed", "base": source["base"], "head": source["head"],
+                        "checks": [{"run": source["verification"]["run"], "state": "passed"}],
+                    }
                 head["at"] = _append_task(journal, db, workspace, parent, head, task, f"spec-complete/{key}/{digest}")
             return {"board": board, "board_at": head["at"], "task": _project(tasks, task), "reused": reused}

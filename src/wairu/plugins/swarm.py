@@ -46,7 +46,9 @@ from wairu.sessions.swarm_index import (
 from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import check_member_timeout
-from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
+from wairu.sessions.swarm_parent import (
+    board_draft_bindings, recorded_swarm_result, require_parent_effect, validate_board_draft_grants, validate_swarm_scope,
+)
 from wairu.sessions.swarm_nested import (
     TOOL as NESTED_REVIEW_TOOL,
 )
@@ -234,6 +236,7 @@ class LocalSwarm:
         self.worker_preset: dict | None = None
         self._preset_routes: dict[str, WorkerRoute] = {}
         self.worktree_grants: tuple[str, ...] = ()
+        self.board_draft_checks: dict = {}
         self.code_index: str | None = None
         self.dispatcher = dispatcher
         self.plugin = plugin
@@ -311,6 +314,7 @@ class LocalSwarm:
         roles: list[str] | None = None,
         guarded_streams: bool = False,
         worktree_grants: list[str] | None = None,
+        board_draft_checks: dict | None = None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         worker_preset: dict | None = None,
@@ -408,6 +412,8 @@ class LocalSwarm:
             if (not task_board or type(task_proposals) is not int or task_proposals not in SUPPORTED_PROTOCOLS
                 or not self.dispatcher.supports_board_proposals()):
                 raise ValueError("Task proposals require an enrolled board and native feedback without tool hooks")
+        if enabled and board_draft_checks is not None:
+            validate_board_draft_grants(board_draft_checks, worktree_grants, task_proposals)
         pins = {}
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)
@@ -457,6 +463,7 @@ class LocalSwarm:
         self.budget_id = budget_id if enabled else None
         self.guarded_streams = enabled and guarded_streams
         self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
+        self.board_draft_checks = deepcopy(board_draft_checks or {}) if enabled else {}
         self.code_index = code_index if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self.allow_fork = enabled and allow_fork
@@ -877,6 +884,7 @@ class LocalSwarm:
                 "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
             **({"worker_default": self.worker_default.record()} if self.worker_default else {}),
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
+            **({"board_draft_checks": deepcopy(self.board_draft_checks)} if self.board_draft_checks else {}),
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
@@ -942,7 +950,10 @@ class LocalSwarm:
                 items=arguments.get("items", _OMITTED), continuations=arguments.get("resume_agent_ids", _OMITTED),
                 fork=arguments.get("fork", False), worktrees=arguments.get("member_worktrees", _OMITTED),
             )
-            return {**arguments, "board": binding["id"], "assignments": prompts}
+            checks = {key: self.board_draft_checks[key] for key in arguments.get("member_worktrees", ())
+                      if key in self.board_draft_checks}
+            return {**arguments, "board": binding["id"], "assignments": prompts,
+                    **({"draft_checks": checks} if checks else {})}
         _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
                        arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
                        minimum=1)
@@ -1635,7 +1646,8 @@ class LocalSwarm:
                         target=target, goal_handoff=_goal_handoff, goal_baseline=_goal_baseline,
                         operator_sources=sources if _operator_submission and not tower_launch else None,
                     )
-                fresh_draft_checks = {}
+                fresh_draft_checks = (board_draft_bindings(worktree_manifest.get("member_worktrees", ()), self.board_draft_checks)
+                                      if spec_board else {})
                 continued_draft_checks = {}
                 if _operator_submission and _operator_submission.member_draft_checks:
                     from wairu.sessions.worktree_verifiers import pin_profile_draft_check

@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from wairu.plugins.base import ToolDefinition
-from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_continuations import continuation_records, member_ref, stable_worker_head
 from wairu.sessions.turn_cancellation import require_no_cancel
@@ -279,6 +279,8 @@ def update_task(journal, workspace, parent, board, key, expected, action, *, dep
         raise ValueError("Choose a task board action")
     if action == "accept":
         task = _submitted_task(journal, workspace, parent, board, key, expected)
+        if task["submission"].get("worktree", {}).get("draft_check"):
+            raise ValueError("Complete this submitted spec task using its verified landing and spec reconciliation.")
         with _submission_verification(journal, workspace, task) as verification:
             if evidence_sha256 is not None and evidence_sha256 != contract_digest(verification):
                 raise JournalConflict("Worktree verification changed. Reopen the task review.")
@@ -452,6 +454,16 @@ async def record_board_call(turn, step, call, definition):
     worktree = None
     if write and arguments["action"] == "submit" and worker.checkout:
         worktree = await asyncio.to_thread(worker.checkout.worktrees.seal_task_submission, worker.checkout.binding)
+        if worker.draft_check:
+            from wairu.sessions.swarm_draft_checks import verified_checkpoint
+
+            receipt = JournalWriter(journal, worker.workspace, worker.parent, "swarm", worker.batch)
+            checkpoint, verdict = await asyncio.to_thread(
+                verified_checkpoint, worker.checkout, receipt, worker.member, worker.origin, worker.draft_check,
+            )
+            if worktree["checkpoint"] != checkpoint:
+                raise JournalConflict("The worktree changed before submitting the verified draft.")
+            worktree["draft_check"] = verdict
         change["submission"]["worktree"] = worktree
 
     def admit(db):
@@ -462,7 +474,7 @@ async def record_board_call(turn, step, call, definition):
             current = _worker_change(tasks, arguments, position, invocation)
             if worktree:
                 current["submission"]["worktree"] = worktree
-                if worktree["required"]:
+                if worktree["required"] or "draft_check" in worktree:
                     _protect_worktree_approval(db)
             if change != current:
                 raise JournalConflict("Task authority changed before publication")
@@ -482,6 +494,11 @@ def _protect_worktree_approval(db):
           AND json_extract(NEW.body,'$.submission.worktree.required')=1
           AND json_extract(NEW.body,'$.decision.verification.state') IS NOT 'passed'
         BEGIN SELECT RAISE(ABORT,'Task acceptance requires passing worktree verification'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_spec_task_landing BEFORE INSERT ON events
+        WHEN NEW.kind='task.changed' AND json_extract(NEW.body,'$.state')='completed'
+          AND json_type(NEW.body,'$.submission.worktree.draft_check')='object'
+          AND json_type(NEW.body,'$.decision.reconciliation') IS NOT 'object'
+        BEGIN SELECT RAISE(ABORT,'A verified spec submission requires a settled landing'); END""")
 
 
 def format_board(view):

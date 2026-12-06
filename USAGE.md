@@ -13266,6 +13266,15 @@ each task to the corresponding worker together. Workers can claim and
 submit their assigned task with `team_task_update`. An outstanding offer
 can be withdrawn from the board if the worker leaves it unclaimed.
 
+For a verified board writer, add `--worktree ASSIGNMENT --draft-check ASSIGNMENT=CHECK`
+to `/swarm on`. `CHECK` names an entry in that worktree's pinned verifier
+profile. Wairu runs it after successful edits and gives the worker the
+result. A passing check on the submitted files is required to submit.
+Review the draft in Council, commit and land it through the worktree
+workflow, then apply `spec reconcile` and `spec board-complete` to the
+submitted task revision. The board releases dependent tasks after the
+landing and checklist update have both settled.
+
 Review a verified writer draft with Council before integrating it.
 
 ```sh

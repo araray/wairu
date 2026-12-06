@@ -474,6 +474,17 @@ def valid_reader_grants(workspace, readers):
             ) and roots == sorted(set(roots)) for roots in readers.values()))
 
 
+def _validate_fresh_draft_checks(body):
+    checks = body["fresh_draft_checks"]
+    fresh = {str(ordinal): binding for ordinal, binding in enumerate(member_worktrees(body), 1)
+             if binding and "checkpoint" not in binding}
+    if (not isinstance(checks, dict) or not checks or checks.keys() - fresh.keys()
+            or any(not valid_profile_draft_pin(pin) or (pin["assignment"], pin["base"], pin["head"]) != (
+                fresh[position]["assignment"], fresh[position]["base"], fresh[position]["base"],
+            ) for position, pin in checks.items())):
+        raise ValueError("Invalid pinned profile check for a fresh writer")
+
+
 def operator_admission(body, workspace):
     commits = reviewed_commits(body)
     if "worker_replay_scope" in body and (
@@ -483,9 +494,12 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
-                          "fresh_draft_checks", "continued_draft_checks"}:
+        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "continued_draft_checks"}:
             raise ValueError("This checked roster requires an operator swarm admission")
+        if "fresh_draft_checks" in body:
+            if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
+                raise ValueError("Draft checks require an approved board writer or operator submission")
+            _validate_fresh_draft_checks(body)
         return None
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
@@ -554,14 +568,9 @@ def operator_admission(body, workspace):
     if "member_verifications" in marker:
         _validate_member_verifications(body, marker)
     if "fresh_draft_checks" in body:
-        checks = body["fresh_draft_checks"]
-        bindings = member_worktrees(body)
-        fresh = {str(ordinal): binding for ordinal, binding in enumerate(bindings, 1) if binding and "checkpoint" not in binding}
-        if (marker["version"] != 4 or not isinstance(checks, dict) or not checks or checks.keys() - fresh.keys()
-                or any(not valid_profile_draft_pin(pin) or (pin["assignment"], pin["base"], pin["head"]) != (
-                    fresh[position]["assignment"], fresh[position]["base"], fresh[position]["base"],
-                ) for position, pin in checks.items())):
+        if marker["version"] != 4:
             raise ValueError("Invalid pinned profile check for a fresh writer")
+        _validate_fresh_draft_checks(body)
     if "continued_draft_checks" in body:
         checks = body["continued_draft_checks"]
         sources = continuation_records(body)
