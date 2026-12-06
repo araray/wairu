@@ -4868,7 +4868,9 @@ vote returns. Late returns after a pause are marked separately.
 For scheduled seats, `watch` shows the selected route and whether its
 ticket is queued or granted. Use `--json` for queue and admission timestamps.
 For a recorded return, `watch` shows the ballot outcome and any provider
-failure, including a Council seat deadline or a provider read timeout.
+failure, including a route queue deadline, a Council seat deadline or a
+provider read timeout. A route queue deadline means the waiting ticket
+closed before it was granted a slot.
 `council timeline COUNCIL_ID --tree` shows whether failed streams returned
 HTTP headers with no observed chunks or emitted reasoning before answer text.
 

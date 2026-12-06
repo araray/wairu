@@ -26,6 +26,7 @@ _TIMEOUT_DETAILS = {
     "read": ("Provider read timed out", "Check stream progress and the provider instance's timeout."),
     "write": ("Provider request write timed out", "Check the connection and the provider instance's timeout."),
     "pool": ("Timed out waiting for an HTTP connection", "Check the provider's HTTP connection limits and concurrency."),
+    "route_queue": ("Route queue deadline elapsed", "Check route capacity and active or cooling requests."),
     "seat": ("Council seat deadline elapsed", "Check the seat timeout, route queue and request progress."),
 }
 _QUOTA_CODES = frozenset({"insufficient_quota", "billing_hard_limit_reached"})

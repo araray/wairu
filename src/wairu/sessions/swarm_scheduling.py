@@ -8,7 +8,7 @@ import random
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from sqlite3 import Connection, OperationalError
 from threading import Lock
 from typing import Callable
@@ -387,20 +387,21 @@ class RouteScheduler:
             )
             return 0.0
 
-    def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> None:
+    def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> bool:
+        """Retire a slot and report whether its ticket ended before admission."""
         with self.journal.transaction(write=True) as db:
             now = self.clock()
             ticket = db.execute(
                 "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
             ).fetchone()
             if not ticket or ticket["state"] not in {"active", "queued", "held"}:
-                return
+                return False
             account = account_for_slot(db, token) if (
                 share_cooldown and state == "throttled" and ticket["state"] == "active"
             ) else None
             db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
             if ticket["state"] != "active" or state not in {"throttled", "completed"}:
-                return
+                return ticket["started_at"] is None
             key = (self.workspace, ticket["provider"], ticket["model"])
             route = db.execute(
                 """SELECT * FROM swarm_routes
@@ -449,6 +450,7 @@ class RouteScheduler:
                         *key,
                     ),
                 )
+        return False
 
     def snapshot(self, batch: str, generation: int) -> list[dict]:
         with self.journal.transaction() as db:
@@ -560,6 +562,7 @@ class MemberSchedule:
     check_waiting: Callable[[Connection], None] | None = None
     shared_only: bool = False
     track_dispatch: bool = False
+    ended_before_admission: bool = field(default=False, init=False)
 
     _throttled_error: Exception | None = None
 
@@ -571,6 +574,7 @@ class MemberSchedule:
         token = uuid.uuid4().hex
         state, hint = "failed", None
         share_cooldown = True
+        self.ended_before_admission = False
         try:
             while True:
                 delay = await _write(self.scheduler.journal, self.scheduler.poll, token, self, provider, model)
@@ -605,8 +609,10 @@ class MemberSchedule:
             raise
         finally:
             try:
-                await _write(self.scheduler.journal, self.scheduler.finish, token, state, hint,
-                             share_cooldown=share_cooldown)
+                self.ended_before_admission = await _write(
+                    self.scheduler.journal, self.scheduler.finish, token, state, hint,
+                    share_cooldown=share_cooldown,
+                )
             except OperationalError as exc:
                 if not _is_contention(exc):
                     raise

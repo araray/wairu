@@ -2988,7 +2988,9 @@ def test_council_stream_429_defers_the_same_route_and_keeps_the_paid_hold(pinned
     with default_journal().transaction() as db:
         route = db.execute("SELECT capacity,blocked_until FROM swarm_routes WHERE provider='deepseek'").fetchone()
         assert route["capacity"] == 1 and route["blocked_until"] >= started + 75
-    assert cli([*args, "--question", "Can it send now?"])["seats"][1]["status"] == "schedule_denied"
+    denied = cli([*args, "--question", "Can it send now?"])["seats"][1]
+    assert denied["status"] == "schedule_denied"
+    assert denied["provider_diagnostics"]["failure"] == {"kind": "transport_timeout", "timeout_scope": "route_queue"}
     assert len(calls) == 3 and calls[-1][1]["model"] == "kimi-fixture"
     status = cli(["budget", "show", budget, "--attempts"])
     assert (status["held"], status["settled"]) == (8217, 22)
@@ -3107,6 +3109,48 @@ async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_rou
             ).fetchall()
         assert [row["state"] for row in occupied] == ["cancelled", "completed"]
         assert ledger.status(budget)["settled"] == 22
+    finally:
+        await client.close()
+
+
+async def test_council_deadline_while_queued_records_no_provider_attempt(pinned_routes):
+    from wairu.cli.commands.council import consult_options, format_memo
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    config, calls = pinned_routes
+    journal, workspace = default_journal(), str(config.parent)
+    scheduler = RouteScheduler(journal, workspace)
+    scheduler.set_route_limit("kimi", "kimi-fixture", 1)
+    holder = JournalWriter(journal, workspace, "other-workflow", "swarm")
+    budget = create("0.0001")
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+    session = SimpleNamespace(_llmcore=client, llmcore_session_id="queue-review",
+                              _require_grimoire_runtime=bundled_runtime)
+    try:
+        with holder.claim():
+            scheduler.start_generation(holder.id, 1)
+            schedule = scheduler.bind(holder.id, 1, 1, time.time() + 20)
+            async with schedule.slot("kimi", "kimi-fixture"):
+                report = await consult_options(
+                    question_file=None, question="Which design is verifiable?", seat=[f"one={KIMI}", f"two={DEEP}"],
+                    option=["A", "B"], seat_seconds=4, rounds=1, record=False, facilitator=None,
+                    budget=budget, swarm=None, member=[], session=session, guarded_stream=True,
+                )
+        queued, returned = report["seats"]
+        assert queued["status"] in {"timed_out", "schedule_denied"} and returned["status"] == "voted"
+        diagnosis = queued["provider_diagnostics"]
+        assert diagnosis["failure"] == {"kind": "transport_timeout", "timeout_scope": "route_queue"}
+        for route in diagnosis["routes"]:
+            assert route["http"]["exchanges"] == [] and "reservation_id" not in route
+        assert [body["model"] for _, body in calls] == ["deepseek-fixture"]
+        [attempt] = BudgetLedger(journal, workspace).status(budget, attempts=True)["attempts"]
+        assert attempt["state"] == "settled" and attempt["owner"] == returned["budget_owner"]
+        reopened = cli(["council", "show", report["council_id"]])
+        assert reopened["seats"][0]["provider_diagnostics"] == queued["provider_diagnostics"]
+        assert "Route queue deadline" in format_memo(reopened)
     finally:
         await client.close()
 

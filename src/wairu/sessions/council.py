@@ -87,7 +87,7 @@ from wairu.sessions.spending import (
     BudgetGuard, BudgetLedger, council_budget_output_limit, openrouter_accounting_scope, require_guarded_chat,
 )
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
-from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
+from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, ScheduleDeadline, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
 from wairu.sessions.trace_catalog import index_council_capture
 from wairu.sessions.workflow_council_binding import (
@@ -801,16 +801,17 @@ def _check_direct_destination(llm: Any, target: str, revision: str) -> None:
         raise DestinationChanged()
 
 
-def _record_provider_failure(record, error, *, observed_failure, seat_deadline=False):
+def _record_provider_failure(record, error, *, observed_failure, timeout_scope=None):
     summary = record.get("provider_diagnostics", {"observed_routes": 0, "routes": []})
-    last = summary["routes"][-1] if summary["routes"] else {}
-    failure = provider_failure_metadata(
-        error, observed_status=last.get("status_code") if last.get("outcome") == "failed" else None,
-        observed_failure=observed_failure,
-    )
+    if timeout_scope is not None:
+        failure = {"kind": "transport_timeout", "timeout_scope": timeout_scope}
+    else:
+        last = summary["routes"][-1] if summary["routes"] else {}
+        failure = provider_failure_metadata(
+            error, observed_status=last.get("status_code") if last.get("outcome") == "failed" else None,
+            observed_failure=observed_failure,
+        )
     if failure is not None:
-        if seat_deadline:
-            failure = {"kind": "transport_timeout", "timeout_scope": "seat"}
         record["provider_diagnostics"] = {**summary, "failure": failure}
 
 
@@ -953,7 +954,10 @@ async def _ask(
                 if diagnostics is not None and (summary := diagnostics.summary()):
                     record["provider_diagnostics"] = summary
     except asyncio.TimeoutError as exc:
-        _record_provider_failure(record, exc, observed_failure=True, seat_deadline=deadline.expired())
+        scope = None
+        if deadline.expired():
+            scope = "route_queue" if schedule and schedule.ended_before_admission else "seat"
+        _record_provider_failure(record, exc, observed_failure=True, timeout_scope=scope)
         if getattr(guard, "openrouter_completion_staged", False):
             return {**record, "status": "accounting_pending"}
         if guard and (guarded_stream or seat.openrouter_quote) and guard.admissions:
@@ -977,6 +981,8 @@ async def _ask(
             from llmcore.routing.scheduling import RequestScheduleError
 
             if isinstance(exc, RequestScheduleError):
+                if not exc.during_release and isinstance(exc.__cause__, ScheduleDeadline) and schedule.ended_before_admission:
+                    _record_provider_failure(record, exc, observed_failure=False, timeout_scope="route_queue")
                 status = "schedule_release_failed" if exc.during_release else "schedule_denied"
                 return {**record, "status": status}
         _record_provider_failure(record, exc, observed_failure=True)
