@@ -8,8 +8,10 @@ from pathlib import Path
 
 from wairu.sessions.required_check import (
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
+    RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     matches_scoped_verifier_call,
     valid_check_command,
+    valid_check_timeout,
 )
 
 READ_TOOLS = frozenset({"list_dir", "glob", "grep", "read_file", "read_file_lines"})
@@ -40,7 +42,7 @@ def scope_for_admission(admission: dict) -> dict:
 
 
 def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | None = None) -> None:
-    if (not isinstance(scope, dict) or scope.keys() - {"required_check", "verification_item"} != _SCOPE_FIELDS
+    if (not isinstance(scope, dict) or scope.keys() - {"required_check", "required_check_timeout", "verification_item"} != _SCOPE_FIELDS
             or type(scope["version"]) is not int
             or scope["version"] not in (1, REVISION_SCHEMA_SCOPE_VERSION, REVISION_READ_SCOPE_VERSION)
             or not isinstance(scope["root"], str) or not Path(scope["root"]).is_absolute()):
@@ -59,10 +61,15 @@ def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | N
         if (not valid_check_command(command) or root != Path(workspace).resolve()
                 or scope["directories"] != ["."] or scope["files"] or opening is None
                 or opening.get("required_check") != command
-                or opening.get("version") != RESERVED_HEADLESS_CHECK_TURN_VERSION
+                or opening.get("version") not in (RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
                 or opening.get("verifier_only_run_command") is not True
                 or _CHECKPOINT_FIELDS & opening.keys()):
             raise ValueError("The recorded spec workflow verifier must match the sole reserved project check.")
+    if "required_check_timeout" in scope:
+        timeout = scope["required_check_timeout"]
+        if ("required_check" not in scope or not valid_check_timeout(timeout)
+                or opening is None or opening.get("required_check_timeout") != timeout):
+            raise ValueError("The recorded spec workflow verifier timeout changed.")
     if "verification_item" in scope:
         from wairu.spec_verification import valid_verification_item
 

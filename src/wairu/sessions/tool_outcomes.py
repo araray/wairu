@@ -357,6 +357,10 @@ def recorded_reply_notices(result: dict):
         yield OUTPUT_LIMIT_NOTICE
     if check := result.get("required_check"):
         yield f"Required shell check {required_check_summary(check)}."
+    if spec := result.get("spec_verification"):
+        from wairu.spec_verification import spec_completion_notices
+
+        yield from spec_completion_notices(spec, show_verdict=not check or check["status"] == "passed")
     if notice := rejected_proposal_notice(result):
         yield notice
 

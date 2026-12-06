@@ -14,6 +14,114 @@ from benchmarks import replacement as fixture
 from wairu.sessions.journal import SessionJournal
 
 
+@pytest.mark.parametrize("backend", ["avui", "classic"])
+def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_path, monkeypatch, backend):
+    from wairu.repl.transcript import recorded_turn_rows
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.session_history import recorded_display_turns
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    if backend == "avui":
+        pytest.importorskip("avui")
+    project = tmp_path / "project"
+    if backend == "avui":
+        item = project / "specs/001-verified"
+        item.mkdir(parents=True)
+        (project / ".specify").mkdir()
+        (project / ".specify/feature.json").write_text('{"feature_directory":"specs/001-verified"}')
+        (item / "spec.md").write_text("# Verification\n")
+        workflow = "/speckit.implement --item 001-verified"
+    else:
+        item = project / "openspec/changes/verify-terminal"
+        item.mkdir(parents=True)
+        (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
+        workflow = "/spec run openspec apply --item verify-terminal"
+    (item / "tasks.md").write_text("- [x] T001 Verify\n" + ("- [ ] T002 Follow up\n" if backend == "classic" else ""))
+    (project / "verify.py").write_text("from pathlib import Path\nwith Path('checked').open('a') as f: f.write('verified\\n')\n")
+    command = f"{shlex.quote(sys.executable)} -B verify.py"
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if feedback := fixture.native_feedback(messages, "spec-check"):
+                assert "Exit code: 0" in feedback[-1][1]
+                return "The verifier finished."
+            assert len(self.requests) == 1
+            tools = {row["function"]["name"]: row["function"]["parameters"] for row in body["tools"]}
+            assert tools["run_command"]["properties"]["command"]["enum"] == [command]
+            assert tools["run_command"]["properties"]["timeout"]["enum"] == [5]
+            assert tools["run_command"]["additionalProperties"] is False
+            assert "unrelated-checkpoint" not in json.dumps(body)
+            assert "unrelated-session-verifier" not in json.dumps(body)
+            return "spec-check", "run_command", {"command": command, "timeout": 5}
+
+    with fixture.serve(model := Model()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        with Path(flags[1]).open("a") as config:
+            config.write('check_after_rounds=0\ncheck_checkpoint_command="touch unrelated-checkpoint"\n')
+        profile = [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--engine", "lite",
+                   "--session", "owner", "--record-turns", "--provider", "deepseek", "--model", fixture.MODEL]
+        profile += ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        display = b"Enter sends" if backend == "avui" else b"wairu [owner]"
+        approval = b"/allow 1" if backend == "avui" else b"Approve run_command?"
+        allow = b"/allow 1\r" if backend == "avui" else b"y\r"
+        invoke = f"{workflow} --require-check {shlex.quote(command)} --check-path verify.py"
+        invoke += " --check-timeout 5 --require-complete-tasks Check this implementation"
+        with Peer(profile, env, project, 65, tmp_path / "terminal-start.log") as peer:
+            peer.terminal(display)
+            if backend == "classic":
+                peer.send(b"/verify touch unrelated-session-verifier\r")
+                peer.terminal(b"Required shell check for new turns")
+            peer.send((invoke + "\r").encode())
+            peer.terminal(approval)
+            [opened] = journal.streams(str(project), "coding")
+            turn = CodingReceipts(journal, str(project), opened["id"], parent="owner")
+            turn.load()
+            [request] = turn.status()["pending_approvals"]
+            assert request["tool"] == "run_command" and not (project / "checked").exists()
+            assert turn.opened["required_check_timeout"] == 5
+            assert not {"checkpoints", "check_after_rounds", "check_checkpoint_command"} & turn.opened.keys()
+            if backend == "avui":
+                peer.kill()
+            else:
+                peer.send(allow)
+                peer.terminal(b"1/2 checked", b"Spec tasks")
+                peer.send(b"/verify\r")
+                peer.terminal(b"Required shell check for new turns")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        if backend == "avui":
+            with Peer([*profile, "--resume-turn", turn.id], env, project, 65, tmp_path / "terminal-resume.log") as peer:
+                peer.terminal(approval)
+                assert len(model.requests) == 1
+                peer.send(allow)
+                peer.terminal(b"1/1 checked", b"Spec tasks")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+    assert not model.failures and len(model.requests) == 2, model.failures
+    assert (project / "checked").read_text() == "verified\n"
+    assert not (project / "unrelated-session-verifier").exists()
+    turn.load()
+    assert turn.closed["required_check"]["status"] == "passed"
+    verdict = turn.closed["spec_verification"]
+    state = "complete" if backend == "avui" else "incomplete"
+    assert verdict["status"] == "verified" and verdict["task_completion"]["status"] == state
+    displayed = recorded_display_turns(journal, str(project), "owner", turn.opened["llmcore_session_id"])
+    assert displayed[-1]["spec_verification"] == verdict
+    rows = list(recorded_turn_rows(displayed[-1]))
+    assert (rows[-1].get("kind") == "diagnostic") == (backend == "classic")
+
+
 @pytest.mark.parametrize("framework,ids", [("openspec", ("1.1", "2.1")), ("speckit", ("T001", "T002"))])
 def test_spec_swarm_records_exact_task_sources_and_reuses_submission(tmp_path, framework, ids):
     project = tmp_path / "project"

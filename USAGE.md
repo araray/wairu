@@ -13246,6 +13246,21 @@ Set `require_complete_tasks = true` in `[wairu.spec_workflows]` to enable
 the gate for verified runs, or pass `--allow-incomplete-tasks` for a
 particular partial implementation.
 
+For the same check in a recorded Lite terminal, enter the project root and
+start `wairu run --engine lite --record-turns`. Invoke `/spec run` or one of
+its implementation aliases in the session.
+
+```text
+/speckit.implement --require-check 'python -m pytest -q' --check-timeout 90 --require-complete-tasks
+/opsx:apply service-health --require-check 'python -m pytest -q' --check-path src/health.py
+```
+
+Quote the verifier as one argument. The turn uses that command under the
+normal tool approval and keeps the conversation's `/verify` selection for
+other turns. If the terminal exits while approval is pending, reopen it
+with `wairu run --resume-turn TURN_ID`. The saved result keeps the check
+exit and checklist verdict separately.
+
 To give Swarm workers stock task assignments, repeat `--task` with
 OpenSpec IDs such as `1.1` or Spec Kit IDs such as `T001`.
 `--source TASK=PATH:FIRST-LAST` attaches the selected lines and their

@@ -121,7 +121,7 @@ def _completion_item(turn) -> dict | None:
 
 
 def observe_spec_completion(turn, check: dict) -> dict | None:
-    """Observe final input bytes once, before committing the headless reply."""
+    """Observe final input bytes once, before committing the reply."""
     if (item := _completion_item(turn)) is None:
         return None
     receipt = _check_receipt(turn, check)
@@ -138,6 +138,24 @@ def observe_spec_completion(turn, check: dict) -> dict | None:
         if observed.get("before") and observed.get("before") == observed.get("after"):
             inputs = observe_check_inputs(root, item["inputs"], f"{item['path']}/tasks.md")
     return {**_completion_fields(check, receipt, inputs, tasks), **progress}
+
+
+def spec_completion_failed(report: dict | None) -> bool:
+    if report is None:
+        return False
+    tasks = report.get("task_completion")
+    return report["status"] != "verified" or bool(tasks and tasks["required"] and tasks["status"] != "complete")
+
+
+def spec_completion_notices(report: dict, *, show_tasks: bool = True, show_verdict: bool = True):
+    if show_verdict and report["status"] != "verified":
+        inputs = report["inputs_revision"].replace("_", " ")
+        tasks_revision = report["tasks_revision"].replace("_", " ")
+        yield f"Spec completion unverified · inputs {inputs} · tasks.md {tasks_revision}."
+    if (tasks := report.get("task_completion")) and (show_tasks or (tasks["required"] and tasks["status"] != "complete")):
+        counts = tasks["observed"]
+        progress = f"{counts['completed']}/{counts['total']} checked" if counts else "counts unavailable"
+        yield f"Spec tasks · {progress} · {tasks['status'].replace('_', ' ')}."
 
 
 def valid_spec_completion(turn, check: dict | None, saved: dict | None) -> bool:

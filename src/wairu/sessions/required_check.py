@@ -104,6 +104,7 @@ INTERACTIVE_CHECK_TURN_VERSIONS = (
     INTERACTIVE_SMOKE_CHECK_TURN_VERSION, INTERACTIVE_CHECKPOINTS_TURN_VERSION,
     INTERACTIVE_READY_CHECKPOINTS_TURN_VERSION,
 )
+PINNED_TIMEOUT_CHECK_TURN_VERSIONS = (*HEADLESS_CHECK_TURN_VERSIONS, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
 )
@@ -217,7 +218,7 @@ def valid_required_check_evidence(opening: dict) -> bool:
     if timeout_membership != ("required_check_timeout" in opening):
         return False
     if raw in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS and (
-            "required_check_tail_lines" in opening or opening.get("version") not in HEADLESS_CHECK_TURN_VERSIONS):
+            "required_check_tail_lines" in opening or opening.get("version") not in PINNED_TIMEOUT_CHECK_TURN_VERSIONS):
         return False
     policy = base_check_evidence_policy(opening)
     if policy is None:

@@ -695,14 +695,16 @@ def _reply_outcome_columns(source):
         json_extract({source}.body,'$.tool_round_limit_reached') AS tool_round_limit_reached,
         CASE WHEN json_type({source}.body,'$.output_truncated')='true' THEN 1 END AS output_truncated,
         CASE WHEN json_type({source}.body,'$.truncated_tool_stream')='true' THEN 1 END AS truncated_tool_stream,
-        json_extract({source}.body,'$.required_check') AS required_check
+        json_extract({source}.body,'$.required_check') AS required_check,
+        json_extract({source}.body,'$.spec_verification') AS spec_verification
     """
 
 
 def _reply_row(row):
     reply = dict(row)
-    if check := reply.pop("required_check"):
-        reply["required_check"] = json.loads(check)
+    for key in ("required_check", "spec_verification"):
+        if value := reply.pop(key):
+            reply[key] = json.loads(value)
     return reply
 
 

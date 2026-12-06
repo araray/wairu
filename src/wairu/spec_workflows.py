@@ -106,7 +106,24 @@ def _new_item(project, selector: str | None, request: str) -> Path:
 
 
 def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str, *,
-            selector: str | None = None) -> dict:
+            selector: str | None = None, require_check: str | None = None, check_paths=(),
+            check_timeout: int | None = None, require_complete_tasks: bool | None = None) -> dict:
+    from wairu.sessions.required_check import valid_check_command, valid_check_timeout
+
+    if require_check is None:
+        if check_paths:
+            raise SpecError("invalid_check", "--check-path requires --require-check.")
+        if require_complete_tasks is not None:
+            raise SpecError("invalid_check", "Task completion options require --require-check.")
+        if check_timeout is not None:
+            raise SpecError("invalid_check", "--check-timeout requires --require-check.")
+    else:
+        if check_timeout is not None and not valid_check_timeout(check_timeout):
+            raise SpecError("invalid_check", "--check-timeout requires a supported positive whole-second timeout.")
+        if workflow.scope != "implementation":
+            raise SpecError("invalid_check", "--require-check is available for OpenSpec apply and Spec Kit implement.")
+        if not valid_check_command(require_check):
+            raise SpecError("invalid_check", "--require-check needs a nonempty command of at most 8192 characters.")
     project = resolve_project(cwd, settings, workflow.framework)
     if workflow.scope == "create":
         item = _new_item(project, selector, request)
@@ -136,7 +153,37 @@ def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str,
                  "root": str(project.root), "item": item.as_posix() if item else None,
                  "purpose": workflow.scope, "ready": ready, "sources": sources, "request": request,
                  "unsupported": compatibility["unsupported"]}
-    return {**admission, "scope": scope_for_admission(admission)}
+    scope = scope_for_admission(admission)
+    if require_check is not None:
+        _bind_verifier(cwd, settings, admission, scope, require_check, check_paths,
+                       check_timeout, require_complete_tasks)
+    return {**admission, "scope": scope}
+
+
+def _bind_verifier(cwd, settings, admission, scope, command, paths, timeout, complete_tasks):
+    from wairu.spec_check_inputs import valid_input_scope
+    from wairu.spec_verification import observe_task_checklist
+
+    root = Path(admission["root"])
+    if cwd.resolve() != root:
+        raise SpecError("invalid_check", "Start a workflow with --require-check from its project root.")
+    inputs = {"version": 1, "paths": sorted(set(paths)), "max_paths": settings.verification_max_paths,
+              "max_bytes": settings.verification_max_bytes, "seconds": settings.verification_scan_seconds}
+    if not valid_input_scope(inputs):
+        raise SpecError("invalid_check", "Supply literal project-relative files within the verification path limit.")
+    item = admission["item"]
+    verification = {"framework": admission["framework"], "path": item, "max_task_bytes": settings.max_file_bytes,
+                    "inputs": inputs, "completion_freshness": True, "task_completion": None}
+    strict_tasks = settings.require_complete_tasks if complete_tasks is None else complete_tasks
+    if strict_tasks:
+        checklist = observe_task_checklist(root, verification)
+        expected = next((row["sha256"] for row in admission["sources"] if row["path"] == f"{item}/tasks.md"), None)
+        if checklist is None or not checklist["total"] or checklist["tasks_sha256"] != expected:
+            raise SpecError("tasks_unavailable", "Task completion requires a stable, nonempty tasks.md checklist.")
+        verification["task_completion"] = checklist["checklist_sha256"]
+    scope.update(required_check=command, verification_item=verification)
+    if timeout is not None:
+        scope["required_check_timeout"] = timeout
 
 
 def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:

@@ -381,51 +381,14 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
         json_output: bool = typer.Option(False, "--json")):
     """Run a workflow in a recorded Lite turn under the current approval policy."""
     from wairu.cli.commands.print_cmd import print_command
-    from wairu.sessions.required_check import valid_check_command, valid_check_timeout
-    from wairu.spec_check_inputs import valid_input_scope
-    from wairu.spec_verification import observe_task_checklist
-
     options = ctx.obj or {}
     try:
         workflow = workflow_for(framework, action)
-        if check_path and require_check is None:
-            raise SpecError("invalid_check", "--check-path requires --require-check.")
-        if require_complete_tasks is not None and require_check is None:
-            raise SpecError("invalid_check", "Task completion options require --require-check.")
-        if check_timeout is not None:
-            if require_check is None:
-                raise SpecError("invalid_check", "--check-timeout requires --require-check.")
-            if not valid_check_timeout(check_timeout):
-                raise SpecError("invalid_check", "--check-timeout requires a supported positive whole-second timeout.")
-        if require_check is not None:
-            if workflow.scope != "implementation":
-                raise SpecError("invalid_check", "--require-check is available for OpenSpec apply and Spec Kit implement.")
-            if not valid_check_command(require_check):
-                raise SpecError("invalid_check", "--require-check needs a nonempty command of at most 8192 characters.")
-        cwd, settings = Path.cwd(), _settings(ctx)
-        admission = prepare(cwd, settings, workflow, request, selector=item)
-        if require_check is not None:
-            if cwd.resolve() != Path(admission["root"]):
-                raise SpecError("invalid_check", "Start a workflow with --require-check from its project root.")
-            inputs = {
-                "version": 1, "paths": sorted(set(check_path or ())), "max_paths": settings.verification_max_paths,
-                "max_bytes": settings.verification_max_bytes, "seconds": settings.verification_scan_seconds,
-            }
-            if not valid_input_scope(inputs):
-                raise SpecError("invalid_check", "Supply literal project-relative files within the verification path limit.")
-            verification = {
-                "framework": workflow.framework, "path": admission["item"], "max_task_bytes": settings.max_file_bytes,
-                "inputs": inputs, "completion_freshness": True, "task_completion": None,
-            }
-            strict_tasks = settings.require_complete_tasks if require_complete_tasks is None else require_complete_tasks
-            if strict_tasks:
-                checklist = observe_task_checklist(Path(admission["root"]), verification)
-                expected = next((row["sha256"] for row in admission["sources"]
-                                 if row["path"] == f"{admission['item']}/tasks.md"), None)
-                if checklist is None or not checklist["total"] or checklist["tasks_sha256"] != expected:
-                    raise SpecError("tasks_unavailable", "Task completion requires a stable, nonempty tasks.md checklist.")
-                verification["task_completion"] = checklist["checklist_sha256"]
-            admission["scope"].update(required_check=require_check, verification_item=verification)
+        admission = prepare(
+            Path.cwd(), _settings(ctx), workflow, request, selector=item,
+            require_check=require_check, check_paths=check_path or (), check_timeout=check_timeout,
+            require_complete_tasks=require_complete_tasks,
+        )
         prompt = workflow_prompt(workflow, admission)
     except (SpecError, OSError, ValueError) as exc:
         _error(exc, json_output)

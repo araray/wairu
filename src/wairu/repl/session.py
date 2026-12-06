@@ -98,6 +98,7 @@ from wairu.sessions.tool_outcomes import (
     offload_shell_feedback_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
+from wairu.spec_verification import observe_spec_completion, spec_completion_failed
 from wairu.tui.components import (
     StreamRenderer,
     create_diff_panel,
@@ -956,6 +957,11 @@ class REPLSession:
         """
         if swarm_task and (self.active_engine != "lite" or self._tool_dispatcher is None or self._swarm is None):
             self._recorded_notice("Local review workers require /engine lite.")
+            return False
+        if (spec_workflow_scope or {}).get("required_check") and (
+            not self._record_coding_turns or self.active_engine != "lite" or self._tool_dispatcher is None
+        ):
+            self._recorded_notice("Start a recorded Lite session with wairu run --engine lite --record-turns to use a spec verifier.")
             return False
         if participant_guidance is not None and not self._record_coding_turns:
             self._recorded_notice("Open this conversation with --engine lite --record-turns to use participant advice.")
@@ -1997,7 +2003,18 @@ class REPLSession:
             planning = plan_pin(plan)
             accepted = plan.get("execution")
             max_tool_rounds = self.tool_round_limit
-            if self.required_check is not None and not planning and participant_guidance is None:
+            if spec_check := (spec_workflow_scope or {}).get("required_check"):
+                if planning or max_tool_rounds < 2:
+                    raise UnsettledTurn("invalid_spec_verifier", "A verified spec implementation needs editing mode and at least two tool rounds.")
+                timeout = spec_workflow_scope.get("required_check_timeout")
+                system_prompt += "\n\n" + self._require_grimoire_runtime().render(
+                    CHECK_SPELL, command=verifier_prompt_command(spec_check, None, timeout, scoped=True),
+                )
+                response_fields.update(required_check=spec_check, reserve_check_round=True,
+                                       reserved_check_guidance=True, verifier_only_run_command=True)
+                if timeout is not None:
+                    response_fields["required_check_timeout"] = timeout
+            elif spec_workflow_scope is None and self.required_check is not None and not planning and participant_guidance is None:
                 if self.reserve_check_round:
                     try:
                         response_fields.update(self._reserved_check_fields(max_tool_rounds))
@@ -2555,7 +2572,10 @@ class REPLSession:
                     raise ValueError("The structured turn produced no validated outcome")
                 answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
                 check = required_check_report(receipts)
-                incomplete = turn.tool_stop or turn.output_truncated or required_check_failed(check)
+                verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item")
+                spec = await asyncio.to_thread(observe_spec_completion, receipts, check) if check and verification else None
+                incomplete = (turn.tool_stop or turn.output_truncated or required_check_failed(check)
+                              or spec_completion_failed(spec))
 
                 def close_turn(db):
                     if receipts.steering_enabled:
@@ -2571,6 +2591,7 @@ class REPLSession:
                         "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
                         **({"required_check": check} if check else {}),
+                        **({"spec_verification": spec} if spec is not None else {}),
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
                         **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
@@ -2615,7 +2636,8 @@ class REPLSession:
         if reason := closing.get("response_validation", {}).get("reason"):
             return _UnavailableReply(response_failure_text(reason))
         response = closing["response"]
-        if closing.get("tool_stop") or closing.get("output_truncated") or required_check_failed(closing.get("required_check")):
+        if (closing.get("tool_stop") or closing.get("output_truncated") or required_check_failed(closing.get("required_check"))
+                or spec_completion_failed(closing.get("spec_verification"))):
             return _UnavailableReply(response)
         return response
 

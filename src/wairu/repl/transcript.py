@@ -8,6 +8,7 @@ from typing import Any
 from wairu.sessions.background_questions import background_answer_text
 from wairu.sessions.journal import contract_bytes
 from wairu.sessions.required_check import required_check_failed
+from wairu.spec_verification import spec_completion_failed
 from wairu.sessions.response_schema import response_failure_text
 from wairu.sessions.tool_outcomes import TOOL_STOP_DIAGNOSTICS
 
@@ -50,10 +51,11 @@ def recorded_turn_rows(turn: dict) -> Iterable[dict]:
     if reason := turn.get("response_validation_reason"):
         response = response_failure_text(reason)
     check = turn.get("required_check")
+    spec = turn.get("spec_verification")
     if response or check:
         row = _row("assistant", response, turn["answered_at"])
         if (reason or turn.get("tool_stop") in TOOL_STOP_DIAGNOSTICS
-                or turn.get("output_truncated") or required_check_failed(check)):
+                or turn.get("output_truncated") or required_check_failed(check) or spec_completion_failed(spec)):
             row["kind"] = "diagnostic"
         if type(limit := turn.get("tool_round_limit_reached")) is int and limit > 0:
             row["tool_round_limit_reached"] = limit
@@ -63,6 +65,8 @@ def recorded_turn_rows(turn: dict) -> Iterable[dict]:
             row["truncated_tool_stream"] = True
         if check:
             row["required_check"] = check
+        if spec:
+            row["spec_verification"] = spec
         yield row
 
 

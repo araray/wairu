@@ -76,6 +76,7 @@ from wairu.sessions.required_check import (
     FILE_READINESS_CHECK_EVIDENCE_VERSION,
     GATED_CHECKPOINT_EVIDENCE_VERSION,
     HEADLESS_CHECK_TURN_VERSIONS,
+    PINNED_TIMEOUT_CHECK_TURN_VERSIONS,
     INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
@@ -725,7 +726,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded required-check output preview")
             if "required_check_timeout" in body and (
-                version not in HEADLESS_CHECK_TURN_VERSIONS or not valid_check_timeout(body["required_check_timeout"])
+                version not in PINNED_TIMEOUT_CHECK_TURN_VERSIONS or not valid_check_timeout(body["required_check_timeout"])
             ):
                 raise ValueError("Invalid recorded required-check timeout")
             if "reserved_check_guidance" in body and (
@@ -3196,7 +3197,11 @@ class CodingReceipts(JournalWriter):
                     version = RESERVED_INTERACTIVE_CHECK_TURN_VERSION
             else:
                 version = INTERACTIVE_REQUIRED_CHECK_TURN_VERSION
-            body["required_check_evidence"] = required_check_evidence_version(version, body.get("checkpoints", ()))
+            timeout = "required_check_timeout" in body
+            body["required_check_evidence"] = required_check_evidence_version(
+                version, body.get("checkpoints", ()), timeout=timeout,
+                optional_preview=timeout and "required_check_tail_lines" not in body,
+            )
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         local_followup = submission if isinstance(submission, Followup) else None

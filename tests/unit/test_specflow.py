@@ -221,6 +221,8 @@ async def test_classic_and_avui_registry_share_spec_commands(tmp_path, monkeypat
     session = SimpleNamespace(_config={}, _chat=AsyncMock(), llmcore_session_id="owner")
     commands = REPLCommandHandler(session)
     assert any(name == "/speckit.plan" for name, _ in commands.registry.complete("/speckit.p"))
+    assert any(name == "/speckit.implement --require-check"
+               for name, _ in commands.registry.complete("/speckit.implement --require-"))
     await commands.handle("/speckit-plan Use local storage")
     session._chat.assert_awaited_once()
     _, handoff = session._chat.await_args

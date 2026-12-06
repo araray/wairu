@@ -359,9 +359,13 @@ class REPLCommandHandler:
         if settings.enabled and settings.aliases:
             for workflow in WORKFLOWS:
                 canonical, *aliases = workflow.names
+                options = ("--item",)
+                if workflow.scope == "implementation":
+                    options += ("--require-check", "--check-path", "--check-timeout",
+                                "--require-complete-tasks", "--allow-incomplete-tasks")
                 self.registry.register(CommandSpec(
                     canonical, partial(self._run_spec_alias, workflow), tuple(aliases), workflow.guidance,
-                    options=("--item",),
+                    options=options,
                 ))
 
     async def register_plugin_commands(self, plugin_registry: Any) -> int:
@@ -3475,6 +3479,7 @@ class REPLCommandHandler:
                 output = "\n".join([
                     "/spec board FRAMEWORK · Import open specification tasks into the conversation's Swarm board.",
                     "/spec board-complete BOARD SHA256 --revision N · Complete a task from a settled reconciliation.",
+                    "/spec run FRAMEWORK ACTION --require-check COMMAND · Verify an implementation in recorded Lite.",
                     *(f"/{workflow.names[0]} · {workflow.guidance}" for workflow in WORKFLOWS),
                 ])
             else:
@@ -3503,12 +3508,21 @@ class REPLCommandHandler:
                 raise SpecError("disabled_alias", "Use /spec run to select a workflow.")
             if workflow.scope == "transaction" and not preview:
                 return await self._run_spec_transaction(workflow.action, fields, settings)
-            selector = None
-            if fields and fields[0] == "--item":
-                if len(fields) < 2:
-                    raise SpecError("arguments", "Supply an item after --item.")
-                selector, fields = fields[1], fields[2:]
-            elif alias and workflow.scope != "create" and fields:
+            parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+            parser.add_argument("--item")
+            parser.add_argument("--require-check")
+            parser.add_argument("--check-path", action="append", default=[])
+            parser.add_argument("--check-timeout", type=int)
+            completion = parser.add_mutually_exclusive_group()
+            completion.add_argument("--require-complete-tasks", action="store_true", dest="complete_tasks")
+            completion.add_argument("--allow-incomplete-tasks", action="store_false", dest="complete_tasks")
+            parser.set_defaults(complete_tasks=None)
+            original_fields = fields
+            options, fields = parser.parse_known_args(fields)
+            if "--" in fields:
+                fields.remove("--")
+            selector = options.item
+            if selector is None and alias and workflow.scope != "create" and fields:
                 # Upstream aliases accept an explicit existing item as their first argument.
                 project = await asyncio.to_thread(resolve_project, Path.cwd(), settings, workflow.framework)
                 names = await asyncio.to_thread(project.item_paths)
@@ -3517,15 +3531,18 @@ class REPLCommandHandler:
             request = " ".join(fields)
             admission = await asyncio.to_thread(
                 prepare, Path.cwd(), settings, workflow, request, selector=selector,
+                require_check=options.require_check, check_paths=options.check_path, check_timeout=options.check_timeout,
+                require_complete_tasks=options.complete_tasks,
             )
             if preview:
                 console.print(Text(emit_json(admission)), soft_wrap=True)
             else:
                 runtime = getattr(self.session, "_grimoire_runtime", None)
                 prompt = workflow_prompt(workflow, admission, runtime)
-                label = f"/{workflow.names[0]}" + (f" {request}" if request else "")
+                display = shlex.join(original_fields) if options.require_check is not None else request
+                label = f"/{workflow.names[0]}" + (f" {display}" if display else "")
                 await self.session._chat(label, model_prompt=prompt, spec_workflow_scope=admission["scope"])
-        except (SpecError, OSError, ValueError) as exc:
+        except (SpecError, OSError, ValueError, argparse.ArgumentError) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
             if isinstance(exc, SpecError) and exc.candidates:
                 console.print(Text("Choices · " + " · ".join(exc.candidates)))
