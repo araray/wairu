@@ -10,10 +10,11 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from llmcore.research import PassageAnchor, PassagePage
+from llmcore.research import PassageAnchor, PassagePage, ReportPage
 from llmcore.research.errors import SearchRouteNotPermitted, URLNotPermitted
 
 from wairu.plugins.builtin.web import WebPlugin
+from wairu.sessions.tool_dispatch import format_tool_result_content
 
 JOB_A = "a" * 32
 JOB_B = "b" * 32
@@ -69,6 +70,45 @@ async def test_research_read_requires_owned_store_and_bounds_the_verified_page()
         read.side_effect = RuntimeError("/private/path/snapshot.db")
         rejected = await web.research_read(snapshot_id, extraction_id)
         assert rejected["status"] == "error" and "/private/path" not in rejected["error"]
+    finally:
+        await web.shutdown()
+
+
+async def test_report_page_retains_whole_rows_and_uses_actual_feedback_byte_cap():
+    web = WebPlugin({"research_max_report_items": 2, "research_report_page_bytes": 650})
+    await web.initialize()
+    revision = "d" * 64
+    items = ({"title": "é" * 80}, {"title": "界" * 54})
+    read = AsyncMock(return_value=ReportPage(JOB_A, "failed", revision, "leads", 0, 2, items))
+    client = SimpleNamespace(read_report_page=read)
+    try:
+        web.set_host_research(client)
+        assert "research_report_page" not in _tool_names(web)
+        assert (await web.research_report_page(JOB_A, "leads"))["status"] == "error"
+        web.set_host_research(SimpleNamespace(), owns_store=True)
+        assert "research_report_page" not in _tool_names(web)
+        web.set_host_research(client, owns_store=True)
+        assert "research_report_page" in _tool_names(web)
+        assert (await web.research_report_page(JOB_A, "leads", start=1))["status"] == "error"
+        assert (await web.research_report_page(JOB_A, "leads", max_items=True))["status"] == "error"
+        read.assert_not_awaited()
+
+        first = await web.research_report_page(JOB_A, "leads", max_items=999)
+        read.assert_awaited_once_with(JOB_A, "leads", start=0, limit=2, revision=None)
+        assert first["status"] == "success" and first["job_status"] == "failed"
+        assert first["untrusted_content"] and first["items"] == [items[0]]
+        assert first["next_start"] == 1 and first["total_items"] == 2
+        feedback = format_tool_result_content({"tool_name": "research_report_page", "success": True, "result": first})
+        assert len(feedback.encode("utf-8")) <= 650
+        assert "é" * 80 in feedback
+
+        read.return_value = ReportPage(JOB_A, "failed", revision, "leads", 1, 2, items[1:])
+        last = await web.research_report_page(JOB_A, "leads", start=1, revision=first["revision"], max_items=1)
+        read.assert_awaited_with(JOB_A, "leads", start=1, limit=1, revision=revision)
+        assert last["items"] == [items[1]] and last["next_start"] is None
+        web.research_report_page_bytes = 500
+        oversized = await web.research_report_page(JOB_A, "leads", start=1, revision=revision)
+        assert oversized["status"] == "error" and "Increase research_report_page_bytes" in oversized["error"]
     finally:
         await web.shutdown()
 

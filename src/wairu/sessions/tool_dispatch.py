@@ -216,6 +216,7 @@ from wairu.sessions.tool_artifacts import (
 )
 from wairu.sessions.tool_outcomes import (
     RESEARCH_EVIDENCE_FEEDBACK,
+    format_research_evidence,
     CAPTURED_TEST_COUNTS_POLICIES,
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
@@ -2032,8 +2033,11 @@ def _format_result_value(tool_name: str, result: Any) -> str:
         Human-readable string representation.
     """
     if isinstance(result, dict):
-        if tool_name in {"web_fetch", "research_read"} and result.get("feedback_format") == RESEARCH_EVIDENCE_FEEDBACK:
-            return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        if (
+            tool_name in {"web_fetch", "research_read", "research_report_page"}
+            and result.get("feedback_format") == RESEARCH_EVIDENCE_FEEDBACK
+        ):
+            return format_research_evidence(result)
         # Command-like results: extract stdout/stderr directly
         if "stdout" in result or "stderr" in result:
             stdout, stderr = result.get("stdout"), result.get("stderr")

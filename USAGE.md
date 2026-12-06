@@ -8106,6 +8106,7 @@ outbound disclosure and metered attempts.
 | `web_fetch(url, max_chars)` | Bounded source text, the final URL, and snapshot and extraction IDs. |
 | `research_collect(queries, seeds)` | A bounded collection job and private draft with sources, leads, failures, disclosures and usage. |
 | `research_report(job_id)` | The current draft for a job owned by this session. |
+| `research_report_page(job_id, section, start, revision, max_items)` | A page from `sources`, `leads`, `claims`, `failures`, or `disclosures` in a retained draft. |
 | `research_quote(snapshot_id, extraction_id, text)` | Verified exact quotations and offsets from a retained source. |
 | `research_read(snapshot_id, extraction_id, start, max_chars)` | A verified page from the retained extraction, with citation offsets and `next_start` for the next page. |
 
@@ -8120,6 +8121,15 @@ source. Start at zero or a known offset in the retained text. Continue with
 Set `research_page_max_chars` under `[wairu.plugins.web]` to limit each
 page. llmcore also applies the profile's `[research]` passage limit.
 
+If a draft lists omitted items, use `research_report_page` with the same
+job ID and the section you need. Start at zero, then pass the returned
+`next_start` and `revision` for that section until `next_start` is null.
+If more events settle between reads, Wairu asks you to reopen the section
+at zero. A job that failed or was cancelled can still have useful pages.
+Set `research_max_report_items` and `research_report_page_bytes` under
+`[wairu.plugins.web]` to bound the count and UTF-8 size. Pages keep items
+whole. If one is too large, the reply says how many bytes it needs.
+
 Grant the host tools explicitly to Swarm reviewers through
 `[wairu.subagents]`. When `allow_tools` is set, it must include the
 research tools you grant. A recorded batch pins the web policy with its
@@ -8127,7 +8137,7 @@ tool scope.
 
 ```toml
 [wairu.subagents]
-research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read"]
+research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page"]
 ```
 
 ### goal

@@ -13,6 +13,11 @@ from wairu.sessions.source_read_advice import SOURCE_READ_SUGGESTED
 
 RESEARCH_EVIDENCE_FEEDBACK = "research_evidence_v1"
 
+
+def format_research_evidence(result: dict) -> str:
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 ARTIFACT_TOOL_FAILURE_POLICY = 2
 UNCHANGED_READ_TOOL_FAILURE_POLICY = 3
