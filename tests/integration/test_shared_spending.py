@@ -3116,11 +3116,15 @@ async def test_council_pause_withdraws_seat_queued_behind_its_own_round(pinned_r
 
     from wairu.cli.commands.council import consult_options, pause_options
     from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions.council_watch import format_council_watch
+    from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
     config, calls = pinned_routes
     journal, workspace = default_journal(), str(config.parent)
     RouteScheduler(journal, workspace).set_route_limit("kimi", "kimi-fixture", 1)
+    budget = create("0.0001")
+    ledger = BudgetLedger(journal, workspace)
     entered, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
     pause_committed = Event()
     calls.stream_workers = True
@@ -3147,7 +3151,7 @@ async def test_council_pause_withdraws_seat_queued_behind_its_own_round(pinned_r
     run = asyncio.create_task(consult_options(
         question_file=None, question="Which design is verifiable?", seat=[f"one={KIMI}", f"two={KIMI}"],
         option=["A", "B"], seat_seconds=30, rounds=2, record=False, facilitator=None,
-        budget=create("0.0001"), swarm=None, member=[], session=session, guarded_stream=True,
+        budget=budget, swarm=None, member=[], session=session, guarded_stream=True,
         review_between_rounds=True,
     ))
     try:
@@ -3157,12 +3161,24 @@ async def test_council_pause_withdraws_seat_queued_behind_its_own_round(pinned_r
         active, queued = await asyncio.to_thread(tickets)
         assert (active["state"], queued["state"]) == ("active", "queued")
         assert (active["batch"], active["generation"]) == (queued["batch"], queued["generation"])
+        watch = ["council", "watch", active["batch"], "--once", "--json"]
+        view = await asyncio.to_thread(cli, watch)
+        by_seat = {seat["ordinal"]: seat["route_slot"] for seat in view["seats"]}
+        admitted, waiting_slot = by_seat[active["member"]], by_seat[queued["member"]]
+        assert admitted["state"] == "active" and admitted["admitted_at_ms"] >= admitted["queued_at_ms"]
+        assert waiting_slot == {"instance": "kimi", "model": "kimi-fixture", "state": "queued", "route_capacity": 1,
+                                "queued_at_ms": round(queued["queued_at"] * 1000)}
+        rendered = format_council_watch(view)
+        assert "Queued for kimi:kimi-fixture" in rendered and "Route slot granted for kimi:kimi-fixture" in rendered
         await pause_options(council_id=active["batch"], number=1, revision=1, seal=0, session=session)
         pause_committed.set()
         async with asyncio.timeout(3):
             while [row["state"] for row in await asyncio.to_thread(tickets)] != ["active", "cancelled"]:
                 await asyncio.sleep(.025)
         assert len(calls) == 1 and not run.done()
+        view = await asyncio.to_thread(cli, watch)
+        assert [seat["ordinal"] for seat in view["seats"] if "route_slot" in seat] == [active["member"]]
+        assert len((await asyncio.to_thread(ledger.status, budget, attempts=True))["attempts"]) == 1
         release.set()
         paused = await asyncio.wait_for(run, 12)
         assert paused["status"] == "paused" and not paused["unconfirmed"]

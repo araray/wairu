@@ -90,6 +90,23 @@ def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: i
     return bool(row["waited"]) and row["admitted"] == 0
 
 
+def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int, dict]:
+    """Project the latest outstanding scheduler ticket for each member."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+        return {}
+    rows = db.execute(
+        """SELECT s.member,s.provider,s.model,s.state,s.queued_at,s.started_at,r.capacity
+        FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
+        WHERE s.workspace=? AND s.batch=? AND s.state IN ('queued','active') ORDER BY s.seq""",
+        (workspace, batch),
+    )
+    return {row["member"]: {
+        "state": row["state"], "instance": row["provider"], "model": row["model"],
+        "route_capacity": row["capacity"], "queued_at_ms": round(row["queued_at"] * 1000),
+        **({"admitted_at_ms": round(row["started_at"] * 1000)} if row["started_at"] is not None else {}),
+    } for row in rows}
+
+
 class RouteScheduler:
     def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time):
         self.journal = journal

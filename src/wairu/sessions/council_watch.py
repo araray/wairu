@@ -20,6 +20,7 @@ from wairu.sessions.recorded_provider import (
     provider_activity_fields,
     provider_outcomes_for_turn_in,
 )
+from wairu.sessions.swarm_scheduling import live_route_slots_in
 from wairu.sessions.trace_council_timeline import COUNCIL_LABELS, CouncilTimeline
 
 
@@ -103,6 +104,7 @@ def read_council_watch(journal, workspace, stream):
         active = writer.claimed()
         rows = list(journal.replay_in(db, workspace, "council", stream))
         providers = provider_outcomes_for_turn_in(db, stream, council=True)
+        slots = live_route_slots_in(db, workspace, stream) if active else {}
     if not rows or rows[0]["kind"] != "council.opened":
         raise ValueError("Council opening receipt is unavailable")
     timeline = CouncilTimeline()
@@ -118,6 +120,10 @@ def read_council_watch(journal, workspace, stream):
     if state == "running" and not active:
         state = "idle"
     activity = _participant_activity(timeline.entries, providers, times, number, revision, active)
+    for (role, ordinal), participant in activity.items():
+        member = len(timeline.roster) + 1 if role == "facilitator" else ordinal
+        if participant["state"] == "in_progress" and (slot := slots.get(member)):
+            participant["route_slot"] = slot
     ordinals = active_seats(opened.get("decision_method"), number, list(timeline.roster.values()))
     pending = {"state": "not_started" if state in {"closed", "sealed", "awaiting_owner"} else "pending"}
     seats = [{"ordinal": ordinal, **activity.get(("seat", ordinal), pending)} for ordinal in ordinals]
@@ -177,6 +183,9 @@ def format_council_watch(snapshot):
             details.append(f"attempt {row['attempt']}")
         if "sequence" in row:
             details.append(f"journal #{row['sequence']}")
+        if slot := row.get("route_slot"):
+            state = "Queued for" if slot["state"] == "queued" else "Route slot granted for"
+            details.append(f"{state} {slot['instance']}:{slot['model']} (capacity {slot['route_capacity']})")
         if "model" in row:
             details.append(f"{row['instance']}:{row['model']}")
         if "provider_phase" in row:

@@ -4865,6 +4865,8 @@ with a start and no return is shown as in progress while a coordinator holds
 the lease. If the coordinator disappears, the same seat becomes unconfirmed
 and keeps its last observed transport state. An HTTP 200 can appear before a
 vote returns. Late returns after a pause are marked separately.
+For scheduled seats, `watch` shows the selected route and whether its
+ticket is queued or granted. Use `--json` for queue and admission timestamps.
 For a recorded return, `watch` shows the ballot outcome and any provider
 failure, including a Council seat deadline or a provider read timeout.
 `council timeline COUNCIL_ID --tree` shows whether failed streams returned
