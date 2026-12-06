@@ -18,10 +18,10 @@ from wairu.sessions.swarm_tasks import (
     _project,
     _tasks_in,
     _text,
-    _validate_dependencies,
     append_assignment,
     prepare_assignment,
     task_fields,
+    validate_task_additions,
 )
 
 PROTOCOL = 3
@@ -105,15 +105,7 @@ def _draft(arguments):
 
 
 def _graph(db, board, tasks):
-    graph = _tasks_in(db, board)
-    keys = {task["id"] for task in tasks}
-    if len(keys) != len(tasks) or keys & graph.keys():
-        raise ValueError("Every proposed task needs a distinct unused ID")
-    if len(graph) + len(tasks) > MAX_TASKS:
-        raise ValueError(f"The published graph would exceed the {MAX_TASKS}-task limit")
-    graph.update((task["id"], {**task, "state": "pending"}) for task in tasks)
-    for task in tasks:
-        _validate_dependencies(graph, task["id"], task["depends"])
+    validate_task_additions(_tasks_in(db, board), tasks)
 
 
 def _pin_plan(db, workspace, parent, arguments, tasks):

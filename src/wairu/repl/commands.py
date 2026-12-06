@@ -3409,7 +3409,7 @@ class REPLCommandHandler:
 
     @command(
         "spec",
-        options=("status", "detect", "list", "show", "context", "init", "run", "sync", "archive", "bulk-archive", "help"),
+        options=("status", "detect", "list", "show", "context", "init", "run", "board", "sync", "archive", "bulk-archive", "help"),
         help="Inspect and run OpenSpec and Spec Kit workflows.",
     )
     async def _cmd_spec(self, args: str) -> bool:
@@ -3434,16 +3434,27 @@ class REPLCommandHandler:
             elif action == "init" and len(fields) == 1:
                 result = await asyncio.to_thread(initialize, Path.cwd(), settings, fields[0])
                 output = f"Created {result['created'][0]}" if result["created"] else f"{fields[0]} already initialized."
+            elif action == "board":
+                from wairu.cli.commands.spec import spec_board_in_session
+
+                report = await asyncio.to_thread(spec_board_in_session, fields, settings, self.session.llmcore_session_id)
+                output = "\n".join([
+                    f"Spec board {report['board']} · {report['state']} · {report['sha256']}",
+                    *(f"{row['id']} · {row['subject']}" for row in report["tasks"]),
+                ])
             elif action in {"sync", "archive", "bulk-archive"}:
                 return await self._run_spec_transaction(action, fields, settings)
             elif action in {"context", "run"} and len(fields) >= 2:
                 name, operation, *rest = fields
                 return await self._run_spec_workflow(workflow_for(name, operation), rest, preview=action == "context")
             elif action == "help":
-                output = "\n".join(f"/{workflow.names[0]} · {workflow.guidance}" for workflow in WORKFLOWS)
+                output = "\n".join([
+                    "/spec board FRAMEWORK · Import open specification tasks into the conversation's Swarm board.",
+                    *(f"/{workflow.names[0]} · {workflow.guidance}" for workflow in WORKFLOWS),
+                ])
             else:
                 raise SpecError("arguments", "Use /spec help for the workflow command list.")
-        except (SpecError, OSError, ValueError) as exc:
+        except (SpecError, OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
         else:
             console.print(Text(_escape_terminal_controls(output)), soft_wrap=True)

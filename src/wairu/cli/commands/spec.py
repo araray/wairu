@@ -113,6 +113,57 @@ def context(ctx: typer.Context, framework: str, action: str | None = typer.Argum
     typer.echo(emit_json(record))
 
 
+@app.command("board")
+def board_command(
+    ctx: typer.Context,
+    framework: str,
+    parent: str | None = typer.Option(None, "--parent", help="Owning recorded conversation ID."),
+    item: str | None = typer.Option(None, "--item"),
+    task: list[str] = typer.Option([], "--task", help="Import one task. Omit to import all open stock tasks."),
+    board: str | None = typer.Option(None, "--board", help="Publish to an existing board in the same conversation."),
+    source: list[str] = typer.Option([], "--source", metavar="TASK=PATH:FIRST-LAST"),
+    depends: list[str] = typer.Option([], "--depends", metavar="TASK=PREREQUISITE"),
+    preview: bool = typer.Option(False, "--preview", help="Validate the import without publishing it."),
+    expect_plan: str | None = typer.Option(None, "--expect-plan", metavar="SHA256"),
+) -> None:
+    """Import OpenSpec or Spec Kit tasks into the native Swarm board."""
+    import sqlite3
+
+    try:
+        result = spec_board_options(
+            _settings(ctx), framework=framework, parent=parent, item=item, task=task, board=board,
+            source=source, depends=depends, preview=preview, expect_plan=expect_plan,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _error(exc, True)
+    typer.echo(emit_json(result))
+
+
+def spec_board_options(settings, *, framework, parent, item, task, board, source, depends, preview, expect_plan):
+    from wairu.sessions.journal import default_journal
+    from wairu.spec_board import import_spec_board
+
+    return import_spec_board(default_journal(), Path.cwd(), settings, framework, item, parent, task, board=board,
+                             source=source, depends=depends, preview=preview, expect_plan=expect_plan)
+
+
+def spec_board_in_session(fields, settings, parent):
+    from typer.main import get_command
+
+    parser = get_command(app).commands["board"]
+    try:
+        context = parser.make_context("/spec board", fields, help_option_names=[])
+    except Exception as exc:
+        # The parser can use either Click or Typer's vendored implementation.
+        raise ValueError(str(exc)) from exc
+    with context:
+        options = dict(context.params)
+    if options["parent"] not in (None, parent):
+        raise SpecError("invalid_board", "Use the current conversation for /spec board.")
+    options["parent"] = parent
+    return spec_board_options(settings, **options)
+
+
 @app.command("swarm")
 def spec_swarm(
     ctx: typer.Context,

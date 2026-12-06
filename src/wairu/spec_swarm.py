@@ -65,16 +65,11 @@ def _selected_sources(project, artifacts, selected, options):
     return evidence
 
 
-def prepare_spec_swarm(cwd, settings, framework, item, task_ids, *, source=(), worktree=(), draft_check=(), role=None,
-                       model=None, budget=None, member_timeout=None) -> dict:
-    from wairu.plugins.swarm import MAX_MEMBERS
-    from wairu.sessions.swarm_submissions import validate_submission
-
-    if not task_ids or len(set(task_ids)) != len(task_ids) or len(task_ids) > MAX_MEMBERS:
-        raise SpecError("invalid_assignment", f"Choose 1 to {MAX_MEMBERS} distinct stock task IDs with --task.")
+def prepare_spec_tasks(cwd, settings, framework, item, task_ids, *, source, limit):
+    """Capture stock checklist rows and the exact excerpts they refer to."""
     project = resolve_project(cwd, settings, framework)
     if project.root != cwd.resolve():
-        raise SpecError("invalid_assignment", "Start the spec swarm from its project root.")
+        raise SpecError("invalid_assignment", "Start the spec task operation from its project root.")
     selected = project.select_item(item)
     inventory = project.inventory(selected)
     if inventory["issues"] or inventory["unsupported"]:
@@ -85,37 +80,50 @@ def prepare_spec_swarm(cwd, settings, framework, item, task_ids, *, source=(), w
     for line, checked, label in task_entries("\n".join(_snapshot(project, artifacts, tasks_path))):
         if match := _TASK_IDS[framework].match(label):
             tasks[match[1]].append({"id": match[1], "label": label, "checked": checked, "line": line})
+    if task_ids is None:
+        task_ids = [key for key, rows in tasks.items() if any(not row["checked"] for row in rows)]
+    if not task_ids or len(set(task_ids)) != len(task_ids) or len(task_ids) > limit:
+        raise SpecError("invalid_assignment", f"Choose 1 to {limit} distinct stock task IDs with --task.")
     for key in task_ids:
         if len(tasks.get(key, ())) != 1:
             raise SpecError("invalid_assignment", f"{key} must identify exactly one stock checklist row.",
                             candidates=[name for name, rows in tasks.items() if len(rows) == 1])
 
-    writers = _task_options(worktree, task_ids, "--worktree")
-    checkpoints = _task_options(draft_check, writers, "--draft-check")
-    if any(tasks[key][0]["checked"] for key in writers):
-        raise SpecError("invalid_assignment", "Choose open tasks for writers. Checked tasks can be reviewed.")
     if any(option.split("=", 1)[-1].rpartition(":")[0] == tasks_path for option in source):
         raise SpecError("invalid_source", "Swarm assignments already include the selected task row from tasks.md.")
     evidence = _selected_sources(project, artifacts, task_ids, source)
+    return project.root, [{
+        "schema": SPEC_TASK_SCHEMA,
+        "framework": framework, "item": selected.as_posix(),
+        "task": {**tasks[key][0], "path": tasks_path, "sha256": artifacts[tasks_path]},
+        "sources": evidence[key],
+    } for key in task_ids]
+
+
+def prepare_spec_swarm(cwd, settings, framework, item, task_ids, *, source=(), worktree=(), draft_check=(), role=None,
+                       model=None, budget=None, member_timeout=None) -> dict:
+    from wairu.plugins.swarm import MAX_MEMBERS
+    from wairu.sessions.swarm_submissions import validate_submission
+
+    root, packets = prepare_spec_tasks(cwd, settings, framework, item, task_ids, source=source, limit=MAX_MEMBERS)
+    writers = _task_options(worktree, task_ids, "--worktree")
+    checkpoints = _task_options(draft_check, writers, "--draft-check")
+    if any(packet["task"]["checked"] and packet["task"]["id"] in writers for packet in packets):
+        raise SpecError("invalid_assignment", "Choose open tasks for writers. Checked tasks can be reviewed.")
     assignments = []
-    for key in task_ids:
+    for data in packets:
+        key = data["task"]["id"]
         verb = ("Implement this task within your granted worktree. Preserve the spec and checklist. "
                 "Report your edits and verification evidence."
                 if key in writers else
                 "Review this task and identify implementation or verification needs. Report findings without editing.")
-        data = {
-            "schema": SPEC_TASK_SCHEMA,
-            "framework": framework, "item": selected.as_posix(),
-            "task": {**tasks[key][0], "path": tasks_path, "sha256": artifacts[tasks_path]},
-            "sources": evidence[key],
-        }
         assignments.append(verb + SPEC_TASK_PREAMBLE
                            + json.dumps(data, ensure_ascii=True, indent=2, sort_keys=True))
     lengths = [len(value.encode("utf-8")) for value in assignments]
     if max(lengths) > settings.swarm_assignment_max_bytes or sum(lengths) > settings.swarm_total_max_bytes:
         raise SpecError("assignment_limit", "Select smaller source ranges or submit fewer assignments.")
     manifest = validate_submission({
-        "description": f"{framework} tasks from {selected.as_posix()}",
+        "description": f"{framework} tasks from {packets[0]['item']}",
         "prompt_template": "{{item}}",
         "items": assignments,
         **({"model": model} if model is not None else {}),
@@ -123,6 +131,6 @@ def prepare_spec_swarm(cwd, settings, framework, item, task_ids, *, source=(), w
         **({"member_worktrees": [writers.get(key) for key in task_ids]} if writers else {}),
         **({"member_draft_checks": [checkpoints.get(key) for key in task_ids]} if checkpoints else {}),
     }, member_timeout=member_timeout)
-    plan = {"schema": "wairu.spec.swarm/v1", "root": str(project.root), "tasks": task_ids, "manifest": manifest,
+    plan = {"schema": "wairu.spec.swarm/v1", "root": str(root), "tasks": task_ids, "manifest": manifest,
             **({"budget": budget} if budget is not None else {})}
     return {**plan, "sha256": contract_digest(plan)}

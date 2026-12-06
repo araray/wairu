@@ -19,6 +19,7 @@ CATEGORY = "swarm-tasks"
 PROTOCOL = 1
 MAX_TASKS = 64
 MAX_DEPENDENCIES = 16
+MAX_SUBJECT_BYTES = 200
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 _BOARD = re.compile(r"[0-9a-f]{32}")
 
@@ -51,13 +52,18 @@ def bind_board(db, workspace, parent, binding):
     return _board_in(db, workspace, parent, binding["id"], active=True)
 
 
-def create_board(journal, workspace, parent):
+def open_board_in(journal, db, workspace, parent, board):
     if not isinstance(parent, str) or not parent.strip():
         raise ValueError("A task board requires the owning conversation ID")
-    board = uuid4().hex
-    journal.append(stream=board, workspace=workspace, parent=parent, category=CATEGORY,
-                   expected_tail=0, command="open", kind="board.opened", body={"id": board, "version": PROTOCOL})
+    journal.append_in_transaction(db, stream=board, workspace=workspace, parent=parent, category=CATEGORY,
+                                  expected_tail=0, command="open", kind="board.opened",
+                                  body={"id": board, "version": PROTOCOL})
     return {"id": board, "at": 1, "revoked": False, "version": PROTOCOL, "tasks": []}
+
+
+def create_board(journal, workspace, parent):
+    with journal.transaction(write=True) as db:
+        return open_board_in(journal, db, workspace, parent, uuid4().hex)
 
 
 def revoke_board(journal, workspace, parent, board):
@@ -140,6 +146,17 @@ def _validate_dependencies(tasks, key, depends):
             pending.extend(tasks[dep]["depends"])
 
 
+def validate_task_additions(existing, tasks):
+    keys = {task["id"] for task in tasks}
+    if len(keys) != len(tasks) or keys & existing.keys():
+        raise ValueError("Every proposed task needs a distinct unused ID")
+    if len(existing) + len(tasks) > MAX_TASKS:
+        raise ValueError(f"The published graph would exceed the {MAX_TASKS}-task limit")
+    graph = {**existing, **{task["id"]: {**task, "state": "pending"} for task in tasks}}
+    for task in tasks:
+        _validate_dependencies(graph, task["id"], task["depends"])
+
+
 def _append_task(journal, db, workspace, parent, head, task, command):
     return journal.append_in_transaction(
         db, stream=head["id"], workspace=workspace, parent=parent, category=CATEGORY,
@@ -150,7 +167,7 @@ def _append_task(journal, db, workspace, parent, head, task, command):
 def task_fields(key, subject, description):
     if not isinstance(key, str) or not _ID.fullmatch(key):
         raise ValueError("Use a task ID of up to 64 ASCII letters, digits, underscores or hyphens")
-    subject = _text(subject, "a subject", 200)
+    subject = _text(subject, "a subject", MAX_SUBJECT_BYTES)
     if len(subject.splitlines()) != 1:
         raise ValueError("Use one line for the subject")
     description = _text(description, "a description", 4096)

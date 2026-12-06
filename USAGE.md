@@ -2523,6 +2523,23 @@ Use the ID from `board create` and your existing workspace budget and route.
 /swarm on --board BOARD_ID --guarded-stream --budget BUDGET_ID --route INSTANCE/MODEL
 ```
 
+To import the open tasks from an OpenSpec change or Spec Kit feature, use
+the current conversation's `/spec board` command, or specify the owner
+with `--parent` from the shell.
+
+```sh
+wairu spec board openspec --item service-health --parent "$session" \
+  --depends 2.1=1.1 \
+  --source 1.1=openspec/changes/service-health/proposal.md:5-7
+```
+
+Repeat `--task` to choose a subset. `--preview` checks the graph and
+`--expect-plan SHA256` pins a preview before publishing. The command
+returns the board ID. Use `--board ID` to add tasks to a board in the same
+conversation. The worker can open the stored requirement excerpts with
+`team_task_list` for a specific task. An OpenSpec task such as `1.1`
+appears as board ID `1-1` and retains its original ID in the task detail.
+
 Ask Wairu to put work on the shared board. The recorded coordinator can use
 `team_task_board` and `team_task_create` to publish an ordered graph in one
 call. It can use an accepted plan's criterion IDs when they apply.

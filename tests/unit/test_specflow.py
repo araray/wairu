@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,6 +20,37 @@ def write(root: Path, path: str, text: str) -> None:
     file = root / path
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(text, encoding="utf-8")
+
+
+def test_spec_board_publishes_the_new_board_and_graph_atomically(tmp_path, monkeypatch):
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_tasks import read_board
+    from wairu.spec_board import import_spec_board
+
+    root = tmp_path / "project"
+    write(root, ".specify/feature.json", '{"feature_directory":"specs/001-stock"}')
+    write(root, "specs/001-stock/spec.md", "# Stock task fixture\n")
+    write(root, "specs/001-stock/tasks.md", "- [ ] T001 Read.\n- [ ] T002 Report.\n- [x] T003 Prepare.\n")
+    journal = SessionJournal(tmp_path / "journal")
+    args = journal, root, SpecSettings(), "speckit", None, "owner", []
+    preview = import_spec_board(*args, depends=["T002=T001"], preview=True)
+    assert preview["new_tasks"] == ["T001", "T002"]
+    append = journal.append_in_transaction
+
+    def interrupted(db, **fields):
+        if fields["kind"] == "task.changed" and fields["body"]["id"] == "T002":
+            raise sqlite3.IntegrityError("publication interrupted")
+        return append(db, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "append_in_transaction", interrupted)
+        with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+            import_spec_board(*args, depends=["T002=T001"])
+    assert import_spec_board(*args, depends=["T002=T001"], preview=True) == preview
+    report = import_spec_board(*args, depends=["T002=T001"], expect_plan=preview["sha256"])
+    board = read_board(journal, str(root), "owner", report["board"])
+    assert board["at"] == 3 and board["tasks"][1]["blocked_by"] == ["T001"]
+    assert not import_spec_board(*args, depends=["T002=T001"])["published"]
 
 
 def test_verifier_fingerprint_fails_closed_on_excess_or_linked_inputs(tmp_path):

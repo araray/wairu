@@ -33,6 +33,119 @@ main()
 """
 
 
+def test_spec_board_imports_exact_tasks_and_runs_the_native_worker_claim_loop(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    item = workspace / "openspec/changes/health"
+    item.mkdir(parents=True)
+    (workspace / "openspec/config.yaml").write_text("schema: spec-driven\n")
+    source = item / "proposal.md"
+    text = "# Health evidence\nRequire a degraded status for a timeout.\n"
+    source.write_text(text)
+    checklist = b"- [ ] 1.1 Inspect the health evidence.\r\n- [ ] 1.2 Review the findings.\r\n- [x] 1.3 Define the check.\r\n"
+    (item / "tasks.md").write_bytes(checklist)
+    parent = "spec-owner"
+
+    class Script:
+        lock = threading.Lock()
+        requests, failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            functions = {row["function"]["name"] for row in body.get("tools", ())}
+
+            def reply(call):
+                exchange = fixture.native_feedback(messages, call)
+                return json.loads(exchange[-1][1]) if len(exchange) == 2 else None
+
+            if fixture.TITLE in json.dumps(messages) and not functions:
+                return "Review spec evidence"
+            if "team_task_list" in functions:
+                prompt = next(msg["content"] for msg in messages if msg["role"] == "user")
+                first = "Inspect evidence" in prompt
+                key = "1-1" if first else "1-2"
+                if (view := reply("list")) is None:
+                    return "list", "team_task_list", {"id": key}
+                task = view["task"]
+                assert task["spec_task"]["task"]["id"] == ("1.1" if first else "1.2")
+                if not first:
+                    assert task["blocked_by"] == ["1-1"] and not task["ready"]
+                    return "Review is waiting for the inspection. GOAL_COMPLETE"
+                assert task["spec_task"]["sources"][0]["lines"] == ["Require a degraded status for a timeout."]
+                if (claimed := reply("claim")) is None:
+                    assert task["ready"]
+                    return "claim", "team_task_update", {"id": key, "action": "claim", "expected_revision": 1}
+                if reply("submit") is None:
+                    assert claimed["task"]["state"] == "claimed"
+                    return "submit", "team_task_update", {"id": key, "action": "submit", "expected_revision": 2,
+                                                          "report": "The proposal requires degraded status on timeout."}
+                return "Inspection submitted. GOAL_COMPLETE"
+            if reply("run-workers") is None:
+                return "run-workers", "agent_swarm", {
+                    "description": "Check imported task board evidence", "prompt_template": "{{item}}",
+                    "items": ["Inspect evidence", "Check follow-up readiness"],
+                }
+            return "Imported spec task evidence reviewed."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        entry = Path(sys.executable).with_name("wairu")
+        config = flags[:2]
+
+        def cli(*args, status=0):
+            code, expired, output, error = fixture.invoke(entry, [*config, *args], env, workspace, 45)
+            assert not expired and code == status and not script.failures, (output, error, script.failures)
+            return json.loads(output)
+
+        args = ["openspec", "--item", "health", "--depends", "1.2=1.1",
+                "--source", "1.1=openspec/changes/health/proposal.md:2-2"]
+        flags_parent = ["--parent", parent]
+        report = cli("spec", "board", *args, *flags_parent, "--preview")
+        board = report["board"]
+        assert report["new_tasks"] == ["1-1", "1-2"] and report["board_at"] is None
+        assert not script.requests
+        cyclic = cli("spec", "board", *args, *flags_parent, "--depends", "1.1=1.2", status=2)
+        assert "cycle" in cyclic["message"]
+        source.write_text(text + "Changed source.\n")
+        stale = cli("spec", "board", *args, *flags_parent, "--expect-plan", report["sha256"], status=2)
+        assert stale["code"] == "plan_changed" and not script.requests
+        source.write_text(text)
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "384")["budget_id"]
+        launch = [entry, *config, "run", "--engine", "lite", "--tui-backend", "avui", "--provider",
+                  "deepseek", "--model", fixture.MODEL, "--record-turns", "--session", parent]
+        with Peer(launch, env, workspace, 100, tmp_path / "spec-board.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(("/spec board " + " ".join(args) + f" --expect-plan {report['sha256']}\r").encode())
+            peer.terminal(b"Spec board")
+            peer.terminal(b"Inspect the health evidence.")
+            peer.send(f"/swarm on --board {board} --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}\r".encode())
+            peer.terminal(b"Local swarm on.")
+            peer.send(b"Run the two imported requirements review assignments.\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"Imported spec task evidence reviewed.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0 and not script.failures
+        state = cli("swarm", "board", "show", board, *flags_parent)
+        first, second = state["tasks"]
+        assert first["state"] == "submitted" and first["revision"] == 3
+        assert second["blocked_by"] == ["1-1"]
+        accepted = cli("swarm", "board", "update", board, "1-1", "3", "accept",
+                       "--reason", "Verified the cited requirement.", *flags_parent)
+        assert accepted["state"] == "completed"
+        state = cli("swarm", "board", "show", board, *flags_parent)
+        assert state["tasks"][1]["ready"]
+        retry = cli("spec", "board", *args, *flags_parent, "--expect-plan", report["sha256"])
+        assert retry["board_at"] == state["at"] and retry["reused"] == ["1-1", "1-2"] and not retry["published"]
+        assert (item / "tasks.md").read_bytes() == checklist
+
+
 def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_path, monkeypatch):
     pytest.importorskip("openai")
     pytest.importorskip("avui")
@@ -153,10 +266,13 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
             peer.send(b"/plan on\r")
             peer.terminal(b"Plan mode is active.")
             peer.send(b"Plan the scoped work.\r")
-            peer.terminal(b"Plan ready for the operator.")
+            peer.terminal(b"Plan ready for review.")
             plan = read_plan(journal, str(workspace), parent)
             peer.send(f"/plan accept {plan['revision']} {plan['digest']}\r".encode())
-            peer.terminal(b"Plan accepted.")
+            deadline = time.monotonic() + 15
+            while read_plan(journal, str(workspace), parent)["state"] != "accepted":
+                assert peer.process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.03)
             script.stage = "original"
             peer.send(b"Propose the tasks from the reviewed plan.\r")
             deadline = time.monotonic() + 26

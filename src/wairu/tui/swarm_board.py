@@ -53,6 +53,11 @@ def _text_view(identifier):
 
 def _detail(task):
     lines = [f"{task['id']} · revision {task['revision']}", task["subject"], "", task["description"]]
+    if spec := task.get("spec_task"):
+        row = spec["task"]
+        lines.extend(("", f"Spec task {row['id']} · {row['path']}:{row['line']}", f"SHA-256 {row['sha256']}"))
+        for source in spec["sources"]:
+            lines.append(f"Requirement · {source['path']}:{source['first']}-{source['last']}")
     if task["depends"]:
         lines.append("Prerequisites · " + ", ".join(task["depends"]))
     if task.get("blocked_by"):
