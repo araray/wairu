@@ -391,6 +391,82 @@ async def test_open_spec_sync_recovers_exact_images_and_replays_its_settlement(t
     session._chat.assert_not_awaited()
 
 
+def test_open_spec_archive_recovers_after_the_move_and_keeps_an_existing_destination(tmp_path, monkeypatch):
+    from wairu import spec_archive, spec_archive_move
+    from wairu.sessions.journal import SessionJournal
+
+    root = tmp_path / "project"
+    settings = SpecSettings()
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(spec_archive, "default_journal", lambda: journal)
+    write(root, "openspec/config.yaml", "schema: spec-driven\n")
+    change = "openspec/changes/update"
+    write(root, f"{change}/tasks.md", "- [x] Deliver\n")
+    write(root, f"{change}/specs/health/spec.md", "a delta\n")
+    original = root / change
+    (original / "empty-folder").mkdir()
+    inode = original.stat().st_ino
+    canonical = root / "openspec/specs/health/spec.md"
+
+    def openspec(command, cwd, timeout):
+        if command[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout=b"2.3.0\n")
+        assert cwd != root
+        write(cwd, "openspec/specs/health/spec.md", "canonical health\n")
+        return SimpleNamespace(returncode=0, stdout=b'{"archive":{"specsUpdated":true}}')
+
+    monkeypatch.setattr(spec_archive, "_invoke", openspec)
+    args = (root, settings, "update")
+    options = {"executable": "/bin/true"}
+    preview = spec_archive.archive(*args, **options)
+    approved = {**options, "apply": preview["sha256"]}
+    destination = root / preview["plan"]["destination"]
+    assert len(preview["plan"]["specs"]) == 1 and not canonical.exists()
+    assert not (tmp_path / "journal").exists()
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("A prepared archive must never ask upstream to merge again")
+
+    rename = spec_archive_move._rename_exclusive
+
+    def competing_directory(source, destination, *args):
+        destination.mkdir()
+        rename(source, destination, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spec_archive_move, "_rename_exclusive", competing_directory)
+        with pytest.raises(SpecError, match="already exists"):
+            spec_archive.archive(*args, **approved)
+    assert destination.is_dir() and not any(destination.iterdir())
+    assert original.stat().st_ino == inode
+    assert canonical.read_text() == "canonical health\n"
+    destination.rmdir()
+    monkeypatch.setattr(spec_archive, "_invoke", unavailable)
+    with pytest.raises(SpecError, match="separate --skip-specs preview"):
+        spec_archive.archive(*args, **approved, skip_specs=True)
+
+    move = spec_archive.move_directory
+
+    def cut_after_move(*args):
+        move(*args)
+        raise SystemExit("interrupted after archive move")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spec_archive, "move_directory", cut_after_move)
+        with pytest.raises(SystemExit, match="archive move"):
+            spec_archive.archive(*args, **approved)
+    assert not original.exists() and destination.stat().st_ino == inode
+    assert (destination / "empty-folder").is_dir()
+    canonical.write_text("independent edit before settlement\n")
+    with pytest.raises(SpecError, match="outside the approved result"):
+        spec_archive.archive(*args, **approved)
+    canonical.write_text("canonical health\n")
+    receipt = spec_archive.archive(*args, **approved)
+    assert receipt["state"] == "archived" and receipt["sha256"] == preview["sha256"]
+    assert receipt["upstream"]["archive"]["path"] == str(destination)
+    assert spec_archive.archive(*args, **approved) == receipt
+
+
 def test_speckit_creation_counts_unfinished_sequential_features_and_skips_timestamps(tmp_path):
     write(tmp_path, ".specify/memory/constitution.md", "# Constitution\n")
     write(tmp_path, "specs/20261206-121300-timestamp/spec.md", "# Feature\n")

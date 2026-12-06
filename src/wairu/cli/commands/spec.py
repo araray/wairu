@@ -286,16 +286,18 @@ def reconcile(
 @app.command("archive")
 def archive_change(ctx: typer.Context, change: str, upstream: str | None = typer.Option(None, "--upstream"),
                    skip_specs: bool = typer.Option(False, "--skip-specs"),
-                   apply: str | None = typer.Option(None, "--apply"),
+                   apply: str | None = typer.Option(None, "--apply", help="Apply or resume the original preview digest."),
                    timeout: int = typer.Option(45, "--timeout", min=1),
                    json_output: bool = typer.Option(False, "--json")):
     """Preview or apply a stock archive using the installed OpenSpec CLI."""
+    import sqlite3
+
     from wairu.spec_archive import archive
 
     try:
         result = archive(Path.cwd(), _settings(ctx), change, executable=upstream,
                          skip_specs=skip_specs, apply=apply, timeout=timeout)
-    except (SpecError, OSError, ValueError) as exc:
+    except (SpecError, OSError, ValueError, sqlite3.Error) as exc:
         _error(exc, json_output)
     if json_output or result["state"] != "ready":
         typer.echo(emit_json(result))
@@ -307,7 +309,7 @@ def archive_change(ctx: typer.Context, change: str, upstream: str | None = typer
         if plan["tasks"] is not None:
             typer.echo(f"Tasks remaining · {plan['tasks']['remaining']}")
         typer.echo(f"Apply the reviewed archive with --apply {result['sha256']}.")
-    if result["state"] == "check_upstream":
+    if result["state"] in {"check_upstream", "check_patch"}:
         raise typer.Exit(1)
 
 

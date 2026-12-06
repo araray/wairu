@@ -21,6 +21,7 @@ from wairu.plugins.patch_files import (
 )
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.patch_undo import PatchUndo
+from wairu.spec_archive_move import directory_identity, move_directory
 from wairu.specflow import BASELINES, SpecError, SpecSettings, resolve_project
 
 
@@ -72,7 +73,7 @@ def validate_with_openspec(cwd: Path, settings: SpecSettings, change: str | None
             "valid": result.returncode == 0, "upstream": upstream}
 
 
-def _change_files(project, item: Path) -> dict[str, str]:
+def _change_files(project, item: Path, *, directories=None) -> dict[str, str]:
     paths = [item]
     files = {}
     visited = 0
@@ -88,6 +89,8 @@ def _change_files(project, item: Path) -> dict[str, str]:
                     kind = entry.stat(follow_symlinks=False).st_mode
                     if stat.S_ISDIR(kind):
                         paths.append(source)
+                        if directories is not None:
+                            directories.append(source.relative_to(item).as_posix())
                     elif stat.S_ISREG(kind):
                         data = project.read(source)
                         if data is None:
@@ -98,9 +101,7 @@ def _change_files(project, item: Path) -> dict[str, str]:
     return files
 
 
-def archive(cwd: Path, settings: SpecSettings, change: str, *, executable: str | None = None,
-            skip_specs: bool = False, apply: str | None = None, timeout: int = 45) -> dict:
-    project = resolve_project(cwd, settings, "openspec")
+def _archive_basis(project, change, *, executable, skip_specs, timeout):
     item = project.select_item(change)
     if problems := project.compatibility(item)["unsupported"]:
         raise SpecError("unsupported_config", "Use the stock repository-local OpenSpec profile.",
@@ -127,41 +128,23 @@ def archive(cwd: Path, settings: SpecSettings, change: str, *, executable: str |
     command.extend(("--", item.name))
     with executable_path.open("rb") as program:
         program_revision = hashlib.file_digest(program, "sha256").hexdigest()
-    preview = {"root": str(project.root), "item": item.as_posix(), "argv": command,
-               "upstream_version": BASELINES["openspec"], "targets": targets,
-               "destination": destination.as_posix(), "program_revision": program_revision,
-               "change_files": _change_files(project, item),
-               "project_config": _digest(project.read(Path("openspec/config.yaml"))),
-               "tasks": project.inventory(item)["tasks"]}
-    revision = contract_digest(preview)
-    record = {"schema": "wairu.spec.archive/v1", "plan": preview, "sha256": revision}
-    if apply is None:
-        return {**record, "state": "ready"}
-    if apply != revision:
-        raise SpecError("revision_conflict", "The archive preview changed. Review it again.")
-    result = _invoke(command, project.root, timeout)
-    try:
-        payload = json.loads(result.stdout)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SpecError("delegate_unconfirmed", "Inspect current specs and archive state before retrying.") from exc
-    if not isinstance(payload, dict):
-        raise SpecError("delegate_unconfirmed", "Inspect current specs and archive state before retrying.")
-    return {**record, "state": "archived" if result.returncode == 0 and payload.get("archive") else "check_upstream",
-            "upstream": payload}
+    directories = []
+    files = _change_files(project, item, directories=directories)
+    return {"root": str(project.root), "item": item.as_posix(), "argv": command,
+            "upstream_version": BASELINES["openspec"], "targets": targets,
+            "destination": destination.as_posix(), "program_revision": program_revision,
+            "change_files": files, "change_dirs": sorted(directories),
+            "project_config": _digest(project.read(Path("openspec/config.yaml"))),
+            "tasks": project.inventory(item)["tasks"]}
 
 
-_SYNC_CATEGORY = "spec-sync"
-_SYNC_PREPARED = "spec.sync_prepared"
-_SYNC_SETTLED = "spec.sync_settled"
-
-
-def _sync_events(journal, workspace, stream):
+def _merge_events(journal, workspace, stream, category):
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             if db.execute("SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
-                          (workspace, _SYNC_CATEGORY, stream)).fetchone():
-                return list(journal.replay_in(db, workspace, _SYNC_CATEGORY, stream))
+                          (workspace, category, stream)).fetchone():
+                return list(journal.replay_in(db, workspace, category, stream))
     except (FileNotFoundError, UninitializedJournal):
         pass
     return []
@@ -202,21 +185,36 @@ def _load_sync_images(project, effects, images):
     return tuple(edits)
 
 
-def _check_sync_inputs(project, basis, effects):
-    if (_change_files(project, Path(basis["item"])) != basis["change_files"]
+def _check_merge_inputs(project, basis, effects, *, archive_plan=None):
+    item = Path(basis["item"])
+    observed = item
+    if archive_plan is not None:
+        destination = Path(basis["destination"])
+        if os.path.lexists(project.root / destination):
+            if os.path.lexists(project.root / item):
+                raise SpecError("archive_exists", f"{destination} already exists.")
+            observed = destination
+        with project._directory(observed) as (directory, handle):
+            if directory_identity(directory, handle) != archive_plan["change_identity"]:
+                raise SpecError("archive_path_changed", "The approved change directory was replaced.")
+    directories = []
+    observed_files = _change_files(project, observed, directories=directories)
+    files = {(item / Path(name).relative_to(observed)).as_posix(): digest for name, digest in observed_files.items()}
+    if (files != basis["change_files"] or ("change_dirs" in basis and sorted(directories) != basis["change_dirs"])
             or _digest(project.read(Path("openspec/config.yaml"))) != basis["project_config"]):
-        raise SpecError("revision_conflict", "The approved sync's change artifacts or configuration changed.")
+        raise SpecError("revision_conflict", "The approved change artifacts or configuration changed.")
     for name in basis["targets"].keys() - {effect["path"] for effect in effects}:
         if _digest(project.read(_sync_target(name))) != basis["targets"][name]:
             raise SpecError("revision_conflict", f"An unchanged canonical spec changed at {name}.")
+    return observed != item
 
 
-def _apply_sync(project, journal, stream, record, basis, edits, *, resume):
+def _apply_merge(project, journal, stream, record, basis, edits, *, mode, resume):
     plan = record["plan"]
     workspace = str(project.root)
 
     def save(sequence, kind, body):
-        journal.append(stream=stream, workspace=workspace, parent=plan["item"], category=_SYNC_CATEGORY,
+        journal.append(stream=stream, workspace=workspace, parent=plan["item"], category=f"spec-{mode}",
                        expected_tail=sequence, command=kind, kind=kind, body=body)
 
     def resolve(raw, *, write=True):
@@ -225,117 +223,187 @@ def _apply_sync(project, journal, stream, record, basis, edits, *, resume):
             raise SpecError("revision_conflict", f"The sync target changed at {raw}.")
         return target
 
-    def staged(images):
-        _check_sync_inputs(project, basis, plan["specs"])
-        if not resume:
-            save(0, _SYNC_PREPARED, {"record": record, "basis": basis, "images": _sync_images(images)})
+    def check():
+        return _check_merge_inputs(project, basis, plan["specs"], archive_plan=plan if mode == "archive" else None)
 
-    _check_sync_inputs(project, basis, plan["specs"])
+    def staged(images):
+        if check():
+            raise SpecError("archive_path_changed", "The change moved while staging the approved specs.")
+        if not resume:
+            save(0, f"spec.{mode}_prepared", {"record": record, "basis": basis, "images": _sync_images(images)})
+
+    def require_installed():
+        if any(row["state"] != "after" for row in inspect_patch_files(manifest, None, resolve)):
+            raise SpecError("archive_path_changed", "A canonical spec no longer matches the approved archive result.")
+
+    moved = check()
     paths = {edit.path for edit in edits}
-    for edit in edits:
-        if edit.before is None:
-            with open_canonical_directory(edit.path.parent, create=True):
-                pass
-    # A crash can leave matching stages before the preparation receipt.
-    # Clean those up without adopting any post-image on fresh admission.
-    if not resume:
-        inspect_patch_files([edit.receipt() for edit in edits], stream, resolve)
-    result = apply_prepared_files(edits, stream, resolve, Event(), on_staged=staged, resume=resume)
+    manifest = [edit.receipt() for edit in edits]
+    if moved:
+        if not resume:
+            raise SpecError("archive_path_changed", "The change moved before archive admission.")
+        rows = inspect_patch_files(manifest, stream, resolve)
+        if any(row["state"] != "after" for row in rows):
+            raise SpecError("archive_path_changed", "The archived change has a canonical spec outside the approved result.")
+        result = {"status": "applied", "files": rows}
+    else:
+        for edit in edits:
+            if edit.before is None:
+                with open_canonical_directory(edit.path.parent, create=True):
+                    pass
+        # A crash can leave stages before preparation. A new admission
+        # clears matching stages without adopting any live post-image.
+        if not resume:
+            inspect_patch_files(manifest, stream, resolve)
+        result = apply_prepared_files(edits, stream, resolve, Event(), on_staged=staged, resume=resume)
     if result["status"] != "applied":
         return {**record, **result, "state": "check_patch"}
-    _check_sync_inputs(project, basis, plan["specs"])
-    settled = {**result, "state": "synced"}
-    save(1, _SYNC_SETTLED, settled)
+    if mode == "archive" and not moved:
+        def check_before_move():
+            if check():
+                raise SpecError("archive_path_changed", "The approved change moved before archive publication.")
+            require_installed()
+
+        source = project.root / basis["item"]
+        destination = project.root / basis["destination"]
+        move_directory(source, destination, plan["change_identity"], check_before_move)
+        require_installed()
+    if check() != (mode == "archive"):
+        raise SpecError("archive_path_changed", "The approved archive destination could not be confirmed.")
+    settled = {**result, "state": "archived" if mode == "archive" else "synced"}
+    save(1, f"spec.{mode}_settled", settled)
     return {**record, **settled}
 
 
-def _resume_sync(project, journal, stream, saved, change, apply):
-    if len(saved) not in (1, 2) or saved[0]["kind"] != _SYNC_PREPARED:
-        raise SpecError("invalid_sync", "The retained sync has an invalid state.")
+def _resume_merge(project, journal, stream, saved, change, apply, mode, *, skip_specs):
+    if len(saved) not in (1, 2) or saved[0]["kind"] != f"spec.{mode}_prepared":
+        raise SpecError("invalid_merge", f"The retained {mode} has an invalid state.")
     body = saved[0]["body"]
     record, basis = body["record"], body["basis"]
     plan = record["plan"]
     if (record["sha256"] != apply or contract_digest(plan) != apply or plan["root"] != str(project.root)
             or plan["item"] != (Path("openspec/changes") / change).as_posix()
             or contract_digest(basis) != plan["archive_preview"]):
-        raise SpecError("invalid_sync", "This sync digest belongs to a different change or workspace.")
+        raise SpecError("invalid_merge", f"This {mode} digest belongs to a different change or workspace.")
+    if skip_specs and "--skip-specs" not in basis["argv"]:
+        raise SpecError("invalid_merge", "This archive digest includes canonical spec edits. Review a separate --skip-specs preview.")
     if len(saved) == 2:
-        if saved[1]["kind"] != _SYNC_SETTLED or saved[1]["body"].get("state") != "synced":
-            raise SpecError("invalid_sync", "The retained sync has an invalid settlement.")
+        state = "archived" if mode == "archive" else "synced"
+        if saved[1]["kind"] != f"spec.{mode}_settled" or saved[1]["body"].get("state") != state:
+            raise SpecError("invalid_merge", f"The retained {mode} has an invalid settlement.")
         return {**record, **saved[1]["body"]}
     edits = _load_sync_images(project, plan["specs"], body["images"])
-    return _apply_sync(project, journal, stream, record, basis, edits, resume=True)
+    return _apply_merge(project, journal, stream, record, basis, edits, mode=mode, resume=True)
 
 
-def _preview_sync(cwd, settings, change, *, executable, timeout):
-    baseline = archive(cwd, settings, change, executable=executable, timeout=timeout)
-    project = resolve_project(cwd, settings, "openspec")
-    snapshot = baseline["plan"]
-    stock_cli = snapshot["argv"][0]
+def _forecast_merge(project, snapshot, timeout):
     targets = snapshot["targets"]
     sources = {**snapshot["change_files"], **targets, "openspec/config.yaml": snapshot["project_config"]}
     before = {}
-    with TemporaryDirectory(prefix="wairu-spec-sync-") as temporary:
+    with TemporaryDirectory(prefix="wairu-spec-merge-") as temporary:
         private = Path(temporary)
+        (private / "openspec/specs").mkdir(parents=True)
+        item = private / snapshot["item"]
+        item.mkdir(parents=True)
+        for name in snapshot["change_dirs"]:
+            (item / name).mkdir(parents=True, exist_ok=True)
         for name, expected in sources.items():
             data = project.read(Path(name))
             if _digest(data) != expected:
-                raise SpecError("revision_conflict", f"Sync input changed at {name}.")
+                raise SpecError("revision_conflict", f"Merge input changed at {name}.")
             if data is not None:
                 target = private / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
             if name in targets:
                 before[name] = data
-        staged = archive(private, settings, change, executable=stock_cli, timeout=timeout)
-        forecast = archive(private, settings, change, executable=stock_cli, apply=staged["sha256"], timeout=timeout)
-        if forecast["state"] != "archived":
-            raise SpecError("sync_preview_failed", "OpenSpec refused the isolated merge. Run upstream validation on the change.")
-        staged_project = resolve_project(private, settings, "openspec")
+        with Path(snapshot["argv"][0]).open("rb") as program:
+            if hashlib.file_digest(program, "sha256").hexdigest() != snapshot["program_revision"]:
+                raise SpecError("revision_conflict", "The OpenSpec executable changed while preparing the merge.")
+        result = _invoke(snapshot["argv"], private, timeout)
+        try:
+            payload = json.loads(result.stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SpecError("delegate_unconfirmed", "OpenSpec returned no complete isolated merge result.") from exc
+        if result.returncode or not isinstance(payload, dict) or not payload.get("archive"):
+            raise SpecError("merge_preview_failed", "OpenSpec refused the isolated merge. Run upstream validation on the change.")
+        staged_project = resolve_project(private, project.settings, "openspec")
         after = {name: staged_project.read(Path(name)) for name in targets}
     paths = [name for name in targets if before[name] != after[name]]
     if len(paths) > MAX_FILES:
-        raise SpecError("item_limit", "This sync exceeds the native patch file-count limit.")
+        raise SpecError("item_limit", "This merge exceeds the native patch file-count limit.")
     if sum(len(before[name] or b"") + len(after[name] or b"") for name in paths) > MAX_BYTES:
-        raise SpecError("artifact_limit", "This sync exceeds the native patch byte limit.")
+        raise SpecError("artifact_limit", "This merge exceeds the native patch byte limit.")
     effects = [{"path": name, "before": _digest(before[name]), "after": _digest(after[name])} for name in sorted(paths)]
-    preview = {"root": str(project.root), "item": snapshot["item"], "archive_preview": baseline["sha256"],
+    return effects, before, after, payload
+
+
+def _preview_merge(project, change, *, executable, skip_specs, timeout, mode):
+    snapshot = _archive_basis(project, change, executable=executable, skip_specs=skip_specs, timeout=timeout)
+    effects, before, after, payload = _forecast_merge(project, snapshot, timeout)
+    preview = {"root": str(project.root), "item": snapshot["item"], "archive_preview": contract_digest(snapshot),
                "specs": effects}
-    revision = contract_digest(preview)
-    record = {"schema": "wairu.spec.sync/v1", "plan": preview, "sha256": revision}
+    if mode == "archive":
+        with project._directory(Path(snapshot["item"])) as (directory, handle):
+            identity = directory_identity(directory, handle)
+        preview = {**snapshot, **preview, "change_identity": identity}
+    record = {"schema": f"wairu.spec.{mode}/v1", "plan": preview, "sha256": contract_digest(preview)}
+    if mode == "archive":
+        upstream_archive = payload["archive"] if isinstance(payload["archive"], dict) else {}
+        destination = Path(snapshot["destination"])
+        record["upstream"] = {
+            "archive": {"archivedAs": destination.name, "change": change,
+                        "path": str(project.root / destination),
+                        "specsUpdated": upstream_archive.get("specsUpdated", bool(effects)) is True},
+            "root": {"path": str(project.root), "source": "nearest"},
+        }
     return record, snapshot, before, after
 
 
-def sync(cwd: Path, settings: SpecSettings, change: str, *, executable: str | None = None,
-         apply: str | None = None, timeout: int = 45) -> dict:
-    """Preview a stock merge or settle the retained approval in its original workspace."""
+def _merge(cwd, settings, change, *, executable, skip_specs, apply, timeout, mode):
+    project = resolve_project(cwd, settings, "openspec")
     if apply is None:
-        record, _, _, _ = _preview_sync(cwd, settings, change, executable=executable, timeout=timeout)
+        record, _, _, _ = _preview_merge(project, change, executable=executable, skip_specs=skip_specs,
+                                         timeout=timeout, mode=mode)
         return {**record, "state": "ready"}
     if not re.fullmatch(r"[0-9a-f]{64}", apply):
-        raise SpecError("invalid_sync", "Use the exact SHA-256 from the sync preview.")
-    project = resolve_project(cwd, settings, "openspec")
+        raise SpecError("invalid_merge", f"Use the exact SHA-256 from the {mode} preview.")
     journal = default_journal()
     workspace = str(project.root)
-    stream = contract_digest({"spec_sync": apply})[:32]
+    category = f"spec-{mode}"
+    stream = contract_digest({f"spec_{mode}": apply})[:32]
     forecast = None
-    if not _sync_events(journal, workspace, stream):
-        forecast = _preview_sync(cwd, settings, change, executable=executable, timeout=timeout)
+    if not _merge_events(journal, workspace, stream, category):
+        forecast = _preview_merge(project, change, executable=executable, skip_specs=skip_specs,
+                                  timeout=timeout, mode=mode)
     with PatchUndo(journal, project.root).claim():
-        if saved := _sync_events(journal, workspace, stream):
-            return _resume_sync(project, journal, stream, saved, change, apply)
+        if saved := _merge_events(journal, workspace, stream, category):
+            return _resume_merge(project, journal, stream, saved, change, apply, mode, skip_specs=skip_specs)
         if forecast is None:
-            raise SpecError("invalid_sync", "The retained sync is no longer available in this workspace.")
+            raise SpecError("invalid_merge", f"The retained {mode} is no longer available in this workspace.")
         record, basis, before, after = forecast
         if apply != record["sha256"]:
-            raise SpecError("revision_conflict", "The sync preview changed. Review it again.")
+            raise SpecError("revision_conflict", f"The {mode} preview changed. Review it again.")
         edits = []
         for effect in record["plan"]["specs"]:
             name = effect["path"]
             path = project.root / _sync_target(name)
-            mode = stat.S_IMODE(path.stat(follow_symlinks=False).st_mode) if before[name] is not None else None
-            edits.append(PreparedFile(path, before[name], after[name], mode))
-        return _apply_sync(project, journal, stream, record, basis, tuple(edits), resume=False)
+            original_mode = stat.S_IMODE(path.stat(follow_symlinks=False).st_mode) if before[name] is not None else None
+            edits.append(PreparedFile(path, before[name], after[name], original_mode))
+        return _apply_merge(project, journal, stream, record, basis, tuple(edits), mode=mode, resume=False)
+
+
+def sync(cwd: Path, settings: SpecSettings, change: str, *, executable: str | None = None,
+         apply: str | None = None, timeout: int = 45) -> dict:
+    """Preview a stock merge or settle the original sync approval."""
+    return _merge(cwd, settings, change, executable=executable, skip_specs=False, apply=apply, timeout=timeout, mode="sync")
+
+
+def archive(cwd: Path, settings: SpecSettings, change: str, *, executable: str | None = None,
+            skip_specs: bool = False, apply: str | None = None, timeout: int = 45) -> dict:
+    """Publish an approved stock merge followed by a recoverable archive move."""
+    return _merge(cwd, settings, change, executable=executable, skip_specs=skip_specs, apply=apply,
+                  timeout=timeout, mode="archive")
 
 
 def bulk_archive(cwd: Path, settings: SpecSettings, changes: list[str], *, executable: str | None = None,
