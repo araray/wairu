@@ -1,6 +1,7 @@
 """Use a recorded plan, a recovered coordinator draft, and the live swarm board."""
 
 import json
+import select
 import sys
 import threading
 import time
@@ -72,6 +73,7 @@ def test_spec_board_imports_exact_tasks_and_runs_the_native_worker_claim_loop(tm
                 if (view := reply("list")) is None:
                     return "list", "team_task_list", {"id": key}
                 task = view["task"]
+                assert "/" in view["worker_id"]
                 assert task["spec_task"]["task"]["id"] == ("1.1" if first else "1.2")
                 if not first:
                     assert task["blocked_by"] == ["1-1"] and not task["ready"]
@@ -82,6 +84,7 @@ def test_spec_board_imports_exact_tasks_and_runs_the_native_worker_claim_loop(tm
                     return "claim", "team_task_update", {"id": key, "action": "claim", "expected_revision": 1}
                 if reply("submit") is None:
                     assert claimed["task"]["state"] == "claimed"
+                    assert claimed["task"]["owner"]["worker_id"] == view["worker_id"]
                     return "submit", "team_task_update", {"id": key, "action": "submit", "expected_revision": 2,
                                                           "report": "The proposal requires degraded status on timeout."}
                 return "Inspection submitted. GOAL_COMPLETE"
@@ -152,6 +155,7 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
     from replacement_interactive import Peer
+    from wairu.sessions.coding_receipts import pending_interactive_in
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -165,6 +169,22 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
     ]
     restored = []
     worker_views = []
+
+    def drain_turn(peer):
+        deadline = time.monotonic() + 18
+        while True:
+            with journal.transaction() as db:
+                if pending_interactive_in(db, str(workspace), parent) is None:
+                    return
+            assert peer.process.poll() is None and time.monotonic() < deadline
+            if select.select([peer.output], [], [], 0.05)[0]:
+                peer.read("the recorded turn closing")
+
+    def slash(peer, raw, marker):
+        peer.send(raw)
+        if peer.terminal(marker, b"Enter runs it") != marker:
+            peer.send(b"\r")
+            peer.terminal(marker)
 
     class Script:
         def __init__(self):
@@ -267,18 +287,25 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
             peer.terminal(b"Plan mode is active.")
             peer.send(b"Plan the scoped work.\r")
             peer.terminal(b"Plan ready for review.")
+            drain_turn(peer)
             plan = read_plan(journal, str(workspace), parent)
             peer.send(f"/plan accept {plan['revision']} {plan['digest']}\r".encode())
             deadline = time.monotonic() + 15
+            kept = False
             while read_plan(journal, str(workspace), parent)["state"] != "accepted":
                 assert peer.process.poll() is None and time.monotonic() < deadline
-                time.sleep(0.03)
+                if select.select([peer.output], [], [], 0.05)[0]:
+                    peer.read("the recorded plan acceptance")
+                if not kept and b"Enter runs it" in peer.buffer:
+                    peer.send(b"\r")
+                    kept = True
             script.stage = "original"
             peer.send(b"Propose the tasks from the reviewed plan.\r")
             deadline = time.monotonic() + 26
             while not (workspace / "draft-committed").exists():
                 assert peer.process.poll() is None and time.monotonic() < deadline
-                time.sleep(0.04)
+                if select.select([peer.output], [], [], 0.05)[0]:
+                    peer.read("the journaled coordinator draft")
             peer.kill()
 
         [draft] = list_proposals(*scope)["proposals"]
@@ -292,13 +319,13 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
                   tmp_path / "review.log") as peer:
             peer.terminal(b"Original graph awaiting review.")
             assert restored[0]["id"] == draft["id"] and restored[0]["digest"] == draft["digest"]
-            peer.send(on)
-            peer.terminal(b"Local swarm on.")
+            drain_turn(peer)
+            slash(peer, on, b"Local swarm on.")
             script.stage = "fresh"
             peer.send(b"Refresh the proposed tasks on the current board.\r")
             peer.terminal(b"Fresh graph awaiting review.")
-            peer.send(f"/swarm board {board}\r".encode())
-            peer.terminal(b"Swarm tasks")
+            drain_turn(peer)
+            slash(peer, f"/swarm board {board}\r".encode(), b"Swarm tasks")
             peer.send(b"p")
             peer.terminal(b"Task proposals")
             peer.send(b"\r")
@@ -313,6 +340,7 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
             peer.terminal(b"The inspection was offered.")
+            drain_turn(peer)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 

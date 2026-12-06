@@ -399,6 +399,7 @@ def _worker_list(head, tasks, arguments, worker_id):
         or ("ready" in arguments and type(arguments["ready"]) is not bool)
         or ("id" in arguments and "ready" in arguments)):
         raise ValueError("Use an optional task ID or readiness filter")
+    head = {**head, "worker_id": worker_id}
     if "id" in arguments:
         key = arguments["id"]
         if not isinstance(key, str) or key not in tasks:
