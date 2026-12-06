@@ -254,6 +254,7 @@ def print_command(
     allow_questions: bool = False,
     key_from_dotenv: tuple[Path, str] | None = None,
     retry_provider_at: int | None = None,
+    spec_workflow_scope: dict | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -289,6 +290,9 @@ def print_command(
         return EXIT_FATAL
     if output_format == "jsonl" and stream is None:
         print("Error: JSONL requires a headless stream writer", file=sys.stderr)
+        return EXIT_FATAL
+    if spec_workflow_scope is not None and not record_turn:
+        print("Error: Spec workflows need a recorded Lite turn.", file=sys.stderr)
         return EXIT_FATAL
     if preview_context and (resume_turn is not None or trace_file is not None):
         print("Error: --preview-context requires a new --print prompt without --trace-file", file=sys.stderr)
@@ -702,6 +706,7 @@ def print_command(
         with receipts.coordinate() if receipts else nullcontext():
             if receipts and resume_turn is not None:
                 receipts.load()
+                spec_workflow_scope = receipts.opened.get("spec_workflow_scope")
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 headless_cancellation = receipts.cancellation_enabled
@@ -854,6 +859,7 @@ def print_command(
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
+                    **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
@@ -935,6 +941,7 @@ def print_command(
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,
+                        **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                         **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
                         **({"workspace_instructions": workspace_instructions} if workspace_instructions else {}),
                         **({"program_profile_version": profile_version} if program_opt_in else {}),
@@ -1442,6 +1449,12 @@ async def _run_headless(
         prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None
         native_tools = native_tool_feedback_supported(llmcore, tool_role)
         tools_for_prompt = [] if native_tools and not max_tool_rounds else tools
+        workflow_scope = receipts.opened.get("spec_workflow_scope") if receipts else None
+        if workflow_scope is not None:
+            from wairu.spec_scope import scope_tool_allowed
+
+            tools_for_prompt = [definition for definition in tools_for_prompt
+                                if scope_tool_allowed(workflow_scope, definition.name)]
         if tool_catalog_permission is not None:
             tools_for_prompt = [td for td in tools_for_prompt
                                 if (persona_tool_allow is None or td.name in persona_tool_allow)
@@ -1529,7 +1542,8 @@ async def _run_headless(
                 await asyncio.to_thread(swarm_source.restore_recorded_scope, swarm_scope)
                 dispatcher.add_source(swarm_source)
             admit_tasks = receipts is not None and receipts.headless_task_profile and receipts.headless_prompt is None
-            task_policy = dispatcher.recorded_task_policy() if admit_tasks and max_tool_rounds else None
+            task_policy = (dispatcher.recorded_task_policy()
+                           if admit_tasks and max_tool_rounds and workflow_scope is None else None)
             if draft_context is not None and saved_prompt is not None:
                 from wairu.cli.context_preview import capture_opening_draft
 

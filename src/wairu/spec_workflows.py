@@ -1,0 +1,146 @@
+"""Map upstream workflow names to Wairu's ordinary authoring turns."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+
+from wairu.specflow import SpecError, SpecSettings, emit_json, resolve_project
+
+_SLUG = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+
+
+@dataclass(frozen=True)
+class Workflow:
+    framework: str
+    action: str
+    skill: str
+    scope: str
+    guidance: str
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        if self.framework == "openspec":
+            return f"opsx:{self.action}", f"opsx-{self.action}", self.skill
+        return f"speckit.{self.action}", self.skill
+
+
+_OPEN_SPEC = (
+    ("explore", "explore", "project_review", "Explore the problem using existing specifications. Present options and open questions."),
+    ("new", "new-change", "create", "Create the change scaffold and its .openspec.yaml metadata using the admitted stock schema."),
+    ("propose", "propose", "create", "Create the change metadata, proposal, delta specifications, design, and task list. Stop at the plan."),
+    ("continue", "continue-change", "artifact", "Author the next ready missing artifact in the stock dependency order."),
+    ("ff", "ff-change", "artifact", "Author the remaining planning artifacts in dependency order."),
+    ("apply", "apply-change", "implementation", "Work through the selected tasks. Check off each task after its implementation is verified."),
+    ("update", "update-change", "artifact", "Update the existing change's planning artifacts and reconcile them against the request."),
+    ("verify", "verify-change", "project_review", "Review the implementation against the requirements, design, and tasks. Cite exact findings."),
+    ("sync", "sync-specs", "transaction", "Merge change deltas into the canonical specifications."),
+    ("archive", "archive-change", "transaction", "Apply a reviewed delta merge and archive the change."),
+    ("bulk-archive", "bulk-archive-change", "transaction", "Review overlapping changes before applying any archive."),
+    ("onboard", "onboard", "project_review", "Explain the stock workflow with the existing projects and changes as examples."),
+)
+_SPEC_KIT = (
+    ("constitution", "constitution", "constitution", "Author the project constitution, retaining deliberately chosen principles."),
+    ("specify", "specify", "create", "Write a testable feature specification at the selected path. Record the feature_directory selector and preserve other JSON keys."),
+    ("clarify", "clarify", "artifact", "Identify ambiguities and use native questions for decisions. Record only answers the user supplies."),
+    ("plan", "plan", "artifact", "Use the specification and constitution to write the plan and applicable design artifacts."),
+    ("checklist", "checklist", "artifact", "Author a feature-specific requirements-quality checklist."),
+    ("tasks", "tasks", "artifact", "Translate the accepted plan into testable ordered tasks. Preserve existing completed task evidence."),
+    ("analyze", "analyze", "project_review", "Review specification, plan, and tasks for gaps, conflicts, and constitution violations. Cite evidence."),
+    ("implement", "implement", "implementation", "Implement the selected tasks and check off only verified outcomes."),
+    ("converge", "converge", "artifact", "Assess the implementation and add evidence-backed remaining tasks without marking unfinished work complete."),
+)
+WORKFLOWS = tuple(
+    Workflow(framework, action, f"{framework}-{skill}", scope, guidance)
+    for framework, definitions in (("openspec", _OPEN_SPEC), ("speckit", _SPEC_KIT))
+    for action, skill, scope, guidance in definitions
+)
+
+
+def workflow_for(framework: str, action: str | None = None) -> Workflow:
+    for workflow in WORKFLOWS:
+        if action is None:
+            if framework.lstrip("/") in workflow.names:
+                return workflow
+        elif (framework, action) == (workflow.framework, workflow.action):
+            return workflow
+    raise SpecError("unknown_action", "Choose a supported OpenSpec or Spec Kit workflow.",
+                    candidates=[workflow.names[0] for workflow in WORKFLOWS])
+
+
+def _slug(value: str) -> str:
+    name = "-".join(re.findall(r"[a-z0-9]+", value.lower())[:8])
+    if not _SLUG.fullmatch(name):
+        raise SpecError("invalid_item", "Choose a lower-case, hyphenated item name beginning with a letter.")
+    return name
+
+
+def _new_item(project, selector: str | None, request: str) -> Path:
+    if not selector and not request.strip():
+        raise SpecError("missing_request", "Supply a change or feature description.")
+    paths = project.item_paths()
+    if project.framework == "openspec":
+        name = selector if selector is not None else _slug(request)
+        if not _SLUG.fullmatch(name):
+            raise SpecError("invalid_item", "Use a lower-case, hyphenated change name.")
+        item = Path("openspec/changes") / name
+    elif selector:
+        if not re.fullmatch(r"[0-9]{3,}-[a-z0-9]+(?:-[a-z0-9]+)*", selector):
+            raise SpecError("invalid_item", "Use a numbered feature name such as 004-status-export.")
+        item = Path("specs") / selector
+    else:
+        numbers = (int(path.name.split("-", 1)[0]) for path in paths
+                   if re.match(r"^[0-9]{3,}-", path.name))
+        item = Path("specs") / f"{max(numbers, default=0) + 1:03d}-{_slug(request)}"
+    if item in paths or (project.root / item).exists() or (project.root / item).is_symlink():
+        raise SpecError("item_exists", f"{item.as_posix()} already exists. Select its update or planning action.")
+    return item
+
+
+def prepare(cwd: Path, settings: SpecSettings, workflow: Workflow, request: str, *,
+            selector: str | None = None) -> dict:
+    project = resolve_project(cwd, settings, workflow.framework)
+    if workflow.scope == "create":
+        item = _new_item(project, selector, request)
+    elif ((workflow.framework == "openspec" and workflow.action in {"explore", "onboard", "bulk-archive"})
+          or workflow.scope == "constitution") and selector is None:
+        item = None
+    else:
+        item = project.select_item(selector)
+    compatibility = project.compatibility(item)
+    inventory = project.inventory(item) if item and workflow.scope != "create" else None
+    if inventory and inventory["issues"]:
+        raise SpecError("unresolved_artifact", "Resolve the selected item's artifact diagnostics before running it.")
+    sources = inventory["artifacts"] if inventory else []
+    if workflow.framework == "speckit":
+        extra = [".specify/memory/constitution.md"]
+        template = {"specify": "spec", "plan": "plan", "tasks": "tasks", "checklist": "checklist",
+                    "constitution": "constitution"}.get(workflow.action)
+        if template:
+            extra.append(f".specify/templates/{template}-template.md")
+    else:
+        extra = ["openspec/config.yaml"]
+    for name in extra:
+        if (data := project.read(Path(name))) is not None:
+            sources = [*sources, {"path": name, "bytes": len(data), "sha256": sha256(data).hexdigest()}]
+    ready = workflow.scope != "transaction" and not compatibility["unsupported"]
+    return {"schema": "wairu.spec.context/v1", "framework": workflow.framework, "action": workflow.action,
+            "root": str(project.root), "item": item.as_posix() if item else None,
+            "purpose": workflow.scope, "ready": ready, "sources": sources, "request": request,
+            "unsupported": compatibility["unsupported"]}
+
+
+def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:
+    if not admission["ready"]:
+        explanation = ("This workflow needs an exact, approved delta-merge or archive implementation."
+                       if workflow.scope == "transaction" else
+                       "Use the stock repository-local project profile or resolve the unsupported configuration.")
+        raise SpecError("unsupported_action", explanation, candidates=admission["unsupported"])
+    if runtime is None:
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+
+        runtime = bundled_runtime()
+    return runtime.render("wairu/spec/workflow", operation=workflow.names[0], guidance=workflow.guidance,
+                          context=emit_json(admission))

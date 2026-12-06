@@ -207,6 +207,7 @@ from wairu.sessions.source_read_advice import (
     source_read_calls,
 )
 from wairu.sessions.shell_grants import ShellGrantExpired, require_current_shell_grant
+from wairu.spec_scope import scoped_spec_turn, spec_call_error, spec_tool_allowed
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
     ShellOutputSpill,
@@ -2531,7 +2532,7 @@ class ToolDispatcher:
 
     def _is_tool_allowed(self, tool_name: str) -> bool:
         """Whether ``tool_name`` is permitted by the active allowlist (F7)."""
-        return self._tool_allowlist is None or tool_name in self._tool_allowlist
+        return spec_tool_allowed(tool_name) and (self._tool_allowlist is None or tool_name in self._tool_allowlist)
 
     def _tool_is_advertisable(self, definition) -> bool:
         return self._is_tool_allowed(definition.name) and (
@@ -3215,6 +3216,7 @@ class ToolDispatcher:
         host = await self._program_host(workspace, entries)
         return await enroll_program_profile(host) if host else None
 
+    @scoped_spec_turn
     async def run_turn(
         self,
         message: str,
@@ -3238,6 +3240,7 @@ class ToolDispatcher:
         response_schema: ResponseSchema | None = None,
         response_repair_instruction: str = "",
         request_guidance: str | None = None,
+        spec_workflow_scope: dict | None = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -6824,6 +6827,11 @@ class ToolDispatcher:
                 blocked = f"Tool {name!r} requires approval unavailable in this headless run"
             elif advertised_names is not None and name not in advertised_names:
                 blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
+            else:
+                blocked = spec_call_error(
+                    name, call["arguments"], workspace=receipts.workspace if receipts is not None else Path.cwd(),
+                    local=tool_source is None,
+                )
             if blocked:
                 logger.warning("%s", blocked)
                 if recorder:

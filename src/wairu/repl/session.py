@@ -940,7 +940,7 @@ class REPLSession:
         return True
 
     async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
-                    draft_images=None, model_prompt: str | None = None) -> bool:
+                    draft_images=None, model_prompt: str | None = None, spec_workflow_scope: dict | None = None) -> bool:
         """
         Send a message through the cognitive cycle.
 
@@ -1024,6 +1024,7 @@ class REPLSession:
                     **({"swarm_task": True} if swarm_task else {}),
                     **({"draft_images": draft_images} if draft_images else {}),
                     **({"model_prompt": model_prompt} if model_prompt is not None else {}),
+                    **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"listed_effort": listed_effort} if self.reasoning_effort is not None else {}),
                 )
 
@@ -1954,7 +1955,7 @@ class REPLSession:
 
     async def _open_recorded_turn(
         self, display_prompt, prompt, system_prompt, options, *, history, submission=None, memory_recall=None,
-        swarm_task=False, staged_images=(),
+        swarm_task=False, staged_images=(), spec_workflow_scope=None,
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
@@ -2047,9 +2048,10 @@ class REPLSession:
                     compaction = {**compaction, "summary_budget": self._recorded_budget}
             if swarm_task and not planning:
                 capture.enter_context(self._one_turn_swarm(spending))
-            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
+            scoped_spec = spec_workflow_scope is not None
+            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning and not scoped_spec else None
             council = getattr(self, "_agent_council", None)
-            private_council_scope = council.recorded_scope() if council is not None and not planning else None
+            private_council_scope = council.recorded_scope() if council is not None and not planning and not scoped_spec else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
             offload = not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol"))
@@ -2079,8 +2081,8 @@ class REPLSession:
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
             editor_reader = self._tool_dispatcher.editor_reader_admission(receipts.workspace) if editor_guard else None
             editor_patch = self._tool_dispatcher.editor_patch_admission(receipts.workspace) if editor_guard and not planning else None
-            program_profile = None if planning else await self._tool_dispatcher.program_admission(receipts.workspace)
-            task_policy = None if planning else self._tool_dispatcher.recorded_task_policy()
+            program_profile = None if planning or scoped_spec else await self._tool_dispatcher.program_admission(receipts.workspace)
+            task_policy = None if planning or scoped_spec else self._tool_dispatcher.recorded_task_policy()
             steering = {}
             attached = self.accepts_attached_prompts
             if (
@@ -2107,6 +2109,7 @@ class REPLSession:
                 persona=self._active_persona.name if self._active_persona else None,
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
+                **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                 **response_fields,
                 **({"llmcore_bootstrap": bootstrap} if valid_llmcore_bootstrap(bootstrap) else {}),
                 **({"interactive_key_route": key_route} if key_route is not None else {}),
@@ -2708,6 +2711,7 @@ class REPLSession:
     async def _run_cognitive_cycle(
         self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None, swarm_task=False,
         draft_images=None, listed_effort: bool | None = None, model_prompt: str | None = None,
+        spec_workflow_scope: dict | None = None,
     ) -> str:
         """
         Run one iteration of the cognitive cycle.
@@ -2753,7 +2757,7 @@ class REPLSession:
 
             listed_effort = await check_selected_effort(self) if route is None else False
         darwin_response = None
-        if not self._record_coding_turns and not draft_images:
+        if not self._record_coding_turns and not draft_images and spec_workflow_scope is None:
             darwin_response = await self._maybe_run_darwin_turn(task, route=route, listed_effort=listed_effort)
         if darwin_response is not None:
             if isinstance(darwin_response, _UnavailableReply):
@@ -2845,12 +2849,15 @@ class REPLSession:
                         **({"memory_recall": recall} if recall else {}),
                         **({"swarm_task": True} if swarm_task else {}),
                         **({"staged_images": images} if classic_images else {}),
+                        **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     )
                 if recall:
                     from wairu.sessions.memory_recall import bind_recall
 
                     self._last_memory_recall = bind_recall(*recall, prompt=message, system_prompt=system_prompt)
                 with self._one_turn_swarm() if swarm_task else nullcontext():
+                    if spec_workflow_scope is not None:
+                        run_kwargs["spec_workflow_scope"] = spec_workflow_scope
                     turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs, **handoff_options)
                 if classic_images:
                     self.release_staged_images(images)

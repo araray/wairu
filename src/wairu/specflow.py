@@ -13,7 +13,11 @@ from pathlib import Path
 
 import yaml
 
-from wairu.workspace_instructions import instruction_scope, open_directory_chain, read_regular_prefix
+from wairu.workspace_instructions import (
+    instruction_scope,
+    open_directory_chain,
+    read_regular_prefix,
+)
 
 FRAMEWORKS = ("openspec", "speckit")
 BASELINES = {"openspec": "2.3.0", "speckit": "1.4.8"}
@@ -177,8 +181,8 @@ class SpecProject:
         project = self.metadata(Path("openspec/config.yaml"))
         local = self.metadata(item / ".openspec.yaml") if item else {}
         schema = local.get("schema", project.get("schema", "spec-driven"))
-        unsupported = [f"openspec/config.yaml#{key}" for key in ("store", "actions", "planningHome") if project.get(key)]
-        if schema != "spec-driven":
+        unsupported = [f"openspec/config.yaml#{key}" for key in ("store", "lifecycle", "planningHome") if project.get(key)]
+        if schema != "spec-driven" or self.read(Path("openspec/schemas/spec-driven/schema.yaml")) is not None:
             unsupported.append("schema")
         return {"baseline": BASELINES[self.framework], "version": None,
                 "schema_name": schema if isinstance(schema, str) else None, "unsupported": unsupported}
@@ -294,6 +298,27 @@ def inspect_item(cwd: Path, settings: SpecSettings, framework: str, selector: st
     path = project.select_item(selector, archived=archived)
     return {"schema": "wairu.spec.item/v1", "framework": framework, "root": str(project.root),
             "active_item": path.as_posix(), "items": [project.inventory(path)]}
+
+
+def initialize(cwd: Path, settings: SpecSettings, framework: str) -> dict:
+    """Create the stock workflow marker with the existing revision guard."""
+    from wairu.plugins.patch_files import StalePatchTarget, write_revision
+
+    root = cwd.resolve(strict=True)
+    snapshot = discover(root, settings, framework)
+    existing = next((project for project in snapshot if project.root == root), None)
+    markers = {
+        "openspec": ("openspec/config.yaml", "schema: spec-driven\n"),
+        "speckit": (".specify/memory/constitution.md", "# Project Constitution\n\n## Principles\n"),
+    }
+    if existing is not None:
+        return {"schema": "wairu.spec.init/v1", "framework": framework, "root": str(root), "created": []}
+    name, content = markers[framework]
+    try:
+        write_revision(root / name, content.encode("utf-8"), "absent", create_parents=True)
+    except StalePatchTarget as exc:
+        raise SpecError("revision_conflict", f"Recheck {name} before initializing the project.") from exc
+    return {"schema": "wairu.spec.init/v1", "framework": framework, "root": str(root), "created": [name]}
 
 
 def emit_json(data: dict) -> str:

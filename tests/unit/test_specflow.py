@@ -1,11 +1,16 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
 
 from wairu.cli.commands.spec import app
-from wairu.specflow import SpecError, SpecSettings, inspect_item, status, task_counts
+from wairu.repl.commands import REPLCommandHandler
+from wairu.spec_scope import scope_for_admission, scoped_spec_turn, spec_call_error
+from wairu.spec_workflows import WORKFLOWS, prepare, workflow_for, workflow_prompt
+from wairu.specflow import SpecError, SpecSettings, initialize, inspect_item, status, task_counts
 
 
 def write(root: Path, path: str, text: str) -> None:
@@ -74,3 +79,74 @@ def test_task_counts_skip_fenced_examples():
     assert task_counts("- [x] Done\n~~~markdown\n- [ ] Example\n~~~\n- [ ] Remaining") == {
         "total": 2, "completed": 1, "remaining": 1,
     }
+
+
+def test_native_initialization_preserves_an_existing_project(tmp_path):
+    for framework in ("openspec", "speckit"):
+        created = initialize(tmp_path, SpecSettings(), framework)["created"]
+        assert len(created) == 1
+        marker = tmp_path / created[0]
+        original = marker.read_bytes()
+        assert initialize(tmp_path, SpecSettings(), framework)["created"] == []
+        assert marker.read_bytes() == original
+
+
+def test_stock_workflow_resolves_and_renders_without_mutating(tmp_path):
+    write(tmp_path, "openspec/config.yaml", "schema: spec-driven\n")
+    workflow = workflow_for("opsx:propose")
+    assert workflow is workflow_for("openspec-propose")
+    context = prepare(tmp_path, SpecSettings(), workflow, "Show service health")
+    assert context["item"] == "openspec/changes/show-service-health"
+    assert context["sources"][0]["path"] == "openspec/config.yaml"
+    assert len(context["sources"][0]["sha256"]) == 64
+    assert "/opsx:propose" in workflow_prompt(workflow, context)
+    assert not (tmp_path / context["item"]).exists()
+    assert len(WORKFLOWS) == 21
+
+
+@pytest.mark.asyncio
+async def test_classic_and_avui_registry_share_spec_aliases(tmp_path, monkeypatch):
+    write(tmp_path, ".specify/feature.json", '{"feature_directory":"specs/001-first"}\n')
+    write(tmp_path, "specs/001-first/spec.md", "# Feature\n")
+    monkeypatch.delenv("SPECIFY_FEATURE_DIRECTORY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    session = SimpleNamespace(_config={}, _chat=AsyncMock())
+    commands = REPLCommandHandler(session)
+    assert any(name == "/speckit.plan" for name, _ in commands.registry.complete("/speckit.p"))
+    await commands.handle("/speckit-plan Use local storage")
+    session._chat.assert_awaited_once()
+    _, handoff = session._chat.await_args
+    assert '"item": "specs/001-first"' in handoff["model_prompt"]
+    assert "Use local storage" in handoff["model_prompt"]
+
+
+def test_headless_spec_run_reuses_the_recorded_lite_entry(tmp_path, monkeypatch):
+    write(tmp_path, "openspec/config.yaml", "schema: spec-driven\n")
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def run_coding_turn(prompt, **options):
+        calls.append((prompt, options))
+        return 0
+
+    monkeypatch.setattr("wairu.cli.commands.print_cmd.print_command", run_coding_turn)
+    result = CliRunner().invoke(app, ["run", "openspec", "propose", "Add status", "--route", "local"])
+    assert result.exit_code == 0, result.output
+    [(prompt, options)] = calls
+    assert "/opsx:propose" in prompt and "openspec/changes/add-status" in prompt
+    assert options["record_turn"] and options["engine"] == "lite" and options["route"] == "local"
+
+
+@pytest.mark.asyncio
+async def test_spec_scope_accepts_the_actual_revision_format(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    admission = {"framework": "speckit", "item": "specs/001-first", "purpose": "artifact", "root": str(tmp_path)}
+
+    @scoped_spec_turn
+    async def edit(_dispatcher, *, spec_workflow_scope):
+        return spec_call_error(
+            "patch_file", {"path": "specs/001-first/plan.md", "expected_revision": "sha256:" + "3" * 64},
+            workspace=tmp_path,
+        )
+
+    assert await edit(None, spec_workflow_scope=scope_for_admission(admission)) is None

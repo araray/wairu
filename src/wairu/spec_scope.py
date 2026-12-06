@@ -1,0 +1,113 @@
+"""The filesystem and tool scope recorded for a spec-driven Lite turn."""
+
+import re
+from contextvars import ContextVar
+from functools import wraps
+from pathlib import Path
+
+READ_TOOLS = frozenset({"list_dir", "glob", "grep", "read_file", "read_file_lines"})
+WRITE_TOOLS = frozenset({"patch_file", "edit_file", "patch_files", "write_file"})
+_SCOPE = ContextVar("wairu_spec_scope", default=None)
+_REVISION = re.compile(r"sha256:[a-f0-9]{64}|absent")
+
+
+def scope_for_admission(admission: dict) -> dict:
+    framework = admission["framework"]
+    item = admission["item"]
+    purpose = admission["purpose"]
+    files, directories = [], []
+    if purpose == "constitution":
+        files.append(".specify/memory/constitution.md")
+    elif purpose in {"create", "artifact"}:
+        directories.append(item)
+        if purpose == "create" and framework == "speckit":
+            files.append(".specify/feature.json")
+    elif purpose == "implementation":
+        directories.append(".")
+    return {"version": 1, "root": admission["root"], "files": files, "directories": directories}
+
+
+def validate_spec_scope(scope: dict, workspace: str | Path) -> None:
+    if (not isinstance(scope, dict) or scope.keys() != {"version", "root", "files", "directories"}
+            or type(scope["version"]) is not int or scope["version"] != 1
+            or not isinstance(scope["root"], str) or not Path(scope["root"]).is_absolute()):
+        raise ValueError("Invalid recorded spec workflow scope.")
+    root = Path(scope["root"])
+    if root.resolve() != root or not Path(workspace).resolve().is_relative_to(root):
+        raise ValueError("The recorded spec workflow root has changed.")
+    for kind in ("files", "directories"):
+        paths = scope[kind]
+        if (not isinstance(paths, list) or len(paths) > 8
+                or any(not isinstance(value, str) or not value or Path(value).is_absolute()
+                       or ".." in Path(value).parts for value in paths)):
+            raise ValueError("Invalid recorded spec workflow paths.")
+
+
+def scoped_spec_turn(function):
+    @wraps(function)
+    async def run(dispatcher, *args, **kwargs):
+        receipts = kwargs.get("receipts")
+        scope = kwargs.get("spec_workflow_scope")
+        if receipts is not None:
+            saved = receipts.opened.get("spec_workflow_scope")
+            if scope is not None and scope != saved:
+                raise ValueError("The spec workflow scope differs from the recorded turn.")
+            scope = saved
+        if scope is not None:
+            validate_spec_scope(scope, receipts.workspace if receipts is not None else Path.cwd())
+        token = _SCOPE.set(scope)
+        try:
+            return await function(dispatcher, *args, **kwargs)
+        finally:
+            _SCOPE.reset(token)
+
+    return run
+
+
+def spec_tool_allowed(name: str) -> bool:
+    return scope_tool_allowed(_SCOPE.get(), name)
+
+
+def scope_tool_allowed(scope: dict | None, name: str) -> bool:
+    return scope is None or name in READ_TOOLS or (bool(scope["files"] or scope["directories"]) and name in WRITE_TOOLS)
+
+
+def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local: bool = True) -> str | None:
+    scope = _SCOPE.get()
+    if scope is None:
+        return None
+    if not local:
+        return "Use Wairu's local file tools in a spec workflow."
+    root = Path(scope["root"])
+    write = name in WRITE_TOOLS
+    if name == "patch_files":
+        files = arguments.get("files")
+        if not isinstance(files, list) or any(
+            not isinstance(file, dict) or "delete" in file or "move_to" in file for file in files
+        ):
+            return "Spec workflow patches support only file creation and editing."
+        paths = [file.get("path") for file in files]
+    else:
+        paths = [arguments.get("path", ".")]
+        if write and (not isinstance(arguments.get("expected_revision"), str)
+                      or not _REVISION.fullmatch(arguments["expected_revision"])):
+            return "Read the current file revision or specify absent when creating a file."
+    for raw in paths:
+        if not isinstance(raw, str) or not raw:
+            return "Supply a path inside the spec workflow project."
+        try:
+            path = (Path(workspace) / Path(raw).expanduser()).resolve()
+            relative = path.relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            return "The requested path is outside the spec workflow project."
+        if write and (".git" in relative.parts or relative.parts[:2] in {
+            (".specify", "scripts"), (".specify", "templates"), ("openspec", "config.yaml"),
+        } or (relative.as_posix() not in scope["files"] and not any(
+            relative.is_relative_to(Path(directory)) for directory in scope["directories"]
+        ))):
+            return "The requested edit is outside the admitted spec workflow artifacts."
+    if name == "glob":
+        pattern = arguments.get("pattern", "")
+        if isinstance(pattern, str) and (Path(pattern).is_absolute() or ".." in Path(pattern).parts):
+            return "Use a relative glob pattern inside the spec workflow project."
+    return None

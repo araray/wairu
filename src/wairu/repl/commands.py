@@ -24,6 +24,7 @@ import shlex
 import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
@@ -348,6 +349,20 @@ class REPLCommandHandler:
                     continue
                 seen.add(attr_name)
                 self.registry.register(replace(spec, handler=getattr(self, attr_name)))
+        from wairu.spec_workflows import WORKFLOWS
+        from wairu.specflow import SpecError, SpecSettings
+
+        try:
+            settings = SpecSettings.from_config(getattr(self.session, "_config", None) or {})
+        except SpecError:
+            return
+        if settings.enabled and settings.aliases:
+            for workflow in WORKFLOWS:
+                canonical, *aliases = workflow.names
+                self.registry.register(CommandSpec(
+                    canonical, partial(self._run_spec_alias, workflow), tuple(aliases), workflow.guidance,
+                    options=("--item",),
+                ))
 
     async def register_plugin_commands(self, plugin_registry: Any) -> int:
         """Consume :meth:`WairuPlugin.get_commands` from all enabled plugins.
@@ -3385,6 +3400,91 @@ class REPLCommandHandler:
                 self._render_memory_forget(rest, receipt)
         except Exception as e:
             console.print(f"[red]Memory operation failed: {e}[/red]")
+        return True
+
+    @command(
+        "spec",
+        options=("status", "detect", "list", "show", "context", "init", "run", "help"),
+        help="Inspect and run OpenSpec and Spec Kit workflows.",
+    )
+    async def _cmd_spec(self, args: str) -> bool:
+        from wairu.spec_workflows import WORKFLOWS, workflow_for
+        from wairu.specflow import SpecError, SpecSettings, display_status, initialize, inspect_item, status
+
+        try:
+            fields = shlex.split(args)
+            action = fields.pop(0) if fields else "status"
+            settings = SpecSettings.from_config(getattr(self.session, "_config", None) or {})
+            if action in {"status", "detect", "list"}:
+                framework = fields.pop(0) if fields else None
+                if fields:
+                    raise SpecError("arguments", "Use /spec status [openspec|speckit].")
+                snapshot = await asyncio.to_thread(status, Path.cwd(), settings, framework,
+                                                   include_items=action != "detect")
+                output = display_status(snapshot)
+            elif action == "show" and 1 <= len(fields) <= 2:
+                row = await asyncio.to_thread(inspect_item, Path.cwd(), settings, fields[0],
+                                              fields[1] if len(fields) == 2 else None)
+                output = display_status({"projects": [row]})
+            elif action == "init" and len(fields) == 1:
+                result = await asyncio.to_thread(initialize, Path.cwd(), settings, fields[0])
+                output = f"Created {result['created'][0]}" if result["created"] else f"{fields[0]} already initialized."
+            elif action in {"context", "run"} and len(fields) >= 2:
+                name, operation, *rest = fields
+                return await self._run_spec_workflow(workflow_for(name, operation), rest, preview=action == "context")
+            elif action == "help":
+                output = "\n".join(f"/{workflow.names[0]} · {workflow.guidance}" for workflow in WORKFLOWS)
+            else:
+                raise SpecError("arguments", "Use /spec help for the workflow command list.")
+        except (SpecError, OSError, ValueError) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
+        else:
+            console.print(Text(_escape_terminal_controls(output)), soft_wrap=True)
+        return True
+
+    async def _run_spec_alias(self, workflow, args: str) -> bool:
+        try:
+            fields = shlex.split(args)
+        except ValueError as exc:
+            console.print(Text(str(exc), style="red"))
+            return True
+        return await self._run_spec_workflow(workflow, fields, alias=True)
+
+    async def _run_spec_workflow(self, workflow, fields, *, preview=False, alias=False) -> bool:
+        from wairu.spec_workflows import prepare, workflow_prompt
+        from wairu.specflow import SpecError, SpecSettings, emit_json, resolve_project
+        from wairu.spec_scope import scope_for_admission
+
+        try:
+            settings = SpecSettings.from_config(getattr(self.session, "_config", None) or {})
+            if alias and not settings.aliases:
+                raise SpecError("disabled_alias", "Use /spec run to select a workflow.")
+            selector = None
+            if fields and fields[0] == "--item":
+                if len(fields) < 2:
+                    raise SpecError("arguments", "Supply an item after --item.")
+                selector, fields = fields[1], fields[2:]
+            elif alias and workflow.scope != "create" and fields:
+                # Upstream aliases accept an explicit existing item as their first argument.
+                project = await asyncio.to_thread(resolve_project, Path.cwd(), settings, workflow.framework)
+                names = await asyncio.to_thread(project.item_paths)
+                if fields[0] in {path.name for path in names}:
+                    selector, fields = fields[0], fields[1:]
+            request = " ".join(fields)
+            admission = await asyncio.to_thread(
+                prepare, Path.cwd(), settings, workflow, request, selector=selector,
+            )
+            if preview:
+                console.print(Text(emit_json(admission)), soft_wrap=True)
+            else:
+                runtime = getattr(self.session, "_grimoire_runtime", None)
+                prompt = workflow_prompt(workflow, admission, runtime)
+                label = f"/{workflow.names[0]}" + (f" {request}" if request else "")
+                await self.session._chat(label, model_prompt=prompt, spec_workflow_scope=scope_for_admission(admission))
+        except (SpecError, OSError, ValueError) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
+            if isinstance(exc, SpecError) and exc.candidates:
+                console.print(Text("Choices · " + " · ".join(exc.candidates)))
         return True
 
     @command(

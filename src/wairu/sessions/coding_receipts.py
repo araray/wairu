@@ -670,6 +670,10 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "spec_workflow_scope" in body:
+                from wairu.spec_scope import validate_spec_scope
+
+                validate_spec_scope(body["spec_workflow_scope"], self.workspace)
             if "headless_local_stall" in body and (
                 self.stream_category != "coding" or self.parent or body.get("parent_session") or "response_schema" in body
                 or type(body["headless_local_stall"]) is not int or body["headless_local_stall"] != HEADLESS_LOCAL_STALL_POLICY
