@@ -54,6 +54,7 @@ _SYSTEM_ROWS = {
 }
 _APPROVAL_BYTES = 128 * 1024
 _BACKGROUND_PAGE_SIZE = 8
+_PAUSE_REPLY_UNAVAILABLE = "Pause reply unavailable. Retry /pause after reconnecting"
 
 
 def _question_method(question, action):
@@ -417,7 +418,10 @@ class TurnObserver:
                 self.pause_target = None
                 self.help.set_text(self.approval_hint)
                 self._show_live(disconnected=True)
-                self.status.set_text(f"Shared host unavailable · {exc}")
+                if self.unconfirmed_pause is not None:
+                    self.status.set_text(_PAUSE_REPLY_UNAVAILABLE)
+                else:
+                    self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
             finally:
                 self.client = None
@@ -980,7 +984,7 @@ class TurnObserver:
             receipt = await client.pause_turn(self.turn_id, command, at=at)
         except OSError as exc:
             self.unconfirmed_pause = (command, at)
-            raise ValueError("Pause reply unavailable. Retry /pause after reconnecting") from exc
+            raise ValueError(_PAUSE_REPLY_UNAVAILABLE) from exc
         except HostError:
             self.unconfirmed_pause = None
             raise

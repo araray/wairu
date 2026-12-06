@@ -286,7 +286,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                     viewer.terminal(b"Shared host connected")
                     viewer.send(b"/pause\r")
                     assert first_listener.wait(timeout=10) == 43
-                    viewer.terminal(b"Pause reply unavailable", b"Shared host unavailable")
+                    viewer.terminal(b"Pause reply unavailable")
                     with journal.transaction() as db:
                         request = pause_receipt_in(db, str(workspace), identifier, pending=True)
                     assert request["at"] == cursor
