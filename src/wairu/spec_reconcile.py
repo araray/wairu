@@ -97,9 +97,10 @@ def reconcile_task(journal, cwd: Path, settings, selector, *, landing_digest=Non
         draft = evidence["draft"]
         landing = settled_landing(Tower(worktrees), draft["worktree"], landing_digest)
         require_matching_landed_draft(worktrees, landing, draft["base"], draft["head"], draft["verification"]["run"])
-        require_landed_paths(worktrees, cwd, landing)
         path, raw, updated = _read_task_context(cwd, settings, draft["assignment"])
         before = byte_revision(raw)
+        reconciled_path = path.as_posix() if pending and before == pending["after"] else None
+        require_landed_paths(worktrees, cwd, landing, reconciled_path=reconciled_path)
         if pending is None and updated is None:
             raise SpecError("task_already_checked", "The task is already checked. Reopen its saved reconciliation with --apply if available.")
         if pending is None:
@@ -125,7 +126,7 @@ def reconcile_task(journal, cwd: Path, settings, selector, *, landing_digest=Non
             return journal.append(stream=stream, workspace=workspace, parent=path.parent.as_posix(),
                                   category=_CATEGORY, expected_tail=sequence, command=kind, kind=kind, body=body)
 
-        with guard_landed_paths(worktrees, cwd, landing) as target_head:
+        with guard_landed_paths(worktrees, cwd, landing, reconciled_path=reconciled_path) as target_head:
             if pending is None:
                 record(0, _PREPARED, plan)
             if before == plan["before"]:
@@ -133,6 +134,7 @@ def reconcile_task(journal, cwd: Path, settings, selector, *, landing_digest=Non
             _, observed, _ = _read_task_context(cwd, settings, draft["assignment"])
             if byte_revision(observed) != plan["after"]:
                 raise SpecError("task_changed", "The reconciled task bytes changed before recording the receipt.")
+            require_landed_paths(worktrees, cwd, landing, reconciled_path=path.as_posix())
             settlement = {"state": "reconciled", "target_head": target_head}
             record(1, _SETTLED, settlement)
         return {**plan, **settlement, "sha256": digest}

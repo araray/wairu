@@ -447,7 +447,7 @@ def settled_landing(tower, assignment, digest=None):
     return {**plan, "digest": digest, "receipt": events[-1]["seq"]}
 
 
-def require_landed_paths(worktrees, checkout: Path, plan):
+def require_landed_paths(worktrees, checkout: Path, plan, *, reconciled_path=None):
     """Require the live target to still contain the integrated path images."""
     if str(checkout) != plan["checkout"]:
         raise ValueError("Reconcile from the target checkout that received the landing.")
@@ -455,7 +455,10 @@ def require_landed_paths(worktrees, checkout: Path, plan):
     current = worktrees._ref(plan["target"])
     if current is None or _git(checkout, "merge-base", "--is-ancestor", plan["head"], current, allowed=(0, 1)).returncode:
         raise ValueError("The current target no longer contains the landed commit.")
-    if _checkout_phase(checkout, plan, started=True) != "head":
+    working = plan
+    if reconciled_path in plan["entries"]:
+        working = {**plan, "entries": {path: value for path, value in plan["entries"].items() if path != reconciled_path}}
+    if working["entries"] and _checkout_phase(checkout, working, started=True) != "head":
         raise ValueError("The landed paths no longer match the target checkout.")
     paths = [f":(literal){path}" for path in sorted(plan["entries"])]
     if _git(checkout, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none",
@@ -473,9 +476,9 @@ def require_matching_landed_draft(worktrees, landing, base, draft, run):
 
 
 @contextmanager
-def guard_landed_paths(worktrees, checkout: Path, landing):
-    head = require_landed_paths(worktrees, checkout, landing)
+def guard_landed_paths(worktrees, checkout: Path, landing, *, reconciled_path=None):
+    head = require_landed_paths(worktrees, checkout, landing, reconciled_path=reconciled_path)
     with _prepared_refs(checkout, landing["target"], head, head, ()):
-        if require_landed_paths(worktrees, checkout, landing) != head:
+        if require_landed_paths(worktrees, checkout, landing, reconciled_path=reconciled_path) != head:
             raise ValueError("The target advanced before task reconciliation.")
         yield head
