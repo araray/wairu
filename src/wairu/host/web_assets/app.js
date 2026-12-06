@@ -129,7 +129,22 @@ function eventRow(row, turn) {
         offset => api(code(turn, "text/" + row.seq) + "?offset=" + offset))), reading);
     }
   }
-  const facts = [row.state, row.error_code, row.required_check?.state].filter(Boolean);
+  const facts = [row.state, row.error_code].filter(Boolean);
+  if (row.required_check?.status) facts.push("Required shell check " + row.required_check.status.replaceAll("_", " "));
+  if (row.spec_verification) {
+    const spec = row.spec_verification;
+    if (spec.status === "verified") {
+      facts.push("Spec inputs verified");
+    } else {
+      facts.push("Spec completion unverified", "Inputs " + spec.inputs_revision.replaceAll("_", " "),
+                 "tasks.md " + spec.tasks_revision.replaceAll("_", " "));
+    }
+    if (spec.task_completion) {
+      const tasks = spec.task_completion;
+      const counts = tasks.observed ? `${tasks.observed.completed}/${tasks.observed.total} checked` : "counts unavailable";
+      facts.push(`Spec tasks · ${counts} · ${tasks.status.replaceAll("_", " ")}`);
+    }
+  }
   if (facts.length) card.append(element("p", facts.join(" · ")));
   return card;
 }

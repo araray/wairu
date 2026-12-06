@@ -40,6 +40,7 @@ from tests.integration.test_interactive_coding import (
     _stop,
 )
 from tests.integration.test_interactive_coding import workspace as coding_workspace
+from tests.integration.test_spec_workflows import incomplete_spec_close_fixture
 from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
 from wairu.host.service import HostService
@@ -471,6 +472,29 @@ def _read_followup(workspace, origin, turn_id):
     followup = CodingReceipts(origin.journal, str(workspace), turn_id, parent=origin.parent)
     followup.load()
     return followup
+
+
+async def test_acp_reopens_saved_spec_verification(workspace):
+    turn = uuid4().hex
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    for seq, kind, body in (
+        (1, "turn.opened", {"parent_session": "owner", "display_prompt": "Verify a specification."}),
+        (2, "turn.closed", incomplete_spec_close_fixture()),
+    ):
+        journal.append(stream=turn, workspace=str(workspace), parent="owner", category="coding",
+                       expected_tail=seq - 1, command=str(seq), kind=kind, body=body)
+
+    replay = EditorClient(workspace)
+    async with _connection(workspace, replay) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id="owner", cwd=str(workspace), mcp_servers=[])
+    assert [(update.message_id, update.content.text) for _, update in replay.updates
+            if update.session_update == "agent_message_chunk"] == [
+        (f"{turn}/turn.closed", "The verifier finished."),
+        (f"{turn}/verification", "Required shell check passed (exit 0)."),
+        (f"{turn}/spec-verification/0", "Spec tasks · 1/2 checked · incomplete."),
+    ]
+    assert not replay.permissions and not (workspace / "requests").exists()
 
 
 @pytest.mark.parametrize("verification", [None, "passed", "missing"])

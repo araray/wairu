@@ -25,6 +25,7 @@ from wairu.sessions.transcript_tool_text import (
     visible_tool_text,
 )
 from wairu.sessions.turn_steering import delivered_steering
+from wairu.spec_verification import spec_completion_summary
 
 _PREVIEW_LIMIT = 8 * 1024
 _PAGE_BUDGET = MAX_FRAME - 4096
@@ -44,6 +45,8 @@ _RECORD_COLUMNS = f"""
     seq, at, kind, {_TEXT_COLUMN} AS text,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.response_validation') END AS response_validation,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.required_check') END AS required_check,
+    CASE WHEN kind='turn.closed' AND json_type(body,'$.spec_verification')='object'
+         THEN json_extract(body,'$.spec_verification') END AS spec_verification,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_stop') END AS tool_stop,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.local_tool_stop_at') END AS local_tool_stop_at,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_round_limit_reached') END AS tool_round_limit_reached,
@@ -87,6 +90,8 @@ def _record(row, *, include_headless=False):
             record["response_validation"] = validation
         if row["required_check"]:
             record["required_check"] = json.loads(row["required_check"])
+        if row["spec_verification"] and (spec := spec_completion_summary(json.loads(row["spec_verification"]))):
+            record["spec_verification"] = spec
         if row["tool_stop"] in TOOL_STOP_DIAGNOSTICS:
             record["tool_stop"] = row["tool_stop"]
         local_stop = row["local_tool_stop_at"]

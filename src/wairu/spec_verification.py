@@ -147,6 +147,34 @@ def spec_completion_failed(report: dict | None) -> bool:
     return report["status"] != "verified" or bool(tasks and tasks["required"] and tasks["status"] != "complete")
 
 
+def spec_completion_summary(report: dict | None) -> dict | None:
+    """Project verdicts and counts for attached clients from a saved completion."""
+    if not isinstance(report, dict):
+        return None
+    status = report.get("status")
+    inputs, tasks = report.get("inputs_revision"), report.get("tasks_revision")
+    revisions = ("matched", "changed", "unavailable")
+    if (status not in ("verified", "unverified") or inputs not in (*revisions, "changed_during_check")
+            or tasks not in revisions or (status == "verified" and inputs != "matched")
+            or (status == "verified" and tasks != "matched")):
+        return None
+    summary = {"status": status, "inputs_revision": inputs, "tasks_revision": tasks}
+    if (checklist := report.get("task_completion")) is not None:
+        if (not isinstance(checklist, dict) or type(checklist.get("required")) is not bool
+                or checklist.get("status") not in ("complete", "incomplete", "checklist_changed", "unavailable")):
+            return None
+        counts = checklist.get("observed")
+        if counts is not None:
+            if not isinstance(counts, dict):
+                return None
+            total, completed = counts.get("total"), counts.get("completed")
+            if type(total) is not int or type(completed) is not int or not 0 <= completed <= total:
+                return None
+            counts = {"total": total, "completed": completed}
+        summary["task_completion"] = {"status": checklist["status"], "required": checklist["required"], "observed": counts}
+    return summary
+
+
 def spec_completion_notices(report: dict, *, show_tasks: bool = True, show_verdict: bool = True):
     if show_verdict and report["status"] != "verified":
         inputs = report["inputs_revision"].replace("_", " ")

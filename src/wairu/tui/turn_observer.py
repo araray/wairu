@@ -28,6 +28,7 @@ from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
 from wairu.sessions.goal_run_requests import format_goal_run_request, parse_goal_run_control
 from wairu.sessions.journal import JournalConflict
+from wairu.sessions.required_check import required_check_failed
 from wairu.sessions.tool_outcomes import recorded_reply_notices, shell_exit_label
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import describe_cancellation
@@ -39,6 +40,7 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.spec_verification import spec_completion_failed
 from wairu.tui.draft_editor import DraftComposer
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
@@ -232,11 +234,11 @@ class TurnObserver:
         kind, position = row["kind"], row.get("position", row["seq"])
         if kind == "recovery.blocked" and row.get("state") == "turn_cancelled":
             kind = "turn.cancelled"
-        turn_id = row.get("turn_id", self.turn_id)
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
         if kind in ("turn.opened", "turn.closed", TOOL_TEXT_KIND):
             role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
-            if row.get("tool_stop"):
+            if (row.get("tool_stop") or required_check_failed(row.get("required_check"))
+                    or spec_completion_failed(row.get("spec_verification"))):
                 status = TranscriptStatus.FAILED
             for entry in row.get("steering", ()):
                 timestamp = int(datetime.fromisoformat(entry["timestamp"]).timestamp() * 1000)

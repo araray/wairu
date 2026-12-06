@@ -33,6 +33,7 @@ from tests.integration.test_interactive_coding import (
     _start,
     _stop,
 )
+from tests.integration.test_spec_workflows import incomplete_spec_close_fixture
 from tests.unit.test_workflows import plan, step
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.live_response import (
@@ -178,6 +179,30 @@ async def open_browser(stack, root, link, *flags, downloads=None):
 
 async def browser_expect(evaluate, expression):
     await asyncio.to_thread(eventually, lambda: evaluate(expression))
+
+
+async def test_browser_renders_saved_spec_verdict_after_a_passing_shell_check(tmp_path):
+    turn = uuid4().hex
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    for seq, kind, body in (
+        (1, "turn.opened", {"parent_session": "owner", "display_prompt": "Verify a specification."}),
+        (2, "turn.closed", incomplete_spec_close_fixture()),
+    ):
+        journal.append(stream=turn, workspace=str(tmp_path), parent="owner", category="coding",
+                       expected_tail=seq - 1, command=str(seq), kind=kind, body=body)
+    with TemporaryDirectory(prefix="ws-spec-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(tmp_path, tmp_path, endpoint, "--read-only") as listener:
+            async with ready_socket(listener, endpoint, tmp_path), ClientSession() as session, AsyncExitStack() as browser:
+                with browser_bridge(tmp_path, endpoint) as link:
+                    evaluate = await open_browser(browser, tmp_path, link)
+                    await browser_expect(evaluate, "document.querySelector('#records').innerText.includes('1/2 checked · incomplete')")
+                    text = await asyncio.to_thread(evaluate, "document.querySelector('#records').innerText")
+                    assert "Required shell check passed" in text and "Spec inputs verified" in text
+                    page = await request(session, link, "api/turns/" + turn)
+                    [closed] = [row for row in page["records"] if row["kind"] == "turn.closed"]
+                    assert closed["spec_verification"]["task_completion"]["observed"] == {"total": 2, "completed": 1}
+                    assert page["control"] is False and "sha256" not in json.dumps(closed["spec_verification"])
 
 
 @pytest.mark.parametrize("approval_ui", ["http", "chrome"])

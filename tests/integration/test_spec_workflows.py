@@ -14,11 +14,27 @@ from benchmarks import replacement as fixture
 from wairu.sessions.journal import SessionJournal
 
 
+def incomplete_spec_close_fixture():
+    """A saved passing check with a strict checklist still open."""
+    return {
+        "response": "The verifier finished.", "required_check": {"status": "passed", "exit_code": 0},
+        "spec_verification": {
+            "status": "verified", "inputs_revision": "matched", "tasks_revision": "matched",
+            "inputs_sha256": "a" * 64, "tasks_sha256": "b" * 64,
+            "task_completion": {"status": "incomplete", "required": True, "observed": {
+                "total": 2, "completed": 1, "tasks_sha256": "b" * 64, "checklist_sha256": "c" * 64,
+            }},
+        },
+    }
+
+
 @pytest.mark.parametrize("backend", ["avui", "classic"])
 def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_path, monkeypatch, backend):
+    from wairu.host.service import HostService
     from wairu.repl.transcript import recorded_turn_rows
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.session_history import recorded_display_turns
+    from wairu.sessions.turn_recovery import describe_recovery_phase, read_turn_recovery
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -88,6 +104,10 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
             turn.load()
             [request] = turn.status()["pending_approvals"]
             assert request["tool"] == "run_command" and not (project / "checked").exists()
+            host = HostService(journal, str(project), read_only=True)
+            waiting = host.call("session.transcript", {"turn_id": turn.id})
+            assert waiting["turn_state"] == "open"
+            assert all("spec_verification" not in row for row in waiting["records"])
             assert turn.opened["required_check_timeout"] == 5
             assert not {"checkpoints", "check_after_rounds", "check_checkpoint_command"} & turn.opened.keys()
             if backend == "avui":
@@ -120,6 +140,32 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
     assert displayed[-1]["spec_verification"] == verdict
     rows = list(recorded_turn_rows(displayed[-1]))
     assert (rows[-1].get("kind") == "diagnostic") == (backend == "classic")
+    summary = {
+        "status": "verified", "inputs_revision": "matched", "tasks_revision": "matched",
+        "task_completion": {"status": state, "required": True,
+                            "observed": {"completed": 1, "total": 1 if backend == "avui" else 2}},
+    }
+    for method, field in (("session.transcript", "turn_id"), ("conversation.transcript", "anchor_turn_id")):
+        page = host.call(method, {field: turn.id})
+        [closed] = [row for row in page["records"] if row["kind"] == "turn.closed"]
+        assert closed["spec_verification"] == summary
+        assert closed["required_check"]["status"] == "passed"
+    if backend == "avui":
+        from avui.widgets import AgentTranscriptModel, TranscriptStatus
+
+        from wairu.tui.turn_observer import TurnObserver
+
+        observer = TurnObserver(None, str(project), turn.id)
+        transcript = AgentTranscriptModel()
+        finished = observer._append_record(transcript, closed, historical=True)
+        assert transcript.block(finished).status == TranscriptStatus.COMPLETE
+        incomplete = {**closed, "spec_verification": incomplete_spec_close_fixture()["spec_verification"]}
+        failed = observer._append_record(transcript, incomplete, historical=True)
+        assert transcript.block(failed).status == TranscriptStatus.FAILED
+        assert transcript.blocks[-1].content == "Spec tasks · 1/2 checked · incomplete."
+    recovery = read_turn_recovery(journal, str(project), turn.id)
+    assert recovery["spec_verification"] == summary
+    assert ("verification incomplete" in describe_recovery_phase(recovery)) == (backend == "classic")
 
 
 @pytest.mark.parametrize("framework,ids", [("openspec", ("1.1", "2.1")), ("speckit", ("T001", "T002"))])

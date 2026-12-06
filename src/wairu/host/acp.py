@@ -98,6 +98,7 @@ from wairu.sessions.turn_submissions import (
 )
 from wairu.sessions.user_questions import now_ms, validate_answer
 from wairu.sessions.verified_goals import format_verified_goal, verified_goal_command
+from wairu.spec_verification import spec_completion_notices, spec_completion_summary
 
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _ACP_BUFFER = 16 * 1024 * 1024
@@ -339,6 +340,10 @@ class EditorTurn:
 
     async def send_verification(self, turn, check):
         await self.send_text(f"Required shell check {required_check_summary(check)}.", message_id=f"{turn}/verification")
+
+    async def send_spec_verification(self, turn, spec, check):
+        for index, notice in enumerate(spec_completion_notices(spec, show_verdict=not check or check["status"] == "passed")):
+            await self.send_text(notice, message_id=f"{turn}/spec-verification/{index}")
 
     async def token(self, delta):
         await self.sync_tools()
@@ -896,6 +901,8 @@ class WairuAcp:
                     await bridge.send_text(text, user=kind == "turn.opened", message_id=f"{turn}/{address}")
                     if check := row.get("required_check"):
                         await bridge.send_verification(turn, check)
+                    if spec := row.get("spec_verification"):
+                        await bridge.send_spec_verification(turn, spec, check)
                 elif kind in ("approval.requested", "tool.result") and "step" in row and "call_id" in row:
                     identifier = _tool_id(turn, row["step"], row["call_id"])
                     status = ("pending" if kind == "approval.requested" else
@@ -1745,6 +1752,9 @@ class WairuAcp:
         if check := receipts.closed.get("required_check"):
             meta["wairu.dev/requiredCheck"] = check
             await bridge.send_verification(receipts.id, check)
+        if spec := spec_completion_summary(receipts.closed.get("spec_verification")):
+            meta["wairu.dev/specVerification"] = spec
+            await bridge.send_spec_verification(receipts.id, spec, check)
         for row in bridge.steering:
             await bridge.send_steering(row["turn_id"], row["command_id"], row["content"])
         if receipts.background_questions and (
