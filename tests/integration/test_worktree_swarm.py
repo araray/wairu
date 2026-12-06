@@ -567,7 +567,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
-@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch", "resume"])
+@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch", "resume", "target-advanced"])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
@@ -584,7 +584,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "commit", "-qm", "base")
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
-    check_base = case in {"base", "watch"}
+    check_base = case in {"base", "watch", "target-advanced"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     limit = 1 if case == "follow" else 2
     count = tmp_path / "check-count.txt"
@@ -637,6 +637,10 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 return "read", "read_file_lines", {"path": "source.txt"}
             if step == 1:
                 read = json.loads(fixture.native_feedback(messages, "read")[-1][1])
+                if case == "target-advanced":
+                    (origin / "parallel.txt").write_text("independent delivery\n")
+                    fixture.git(origin, "add", "parallel.txt")
+                    fixture.git(origin, "commit", "-qm", "Land a sibling assignment")
                 return "edit", "patch_file", {"path": "source.txt", "old_string": "original",
                                               "new_string": "verified" if check_base else "incomplete",
                                               "expected_revision": read["revision"]}
@@ -747,7 +751,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
             for label in ("base_check", "draft_check"):
                 [event] = [row for row in timeline["worker_events"] if label in row]
                 assert event[f"{label}_timing"]["duration_ms"] > 0
-        elif check_base:
+        elif case == "base":
             cut = """
 import os
 import signal
@@ -846,7 +850,16 @@ main()
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])
         head = fixture.git(checkout, "rev-parse", "HEAD").strip()
-        committed = run("worktree", "verify-profile", assignment, "--base", base, "--head", head)
+        review_base = base
+        if case == "target-advanced":
+            blocked = run("worktree", "verify-profile", assignment, "--base", base, "--head", head, status=2)
+            assert "Target advanced" in blocked
+            review_base = fixture.git(origin, "rev-parse", "HEAD").strip()
+            rebase = ("worktree", "rebase", assignment)
+            run(*rebase, "--apply", run(*rebase)["digest"])
+            head = fixture.git(checkout, "rev-parse", "HEAD").strip()
+            assert (checkout / "parallel.txt").read_text() == "independent delivery\n"
+        committed = run("worktree", "verify-profile", assignment, "--base", review_base, "--head", head)
         assert committed["state"] == "passed"
         if check_base:
             assert committed["checks"][0]["counters"] == {"faults_rejected": 9}

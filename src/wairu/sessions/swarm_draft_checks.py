@@ -402,10 +402,11 @@ def _check_round(turn, step, calls, *, historical=False):
                     "-c", "commit.gpgSign=false", "commit-tree", tree, "-p", checkpoint["head"],
                     "-m", f"Wairu draft check {run_id}",
                 ).stdout)
-            target = manager._events(source["assignment"])[0]["body"]["target"]
             prior = manager._ref(ref)
+            # The draft check belongs to this writer's pinned revision.
+            # Committed verification separately binds the current target.
             manager._transaction(
-                f"verify {binding['branch']} {checkpoint['head']}", f"verify {target} {source['base']}",
+                f"verify {binding['branch']} {checkpoint['head']}",
                 f"create {ref} {head}" if prior is None else f"update {ref} {head} {prior}",
             )
             worker.journal.append(
