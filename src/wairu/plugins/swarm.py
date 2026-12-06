@@ -1621,7 +1621,9 @@ class LocalSwarm:
                 if (native_stream or buffered_writer_follow) and not self._worker_compaction_config:
                     from wairu.sessions.swarm_compaction import default_worker_compaction_policy
 
-                    compaction_policy = default_worker_compaction_policy(self.dispatcher._llmcore)
+                    compaction_policy = default_worker_compaction_policy(
+                        self.dispatcher._llmcore, worktree_follow=buffered_writer_follow,
+                    )
                 if nested_parent:
                     compaction = _delegating_worker.compaction if _delegating_worker.nested_compaction else None
                 elif _wake_request:

@@ -7,7 +7,10 @@ from llmcore.models import ChatSession, Message, Role
 
 from wairu.sessions.coding_handoff import HandoffSizeExceeded, _literal_extract, _literal_proposal
 from wairu.sessions.headless_compaction import _prepare_cut, valid_rolling_cut, worker_rolling_policy
-from wairu.sessions.swarm_compaction import validate_worker_compaction_policy, worker_compaction_policy
+from wairu.sessions.swarm_compaction import (
+    DEFAULT_WORKTREE_ROLLING_TOKENS, default_worker_compaction_policy,
+    validate_worker_compaction_policy, worker_compaction_policy,
+)
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.worktree_read_context import active_worktree_read_pages, coalesce_worktree_read_pages
 
@@ -274,6 +277,67 @@ def test_new_worktree_policy_keeps_old_rolling_admissions_readable():
         assert rolling.get("coalesce_worktree_history", False) is (policy == current)
     reader = worker_rolling_policy({"compaction": current, "worker": {}})
     assert "coalesce_worktree_history" not in reader and "preserve_worktree_reads" not in reader
+
+
+@pytest.mark.asyncio
+async def test_rolling_writer_archives_a_full_opening_handoff(tmp_path):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    def read(number, size):
+        call = f"read-{number}"
+        page = {"path": str(tmp_path / f"file-{number}.txt"), "revision": "sha256:" + "a" * 64,
+                "offset": 1, "total_lines": 1, "truncated": False, "lines": [f"1|{str(number) * size}"]}
+        return (
+            Message(role=Role.ASSISTANT, content="", tool_calls=[{
+                "type": "function", "id": call, "function": {"name": "read_file_lines", "arguments": "{}"},
+            }]),
+            Message(role=Role.TOOL, content=json.dumps(page), tool_call_id=call),
+        )
+
+    prior_user = Message(role=Role.USER, content="Retain the prior acceptance conditions.")
+    inherited = [prior_user, *read(0, 24000), *read(1, 24000)]
+    preceding = HistoryHandoff(
+        source_message_ids=tuple(message.id for message in inherited),
+        source_digest=history_handoff_digest(inherited), text="0123456789" * ((MAX_HANDOFF_BYTES - 30) // 10),
+    )
+    task = "Repair the default root selection."
+    assignment = Message(role=Role.USER, content=task)
+    covered = [*inherited, assignment, *read(2, 24000), *read(3, 24000)]
+    pending, result = read(4, 140)
+    session = ChatSession(name="Rolling worktree writer", messages=[*covered, pending])
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": [f"file-{i}.txt" for i in range(5)]})
+    settings = {"auto": "literal", "keep_recent": 1, "rolling_threshold_tokens": 6000}
+    options = {"history_handoff": preceding, "extra_messages": [pending, result]}
+
+    def rolling(settings):
+        return worker_rolling_policy({
+            "compaction": worker_compaction_policy(settings), "worker": {"worktree": {"assignment": "fixture"}},
+        })
+
+    legacy = rolling({**settings, "worktree_archive_overflow": False})
+    assert await _prepare_cut(session, legacy, None, task, "Continue.", options, worker=True, checkout=checkout) is None
+    policy = rolling(settings)
+    cut = await _prepare_cut(session, policy, None, task, "Continue.", options, worker=True, checkout=checkout)
+    assert cut["after_tokens"] < cut["before_tokens"]
+    assert cut["source_ids"] == [message.id for message in covered]
+    assert cut["source_digest"] == history_handoff_digest(covered) and cut["retain_assignment"]
+    assert prior_user.content in cut["text"] and task in cut["text"]
+    assert preceding.text not in cut["text"]
+    assert pending.id not in cut["source_ids"] and result.id not in cut["source_ids"]
+    rows = [json.loads(line) for line in cut["text"].splitlines() if line.startswith("{")]
+    saved_pages = [row for row in rows if "numbered_read" in row]
+    assert cut["exact_read_pages"] == len(saved_pages)
+    assert saved_pages[-1]["numbered_read"] == json.loads(covered[-1].content)
+    assert {row["result_for"] for row in saved_pages} == {call["id"] for row in rows for call in row.get("calls", ())}
+    assert valid_rolling_cut({**cut, "step": 3, "store": "a" * 64}, policy, None, worker=True)
+
+
+def test_default_rolling_watermark_is_specific_to_worktree_followups(monkeypatch):
+    monkeypatch.setattr("wairu.sessions.coding_handoff.supports_handoff", lambda client: True)
+    client = object()
+    assert "rolling_threshold_tokens" not in default_worker_compaction_policy(client)
+    policy = default_worker_compaction_policy(client, worktree_follow=True)
+    assert validate_worker_compaction_policy(policy)["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
 
 
 @pytest.mark.asyncio

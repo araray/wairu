@@ -3468,6 +3468,13 @@ the latest assistant report retained. Set `[wairu.swarm_compaction]` to
 choose another watermark or mode. Set `auto = false` to turn it off for
 new batches.
 
+Operator worktree follow-ups also check for rolling compaction at 24,000
+estimated tokens. The current tool request and feedback stay exact.
+If an opening handoff leaves too little room for new pages, Wairu can
+rebuild the projection from the bound receipts and keep the latest
+complete exchanges within the byte limit. Use
+`rolling_threshold_tokens` to choose the rolling watermark.
+
 The handoff into the next iteration also carries exact numbered pages from
 the writable worker's owned files. In model mode Wairu attaches those pages
 after rendering the summary so the next edit can use their saved revisions.

@@ -11,6 +11,7 @@ from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
 HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
 DEFAULT_CONTINUATION_TOKENS = 6000
+DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 
@@ -75,14 +76,15 @@ def worker_compaction_policy(settings):
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
-def default_worker_compaction_policy(client):
+def default_worker_compaction_policy(client, *, worktree_follow=False):
     from wairu.sessions.coding_handoff import supports_handoff
 
     if not supports_handoff(client):
         return None
-    return worker_compaction_policy({
-        "auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS,
-    })
+    settings = {"auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS}
+    if worktree_follow:
+        settings["rolling_threshold_tokens"] = DEFAULT_WORKTREE_ROLLING_TOKENS
+    return worker_compaction_policy(settings)
 
 
 def validate_worker_compaction_policy(policy):

@@ -108,6 +108,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
             **({"preserve_worktree_reads": True} if preserve else {}),
             **({"coalesce_worktree_history": True} if coalesce else {}),
+            **({"worktree_archive_overflow": True} if preserve and policy.get("worktree_archive_overflow") else {}),
             **({"reopen_worker_reads": True} if not reactive and policy.get("rolling_reopen_text_reads") else {}),
             **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
                if not reactive and "required_read_excerpt_bytes" in policy else {}),
@@ -383,7 +384,9 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     from llmcore.models import Message, Role
     from llmcore.tokens import LocalMessageCounter
 
-    from wairu.sessions.coding_handoff import HandoffSizeExceeded, _archive_extract, _handoff, _literal_extract, _select_sources
+    from wairu.sessions.coding_handoff import (
+        HandoffSizeExceeded, WORKTREE_ARCHIVE_NOTICE, _archive_extract, _handoff, _literal_extract, _select_sources,
+    )
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -540,6 +543,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             earlier_text, selected, earlier_sources, pages = "", covered, (), covered_pages
         else:
             earlier_text, selected, earlier_sources, pages = prefix, sources, prior_sources, exact_pages
+        if archive and worker and pages and protected_reads:
+            pages = {source: page for source, page in pages.items() if source not in protected_reads}
         # The archive rendering ignores optional excerpt sizes, so it is tried
         # once instead of repeating equivalent archive candidates.
         for (head_chars, tail_chars), line_evidence in product(sizes or excerpt_sizes, line_formats):
@@ -555,13 +560,16 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
                     worktree_read_pages=pages,
                     required_read_excerpts=protected_reads,
-                    coalesce_worktree_history=coalesce, prior_sources=earlier_sources,
-                    alias_repeated_user_text=alias_repeated_user_text,
+                    coalesce_worktree_history=coalesce and not (archive and worker),
+                    prior_sources=earlier_sources,
+                    alias_repeated_user_text=alias_repeated_user_text or (archive and worker and coalesce),
                     omit_tool_roles=omit_tool_roles,
                     saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
-                    exact_tool_feedback=retained_pages,
+                    exact_tool_feedback=(retained_pages | frozenset(protected_reads or ())
+                                         if archive and worker else retained_pages),
                     saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
                     required_check=check_annotation,
+                    **({"archive_notice": WORKTREE_ARCHIVE_NOTICE} if archive and worker else {}),
                 )
                 cut = {"source_ids": ids, "source_digest": digest, "text": earlier_text + text}
                 if worker:
@@ -617,6 +625,15 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         # Final byte-cap fallback: native tool-result rows with result_for imply
         # the tool role, so the repeated "role" field may be omitted entirely.
         decision, declined = await attempt(True, omit_tool_roles=True)
+    if decision is None and worker and reactive_step is None and policy.get("worktree_archive_overflow"):
+        # An opening handoff can leave too little space to append any exact
+        # page. Rebuild over the same bound prefix and newly settled exchanges.
+        for budget in (MAX_HANDOFF_BYTES, MAX_HANDOFF_BYTES // 2):
+            decision, declined = await attempt(
+                False, archive=True, sizes=excerpt_sizes[:1], budget=budget, refresh_prefix=True,
+            )
+            if decision is not None:
+                break
     if (decision is None and byte_policy and not interactive and not worker
             and reactive_step is None and declined == "compaction_unavailable"):
         # Rolling archive fallback for ordinary headless byte-watermark

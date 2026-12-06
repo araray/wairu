@@ -53,6 +53,12 @@ POLICY = 1
 DEFAULT_KEEP_RECENT = 8
 
 
+WORKTREE_ARCHIVE_NOTICE = (
+    "Older native exchanges remain in the saved conversation. Reopen workspace evidence "
+    "with the assigned read tools and verify the current file revision."
+)
+
+
 class HandoffSizeExceeded(ValueError):
     def __init__(self):
         super().__init__("The extract exceeds the handoff limit. Keep more recent messages.")
@@ -826,10 +832,11 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
         # to a page whose native group was archived.
         literal, excerpts = await asyncio.to_thread(
             _archive_extract, covered, budget, worker_evidence=worker_evidence,
-            worktree_read_pages=worktree_read_pages, alias_repeated_user_text=coalesce_worktree_history,
+            worktree_read_pages={source: page for source, page in (worktree_read_pages or {}).items()
+                                 if source not in (required_read_excerpts or {})},
+            alias_repeated_user_text=coalesce_worktree_history,
             required_read_excerpts=required_read_excerpts, exact_tool_feedback=frozenset(required_read_excerpts or ()),
-            archive_notice=("Older native exchanges remain in the saved conversation. Reopen workspace evidence "
-                            "with the assigned read tools and verify the current file revision."),
+            archive_notice=WORKTREE_ARCHIVE_NOTICE,
             **excerpt_limits,
         )
     literal += suffix
