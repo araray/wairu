@@ -130,10 +130,16 @@ def format_usd(nanodollars: int) -> str:
 
 
 def format_budget_choice(balance: dict) -> str:
+    council = balance.get("council_output_token_limit")
     return (
         f"{balance['budget_id']} · {format_usd(balance['available'])} available of {format_usd(balance['limit'])}"
         f" · {balance['output_token_limit']:,} output tokens per call"
+        + (f" · {council:,} for Council" if council is not None and council != balance["output_token_limit"] else "")
     )
+
+
+def council_budget_output_limit(balance: dict) -> int:
+    return balance.get("council_output_token_limit", balance["output_token_limit"])
 
 
 def _attempt_record(row) -> dict:
@@ -308,7 +314,8 @@ class BudgetLedger:
         self.workspace = workspace
         self.owner_limit = owner_limit
 
-    def create(self, cap: int, output_limit: int, *, accounting_wait_seconds: int = DEFAULT_ACCOUNTING_WAIT_SECONDS) -> str:
+    def create(self, cap: int, output_limit: int, *, accounting_wait_seconds: int = DEFAULT_ACCOUNTING_WAIT_SECONDS,
+               council_output_limit: int | None = None) -> str:
         if (
             type(cap) is not int
             or not 0 < cap <= _MAX
@@ -318,6 +325,7 @@ class BudgetLedger:
             raise ValueError("Invalid spending or output limit")
         if type(accounting_wait_seconds) is not int or not 0 <= accounting_wait_seconds <= MAX_ACCOUNTING_WAIT_SECONDS:
             raise ValueError(f"Accounting wait must be an integer from 0 to {MAX_ACCOUNTING_WAIT_SECONDS} seconds")
+        self._validate_council_output(council_output_limit)
         budget = uuid.uuid4().hex
         with self.journal.transaction(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS budgets (
@@ -333,28 +341,70 @@ class BudgetLedger:
                 (budget, self.workspace, cap, output_limit),
             )
             db.execute("INSERT INTO budget_native_accounting VALUES (?, ?)", (budget, accounting_wait_seconds))
+            if council_output_limit is not None:
+                self._set_council_output(db, budget, council_output_limit)
         return budget
 
-    def extend(self, budget: str, cap: int) -> dict:
-        """Raise the workspace ceiling and journal the authorization with the update."""
-        if type(cap) is not int or not 0 < cap <= _MAX:
+    @staticmethod
+    def _validate_council_output(limit):
+        if limit is not None and (type(limit) is not int or not 0 < limit <= _MAX):
+            raise ValueError("The Council output-token limit must be a positive integer")
+
+    @staticmethod
+    def _set_council_output(db, budget, limit):
+        db.execute("""CREATE TABLE IF NOT EXISTS budget_council_limits (
+            budget TEXT PRIMARY KEY REFERENCES budgets(id), output_limit INTEGER NOT NULL)""")
+        db.execute("""INSERT INTO budget_council_limits VALUES (?,?)
+            ON CONFLICT(budget) DO UPDATE SET output_limit=excluded.output_limit""", (budget, limit))
+
+    @staticmethod
+    def _council_output(db, budget):
+        if _has_table(db, "budget_council_limits"):
+            row = db.execute("SELECT output_limit FROM budget_council_limits WHERE budget=?", (budget,)).fetchone()
+            if row is not None:
+                return row["output_limit"]
+        return None
+
+    def _limit_change(self, db, budget, command, kind, body):
+        stream = _budget_changes_stream(budget)
+        head = db.execute("SELECT tail FROM streams WHERE id=?", (stream,)).fetchone()
+        self.journal.append_in_transaction(
+            db, stream=stream, workspace=self.workspace, parent=budget, category=_BUDGET_CHANGES,
+            expected_tail=head["tail"] if head else 0, command=command, kind=kind, body=body,
+        )
+
+    def extend(self, budget: str, cap: int | None = None, *, council_output_limit: int | None = None) -> dict:
+        """Raise an authorized ceiling while retaining the original attempt receipts."""
+        if cap is not None and (type(cap) is not int or not 0 < cap <= _MAX):
             raise ValueError("Invalid spending limit")
+        if cap is None and council_output_limit is None:
+            raise ValueError("Set a new USD or Council output-token ceiling")
+        self._validate_council_output(council_output_limit)
         if self.owner_limit is not None:
             raise ValueError("An operation-scoped ledger cannot extend a workspace budget")
         with self.journal.transaction(write=True) as db:
-            current = self._budget(db, budget)["cap"]
-            if cap < current:
+            row = self._budget(db, budget)
+            current = row["cap"]
+            council = self._council_output(db, budget) or row["output_limit"]
+            if cap is not None and cap < current:
                 raise ValueError(f"The new total must be at least the current limit of {format_usd(current)}")
-            if cap > current:
-                stream = _budget_changes_stream(budget)
-                head = db.execute("SELECT tail FROM streams WHERE id=?", (stream,)).fetchone()
-                self.journal.append_in_transaction(
-                    db, stream=stream, workspace=self.workspace, parent=budget, category=_BUDGET_CHANGES,
-                    expected_tail=head["tail"] if head else 0, command=f"extend/{cap}", kind="budget.extended",
-                    body={"previous_limit": current, "limit": cap},
-                )
+            if council_output_limit is not None and council_output_limit < council:
+                raise ValueError(f"The new Council cap must be at least its current limit of {council:,} tokens")
+            if cap is not None and cap > current:
+                self._limit_change(db, budget, f"extend/{cap}", "budget.extended",
+                                   {"previous_limit": current, "limit": cap})
                 db.execute("UPDATE budgets SET cap=? WHERE id=? AND workspace=?", (cap, budget, self.workspace))
+            if council_output_limit is not None and council_output_limit > council:
+                self._limit_change(db, budget, f"council-output/{council_output_limit}", "budget.council_output_extended",
+                                   {"workload": "council", "previous_output_token_limit": council,
+                                    "output_token_limit": council_output_limit})
+                self._set_council_output(db, budget, council_output_limit)
             return self.status_in(db, budget, changes=True)
+
+    def _output_limit(self, db, row, owner):
+        if owner.startswith("council/") and (limit := self._council_output(db, row["id"])) is not None:
+            return limit
+        return row["output_limit"]
 
     def _budget(self, db, budget):
         if db.execute(
@@ -410,7 +460,8 @@ class BudgetLedger:
             stream = _budget_changes_stream(budget)
             history = db.execute("""
                 SELECT e.seq, e.at, e.body FROM streams s JOIN events e ON e.stream=s.id
-                WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=? AND e.kind='budget.extended'
+                WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=?
+                  AND e.kind IN ('budget.extended','budget.council_output_extended')
                 ORDER BY e.seq
             """, (stream, self.workspace, _BUDGET_CHANGES, budget))
             summary["changes"] = [{"seq": event["seq"], "at": event["at"], **json.loads(event["body"])} for event in history]
@@ -505,6 +556,7 @@ class BudgetLedger:
             totals, breakdown = self._breakdown_totals(db, row["id"], by_workload=by_workload, by_route=by_route)
         else:
             totals, breakdown = self._totals(db, row["id"]), {}
+        council = self._council_output(db, row["id"])
         return {
             "budget_id": row["id"],
             "unit": "nanoUSD",
@@ -512,6 +564,7 @@ class BudgetLedger:
             **totals.report(),
             "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
             "output_token_limit": row["output_limit"],
+            **({"council_output_token_limit": council} if council is not None else {}),
             "accounting_wait_seconds": self._accounting_wait(db, row["id"]),
             **breakdown,
         }
@@ -558,11 +611,16 @@ class BudgetLedger:
     def bind(
         self, budget: str, owner: str, *, attempt_limit: int | None = None,
         check_admission: Callable[[sqlite3.Connection], None] | None = None,
+        output_limit: int | None = None,
     ) -> BudgetGuard:
         with self.journal.transaction() as db:
-            output = self._budget(db, budget)["output_limit"]
+            db.execute("BEGIN")
+            output = self._output_limit(db, self._budget(db, budget), owner)
             wait = self._accounting_wait(db, budget)
-        return BudgetGuard(self, budget, owner, output, attempt_limit=attempt_limit, check_admission=check_admission,
+        if output_limit is not None and (type(output_limit) is not int or not 0 < output_limit <= output):
+            raise ValueError("The recorded output-token cap exceeds the budget's current limit")
+        return BudgetGuard(self, budget, owner, output if output_limit is None else output_limit,
+                           attempt_limit=attempt_limit, check_admission=check_admission,
                            accounting_wait_seconds=wait)
 
     def attempt_state(self, budget: str, owner: str, attempt: str) -> str | None:
@@ -635,7 +693,7 @@ class BudgetLedger:
                 totals = self._totals(db, budget, prefix)
                 if totals.quote_breached or ceiling + totals.held + totals.settled > cap:
                     raise ValueError("Workflow item budget has insufficient unreserved funds")
-            if quote.output_limit > row["output_limit"]:
+            if quote.output_limit > self._output_limit(db, row, owner):
                 raise ValueError("Attempt exceeds the budget's output-token cap")
             state = "started" if dispatch else "reserved"
             db.execute(
@@ -1010,6 +1068,8 @@ class BudgetGuard:
         return "budget_denied" if isinstance(exc, SpendError) else None
 
     async def admit(self, attempt, quote):
+        if quote.output_limit > self.output_limit:
+            raise ValueError("Attempt exceeds the bound request's output-token cap")
         if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
             raise ValueError("This operation reached its spending attempt limit")
         self._slots_taken += 1

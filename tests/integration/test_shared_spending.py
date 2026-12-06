@@ -542,6 +542,49 @@ def test_two_rounds_and_providers_return_metered_ballots(routes):
     assert {a["quote"]["provider"] for a in saved["attempts"]} == {"kimi", "deepseek"}
 
 
+@pytest.mark.parametrize("routes", ["council-output"], indirect=True)
+@pytest.mark.parametrize("initial", [None, 60])
+def test_council_output_ceiling_applies_to_new_openings(routes, initial):
+    config, calls = routes
+    if initial is not None:
+        with config.open("a") as settings:
+            settings.write(f"\n[wairu.budget]\nmax_output_tokens=25\ncouncil_max_output_tokens={initial}\n")
+    features = ["--config", str(config)]
+    if initial is None:
+        defaults = cli([*features, "budget", "create", "--usd", "0.001"])
+        assert defaults["output_token_limit"] == 1200 and defaults["council_output_token_limit"] == 19096
+    budget = cli([*features, "budget", "create", "--usd", "0.001",
+                  *(["--max-output-tokens", "25"] if initial is None else [])])["budget_id"]
+    args = [*features, "council", "run", "--budget", budget, "--question", "Ship the fix?", "--option", "A",
+            "--option", "B", "--seat", f"reader={KIMI}", "--seat", f"reviewer={DEEP}",
+            "--max-output-tokens", "200", "--count-reasoning-tokens"]
+    first_args = [*args, "--max-rounds", "2", "--review-between-rounds"]
+    first_preview = cli([*first_args, "--preview-roster"])["roster_preview"]
+    first = cli([*first_args, "--expect-roster", first_preview["sha256"]])
+    assert first["status"] == "awaiting_owner"
+    expected = initial or 25
+    assert first["roster_preview"]["output_token_limit"] == expected
+    assert len(calls) == 2
+    old = cli(["budget", "show", budget, "--attempts"])
+    cli(["budget", "extend", budget, "--council-max-output-tokens", "140"])
+    resumed = cli([*features, "council", "review", first["council_id"], "pass", "--seal",
+                   str(first["boundary"]["seal_seq"]), "--revision", "1"])
+    assert len(calls) == 4 and resumed["recommendation"] == "A"
+    assert resumed["roster_preview"]["output_token_limit"] == expected
+    preview = cli([*args, "--preview-roster"])["roster_preview"]
+    assert preview["output_token_limit"] == 140
+    fitted = {"max_output_tokens": 100, "reasoning": "shared", "model_output_limit": 100}
+    assert all(seat["generation"] == fitted for seat in preview["seats"])
+    fresh = cli([*args, "--expect-roster", preview["sha256"], "--record"])
+    assert fresh["recommendation"] == "A" and len(calls) == 6
+    assert all(seat["generation"] == fitted for seat in fresh["seats"])
+    assert [payload.get("max_completion_tokens", payload.get("max_tokens")) for _, payload in calls] == [expected] * 4 + [100] * 2
+    history = cli(["budget", "show", budget, "--attempts", "--changes"])
+    assert history["limit"] == old["limit"] and history["output_token_limit"] == 25
+    assert history["council_output_token_limit"] == 140 and len(history["changes"]) == 1
+    assert history["attempts"][:2] == old["attempts"]
+
+
 def test_followup_after_local_tool_obeys_remaining_budget(routes):
     config, calls = routes
     (config.parent / "example.py").write_text("a = 1")

@@ -777,7 +777,7 @@ async def appoint_workgroup(
     from llmcore.exceptions import LLMCoreError
 
     from wairu.cli.commands.print_cmd import _create_llmcore
-    from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+    from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
 
     journal, workspace = default_journal(), str(Path.cwd().resolve())
     draft, members, invited = await asyncio.to_thread(
@@ -788,7 +788,7 @@ async def appoint_workgroup(
     limit = None
     if draft["budget"]:
         balance = await asyncio.to_thread(BudgetLedger(journal, workspace).status, draft["budget"])
-        limit = min(1200, balance["output_token_limit"])
+        limit = min(1200, council_budget_output_limit(balance))
     if invited:
         llm = getattr(session, "_llmcore", None)
         owned = llm is None
@@ -985,7 +985,7 @@ async def preview_roster(
     max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False, seat_memory=None,
 ):
     from wairu.sessions.council import prepare_managed_council
-    from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+    from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
 
     limit = generation_policy["max_output_tokens"] if generation_policy else None
     available = workspace_limit = None
@@ -996,7 +996,7 @@ async def preview_roster(
         ledger = BudgetLedger(journal or default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         available = balance["available"]
-        workspace_limit = balance["output_token_limit"]
+        workspace_limit = council_budget_output_limit(balance)
         seats, moderator, limit = await prepare_managed_council(
             llm, seats, moderator, workspace_limit, requested_limit=limit,
         )

@@ -3765,9 +3765,27 @@ wairu budget show BUDGET_ID --attempts --changes
 ```
 
 `--usd` sets a new total ceiling. Repeating the current total leaves the
-limit history unchanged. The ledger retains existing charges and holds,
-the per-request output cap, and the accounting wait. A quote overrun
-continues to block admission.
+limit history unchanged. The ledger retains existing charges, holds, and
+the accounting wait. A quote overrun continues to block admission.
+
+Use `--council-max-output-tokens` on `budget create` or `budget extend`
+to give new Councils a different per-request ceiling within the same USD
+budget. For example, a ceiling of 19,096 can accommodate the default
+15,000 answer tokens and 4,096 reasoning tokens on a compatible route.
+
+```sh
+wairu budget extend BUDGET_ID --council-max-output-tokens 19096
+wairu budget show BUDGET_ID --changes
+```
+
+Swarm and coding requests use the base `output_token_limit`. A resumed
+Council uses the ceiling from its original opening. The profile keys
+`[wairu.budget] max_output_tokens` and `council_max_output_tokens` provide
+the default ceilings of 1,200 and 19,096 tokens for newly created budgets.
+Passing `budget create --max-output-tokens` explicitly sets one shared
+ceiling unless you also pass `--council-max-output-tokens`. A request's
+`council run --max-output-tokens` sets its answer allowance before the
+roster applies the budget and the selected model card's output limit.
 
 Enter `/swarm on --budget BUDGET_ID` in the lite REPL. Add `--fork` to allow
 parent-history forks. The budget covers child model requests, including tool
@@ -13118,7 +13136,7 @@ The supported keys are `wairu.interactive.tui` and `tui_backend`,
 | `[wairu.resilience]` | `max_attempts`, `base_delay`, `max_delay` (retry/backoff for LLM calls) |
 | `[wairu.protocol]` | `tool_role` (`auto` native tool-role feedback / `off` legacy text) |
 | `[wairu.moderation]` | `enabled`, `provider`, `fail_safe`, `default_action`, `default_threshold`, `[wairu.moderation.thresholds]` |
-| `[wairu.budget]` | `warn_tokens`, `warn_usd` (one-shot usage alerts; 0 disables) |
+| `[wairu.budget]` | `max_output_tokens`, `council_max_output_tokens`, `warn_tokens`, `warn_usd` |
 | `[wairu.project]` | `enabled`, `context_file`, `max_chars`, `git` (WAIRU.md injection + git awareness) |
 | `[wairu.hooks]` | `session_start`, `pre_tool`, `require_pre_tool`, `post_tool`, `timeout` |
 | `[wairu.router]` | `enabled` (heuristic goal→tier routing) |

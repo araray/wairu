@@ -340,6 +340,11 @@ default_action = "block"
 # Budget warnings (F12): one-shot alerts when session usage crosses a threshold
 # -----------------------------------------------------------------------------
 [wairu.budget]
+# Per-request limit for newly created workspace budgets.
+max_output_tokens = 1200
+# Dedicated Council ceiling on the same total spending budget.
+council_max_output_tokens = 19096
+
 # When the session's accumulated token/cost tally (metered LLM calls of this
 # run) crosses a threshold, wairu warns ONCE per threshold: the REPL prints a
 # yellow line after the turn, fly logs a warning. 0 disables (the default).

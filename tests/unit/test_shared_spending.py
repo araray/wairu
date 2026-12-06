@@ -149,6 +149,38 @@ def test_budget_extension_preserves_held_attempts_and_only_records_each_increase
 
 
 @pytest.mark.asyncio
+async def test_council_output_extension_keeps_original_guards_and_spending(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(105, 5)
+    owner = "council/review/seat/reader"
+    original = store.bind(budget, owner)
+    await original.admit("original", Quote())
+    await original.finish("original", usage=None, model=None)
+    before = store.status(budget, attempts=True)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: ledger(tmp_path).extend(budget, council_output_limit=10), range(2)))
+    assert results[0] == results[1]
+    [change] = results[0]["changes"]
+    assert (change["workload"], change["previous_output_token_limit"], change["output_token_limit"]) == ("council", 5, 10)
+    with pytest.raises(ValueError, match="current limit"):
+        store.extend(budget, 115, council_output_limit=9)
+    with pytest.raises(ValueError, match="bound request"):
+        await original.admit("too-large", Quote(output_limit=6))
+    with pytest.raises(ValueError, match="output-token cap"):
+        store.reserve(budget, "swarm/batch/member/1", "too-large", Quote(output_limit=6), dispatch=True)
+    with pytest.raises(ValueError, match="recorded output-token cap"):
+        store.bind(budget, owner, output_limit=11)
+    after = store.status(budget, attempts=True)
+    assert after["attempts"] == before["attempts"] and after["held"] == before["held"] == 35
+    assert after["limit"] == before["limit"] == 105 and after["output_token_limit"] == 5
+    assert store.bind(budget, owner, output_limit=5).output_limit == 5
+    fresh = store.bind(budget, owner)
+    assert fresh.output_limit == 10
+    await fresh.admit("new-council", Quote(output_limit=10))
+    assert store.status(budget)["held"] == 70
+
+
+@pytest.mark.asyncio
 async def test_spending_admission_waits_for_the_ledger_after_repeated_cancel(tmp_path, monkeypatch):
     store = ledger(tmp_path)
     budget = store.create(100, 5)

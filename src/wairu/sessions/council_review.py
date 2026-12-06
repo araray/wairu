@@ -207,12 +207,18 @@ class CouncilReview:
             if (not isinstance(generation, dict) or generation.keys() - {
                     "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight", "structured_ballots",
                     "line_citations", "constrain_line_citations", "reserve_output_context", "prior_ballot_field_bytes",
-                    "include_prior_ballot_tally", "deduplicate_citations",
+                    "include_prior_ballot_tally", "deduplicate_citations", "fit_model_output",
                 } or generation != council_generation_policy(**generation)
                 or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
                 or (roster is not None and (roster.get("generation_policy") != generation
                                             or roster.get("output_token_limit") != cap))):
                 raise ValueError("Recorded council generation limits differ from the admitted request")
+        if "council_output_token_limit" in self.opened:
+            limit = self.opened["council_output_token_limit"]
+            output = self.opened.get("generation_output_limit", (self.opened.get("roster_preview") or {}).get("output_token_limit"))
+            if (not self.opened.get("budget_id") or type(limit) is not int or limit < 1
+                    or (output is not None and (type(output) is not int or not 0 < output <= limit))):
+                raise ValueError("Invalid recorded Council budget ceiling")
         if self.require_citations:
             self._verify_citation_policy()
         elif {"citation_policy", "citation_base_version"} & self.opened.keys():
@@ -818,7 +824,7 @@ class CouncilReview:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
                     "workflow", "finding_review", "poll", "decision_method", "blind_swarm", "citation_policy",
-                    "generation_policy", "generation_output_limit", "max_parallel"):
+                    "generation_policy", "generation_output_limit", "council_output_token_limit", "max_parallel"):
             if key in self.opened:
                 result[key] = self.opened[key]
         for key in ("budget", "spend"):

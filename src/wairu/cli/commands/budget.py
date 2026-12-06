@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import typer
 
+from wairu.config import load_default_config
 from wairu.credentials import CredentialError, _load_provider_config, _provider_entries, provider_instance_name
 from wairu.sessions.journal import default_journal
 from wairu.sessions.managed_accounting import DEFAULT_ACCOUNTING_WAIT_SECONDS, MAX_ACCOUNTING_WAIT_SECONDS
@@ -20,8 +21,12 @@ app = typer.Typer(help="Manage shared USD budgets in this workspace.")
 
 @app.command("create")
 def create(
+    ctx: typer.Context,
     usd: str = typer.Option(..., "--usd"),
-    max_output_tokens: int = typer.Option(1200, min=1),
+    max_output_tokens: int | None = typer.Option(None, min=1),
+    council_max_output_tokens: int | None = typer.Option(
+        None, "--council-max-output-tokens", min=1, help="Separate per-request ceiling for Council on this budget.",
+    ),
     accounting_wait_seconds: int = typer.Option(
         DEFAULT_ACCOUNTING_WAIT_SECONDS, "--accounting-wait-seconds", min=0, max=MAX_ACCOUNTING_WAIT_SECONDS,
         help="Wait for the charge on a saved OpenRouter coding, swarm, or council reply. Use 0 to skip polling.",
@@ -30,7 +35,14 @@ def create(
     """Create a durable budget that can be reused across swarms and councils."""
     ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
     try:
-        budget = ledger.create(usd_limit(usd), max_output_tokens, accounting_wait_seconds=accounting_wait_seconds)
+        defaults = load_default_config()["wairu"]["budget"]
+        settings = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("budget", {})
+        output = settings.get("max_output_tokens", defaults["max_output_tokens"]) if max_output_tokens is None else max_output_tokens
+        council_output = council_max_output_tokens
+        if council_output is None and max_output_tokens is None:
+            council_output = settings.get("council_max_output_tokens", defaults["council_max_output_tokens"])
+        budget = ledger.create(usd_limit(usd), output, accounting_wait_seconds=accounting_wait_seconds,
+                               council_output_limit=council_output)
         typer.echo(json.dumps(ledger.status(budget)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -39,12 +51,16 @@ def create(
 @app.command("extend")
 def extend(
     budget_id: str,
-    usd: str = typer.Option(..., "--usd", help="New total limit in USD."),
+    usd: str | None = typer.Option(None, "--usd", help="New total limit in USD."),
+    council_max_output_tokens: int | None = typer.Option(
+        None, "--council-max-output-tokens", min=1, help="New per-request Council ceiling for future openings.",
+    ),
 ) -> None:
-    """Raise the total ceiling on a workspace budget and keep its attempt history."""
+    """Raise a workspace budget ceiling and keep its attempt history."""
     ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
     try:
-        typer.echo(json.dumps(ledger.extend(budget_id, usd_limit(usd))))
+        typer.echo(json.dumps(ledger.extend(budget_id, usd_limit(usd) if usd is not None else None,
+                                            council_output_limit=council_max_output_tokens)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -55,7 +71,7 @@ def show(
         False, "--by-workload", help="Break down settled and held amounts by workload.",
     ),
     by_route: bool = typer.Option(False, "--by-route", help="Break down usage and spending by the quoted provider route."),
-    changes: bool = typer.Option(False, "--changes", help="Show authorized increases to the total limit."),
+    changes: bool = typer.Option(False, "--changes", help="Show authorized budget increases."),
 ) -> None:
     """Read the remaining budget, workload totals, and optional wire attempts."""
     try:

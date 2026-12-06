@@ -83,7 +83,9 @@ from wairu.sessions.council_usage import CouncilUsageObservation, council_budget
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.provider_failure import provider_failure_metadata
 from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
-from wairu.sessions.spending import BudgetGuard, BudgetLedger, openrouter_accounting_scope, require_guarded_chat
+from wairu.sessions.spending import (
+    BudgetGuard, BudgetLedger, council_budget_output_limit, openrouter_accounting_scope, require_guarded_chat,
+)
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
@@ -269,7 +271,7 @@ def council_parallelism(value=None, *, settings=None):
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
                               constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
-                              include_prior_ballot_tally=None, deduplicate_citations=None):
+                              include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -297,14 +299,16 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     deduplicate = deduplicate_citations
     if deduplicate is None:
         deduplicate = settings is not None and configured["deduplicate_citations"]
+    fit_model = settings is not None if fit_model_output is None else fit_model_output
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve, tally, deduplicate)):
+    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model)):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
         raise ValueError("Council prior_ballot_field_bytes must be a non-negative integer")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
             "context_preflight": preflight, **({"structured_ballots": True} if structured else {}),
+            **({"fit_model_output": True} if fit_model else {}),
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
@@ -343,6 +347,33 @@ def _seat_generation(llm, seat, output_limit, policy, workspace_limit=None):
         reasoning = min(reasoning, workspace_limit - answer)
     return {"max_output_tokens": answer + reasoning, "reasoning": "separate", "reasoning_tokens": reasoning,
             "answer_token_allowance": answer}
+
+
+def _council_cards(llm, seat):
+    if hasattr(llm, "get_chat_model_card"):
+        instance = llm.get_provider(seat.instance or seat.provider)
+        card = llm.get_chat_model_card(instance, seat.model)
+        tariff = getattr(llm, "get_chat_tariff_card", None)
+        return card, tariff(instance, seat.model) if tariff else card
+    get_card = getattr(llm, "get_model_card", None)
+    card = get_card(seat.adapter, seat.model) if get_card else None
+    return card, card
+
+
+def _fit_generation(generation, limit):
+    total = min(limit, generation["max_output_tokens"])
+    if generation["reasoning"] == "separate":
+        reasoning = generation["reasoning_tokens"] * total // generation["max_output_tokens"]
+        generation = {**generation, "reasoning_tokens": reasoning, "answer_token_allowance": total - reasoning}
+    return {**generation, "max_output_tokens": total}
+
+
+def _fit_model_generation(generation, card, policy):
+    if (policy or {}).get("fit_model_output"):
+        cap = getattr(getattr(card, "context", None), "max_output_tokens", None)
+        if type(cap) is int and 0 < cap < generation["max_output_tokens"]:
+            return {**_fit_generation(generation, cap), "model_output_limit": cap}
+    return generation
 
 
 async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None, reserve_output=False):
@@ -398,13 +429,10 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         remaining = min(remaining, local_remaining)
     if remaining < 1:
         raise ContextLengthError(seat.model, limit=window, actual=input_tokens)
-    total = min(remaining, generation["max_output_tokens"])
-    if generation["reasoning"] == "separate":
-        reasoning = generation["reasoning_tokens"] * total // generation["max_output_tokens"]
-        generation = {**generation, "reasoning_tokens": reasoning, "answer_token_allowance": total - reasoning}
+    generation = _fit_generation(generation, remaining)
     if reserve_output:
-        evidence["response_token_reserve"] = total
-    return {**generation, "max_output_tokens": total}, evidence
+        evidence["response_token_reserve"] = generation["max_output_tokens"]
+    return generation, evidence
 
 
 async def prepare_managed_council(llm, seats, facilitator, budget_limit, *, requested_limit=None):
@@ -534,7 +562,6 @@ def council_roster(
                  POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT)
     voting_candidates = {}
     voting_routes = set()
-    get_card = getattr(llm, "get_model_card", None)
     for seat, count, role in participants:
         generation = _seat_generation(llm, seat, output_limit or _LEGACY_OUTPUT_TOKENS,
                                       generation_policy, workspace_output_limit)
@@ -556,14 +583,7 @@ def council_roster(
                     voting_candidates.setdefault(key, []).append(seat.name)
                     voting_routes.add((offer["instance"], offer["model"]))
             continue
-        if hasattr(llm, "get_chat_model_card"):
-            instance = llm.get_provider(seat.instance)
-            card = llm.get_chat_model_card(instance, seat.model)
-            tariff = getattr(llm, "get_chat_tariff_card", None)
-            pricing_card = tariff(instance, seat.model) if tariff else card
-        else:
-            card = get_card(seat.adapter, seat.model) if get_card else None
-            pricing_card = card
+        card, pricing_card = _council_cards(llm, seat)
         if card and card.model_type not in TEXT_COUNCIL_TYPES:
             raise ValueError(f"{seat.target} has a {card.model_type} card and cannot join a text council")
         if seat.openrouter_quote:
@@ -571,6 +591,7 @@ def council_roster(
 
             quote = OpenRouterTextQuote.from_record(seat.openrouter_quote)
         else:
+            generation = _fit_model_generation(generation, pricing_card if budget_id else card, generation_policy)
             try:
                 quote = SpendQuote.from_card(
                     pricing_card.provider if pricing_card else seat.adapter,
@@ -871,6 +892,9 @@ async def _ask(
             else:
                 generation = _seat_generation(llm, seat, output_limit, generation_policy,
                                               guard.output_limit if guard is not None else None)
+                if (generation_policy or {}).get("fit_model_output") and not seat.pool:
+                    card, tariff = _council_cards(llm, seat)
+                    generation = _fit_model_generation(generation, tariff if guard is not None else card, generation_policy)
                 if generation_policy and generation_policy["context_preflight"]:
                     from llmcore.exceptions import ContextLengthError, RequiredContextOverflow
 
@@ -1277,6 +1301,7 @@ async def deliberate(
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
     deduplicate_citations: bool | None = None,
+    fit_model_output: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
     consultation: dict | None = None,
@@ -1397,7 +1422,7 @@ async def deliberate(
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
         constrain_line_citations, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
-        deduplicate_citations,
+        deduplicate_citations, fit_model_output,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1408,7 +1433,9 @@ async def deliberate(
                                                    reserve_output_context=reserve_output_context,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
-                                                   deduplicate_citations=deduplicate_citations)
+                                                   deduplicate_citations=deduplicate_citations,
+                                                   fit_model_output=fit_model_output if fit_model_output is not None
+                                                   else expected_roster is None)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
     if line_citations and source_packet:
@@ -1504,6 +1531,7 @@ async def deliberate(
                     preview["output_token_limit"] if preview else
                     generation_policy["max_output_tokens"] if generation_policy else None)
     budget_limit = None
+    scoped_budget_limit = None
     if budget_id:
         ledger = BudgetLedger(
             writer.journal if writer else default_journal(),
@@ -1511,12 +1539,17 @@ async def deliberate(
             owner_limit=(council_owner_prefix(council_id), item_budget_nusd) if item_budget_nusd is not None else None,
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
-        budget_limit = balance["output_token_limit"]
+        effective = council_budget_output_limit(balance)
         if previous is None:
+            budget_limit = effective
+            scoped_budget_limit = balance.get("council_output_token_limit")
             seats, facilitator, output_limit = await prepare_managed_council(
                 llm, seats, facilitator, budget_limit, requested_limit=output_limit,
             )
         else:
+            budget_limit = previous.opened.get("council_output_token_limit", balance["output_token_limit"])
+            if budget_limit > effective:
+                raise ValueError("The recorded Council ceiling exceeds the current budget authority")
             output_limit = output_limit or min(_LEGACY_OUTPUT_TOKENS, budget_limit)
             if output_limit > budget_limit:
                 raise ValueError("The recorded council output limit exceeds the workspace budget's limit")
@@ -1984,6 +2017,7 @@ async def deliberate(
                 **({"max_parallel": max_parallel} if max_parallel != LEGACY_COUNCIL_PARALLEL else {}),
                 **({"generation_policy": generation_policy, "generation_output_limit": output_limit}
                    if generation_policy else {}),
+                **({"council_output_token_limit": scoped_budget_limit} if scoped_budget_limit is not None else {}),
                 **({"source_packet": source_packet} if source_packet else {}),
                 **({"citation_offset_policy": citation_offset_policy} if citation_offset_policy else {}),
                 **(
@@ -2038,6 +2072,7 @@ async def deliberate(
         if budget_id:
             return await asyncio.to_thread(
                 ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}",
+                output_limit=budget_limit,
                 check_admission=admission_check or (check_council_admission if managed and live else None),
             )
         return None

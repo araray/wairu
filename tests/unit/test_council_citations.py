@@ -2,10 +2,11 @@
 
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from wairu.sessions.council import _ballot_response_format, _vote, council_generation_policy
+from wairu.sessions.council import _ballot_response_format, _fit_model_generation, _vote, council_generation_policy
 from wairu.sessions.council_memo import _voter, format_citation_rejection
 from wairu.sessions.council_sources import WORKSPACE_SCHEMA, scoped_material
 
@@ -154,13 +155,24 @@ def test_new_generation_options_are_canonical_only_when_admitted():
     disabled = council_generation_policy(structured_ballots=True, line_citations=True, settings={
         "constrain_line_citations": False, "reserve_output_context": False, "include_prior_ballot_tally": False,
         "deduplicate_citations": False,
-    })
+    }, fit_model_output=False)
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
-                   "include_prior_ballot_tally": True, "deduplicate_citations": True}
+                   "include_prior_ballot_tally": True, "deduplicate_citations": True, "fit_model_output": True}
     assert disabled == legacy
     assert "reserve_output_context" not in council_generation_policy(context_preflight=False, settings={})
     assert council_generation_policy(**legacy) == legacy
     assert council_generation_policy(**new) == new
+
+
+def test_council_model_cap_leaves_room_for_reasoning_and_answer():
+    generation = {"max_output_tokens": 19096, "reasoning": "separate", "reasoning_tokens": 4096,
+                  "answer_token_allowance": 15000}
+    card = SimpleNamespace(context=SimpleNamespace(max_output_tokens=4096))
+    assert _fit_model_generation(generation, card, council_generation_policy()) == generation
+    assert _fit_model_generation(generation, card, council_generation_policy(settings={})) == {
+        "max_output_tokens": 4096, "reasoning": "separate", "reasoning_tokens": 878,
+        "answer_token_allowance": 3218, "model_output_limit": 4096,
+    }
 
 
 def test_private_memo_reports_citation_rejection_without_model_supplied_data():
