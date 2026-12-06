@@ -101,6 +101,11 @@ Notes:
   answer is `result.result.response`.
 - A resumed turn can emit an earlier `model.started` frame with
   `replayed: true`. Count a live model start only when replay is false.
+- `model.context_retry_stopped` carries a stable `code` and a
+  `request_not_sent` flag. Known codes are `retry_exhausted`,
+  `request_changed`, `projection_unavailable`, `mandatory_input_overflow`,
+  and `retry_refused`. Older receipts whose cause cannot be identified
+  report `unspecified`.
 - `tool.activity` is the unrecorded / Darwin progress form; recorded Lite uses
   `tool.started` and `tool.settled`.
 - `tool.settled` carries `executed`, `ok`, and failure summaries such as

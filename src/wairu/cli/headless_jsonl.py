@@ -13,6 +13,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from functools import partial
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
+from wairu.sessions.context_retry_evidence import project_context_retry_stop
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, ROLLING_SKIP_EVENTS, WORKER_COMPACTION_EVENT,
 )
@@ -489,7 +490,8 @@ class CodingFrames:
                       projection=projection, **origin)
         elif kind == "context.retry.stopped":
             self.emit("model.context_retry_stopped", step=body["step"],
-                      request_not_sent=body["not_sent"], **origin,
+                      **project_context_retry_stop(body.get("code"), body.get("reason"), not_sent=body.get("not_sent")),
+                      **origin,
                       **({"attempt_at": body["attempt_sequence"]} if "attempt_sequence" in body else {}))
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]

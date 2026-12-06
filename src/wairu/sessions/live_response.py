@@ -22,11 +22,13 @@ LIVE_BOUNDARY = """
            CASE WHEN json_type(body,'$.completion')='object'
                 THEN coalesce(json_extract(body,'$.completion.stream'),0) END AS streaming,
            json_extract(body,'$.worker_generation') AS worker_generation,
-           json_extract(body,'$.context_retry_sequence') AS context_retry_sequence
+           json_extract(body,'$.context_retry_sequence') AS context_retry_sequence,
+           CASE WHEN kind='recovery.blocked' THEN json_extract(body,'$.state') END AS recovery_state
     FROM events
     WHERE stream=? AND kind IN (
         'attempt.started','attempt.settled','attempt.reconciled','attempt.not_sent',
         'attempt.input_changed','attempt.feedback_input_changed','attempt.context_rejected','attempt.owner_retry',
+        'context.retry.stopped',
         'recovery.blocked','turn.closed','turn.cancelled','turn.paused','turn.resumed','archive.requested','turn.archived'
     ) ORDER BY seq DESC LIMIT 1
 """

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from time import monotonic, sleep, time
 
 from wairu.host.job_access import plain_output
+from wairu.sessions.context_retry_evidence import format_context_retry_stop, project_context_retry_stop
 from wairu.sessions.journal import JournalWriter, UninitializedJournal
 from wairu.sessions.live_response import LIVE_BOUNDARY
 from wairu.sessions.managed_accounting import format_openrouter_reply_state
@@ -95,13 +96,62 @@ def _preceding_tool_activity(db, turn_id, request_at, step):
     return {"previous_tool_group": {**receipt, **{key: group[key] for key in ("calls", "settled", "saved_results")}}}
 
 
-def worker_activity_in(db, worker, check_source=None):
+def _context_stop_in(db, turn_id, boundary):
+    if boundary["kind"] != "context.retry.stopped" and boundary["recovery_state"] != "context_recovery_stopped":
+        return None
+    return db.execute("""
+        SELECT e.seq,e.at,json_extract(e.body,'$.step') AS step,
+               json_extract(e.body,'$.code') AS code,json_extract(e.body,'$.reason') AS reason,
+               json_type(e.body,'$.not_sent') AS not_sent
+        FROM events e
+        WHERE e.stream=? AND e.seq<=? AND e.kind='context.retry.stopped'
+          AND NOT EXISTS (
+              SELECT 1 FROM events a WHERE a.stream=e.stream AND a.seq>e.seq AND a.seq<=?
+                AND a.kind='attempt.started'
+          )
+        ORDER BY e.seq DESC LIMIT 1
+    """, (turn_id, boundary["seq"], boundary["seq"])).fetchone()
+
+
+def _context_activity_in(db, fields, stop):
+    turn_id, sequence, step = fields["turn_id"], fields["at"], fields.get("step")
+    rejected = db.execute("""
+        SELECT seq,json_extract(body,'$.rejection.input_tokens') AS input_tokens,
+               json_extract(body,'$.rejection.context_window') AS context_window
+        FROM events
+        WHERE stream=? AND seq<=? AND kind='attempt.context_rejected' AND json_extract(body,'$.step')=?
+        ORDER BY seq DESC LIMIT 1
+    """, (turn_id, sequence, step)).fetchone()
+    result = {**fields, "phase": "context_recovery"}
+    if rejected is not None:
+        result.update({key: rejected[key] for key in ("input_tokens", "context_window")
+                       if type(rejected[key]) is int and rejected[key] > 0})
+    retry = db.execute("""
+        SELECT seq FROM events WHERE stream=? AND kind='context.retry.prepared' AND seq<=?
+          AND (? OR json_extract(body,'$.rejection_sequence')=?) ORDER BY seq DESC LIMIT 1
+    """, (turn_id, stop["seq"] if stop else fields["through_seq"], stop is not None,
+          rejected["seq"] if rejected is not None else None)).fetchone()
+    if retry is not None:
+        result["context_retry_sequence"] = retry["seq"]
+    if stop is not None:
+        result["context_retry_stop"] = project_context_retry_stop(
+            stop["code"], stop["reason"], not_sent=stop["not_sent"] == "true",
+        )
+        if rejected is not None:
+            result["context_rejection_sequence"] = rejected["seq"]
+    return result
+
+
+def worker_activity_in(db, worker, check_source=None, *, only_context_stop=False):
     turn = latest_worker_turn(db, worker)
     if turn is None and not (check_source or {}).get("check_base"):
         return None
     # The baseline can settle before the worker creates its first turn stream.
     turn_id = turn["id"] if turn is not None else worker.turn_id(0)
     boundary = db.execute(LIVE_BOUNDARY, (turn_id,)).fetchone() if turn is not None else None
+    stop = _context_stop_in(db, turn_id, boundary) if boundary is not None else None
+    if only_context_stop and stop is None:
+        return None
     if check_source and (boundary is None or boundary["kind"] in {"attempt.settled", "attempt.reconciled"}):
         from wairu.sessions.swarm_draft_checks import _BASE_STEP, draft_check_activity_in
 
@@ -113,29 +163,18 @@ def worker_activity_in(db, worker, check_source=None):
                     **({"step": step} if step >= 0 else {})}
     if boundary is None:
         return None
-    sequence = boundary["seq"]
-    common = {"turn_id": turn_id, "through_seq": turn["tail"], "at": sequence, "recorded_at": boundary["at"]}
-    step = boundary["step"]
+    activity = stop if stop is not None else boundary
+    sequence = activity["seq"]
+    common = {"turn_id": turn_id, "through_seq": turn["tail"], "at": sequence, "recorded_at": activity["at"]}
+    step = activity["step"]
     if type(step) is int and step >= 0:
         common["step"] = step
     owner = db.execute(_ATTEMPT_GENERATION, (turn_id, sequence)).fetchone()
     if owner is None or owner[0] != worker.generation:
-        return {**common, "phase": "prior_generation"} if owner is not None else None
+        return {**common, "phase": "prior_generation"} if owner is not None and not only_context_stop else None
     kind = boundary["kind"]
-    if kind == "attempt.context_rejected":
-        measured = db.execute("""
-            SELECT json_extract(body,'$.rejection.input_tokens') AS input_tokens,
-                   json_extract(body,'$.rejection.context_window') AS context_window
-            FROM events WHERE stream=? AND seq=?
-            """, (turn_id, sequence)).fetchone()
-        retry = db.execute("""
-            SELECT seq FROM events WHERE stream=? AND kind='context.retry.prepared' AND seq>?
-              AND json_extract(body,'$.rejection_sequence')=? ORDER BY seq LIMIT 1
-            """, (turn_id, sequence, sequence)).fetchone()
-        counts = {key: measured[key] for key in ("input_tokens", "context_window")
-                  if type(measured[key]) is int and measured[key] > 0}
-        return {**common, "phase": "context_recovery", **counts,
-                **({"context_retry_sequence": retry["seq"]} if retry else {})}
+    if kind == "attempt.context_rejected" or stop is not None:
+        return _context_activity_in(db, common, stop)
     if kind == "attempt.started" and "step" in common:
         provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
@@ -207,10 +246,13 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
                     historical or (member["state"] == "started" and not _stopped(db, batch, ordinal, roster["generation"]))
                 )
                 needs_proofs = member.get("required_reads") and not (member.get("result") or {}).get("read_evidence")
-                if visible or needs_proofs:
+                failed = member["state"] == "failed"
+                if visible or needs_proofs or failed:
                     worker = roster_worker(journal, workspace, roster, member)
-                    if visible and (activity := worker_activity_in(db, worker, member.get("draft_check"))):
-                        if historical:
+                    if (visible or failed) and (activity := worker_activity_in(
+                        db, worker, member.get("draft_check"), only_context_stop=failed,
+                    )):
+                        if historical or failed:
                             activity["historical"] = True
                         result["workers"][ordinal] = activity
             if coverage := _worker_read_coverage(db, member, worker, activity, active=active and not historical):
@@ -296,7 +338,8 @@ def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False, reco
 
 
 def format_worker_activity(row):
-    phase = _PHASES[row["phase"]]
+    context_stop = row.get("context_retry_stop")
+    phase = "context retry stopped" if context_stop else _PHASES[row["phase"]]
     if check := row.get("draft_check"):
         label = "Baseline check" if check["scope"] == "base" else "Draft check"
         details = [f"{label} {check['check']}", check["state"].replace("_", " ")]
@@ -309,6 +352,11 @@ def format_worker_activity(row):
     if retry := row.get("context_retry_sequence"):
         details.append(f"context retry #{retry}")
     if row["phase"] == "context_recovery":
+        if context_stop:
+            if context_stop["code"] != "unspecified" or context_stop["request_not_sent"]:
+                details.append(format_context_retry_stop(context_stop))
+            if rejection := row.get("context_rejection_sequence"):
+                details.append(f"context rejection #{rejection}")
         if estimate := row.get("input_tokens"):
             details.append(f"{estimate:,} estimated input tokens rejected")
         if limit := row.get("context_window"):

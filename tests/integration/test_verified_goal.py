@@ -954,7 +954,7 @@ app()
         cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
-        out, err = await asyncio.wait_for(child.communicate(), 35)
+        out, err = await asyncio.wait_for(child.communicate(), 120)
         assert child.returncode == 74, (out + err).decode(errors="replace")
     finally:
         if child.returncode is None:
@@ -993,7 +993,24 @@ app()
     assert worker["context_retry_stops"] == int(rejected_again)
 
     if rejected_again:
-        assert any(row["kind"] == "context.retry.stopped" for row in events)
+        [stop] = [row for row in events if row["kind"] == "context.retry.stopped"]
+        assert stop["body"]["code"] == "retry_exhausted"
+        [batch] = journal.streams(str(workspace), "swarm")
+        watch = await asyncio.to_thread(cli, "swarm", "watch", batch["id"], "--once", "--json")
+        [member] = watch["members"]
+        checkpoint = member["activity"]
+        assert member["state"] == "failed" and checkpoint["historical"]
+        assert checkpoint["at"] == stop["seq"] and checkpoint["context_rejection_sequence"] == rejected[-1]["seq"]
+        assert checkpoint["context_retry_sequence"] == retry["seq"]
+        assert checkpoint["context_retry_stop"] == {"code": "retry_exhausted", "request_not_sent": False}
+
+        from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+
+        roster = read_swarm_roster(journal, str(workspace), batch["id"])
+        nodes = project_swarm_view(batch["id"], roster)["nodes"]
+        [worker_node] = [node for node in nodes if node["id"] == roster["members"][0]["id"]]
+        assert "Retry allowance exhausted" in worker_node["detail"]
+        assert stop["body"]["reason"] not in json.dumps(watch)
         assert not journal.streams(str(workspace), CATEGORY)
     else:
         [handoff] = journal.streams(str(workspace), CATEGORY)

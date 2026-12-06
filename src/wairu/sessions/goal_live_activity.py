@@ -53,12 +53,15 @@ def goal_worker_activity_in(db, journal, workspace, session, stream, goal):
         return {**result, "seal_sequence": sealed["sequence"]}
     if "outcome" in boundary:
         result["outcome"] = boundary["outcome"]
-    if state in {"started", "closed"} and (start := starts.get((1, generation))) and "origin" in start:
+    if state in {"started", "result_recorded", "closed"} and (start := starts.get((1, generation))) and "origin" in start:
         turns = swarm_worker_turns(journal, db, receipt, manifest, starts, 1, {})
         worker = next((worker for _, origin, _, _, _, worker in reversed(turns) if origin == start["origin"]), None)
-        if worker and (activity := worker_activity_in(db, replace(worker, generation=generation))):
+        if worker and (activity := worker_activity_in(
+            db, replace(worker, generation=generation), only_context_stop=state == "result_recorded",
+        )):
             live = (state == "started" and active and coordinator.claimed() and receipt.claimed()
-                    and not _stopped(db, batch, 1, generation) and activity["phase"] != "prior_generation")
+                    and not _stopped(db, batch, 1, generation) and activity["phase"] != "prior_generation"
+                    and not activity.get("context_retry_stop"))
             result.update(activity=activity, observation="live" if live else "last_observed")
     return result
 

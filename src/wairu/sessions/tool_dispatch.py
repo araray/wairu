@@ -5355,7 +5355,9 @@ class ToolDispatcher:
                 if defer_reviews:
                     continue
                 if reactive and retry and retry["step"] == step:
-                    await stop_context_retry(receipts, step, "The context retry still exceeded mandatory input")
+                    from wairu.sessions.context_retry_evidence import MANDATORY_INPUT_OVERFLOW
+
+                    await stop_context_retry(receipts, step, MANDATORY_INPUT_OVERFLOW, code="mandatory_input_overflow")
                 if not feedback:
                     state = {
                         "request_guidance": "context_instructions_overflow", "inline_images": "context_images_overflow",
@@ -5396,7 +5398,7 @@ class ToolDispatcher:
                     )
                     continue
                 if reactive and isinstance(exc, ContextRetryRefused):
-                    await stop_context_retry(receipts, step, exc.detail, not_sent=True)
+                    await stop_context_retry(receipts, step, exc.detail, code="retry_refused", not_sent=True)
                 if (
                     # [wairu.protocol] headless_retry_idle_once: admission of
                     # the one opt-in automatic resend happens inside the

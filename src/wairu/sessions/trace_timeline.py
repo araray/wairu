@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
+from wairu.sessions.context_retry_evidence import format_context_retry_stop, project_context_retry_stop
 from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
 from wairu.sessions.council_memo import COMPLETION_ISSUES
@@ -368,8 +369,12 @@ def project_coding_timeline(rows, needed=()):
                         entry["context_retry"] = {"projection": "feedback", "tool_results": len(body["feedback"])}
                     elif isinstance(body.get("target"), str):
                         entry["context_retry"] = {"projection": "route"}
-        elif kind == "context.retry.stopped" and _same_model_start(entries, source := body.get("attempt_sequence"), step):
-            entry["original_attempt_sequence"] = source
+        elif kind == "context.retry.stopped":
+            entry["context_retry_stop"] = project_context_retry_stop(
+                body.get("code"), body.get("reason"), not_sent=body.get("not_sent"),
+            )
+            if _same_model_start(entries, source := body.get("attempt_sequence"), step):
+                entry["original_attempt_sequence"] = source
         elif kind == "recovery.blocked":
             state = body.get("state")
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
@@ -997,6 +1002,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Job ID · {entry['job_id']}")
     if "recovery_state" in entry:
         lines.append(f"  Recovery · {entry['recovery_state'].replace('_', ' ')}")
+    if stop := entry.get("context_retry_stop"):
+        lines.append(f"  {format_context_retry_stop(stop)}")
     if "approval_source" in entry:
         lines.append(f"  Permission · {entry['approval_source']}")
     if entry.get("independent") is True:

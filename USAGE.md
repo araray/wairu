@@ -2776,6 +2776,10 @@ After the batch closes, `--once` still shows the last recorded activity for
 unfinished workers. A provider wait includes the preceding tool group's saved
 result cursors, when available. A correction request shows the preceding
 rejection receipt and identifies an output cutoff when the provider confirms it.
+A failed worker's context retry remains visible after the batch closes.
+The watch gives the stop reason and links to the rejection and saved retry
+in the worker journal. Use `wairu swarm timeline BATCH_ID --member N` to
+follow those receipts.
 A worker left outside a selective retry keeps
 its original generation and checkpoint. The saved results show what is in the
 journal. Use a recorded capture to inspect what arrived in the prepared input.

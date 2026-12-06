@@ -19,6 +19,7 @@ from wairu.sessions.coding_handoff import (
     supports_handoff,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
+from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
@@ -84,9 +85,9 @@ async def bind_headless_context(client, receipts, budget_route):
         raise UnsettledTurn("contract_changed", "The headless recovery configuration, route or session store changed")
 
 
-async def stop_context_retry(receipts, step, reason, *, not_sent=False):
+async def stop_context_retry(receipts, step, reason, *, code, not_sent=False):
     attempt = receipts.provider_attempt["sequence"] if not_sent and receipts.inflight == step else None
-    await receipts.add("context.retry.stopped", str(step), step=step, reason=reason, not_sent=not_sent,
+    await receipts.add("context.retry.stopped", str(step), step=step, reason=reason, code=code, not_sent=not_sent,
                        **({"attempt_sequence": attempt} if attempt is not None else {}))
     raise UnsettledTurn("context_recovery_stopped", reason)
 
@@ -225,9 +226,9 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
     if rejected and rejected["step"] == step:
         image_rejection = "limits" in rejected["rejection"]
         if retry and retry["rejection_sequence"] != rejected["sequence"]:
-            await stop_context_retry(receipts, step, "The recorded turn exhausted its context retry")
+            await stop_context_retry(receipts, step, RETRY_EXHAUSTED, code="retry_exhausted")
         if request != rejected["request"]:
-            await stop_context_retry(receipts, step, "The coding request changed after the context rejection")
+            await stop_context_retry(receipts, step, REQUEST_CHANGED, code="request_changed")
         if not retry:
             if authorized and not image_rejection:
                 projection = {"target": authorized}
@@ -242,7 +243,7 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 except ValueError as exc:
                     feedback = await asyncio.to_thread(compact_feedback) if compact_feedback and not image_rejection else None
                     if not feedback:
-                        await stop_context_retry(receipts, step, str(exc))
+                        await stop_context_retry(receipts, step, str(exc), code="projection_unavailable")
                     projection = {"feedback": feedback}
                 else:
                     projection = {"handoff": handoff}

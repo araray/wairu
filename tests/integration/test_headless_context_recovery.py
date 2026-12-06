@@ -2237,6 +2237,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert frames[-1]["state"] == "context_recovery_stopped" and not calls
         [refused] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
         blocked = requests[refused["attempt_at"]]
+        assert refused["code"] == "retry_refused"
         assert refused["request_not_sent"] and refused["attempt_at"] != rejected["attempt_at"]
         assert blocked["context_outcomes"] == [refused]
         assert blocked["start"]["context_retry_sequence"] == prepared["at"]
