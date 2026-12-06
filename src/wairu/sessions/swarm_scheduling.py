@@ -13,7 +13,7 @@ from sqlite3 import Connection, OperationalError
 from threading import Lock
 from typing import Callable
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention, drain_write
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
 from wairu.sessions.swarm_capacity import (
     ACCOUNT_SCOPE,
@@ -465,14 +465,14 @@ class RouteScheduler:
             return result
 
 
-async def _write(operation, *args, **kwargs):
+async def _write(journal: SessionJournal, operation, *args, **kwargs):
     for retry in (True, False):
         # A cancelled enqueue must finish before its cleanup can retire the ticket.
-        task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        task = asyncio.create_task(journal.run_write(operation, *args, **kwargs))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            await task
+            await drain_write(task)
             raise
         except OperationalError as exc:
             # The failed journal transaction is closed before we retry it.
@@ -491,7 +491,7 @@ async def shared_model_schedule(
     groups = await asyncio.to_thread(scheduler.capacities)
     grouped = any(instance in group["instances"] for group in groups)
     if recovering or grouped:
-        await _write(scheduler.start_generation, writer.id, writer.tail, recover_existing=True)
+        await _write(writer.journal, scheduler.start_generation, writer.id, writer.tail, recover_existing=True)
     if grouped:
         return scheduler.bind(writer.id, writer.tail, 1, scheduler.clock() + wait_seconds, shared_only=True)
     return None
@@ -503,7 +503,7 @@ async def bind_turn_schedule(scheduler: RouteScheduler, receipts, *, scheduled: 
     generation = receipts.tail
     if scheduled or receipts.provider_attempt:
         # Reap the original turn's tickets under its lease, including when a group was removed.
-        await _write(scheduler.start_generation, receipts.id, generation, recover_existing=True)
+        await _write(scheduler.journal, scheduler.start_generation, receipts.id, generation, recover_existing=True)
     if not scheduled:
         return None
 
@@ -550,7 +550,7 @@ class MemberSchedule:
         share_cooldown = True
         try:
             while True:
-                delay = await _write(self.scheduler.poll, token, self, provider, model)
+                delay = await _write(self.scheduler.journal, self.scheduler.poll, token, self, provider, model)
                 if delay is None:
                     raise ScheduleDeadline(
                         "Route cannot admit another call before the swarm deadline"
@@ -582,7 +582,8 @@ class MemberSchedule:
             raise
         finally:
             try:
-                await _write(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)
+                await _write(self.scheduler.journal, self.scheduler.finish, token, state, hint,
+                             share_cooldown=share_cooldown)
             except OperationalError as exc:
                 if not _is_contention(exc):
                     raise

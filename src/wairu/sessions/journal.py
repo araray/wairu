@@ -18,7 +18,7 @@ from contextlib import closing, contextmanager, nullcontext  # closing still gua
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from wairu.config import get_user_data_dir
 from wairu.sessions.conversation_index import install_conversation_index
@@ -28,6 +28,7 @@ _BUSY_CODES = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 _DEFAULT_WRITE_TIMEOUT = 5.0
 _writer_locks = WeakValueDictionary()
 _writer_locks_guard = threading.Lock()
+_async_writer_locks = WeakKeyDictionary()
 
 
 def _local_writer_lock(path: Path):
@@ -38,6 +39,32 @@ def _local_writer_lock(path: Path):
         if lock is None:
             lock = _writer_locks[key] = threading.RLock()
         return lock
+
+
+def _async_writer_lock(path: Path):
+    """Queue same-loop writers before they occupy executor threads."""
+    loop = asyncio.get_running_loop()
+    key = path.absolute()
+    with _writer_locks_guard:
+        locks = _async_writer_locks.get(loop)
+        if locks is None:
+            locks = _async_writer_locks[loop] = WeakValueDictionary()
+        lock = locks.get(key)
+        if lock is None:
+            lock = locks[key] = asyncio.Lock()
+        return lock
+
+
+async def drain_write(operation):
+    """Return a write's result and whether its waiter was cancelled during it."""
+    task = asyncio.ensure_future(operation)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    return task.result(), cancelled
 
 
 def _is_contention(exc: BaseException) -> bool:
@@ -120,6 +147,14 @@ class SessionJournal:
 
     def __init__(self, directory: Path) -> None:
         self.path = directory / "sessions.sqlite3"
+
+    async def run_write(self, operation, *args, **kwargs):
+        """Queue async writes without occupying executor threads until they can run."""
+        async with _async_writer_lock(self.path):
+            result, cancelled = await drain_write(asyncio.to_thread(operation, *args, **kwargs))
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
 
     @contextmanager
     def transaction(
@@ -507,8 +542,8 @@ class JournalWriter:
     ) -> int:
         """Append an event and return its own sequence, including on replay."""
         async with self._lock:
-            write = asyncio.create_task(
-                asyncio.to_thread(
+            sequence, cancelled = await drain_write(
+                self.journal.run_write(
                     self.journal.append,
                     stream=self.id,
                     workspace=self.workspace,
@@ -521,11 +556,7 @@ class JournalWriter:
                     **({"before_insert": before_insert} if before_insert else {}),
                 )
             )
-            try:
-                sequence = await asyncio.shield(write)
-                self.tail = max(self.tail, sequence)
-            except asyncio.CancelledError:
-                # Allow a committed member to advance the cursor before cancellation closes the batch.
-                self.tail = max(self.tail, await write)
-                raise
+            self.tail = max(self.tail, sequence)
+            if cancelled:
+                raise asyncio.CancelledError
             return sequence

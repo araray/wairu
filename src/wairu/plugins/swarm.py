@@ -2854,7 +2854,7 @@ class LocalSwarm:
             schedules = None
             if schedule:
                 scheduler = RouteScheduler(self.journal, receipt.workspace)
-                await asyncio.to_thread(
+                await self.journal.run_write(
                     scheduler.start_generation, receipt.id, receipt.generation,
                     recover_existing=recover_existing, dispatch_control=True,
                 )
@@ -2987,7 +2987,7 @@ class LocalSwarm:
                 })
                 if scheduler is not None:
                     try:
-                        await asyncio.to_thread(scheduler.reconcile_releases)
+                        await self.journal.run_write(scheduler.reconcile_releases)
                     except (OSError, sqlite3.Error) as exc:
                         logging.getLogger(__name__).warning("Swarm route release remains pending: %s", type(exc).__name__)
             finally:

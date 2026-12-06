@@ -1,11 +1,14 @@
 """Cross-process tail fencing, duplicate admission and read-only inspection."""
 
+import asyncio
 import multiprocessing
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -97,6 +100,54 @@ def test_first_reader_is_inert_and_duplicate_commands_return_original_receipt(tm
     assert journal.events("repo", "swarm", "batch", after=1) == []
     if os.name == "posix":
         assert journal.path.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded", [False, True], ids=["direct-write", "writer-receipt"])
+async def test_writer_burst_keeps_executor_reads_available_until_cancelled_write_commits(tmp_path, recorded):
+    journal = SessionJournal(tmp_path)
+    writer = JournalWriter(journal, "repo", "parent", "swarm")
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def hold(_db):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        loop.set_default_executor(executor)
+        await writer.record("open", "opened", {})
+        first = asyncio.create_task(
+            writer.record("first", "written", {}, before_insert=hold)
+            if recorded else journal.run_write(
+                append, journal, stream=writer.id, expected_tail=1, command="first", kind="written", before_insert=hold,
+            )
+        )
+        waiting = []
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            for i in range(2, 14):
+                reopened = SessionJournal(tmp_path)
+                waiting.append(asyncio.create_task(reopened.run_write(
+                    append, reopened, stream=writer.id, expected_tail=i, command=f"write-{i}", kind="written",
+                )))
+            await asyncio.sleep(0)
+            first.cancel()
+            await asyncio.sleep(0)
+            first.cancel()
+            snapshot = await asyncio.wait_for(asyncio.to_thread(journal.events, "repo", "swarm", writer.id), timeout=5)
+            assert [row["kind"] for row in snapshot] == ["opened"]
+            assert not first.done()
+            assert all(not queued.done() for queued in waiting)
+        finally:
+            release.set()
+            results = await asyncio.gather(first, *waiting, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1:] == list(range(3, 15))
+    if recorded:
+        assert writer.tail == 2
+    assert len(journal.events("repo", "swarm", writer.id)) == 14
 
 
 def test_two_processes_cannot_advance_the_same_revision(tmp_path):

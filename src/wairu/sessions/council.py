@@ -2001,7 +2001,7 @@ async def deliberate(
         generation = writer.tail + 1
         # The caller holds the invocation's journal lease. This is also
         # the liveness proof that protects its tickets from route reaping.
-        await asyncio.to_thread(scheduler.start_generation, writer.id, generation)
+        await writer.journal.run_write(scheduler.start_generation, writer.id, generation)
 
     def check_council_admission(db) -> None:
         fence = db.execute(

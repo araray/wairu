@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Callable
 
-from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest
+from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest, drain_write
 from wairu.sessions.managed_accounting import (
     DEFAULT_ACCOUNTING_WAIT_SECONDS,
     LEGACY_ACCOUNTING_WAIT_SECONDS,
@@ -156,18 +156,6 @@ def _has_table(db, name: str) -> bool:
 
 def _budget_changes_stream(budget: str) -> str:
     return contract_digest({"category": _BUDGET_CHANGES, "budget": budget})
-
-
-async def _finish_spend_write(operation):
-    """Drain a SQLite write before cancellation can release its caller's lease."""
-    transaction = asyncio.create_task(operation)
-    cancelled = False
-    while not transaction.done():
-        try:
-            await asyncio.shield(transaction)
-        except asyncio.CancelledError:
-            cancelled = True
-    return transaction.result(), cancelled
 
 
 def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
@@ -1025,7 +1013,7 @@ class BudgetGuard:
         if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
             raise ValueError("This operation reached its spending attempt limit")
         self._slots_taken += 1
-        _, cancelled = await _finish_spend_write(asyncio.to_thread(
+        _, cancelled = await drain_write(self.ledger.journal.run_write(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True,
             **({"check_admission": self._check_admission} if self._check_admission is not None else {}),
         ))
@@ -1049,7 +1037,7 @@ class BudgetGuard:
 
     async def stage_openrouter_completion(self, attempt, generation_id, response, reported_model, destination_revision,
                                           *, finish_reason=None):
-        result, cancelled = await _finish_spend_write(asyncio.to_thread(
+        result, cancelled = await drain_write(self.ledger.journal.run_write(
             self.ledger.stage_openrouter_completion, self.budget, self.owner,
             attempt, generation_id, response, reported_model, destination_revision, finish_reason=finish_reason,
         ))
@@ -1060,7 +1048,7 @@ class BudgetGuard:
         return result
 
     async def stage_openrouter_native_completion(self, key, generation_id, pending):
-        result, cancelled = await _finish_spend_write(asyncio.to_thread(
+        result, cancelled = await drain_write(self.ledger.journal.run_write(
             self.ledger.stage_openrouter_native_completion, self.budget, self.owner, key, generation_id, pending,
         ))
         if cancelled:
@@ -1075,7 +1063,11 @@ class BudgetGuard:
 
     async def finish(self, attempt, *, usage, model, charge=None):
         options = {"charge": charge} if charge is not None else {}
-        await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options)
+        _, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
+        ))
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None, generation_sha256=None,
                               reported_fee_usd=None):
