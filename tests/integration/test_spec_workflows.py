@@ -38,11 +38,14 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
 
         def answer(self, body):
             messages = body["messages"]
-            names = {tool["function"]["name"] for tool in body.get("tools", ())}
+            schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body.get("tools", ())}
             if pair := fixture.native_feedback(messages, "in-scope"):
                 assert json.loads(pair[-1][1])["created"] is True, pair
                 return "The specification artifact is written."
-            assert "patch_file" in names and "run_command" not in names
+            assert "patch_file" in schemas and "run_command" not in schemas
+            assert "expected_revision" in schemas["patch_file"]["required"]
+            revision_schema = schemas["patch_file"]["properties"]["expected_revision"]
+            assert "read_file_lines" in revision_schema["description"] and "default" not in revision_schema
             if pair := fixture.native_feedback(messages, "out-of-scope"):
                 assert "outside the admitted spec workflow artifacts" in pair[-1][1], pair
                 return "in-scope", "patch_file", {"path": target, "old_string": "",

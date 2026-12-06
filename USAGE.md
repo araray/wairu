@@ -13193,6 +13193,15 @@ freshness evidence. Verifier-generated files belong in ignored locations
 when using the Git scope. A new spec verifier stays attached until its
 recorded exit so the host can capture both observations.
 
+With `--require-check`, `spec run` includes `spec_verification`, which
+records the input and task revisions at turn completion. Exit code 9 reports a failed
+verifier or unavailable or stale evidence for the delivered files. JSON
+keeps the original process exit under `required_check`. Reopening a closed
+turn returns its saved result. Use `spec status` for the current files.
+
+For artifact edits, Wairu's tool schema requires `expected_revision`. Use
+the revision returned by `read_file_lines` or use `absent` to create a file.
+
 OpenSpec 2.3.0 can optionally validate and merge the same stock artifacts
 through Wairu. Point `--upstream` to the installed executable or use the
 configured shell PATH for sync and archive.

@@ -207,7 +207,7 @@ from wairu.sessions.source_read_advice import (
     source_read_calls,
 )
 from wairu.sessions.shell_grants import ShellGrantExpired, require_current_shell_grant
-from wairu.spec_scope import scoped_spec_turn, spec_call_error, spec_tool_allowed
+from wairu.spec_scope import scoped_spec_turn, spec_call_error, spec_tool_allowed, spec_tool_definition
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
     ShellOutputSpill,
@@ -3615,6 +3615,7 @@ class ToolDispatcher:
         if self.coding_loop:
             tool_entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source)
                             for td, source in tool_entries]
+        tool_entries = [(spec_tool_definition(td) if source is None else td, source) for td, source in tool_entries]
         verifier_opening = receipts.opened if receipts and receipts.opened.get("verifier_only_run_command") else None
         if verifier_opening is not None:
             shells = [(td, source) for td, source in tool_entries if td.name == "run_command"]
