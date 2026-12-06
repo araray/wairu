@@ -15,6 +15,9 @@ from wairu.sessions.council_blind import (
     passage_protocol,
     validate_blind_swarm,
 )
+from wairu.sessions.council_consultation import (
+    CONSULTATION_SCHEMA, consultation_round, valid_consultation, validate_findings,
+)
 from wairu.sessions.council_decision import (
     active_seats,
     council_quorum,
@@ -213,6 +216,8 @@ class CouncilReview:
             self._verify_citation_policy()
         elif {"citation_policy", "citation_base_version"} & self.opened.keys():
             raise ValueError("Recorded citation policy requires its council protocol")
+        if "consultation" in self.opened:
+            self._verify_consultation()
         if "citation_offset_policy" in self.opened and (
             self.opened["citation_offset_policy"] != CITATION_OFFSET_POLICY or not self.opened.get("source_packet")
         ):
@@ -474,6 +479,34 @@ class CouncilReview:
                     if record["status"] == "voted":
                         verify_rationale_citations(record, packet)
 
+    def _verify_consultation(self):
+        opened = self.opened
+        contract, question = opened["consultation"], opened.get("question")
+        if (
+            not valid_consultation(contract) or not isinstance(question, str) or opened.get("options") != []
+            or not opened.get("private_council") or opened.get("pinned_facilitator") or self.knowledge == "latest"
+            or any(opened.get(key) for key in ("quorum", "source_packet", "citation_policy", "decision_method"))
+        ):
+            raise ValueError("Invalid recorded private Council consultation opening")
+        rounds = []
+        for event in self.events[1:]:
+            kind, body = event["kind"], event["body"]
+            if kind == "seat.returned" and body["record"]["status"] == "consulted":
+                validate_findings(body["record"].get("findings"), contract, question)
+            elif kind == "round.sealed":
+                decision = body["decision"]
+                expected = consultation_round(question, contract, decision["seats"])
+                if any(decision.get(key) != value for key, value in expected.items()):
+                    raise ValueError("Sealed Council consultation differs from its admitted brief")
+                rounds.append(decision)
+            elif kind == "council.closed":
+                expected = (consultation_round(question, contract, []) | {"status": "ended"}
+                            if body.get("status") == "ended" else rounds[-1] if rounds else {})
+                if not expected or body.get("rounds") != rounds or any(
+                    body.get(key) != expected[key] for key in ("schema", "question", "consultation", "status", "seats")
+                ):
+                    raise ValueError("Closed Council consultation differs from its sealed findings")
+
     @property
     def voting_version(self) -> int:
         if self.contract_version == QUORUM_COUNCIL_VERSION:
@@ -645,6 +678,8 @@ class CouncilReview:
                 "rounds": [event["body"]["decision"] for event in self.seals],
                 "seats": [], "question": self.active_question(), "options": self.opened["options"],
                 "brief_revision": boundary["brief_revision"], "recommendation": None,
+                **({"schema": CONSULTATION_SCHEMA,
+                    "consultation": self.opened["consultation"]} if "consultation" in self.opened else {}),
                 **({"order": self.opened["order"]} if self.ordered else {}),
                 **({"knowledge": self.knowledge} if self.knowledge == "latest" else {}),
                 **({"voter_roles": self.opened["voter_roles"]} if "voter_roles" in self.opened else {}),
@@ -678,7 +713,8 @@ class CouncilReview:
         return None
 
     def _late_ballots(self, pause, before):
-        """Match settled valid votes to the exact starts that preceded this fence."""
+        """Match settled valid responses to the exact starts that preceded this fence."""
+        outcomes = {"consulted"} if "consultation" in self.opened else {"voted", "abstained"}
         boundary = (pause["body"]["round"], pause["body"]["brief_revision"])
         starts, matches = {}, {}
         for event in self.pending_events():
@@ -692,7 +728,7 @@ class CouncilReview:
             if event["kind"] == "seat.returned" and body.get("late_at") == pause["seq"]:
                 record = body["record"]
                 start = starts.get((record["seat"], body["attempt"]))
-                if (start and record["status"] in {"voted", "abstained"}
+                if (start and record["status"] in outcomes
                         and record.get("attempt") == body["attempt"]):
                     matches[sequence] = start
         return matches
@@ -790,6 +826,7 @@ class CouncilReview:
         active = self.active_boundary()
         report = {
             "council_id": self.council_id,
+            **({"consultation": self.opened["consultation"]} if "consultation" in self.opened else {}),
             **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
             **({"decision_method": self.decision_method} if self.decision_method else {}),
             **({"quorum": self.opened["quorum"]} if "quorum" in self.opened else {}),

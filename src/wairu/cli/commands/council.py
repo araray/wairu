@@ -602,7 +602,7 @@ def export_memo(
     shareable: bool = typer.Option(False, "--shareable", help="Use numbered seats, choices and evidence references."),
     retain_artifacts: bool = typer.Option(False, "--retain-artifacts", help="Keep both formats in the workspace catalog."),
 ) -> None:
-    """Export a closed council decision as Markdown or JSON."""
+    """Export a closed Council memo as Markdown or JSON."""
     try:
         text, catalog = _memo_output(default_journal(), str(Path.cwd().resolve()), council_id, output_format,
                                      shareable, retain_artifacts)
@@ -971,7 +971,7 @@ async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
     decision_method=None, quorum=None, require_citations=False, generation_policy=None,
-    max_parallel=LEGACY_COUNCIL_PARALLEL,
+    max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -991,7 +991,7 @@ async def preview_roster(
         )
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                          require_citations=require_citations,
-                         line_citations=(generation_policy or {}).get("line_citations", False))
+                         line_citations=(generation_policy or {}).get("line_citations", False), consultation=consultation)
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
     decision_prompts = None
@@ -1106,6 +1106,7 @@ async def consult_options(
     prior_ballot_field_bytes: int | None = None,
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
+    consultation: dict | None = None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1168,7 +1169,12 @@ async def consult_options(
         question = await asyncio.to_thread(Path(question_file).read_text, encoding="utf-8")
     brief = (question or "").strip()
     options = [value.strip() for value in option]
-    if not brief or len(options) < 2 or not all(options) or len(set(options)) != len(options):
+    if consultation is not None:
+        from wairu.sessions.council_consultation import valid_consultation
+
+        if not brief or options or not valid_consultation(consultation) or not (private_call or preview_only):
+            raise ValueError("A private consultation needs a recorded parent, a question and named deliverables")
+    elif not brief or len(options) < 2 or not all(options) or len(set(options)) != len(options):
         raise ValueError("Provide a nonempty brief and at least two distinct nonempty options.")
     if member and not swarm:
         raise ValueError("--member requires --swarm-evidence")
@@ -1364,7 +1370,7 @@ async def consult_options(
                 bind_destinations=bind_destinations, order=order,
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                 quorum=quorum, require_citations=require_citations, generation_policy=generation_policy,
-                max_parallel=max_parallel,
+                max_parallel=max_parallel, consultation=consultation is not None,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -1420,6 +1426,7 @@ async def consult_options(
         evidence_requests=evidence_requests, decision_method=decision_method,
         require_citations=require_citations,
         max_parallel=max_parallel,
+        consultation=consultation,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
         **({"private_call": private_call} if private_call else {}),
         **(generation_policy or {}),
@@ -1524,7 +1531,7 @@ def council_exit_code(report: dict) -> int:
         0
         if report["status"] in {"awaiting_owner", "running", "paused", "ended"}
         or report.get("ended_by_pause")
-        or any(r["status"] in {"voted", "abstained"} for r in report["seats"])
+        or any(r["status"] in {"voted", "abstained", "consulted"} for r in report["seats"])
         else 1
     )
 
@@ -2428,6 +2435,15 @@ def _serving_route_lines(record: dict) -> list[str]:
 
 def format_memo(report: dict) -> str:
     """Render the council's evidence and explicit stances in the parent terminal."""
+    if (contract := report.get("consultation")) and "seats" in report:
+        from wairu.sessions.council_consultation import bounded_findings
+
+        lines = [f"Council consultation · {report['status']}", report["question"]]
+        for finding in bounded_findings(report["seats"], contract):
+            lines.extend((f"{finding['seat']} · {finding['deliverable']}", finding["finding"],
+                          f"Uncertainty · {finding['uncertainty']}", f"Objection · {finding['objection']}",
+                          f"Check · {finding['verification']}"))
+        return "\n".join(lines)
     heading = []
     if method := report.get("decision_method"):
         heading = [f"Decision method · {method}"]

@@ -428,6 +428,7 @@ council_tool_max_options = 8
 council_tool_option_chars = 256
 council_tool_max_findings = 16
 council_tool_finding_chars = 512
+council_tool_mode = "decision"
 
 [wairu.coordination.participants]
 max_members = 8

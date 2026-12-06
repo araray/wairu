@@ -37,6 +37,7 @@ async def prepare_print_council(llmcore, runtime, receipts, session_id, config, 
         llmcore, preset.seats, preset.facilitator, preset.rounds, budget, runtime=runtime, selectors=preset.roles,
         guarded_stream=guarded, workspace=workspace, journal=journal,
         order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum, generation_policy=generation,
+        consultation=limits["council_tool_mode"] == "consultation",
     )
 
     async def consult(grant, question, options, effect=None, authorize=None):
@@ -46,12 +47,13 @@ async def prepare_print_council(llmcore, runtime, receipts, session_id, config, 
         with writer.claim():
             if await asyncio.to_thread(_has_council, writer):
                 raise ValueError("The recorded private Council child already exists")
+            consultation = grant.consultation(options)
             return await deliberate(
-                llmcore, runtime, list(preset.seats), question, list(options), limits["council_tool_seat_seconds"],
+                llmcore, runtime, list(preset.seats), question, [] if consultation else list(options), limits["council_tool_seat_seconds"],
                 preset.rounds, None, writer, budget_id=grant.budget_id, facilitator=preset.facilitator,
                 preset=snapshot, expected_roster=grant.roster_sha256, role_selectors=preset.roles,
                 guarded_stream=guarded, order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum,
-                private_call=PrivateCouncilCall(effect, authorize), **generation,
+                private_call=PrivateCouncilCall(effect, authorize), consultation=consultation, **generation,
             )
 
     return private_council_source(session_id, budget, snapshot, roster, limits, consult, generation)
@@ -62,13 +64,14 @@ async def resume_unopened_print_council(writer, pending, config, grimoire, trace
 
     preset, seat_seconds, generation = restore_private_launch(pending)
     guarded = any(seat.pool_name for seat in preset.seats) or bool(preset.facilitator and preset.facilitator.pool_name)
+    consultation = pending.admission.consultation(pending.options)
     with writer.claim():
         if await asyncio.to_thread(_has_council, writer):
             return None
         return await _drive(
             None, config, grimoire, list(preset.seats), writer, trace_file, **trace_options,
-            question=pending.question, options=list(pending.options), seat_seconds=seat_seconds, rounds=preset.rounds,
-            evidence=None,
+            question=pending.question, options=[] if consultation else list(pending.options), seat_seconds=seat_seconds,
+            rounds=preset.rounds, evidence=None, consultation=consultation,
             budget_id=pending.admission.budget_id, facilitator=preset.facilitator, preset=pending.launch["preset"],
             expected_roster=pending.admission.roster_sha256, role_selectors=preset.roles, guarded_stream=guarded,
             order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum, private_call=pending.call, **generation,

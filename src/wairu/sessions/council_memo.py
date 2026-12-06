@@ -7,6 +7,7 @@ import json
 import re
 from uuid import UUID
 
+from wairu.sessions.council_consultation import CONSULTATION_SCHEMA, EXPLANATIONS, bounded_findings
 from wairu.sessions.council_decision import (
     METHODS,
     quorum_explanation,
@@ -34,6 +35,7 @@ COMPLETION_ISSUES = {
     "citation_required": "Vote omitted a required verified rationale citation",
     "invalid_citation": "Vote included an invalid source citation",
     "invalid_ballot_format": "Reply could not be read as a ballot with the requested fields and choice",
+    "invalid_findings_format": "Reply did not contain one valid finding for each requested deliverable",
 }
 _CITATION_REJECTIONS = {
     "invalid_list": "Use an array with at most twelve citations.",
@@ -114,6 +116,8 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         if row is None:
             raise ValueError("A memo export requires a closed council in this workspace")
         memo = json.loads(row["body"])
+        if shareable and memo.get("schema") == CONSULTATION_SCHEMA:
+            raise ValueError("Use a private memo for Council consultation findings.")
         if shareable:
             seals = [(e["seq"], json.loads(e["body"])) for e in db.execute(
                 "SELECT seq, body FROM events WHERE stream=? AND seq<? AND kind='round.sealed' ORDER BY seq",
@@ -122,6 +126,19 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         else:
             events = list(journal.replay_in(db, workspace, "council", identifier, through=row["seq"]))
             seals = [(e["seq"], e["body"]) for e in events if e["kind"] == "round.sealed"]
+    if memo.get("schema") == CONSULTATION_SCHEMA:
+        from wairu.sessions.council_review import CouncilReview
+
+        saved = CouncilReview(identifier, events)
+        if not saved.opened.get("consultation") or memo.get("council_id") != identifier:
+            raise ValueError("Invalid private Council consultation memo")
+        contract = memo["consultation"]
+        report = {key: memo[key] for key in ("schema", "question", "status", "consultation")}
+        report["rounds"] = [{"round": number, "seal_seq": sequence, "status": seal["decision"]["status"],
+                              "role_findings": bounded_findings(seal["decision"]["seats"], contract)}
+                             for number, (sequence, seal) in enumerate(seals, 1)]
+        report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
+        return {**report, "sha256": contract_digest(report)}
     rounds = closed_round_decisions(identifier, memo, seals)
     if "blind_swarm" in memo:
         from wairu.sessions.council_blind import validate_blind_swarm
@@ -148,6 +165,8 @@ def read_council_ballots(journal, workspace, council_id, *, round_number=None, s
     with journal.transaction() as db:
         db.execute("BEGIN")
         events = list(journal.replay_in(db, workspace, "council", identifier))
+    if events and "consultation" in events[0]["body"]:
+        raise ValueError("Use council memo to inspect consultation findings.")
     seals, decisions = sealed_council_rounds(identifier, events)
     if not seals:
         raise ValueError("This council has no sealed rounds.")
@@ -299,6 +318,17 @@ def format_council_discussion(memo: dict, focus: str | None = None) -> str:
 
 
 def quote_council_decision(memo: dict) -> str:
+    if memo.get("schema") == CONSULTATION_SCHEMA:
+        source = memo["source"]
+        lines = [f"Saved council {source['id']} · memo #{source['memo_seq']} · sha256 {source['memo_sha256']}",
+                 "Question · " + _discussion_excerpt(memo["question"], 840), f"Outcome · {memo['status']}"]
+        if memo["rounds"]:
+            for finding in memo["rounds"][-1]["role_findings"]:
+                heading = f"{finding['seat']} · {_discussion_excerpt(finding['deliverable'], 128)}"
+                lines.append(f"{heading} · {_discussion_excerpt(finding['finding'], 300)}")
+                lines.extend(f"  {field.capitalize()} · {_discussion_excerpt(finding[field], 180)}"
+                             for field in EXPLANATIONS[1:])
+        return "\n".join(lines)
     labels = {row["number"]: _discussion_excerpt(row["label"], 128) for row in memo["options"]}
     source = memo["source"]
     lines = [
@@ -542,6 +572,18 @@ def _md(value: str) -> str:
 
 
 def format_council_memo(report: dict) -> str:
+    if report.get("schema") == CONSULTATION_SCHEMA:
+        source = report["source"]
+        lines = ["# Private Council consultation", "", f"**Outcome** {report['status']}",
+                 f"**Council** `{source['id']}` · memo #{source['memo_seq']}", "", _md(report["question"])]
+        for row in report["rounds"]:
+            lines.extend(("", f"## Round {row['round']} · {row['status']}"))
+            for finding in row["role_findings"]:
+                lines.extend(("", f"### {_md(finding['seat'])} · {_md(finding['deliverable'])}"))
+                lines.extend(f"- **{field.capitalize()}** {_md(finding[field])}" for field in EXPLANATIONS)
+                if finding["brief_quote"]:
+                    lines.append(f"- **From the brief** {_md(finding['brief_quote'])}")
+        return "\n".join(lines) + "\n"
     options = {row["number"]: _md(row.get("label", f"Option {row['number']}")) for row in report["options"]}
     lines = ["# Council decision memo", "", f"**Outcome** {report['status']}"]
     if recommendation := report["recommendation"]:

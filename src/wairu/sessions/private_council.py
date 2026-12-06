@@ -5,10 +5,15 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from time import monotonic
 
-from wairu.plugins.council_consult import CouncilConsultAdmission, LocalCouncilConsult, _consultation_result, _parse_arguments
+from wairu.plugins.council_consult import (
+    CouncilConsultAdmission,
+    LocalCouncilConsult,
+    _consultation_result,
+    _parse_arguments,
+)
 from wairu.sessions.journal import contract_digest
 
 
@@ -23,6 +28,13 @@ def private_council_limits(config, preset):
     for key in ("council_tool_calls", "council_tool_ttl_seconds", "council_tool_requests_per_call", "council_tool_seat_seconds"):
         if type(limits[key]) is not int or limits[key] < 1:
             raise ValueError("Private Council limits must be positive integers.")
+    mode = limits["council_tool_mode"]
+    if mode not in ("decision", "consultation"):
+        raise ValueError("Set [wairu.coordination] council_tool_mode to decision or consultation")
+    if mode == "consultation" and (
+        preset.get("facilitator") or preset.get("quorum") or preset.get("knowledge") == "latest"
+    ):
+        raise ValueError("Consultation uses independent or previous-round findings with no facilitator or quorum")
     allowed = limits["council_tool_requests_per_call"]
     if preset["max_model_calls"] > allowed:
         raise ValueError(f"The selected Council can make up to {preset['max_model_calls']} requests. "
@@ -37,6 +49,7 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         question_chars=limits["council_tool_question_chars"], max_options=limits["council_tool_max_options"],
         option_chars=limits["council_tool_option_chars"], max_findings=limits["council_tool_max_findings"],
         finding_chars=limits["council_tool_finding_chars"],
+        mode=limits["council_tool_mode"],
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     return LocalCouncilConsult(session_id=session_id, admission=admission, consult=consult,
@@ -110,7 +123,7 @@ def admission_from_scope(scope):
         admission = CouncilConsultAdmission(expires_at=0.0, **fields)
     except TypeError as exc:
         raise ValueError("Invalid private Council scope") from exc
-    if fields != {k: v for k, v in asdict(admission).items() if k != "expires_at"}:
+    if fields != admission.scope_fields():
         raise ValueError("Incomplete private Council scope")
     if "launch" in scope:
         launch = scope["launch"]
@@ -163,8 +176,10 @@ def parent_accepts_delivery(db, workspace, effect):
 def _check_opening(turn, call, effect, opened):
     admission = admission_from_scope(turn.opened["private_council_scope"])
     question, options = _parse_arguments(call["arguments"], admission)
+    consultation = admission.consultation(options)
     if (opened.get("private_council") != effect
-            or opened.get("question") != question or opened.get("options") != list(options)
+            or opened.get("question") != question or opened.get("options") != ([] if consultation else list(options))
+            or opened.get("consultation") != consultation
             or opened.get("budget_id") != admission.budget_id
             or (opened.get("preset") or {}).get("sha256") != admission.preset_sha256
             or (opened.get("roster_preview") or {}).get("sha256") != admission.roster_sha256):
@@ -280,11 +295,13 @@ def recorded_council_result(turn, step, call, effect):
         last = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (effect["child"],)).fetchone()
     if first is None or first["kind"] != "council.opened":
         raise ValueError("The private Council has no opening")
-    admission, options = _check_opening(turn, call, effect, json.loads(first["body"]))
+    opened = json.loads(first["body"])
+    admission, options = _check_opening(turn, call, effect, opened)
     if last["kind"] != "council.closed":
         return "open", None
     memo = json.loads(last["body"])
-    if memo.get("council_id") != effect["child"]:
+    if (memo.get("council_id") != effect["child"]
+            or (admission.mode == "consultation" and memo.get("question") != opened["question"])):
         raise ValueError("The saved private Council memo has a different identity")
     if memo.get("private_delivery") != "authorized":
         return "withheld", None

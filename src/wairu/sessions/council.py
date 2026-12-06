@@ -336,15 +336,12 @@ def _seat_generation(llm, seat, output_limit, policy, workspace_limit=None):
     parameters = getattr(provider, "get_supported_parameters", None)
     if not callable(parameters) or "thinking_token_budget" not in parameters(seat.model):
         return generation
+    answer = min(output_limit, workspace_limit) if workspace_limit is not None else output_limit
     reasoning = policy["reasoning_tokens"]
-    total = output_limit + reasoning
     if workspace_limit is not None:
-        total = min(total, workspace_limit)
-    if total <= 1:
-        return generation
-    reasoning = min(reasoning, total - 1)
-    return {"max_output_tokens": total, "reasoning": "separate", "reasoning_tokens": reasoning,
-            "answer_token_allowance": total - reasoning}
+        reasoning = min(reasoning, workspace_limit - answer)
+    return {"max_output_tokens": answer + reasoning, "reasoning": "separate", "reasoning_tokens": reasoning,
+            "answer_token_allowance": answer}
 
 
 async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None, reserve_output=False):
@@ -1083,6 +1080,24 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
     }
 
 
+def _record_findings(record: dict, consultation: dict, question: str) -> dict:
+    from wairu.sessions.council_consultation import EXPLANATIONS, parse_findings
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    if record["status"] != "returned":
+        return record
+    try:
+        findings = parse_findings(_read_object(record["response"]), consultation, question)
+    except (TypeError, ValueError, RecursionError):
+        issue = _completion_issue(record) or {"completion_issue": "invalid_findings_format"}
+        return {**record, "status": "invalid_findings", **issue}
+    sanitized = [
+        {**row, **{field: redact_known_secrets(row[field])[:consultation["field_chars"]] for field in EXPLANATIONS}}
+        for row in findings
+    ]
+    return {**record, "status": "consulted", "findings": sanitized}
+
+
 def _challenges(items: list, prior: list[dict], round_number: int) -> list[dict]:
     if not isinstance(items, list) or len(items) > len(prior):
         raise ValueError("Expected at most one challenge per council seat")
@@ -1257,9 +1272,22 @@ async def deliberate(
     deduplicate_citations: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
+    consultation: dict | None = None,
 ) -> dict:
+    from wairu.sessions.council_consultation import (
+        bounded_findings, consultation_round, findings_response_format, valid_consultation,
+    )
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
+    if previous:
+        consultation = previous.opened.get("consultation")
+    if consultation is not None and (
+        not valid_consultation(consultation) or private_call is None or writer is None or options
+        or facilitator or quorum or evidence or source_packet or evidence_requests or poll or workflow_effect or finding_review
+        or require_citations or decision_method or intent or source_refresh
+        or (previous.knowledge if previous else knowledge) != "previous-round"
+    ):
+        raise ValueError("A consultation needs its recorded private brief and an independent or previous-round roster")
     poll = previous.opened.get("poll") if previous else poll
     max_parallel = council_parallelism(
         previous.opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL) if previous else max_parallel,
@@ -1402,7 +1430,8 @@ async def deliberate(
         roles = previous.opened.get("voter_roles", {})
     else:
         system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
-                              require_citations=require_citations, line_citations=line_citations)
+                              require_citations=require_citations, line_citations=line_citations,
+                              consultation=consultation is not None)
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
@@ -1431,7 +1460,14 @@ async def deliberate(
         if previous
         else owner_review
     )
-    material = {"question": question, "options": options}
+    material = {"question": question, **({"consultation": consultation} if consultation else {"options": options})}
+
+    def share_prior(records):
+        if consultation:
+            material["previous_findings"] = bounded_findings(records, consultation, redact=False)
+        else:
+            material["previous_round"] = ballot_projection(records)
+
     if evidence is not None:
         material["review_evidence"] = evidence
     council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
@@ -1585,7 +1621,7 @@ async def deliberate(
                     verify_rationale_citations(carried[row["seat"]], source_packet)
         else:
             previous_records = decision["seats"]
-            material["previous_round"] = ballot_projection(previous_records)
+            share_prior(previous_records)
             material["previous_round_context"] = {
                 "question": decision["question"],
                 "brief_revision": decision["brief_revision"],
@@ -1595,7 +1631,7 @@ async def deliberate(
             seal = previous.seals[-1]["body"]
             first_round, revision = seal["round"] + 1, seal["decision"]["brief_revision"]
             previous_records = seal["decision"]["seats"]
-            material["previous_round"] = ballot_projection(previous_records)
+            share_prior(previous_records)
             material["previous_round_context"] = {"question": seal["decision"]["question"], "brief_revision": revision}
         if active := previous.active_boundary():
             first_round, revision = active["round"], active["brief_revision"]
@@ -1921,6 +1957,7 @@ async def deliberate(
                 ),
                 **({"budget_id": budget_id} if budget_id else {}),
                 **material,
+                **({"options": []} if consultation else {}),
                 "round_limit": rounds,
                 "roster": [{"seat": seat.name, "target": seat.target} for seat in seats],
                 "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
@@ -2022,11 +2059,14 @@ async def deliberate(
                         pass  # Optional provenance leaves the admitted request unchanged.
                 response_format = None
                 if (generation_policy or {}).get("structured_ballots"):
-                    line_entries = admitted if generation_policy.get("constrain_line_citations") else None
-                    response_format = _ballot_response_format(
-                        options, source_ids, with_requests=evidence_requests, can_assess=can_assess,
-                        line_citations=line_citations, require_citations=require_citations, line_entries=line_entries,
-                    )
+                    if consultation:
+                        response_format = findings_response_format(consultation)
+                    else:
+                        line_entries = admitted if generation_policy.get("constrain_line_citations") else None
+                        response_format = _ballot_response_format(
+                            options, source_ids, with_requests=evidence_requests, can_assess=can_assess,
+                            line_citations=line_citations, require_citations=require_citations, line_entries=line_entries,
+                        )
                 reply = await _ask(
                     llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
                     output_limit=output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy=generation_policy,
@@ -2040,14 +2080,17 @@ async def deliberate(
                 )
             if reply["status"] == "accounting_pending":
                 return None
-            record = {"seat": seat.name, **_vote(
-                reply, options, admitted, with_requests=evidence_requests,
-                can_assess=can_assess,
-                require_citations=require_citations,
-                correct_citation_offsets=citation_offset_policy == CITATION_OFFSET_POLICY,
-                line_citations=line_citations,
-                deduplicate_citations=(generation_policy or {}).get("deduplicate_citations", False),
-            )}
+            if consultation:
+                record = {"seat": seat.name, **_record_findings(reply, consultation, question)}
+            else:
+                record = {"seat": seat.name, **_vote(
+                    reply, options, admitted, with_requests=evidence_requests,
+                    can_assess=can_assess,
+                    require_citations=require_citations,
+                    correct_citation_offsets=citation_offset_policy == CITATION_OFFSET_POLICY,
+                    line_citations=line_citations,
+                    deduplicate_citations=(generation_policy or {}).get("deduplicate_citations", False),
+                )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {
                     "evidence_sha256": evidence["sha256"], "brief_sha256": brief_digest,
@@ -2291,7 +2334,8 @@ async def deliberate(
             records = [task.result() for task in tasks]
         if pause_seq is not None or any(record is None for record in records):
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
-        decision = summarize_round(question, options, current_seats, records, quorum=quorum)
+        decision = (consultation_round(question, consultation, records) if consultation else
+                    summarize_round(question, options, current_seats, records, quorum=quorum))
         if ordered:
             decision["order"] = order
         if voting_order:
@@ -2372,7 +2416,7 @@ async def deliberate(
             prior_agenda_sequence = None
         history.append(decision)
         previous_records = records
-        material["previous_round"] = ballot_projection(previous_records)
+        share_prior(previous_records)
     report = dict(history[-1])
     if roles:
         report.update(voter_roles=roles, ballot_instructions=system)

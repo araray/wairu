@@ -6,11 +6,11 @@ import time
 from pathlib import Path
 
 
-def _consultation_options(session, question, options, budget, preset, seat_seconds, seats):
-    return dict(question_file=None, question=question, seat=[], option=list(options), seat_seconds=seat_seconds,
-                rounds=None, record=True, facilitator=None, budget=budget, swarm=None, member=[], session=session,
-                preset=preset, guarded_stream=any(seat.pool_name for seat in seats),
-                council_config=session._wairu_config_section("council"))
+def _consultation_options(session, question, options, budget, preset, seat_seconds, seats, *, consultation=None):
+    return {"question_file": None, "question": question, "seat": [], "option": [] if consultation else list(options),
+            "seat_seconds": seat_seconds, "consultation": consultation, "rounds": None, "record": True,
+            "facilitator": None, "budget": budget, "swarm": None, "member": [], "session": session, "preset": preset,
+            "guarded_stream": any(seat.pool_name for seat in seats), "council_config": session._wairu_config_section("council")}
 
 
 async def resume_unopened_council(session, pending, **trace_options):
@@ -23,7 +23,7 @@ async def resume_unopened_council(session, pending, **trace_options):
     members = (*preset.seats, *([preset.facilitator] if preset.facilitator else []))
     return await consult_options(
         **_consultation_options(session, pending.question, pending.options, pending.admission.budget_id,
-                                preset, seat_seconds, members),
+                                preset, seat_seconds, members, consultation=pending.admission.consultation(pending.options)),
         expected_roster=pending.admission.roster_sha256, private_call=pending.call, **generation, **trace_options,
     )
 
@@ -36,7 +36,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             grant = prior.admission
             consent = "automatic" if grant.automatic else "approve each call"
             seconds = max(0, round(grant.expires_at - time.monotonic()))
-            return f"Private Council tool · {remaining} calls left · {seconds}s · budget {grant.budget_id} · {consent}."
+            return (f"Private Council tool · {grant.mode} · {remaining} calls left · {seconds}s "
+                    f"· budget {grant.budget_id} · {consent}.")
         return "No private Council calls available. Use /council tool on PRESET --budget ID."
     if arguments == ["off"]:
         if prior is not None:
@@ -45,14 +46,20 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             if session._tool_dispatcher is not None:
                 session._tool_dispatcher.remove_source(prior)
         return "Private Council tool disabled."
-    if (len(arguments) not in (4, 5) or arguments[0] != "on" or arguments[2] != "--budget"
-            or arguments[4:] not in ([], ["--automatic"])):
-        raise ValueError("Use /council tool [status], /council tool on PRESET --budget ID [--automatic], or /council tool off.")
+    flags = arguments[4:]
+    if (len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget"
+            or set(flags) - {"--automatic", "--consultation"} or len(flags) != len(set(flags))):
+        raise ValueError("Use /council tool on PRESET --budget ID [--automatic] [--consultation], or /council tool off.")
 
     from wairu.cli.commands.council import consult_options
     from wairu.sessions.council import council_generation_policy
+    from wairu.sessions.council_consultation import consultation_contract
     from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
-    from wairu.sessions.private_council import PrivateCouncilCall, private_council_limits, private_council_source
+    from wairu.sessions.private_council import (
+        PrivateCouncilCall,
+        private_council_limits,
+        private_council_source,
+    )
 
     dispatcher = session._tool_dispatcher
     client = session._llmcore
@@ -60,7 +67,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         raise ValueError("Select a working Lite model before enabling the private Council tool.")
     source_session = session.session_id
     workspace = Path.cwd().resolve()
-    automatic = arguments[4:] == ["--automatic"]
+    automatic = "--automatic" in flags
     budget = arguments[3]
 
     def settings():
@@ -68,18 +75,25 @@ async def council_tool_command(session, arguments: list[str]) -> str:
 
     preset = resolve_preset(council_presets_for_profile(session.config_path, settings()), arguments[1])
     snapshot = preset.snapshot()
-    limits = private_council_limits(session._wairu_config_section("coordination"), snapshot)
+    coordination = session._wairu_config_section("coordination")
+    if "--consultation" in flags:
+        coordination = {**coordination, "council_tool_mode": "consultation"}
+    limits = private_council_limits(coordination, snapshot)
     max_calls = limits["council_tool_calls"]
     ttl = limits["council_tool_ttl_seconds"]
     seat_seconds = limits["council_tool_seat_seconds"]
     members = [*preset.seats, *([preset.facilitator] if preset.facilitator else [])]
     selector = f"{preset.name}@{snapshot['sha256']}"
 
-    def run_options(question, options):
-        return _consultation_options(session, question, options, budget, selector, seat_seconds, members)
+    def run_options(question, options, consultation=None):
+        return _consultation_options(session, question, options, budget, selector, seat_seconds, members,
+                                     consultation=consultation)
 
+    preview_contract = (consultation_contract(("review scope",), limits["council_tool_finding_chars"],
+                                              limits["council_tool_max_findings"])
+                        if limits["council_tool_mode"] == "consultation" else None)
     preview = await consult_options(
-        **run_options("Inspect the private Council admission.", ("proceed", "reconsider")), preview_only=True,
+        **run_options("Inspect the private Council admission.", ("proceed", "reconsider"), preview_contract), preview_only=True,
     )
     roster = preview["roster_preview"]
     generation = roster.get("generation_policy") or council_generation_policy(settings=settings())
@@ -89,7 +103,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 or session._tool_dispatcher is not dispatcher or session._llmcore is not client or session.active_engine != "lite"):
             raise ValueError("The private Council admission belongs to a different session or workspace.")
         return await consult_options(
-            **run_options(question, options), expected_roster=grant.roster_sha256,
+            **run_options(question, options, grant.consultation(options)), expected_roster=grant.roster_sha256,
             **({"private_call": PrivateCouncilCall(effect, authorize)} if effect is not None else {}),
         )
 
@@ -100,5 +114,6 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     session._agent_council = source
     dispatcher.add_source(source)
     consent = "automatic within this named budget" if automatic else "approve each consultation"
-    return (f"Private Council tool enabled · {preset.name} · {max_calls} calls for {ttl / 60:g} min · {consent}.\n"
+    return (f"Private Council tool enabled · {preset.name} · {source.admission.mode} · "
+            f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
             f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off.")

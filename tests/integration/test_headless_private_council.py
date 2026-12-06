@@ -45,8 +45,14 @@ main()
 """
 
 
-@pytest.mark.parametrize("boundary", ["approval.decided", "effect.started", "seat.returned"])
-def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
+@pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
+                                               ("seat.returned", "decision"), ("seat.returned", "consultation")])
+def test_owner_can_continue_the_original_headless_council(tmp_path, boundary, mode):
+    explore = mode == "consultation"
+    deliverables = ["Failure mode", "Verification"]
+    rounds = 2 if explore else 1
+    answer = "Both recorded roles discussed recovery." if explore else "Both recorded seats preferred SQLite."
+
     class Model:
         def __init__(self):
             self.lock = threading.Lock()
@@ -58,13 +64,29 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
             messages = body["messages"]
             if feedback := fixture.native_feedback(messages, "council-call"):
                 report = json.loads(feedback[-1][1])
-                assert report["votes"] == {"SQLite": 2, "JSON": 0}
-                assert set(report) == {"council_id", "recommendation", "votes", "role_findings"}
-                return "Both recorded seats preferred SQLite."
+                if explore:
+                    assert report["mode"] == mode and report["status"] == "consulted"
+                    assert report["deliverables"] == deliverables and "votes" not in report
+                    findings = report["role_findings"]
+                    assert {f["seat"] for f in findings} == {"analyst", "reviewer"}
+                    assert all(f["brief_quote"] == "storage format" for f in findings)
+                else:
+                    assert report["votes"] == {"SQLite": 2, "JSON": 0}
+                    assert set(report) == {"council_id", "recommendation", "votes", "role_findings"}
+                return answer
             if any(tool["function"]["name"] == "agent_council" for tool in body.get("tools", ())):
-                return "council-call", "agent_council", {"question": "Choose a storage format.",
-                                                         "options": ["SQLite", "JSON"]}
+                labels = {"deliverables": deliverables} if explore else {"options": ["SQLite", "JSON"]}
+                return "council-call", "agent_council", {"question": "Choose a storage format.", **labels}
             self.ballots += 1
+            if explore:
+                content = messages[-1]["content"]
+                assert '"options"' not in content
+                if self.ballots > 2:
+                    assert all(term in content for term in ('"previous_findings"', '"analyst"', '"reviewer"'))
+                return json.dumps({"findings": {name: {"finding": "Interrupted writes lose data.",
+                                                       "uncertainty": "Disk guarantees vary.", "objection": "More dependencies.",
+                                                       "verification": "Test recovery.", "brief_quote": "storage format"}
+                                                for name in deliverables}})
             return json.dumps({"choice": "SQLite", "rationale": "Stable transactional writes.",
                                "strongest_objection": "More dependencies.", "verification": "Test recovery."})
 
@@ -84,7 +106,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
         with config.open("a") as profile:
             profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                           '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
-                          '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
+                          f'[wairu.coordination]\ncouncil_tool_mode="{mode}"\n'
+                          f'[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\norder="fixed"\n'
                           f'seats=["analyst=deepseek:{fixture.MODEL}","reviewer=deepseek:{fixture.MODEL}"]\n')
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(project))
@@ -123,19 +146,27 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, boundary):
 
         resumed = [*flags[:2], "council", "resume", child, "--parent-turn", parent]
         report = invoke(cli, resumed)
-        assert report["council_id"] == child and report["votes"] == {"SQLite": 2, "JSON": 0}
+        assert report["council_id"] == child
+        if explore:
+            assert [row["status"] for row in report["rounds"]] == ["consulted"] * rounds
+            exported = invoke(cli, [*flags[:2], "council", "memo", child, "--format", "json"])
+            assert exported["source"]["id"] == child
+            assert [len(row["role_findings"]) for row in exported["rounds"]] == [4, 4]
+        else:
+            assert report["votes"] == {"SQLite": 2, "JSON": 0}
         assert ledger.status(budget, attempts=True)["attempts"][:len(prior)] == prior
-        assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2
+        assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2 * rounds
         events = journal.events(str(project), "council", child)
         if boundary != "seat.returned":
             assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
         else:
-            [resumed_start] = [event for event in events
-                               if event["kind"] == "seat.started" and "private_resumed_from" in event["body"]]
-            assert resumed_start["body"]["seat"] == "reviewer"
+            resumed_starts = [event for event in events
+                              if event["kind"] == "seat.started" and "private_resumed_from" in event["body"]]
+            assert len(resumed_starts) == 2 * rounds - 1
+            assert resumed_starts[0]["body"]["seat"] == "reviewer"
 
         result = invoke(cli, [*common, "--resume-turn", parent])
-        assert result["turn_id"] == parent and result["response"] == "Both recorded seats preferred SQLite."
+        assert result["turn_id"] == parent and result["response"] == answer
         requests = len(model.requests)
         assert invoke(cli, [*common, "--resume-turn", parent]) == result
         assert len(model.requests) == requests

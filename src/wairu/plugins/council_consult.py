@@ -13,9 +13,15 @@ from typing import Any
 from uuid import uuid4
 
 from wairu.plugins.base import ToolDefinition
+from wairu.sessions.council_consultation import (
+    CONSULTATION_SCHEMA,
+    bounded_findings,
+    consultation_contract,
+    consultation_round,
+    validate_findings,
+)
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.session_redaction import redact_known_secrets
-
 
 COUNCIL_CONSULT_TOOL = "agent_council"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -38,6 +44,7 @@ class CouncilConsultAdmission:
     option_chars: int = 256
     max_findings: int = 16
     finding_chars: int = 512
+    mode: str = "decision"
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -49,12 +56,30 @@ class CouncilConsultAdmission:
         if (type(self.expires_at) not in (int, float) or not math.isfinite(self.expires_at)
                 or type(self.automatic) is not bool):
             raise ValueError("Council admission requires a monotonic expiry and explicit approval policy.")
+        if self.mode not in ("decision", "consultation"):
+            raise ValueError("Choose decision or consultation for the private Council mode.")
         for value, minimum in (
-            (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 2),
+            (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
         ):
             if type(value) is not int or value < minimum:
                 raise ValueError("Invalid Council consultation limit.")
+
+    @property
+    def labels_field(self) -> str:
+        return "deliverables" if self.mode == "consultation" else "options"
+
+    def scope_fields(self) -> dict:
+        fields = asdict(self)
+        fields.pop("expires_at")
+        if self.mode == "decision":
+            fields.pop("mode")
+        return fields
+
+    def consultation(self, labels: tuple[str, ...]) -> dict | None:
+        if self.mode == "consultation":
+            return consultation_contract(labels, self.finding_chars, self.max_findings)
+        return None
 
 
 CouncilConsult = Callable[[CouncilConsultAdmission, str, tuple[str, ...]], Awaitable[dict]]
@@ -64,7 +89,7 @@ RecordedCouncilConsult = Callable[
 
 
 class LocalCouncilConsult:
-    """Expose a decision consultation to the tool dispatcher for one admission.
+    """Expose a private Council to the tool dispatcher for one admission.
 
     The host creates one source per admission and retains it across turns. The
     dispatcher owns per-call approvals. The callback owns Council journaling and
@@ -115,9 +140,7 @@ class LocalCouncilConsult:
             admission = self._live_admission()
             if not self._recorded_consult or not admission or self._in_flight or len(self._requests) >= admission.max_calls:
                 return None
-            scope = asdict(admission)
-            scope.pop("expires_at")
-            return {"activation": self.activation_id, **scope,
+            return {"activation": self.activation_id, **admission.scope_fields(),
                     **({"launch": deepcopy(self._recorded_launch)} if self._recorded_launch is not None else {})}
 
     @classmethod
@@ -157,7 +180,7 @@ class LocalCouncilConsult:
             question, options = _parse_arguments(arguments, admission)
             if contract_digest({"question": question, "options": sorted(options)}) in self._requests:
                 raise ValueError("This consultation already used its admitted request.")
-            return {"question": question, "options": list(options), "budget": admission.budget_id,
+            return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
                     "roster": admission.roster_sha256}
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
@@ -165,9 +188,13 @@ class LocalCouncilConsult:
             admission = self._admission if self._recovery_only else self._live_admission()
             if admission is None or self._in_flight or len(self._requests) >= admission.max_calls:
                 return []
+        exploration = admission.mode == "consultation"
         return [ToolDefinition(
             name=COUNCIL_CONSULT_TOOL,
             description=(
+                "Ask the owner-selected Council privately for independent findings. Supply a question and named "
+                "deliverables, such as hypotheses or implementation checks. The Council consumes the admitted budget."
+                if exploration else
                 "Consult the owner-selected Council privately for an advisory decision. "
                 "Provide a focused question with any essential evidence in its text and at least "
                 "two distinct options. Each consultation uses the admission's model budget."
@@ -175,11 +202,12 @@ class LocalCouncilConsult:
             parameters={
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["question", "options"],
+                "required": ["question", admission.labels_field],
                 "properties": {
                     "question": {"type": "string", "minLength": 1, "maxLength": admission.question_chars},
-                    "options": {
-                        "type": "array", "minItems": 2, "maxItems": admission.max_options, "uniqueItems": True,
+                    admission.labels_field: {
+                        "type": "array", "minItems": 1 if exploration else 2,
+                        "maxItems": admission.max_options, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1, "maxLength": admission.option_chars},
                     },
                 },
@@ -189,8 +217,8 @@ class LocalCouncilConsult:
             risk_level="high",
         )]
 
-    async def _invoke(self, question: str, options: list[str]) -> dict:
-        return await self.execute(COUNCIL_CONSULT_TOOL, {"question": question, "options": options})
+    async def _invoke(self, question: str, **labels) -> dict:
+        return await self.execute(COUNCIL_CONSULT_TOOL, {"question": question, **labels})
 
     async def execute(self, tool_name: str, arguments: dict[str, Any], *, effect=None) -> dict:
         if tool_name != COUNCIL_CONSULT_TOOL:
@@ -231,28 +259,31 @@ class LocalCouncilConsult:
             return self._live_admission() is not None
 
 
-def _request_text(value: Any, limit: int) -> str:
+def _request_text(value: Any, limit: int, field: str) -> str:
     if not isinstance(value, str) or len(value) > limit or not value.strip():
-        raise ValueError("Council question and options must be nonempty text within the admitted limits.")
+        raise ValueError(f"Council question and {field} must be nonempty text within the admitted limits.")
     try:
         value.encode("utf-8")
     except UnicodeError:
-        raise ValueError("Council question and options must be valid UTF-8.") from None
+        raise ValueError(f"Council question and {field} must be valid UTF-8.") from None
     if redact_known_secrets(value) != value:
-        raise ValueError("Remove credentials from the Council question and options.")
+        raise ValueError(f"Remove credentials from the Council question and {field}.")
     return value.strip()
 
 
 def _parse_arguments(arguments: dict, admission: CouncilConsultAdmission) -> tuple[str, tuple[str, ...]]:
-    if not isinstance(arguments, dict) or arguments.keys() != {"question", "options"}:
-        raise ValueError("The Council consultation accepts only a question and options.")
-    choices = arguments["options"]
-    if not isinstance(choices, list) or not 2 <= len(choices) <= admission.max_options:
-        raise ValueError("Choose at least two Council options within the admitted limits.")
-    question = _request_text(arguments["question"], admission.question_chars)
-    options = tuple(_request_text(value, admission.option_chars) for value in choices)
+    field = admission.labels_field
+    if not isinstance(arguments, dict) or arguments.keys() != {"question", field}:
+        raise ValueError(f"The private Council accepts only a question and {field}.")
+    choices = arguments[field]
+    minimum = 1 if field == "deliverables" else 2
+    if not isinstance(choices, list) or not minimum <= len(choices) <= admission.max_options:
+        count = "one" if minimum == 1 else "two"
+        raise ValueError(f"Choose at least {count} Council {field} within the admitted limits.")
+    question = _request_text(arguments["question"], admission.question_chars, field)
+    options = tuple(_request_text(value, admission.option_chars, field) for value in choices)
     if len(options) != len(set(options)):
-        raise ValueError("Council options must be distinct.")
+        raise ValueError(f"Council {field} must be distinct.")
     return question, options
 
 
@@ -260,6 +291,22 @@ def _consultation_result(report: dict, options: tuple[str, ...], admission: Coun
     council_id = report.get("council_id") if isinstance(report, dict) else None
     if not isinstance(council_id, str) or not _COUNCIL_ID.fullmatch(council_id):
         raise ValueError("Council service did not return a recorded consultation ID.")
+    if contract := admission.consultation(options):
+        seats = report.get("seats")
+        if report.get("schema") != CONSULTATION_SCHEMA or report.get("consultation") != contract or not isinstance(seats, list):
+            raise ValueError("Council service did not return the admitted consultation")
+        for seat in seats:
+            if not isinstance(seat, dict) or not isinstance(seat.get("seat"), str) or not isinstance(seat.get("status"), str):
+                raise ValueError("Council service did not return attributed seat outcomes")
+            if seat["status"] == "consulted":
+                validate_findings(seat.get("findings"), contract, report["question"])
+        status = ("ended" if report.get("status") == "ended" and report.get("ended_by_pause") and not seats
+                  else consultation_round(report["question"], contract, seats)["status"])
+        if report.get("status") != status:
+            raise ValueError("Council consultation status differs from its findings")
+        return {"council_id": council_id, "mode": admission.mode, "status": status,
+                "deliverables": list(options), "role_findings": bounded_findings(seats, contract),
+                "seat_outcomes": [{"seat": redact_known_secrets(row["seat"]), "status": row["status"]} for row in seats]}
     recommendation = report.get("recommendation")
     votes = report.get("votes")
     seats = report.get("seats")
