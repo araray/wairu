@@ -205,6 +205,11 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
         check_path: list[str] | None = typer.Option(None, "--check-path", help="Observe this exact project file. Repeat to select several."),
         check_timeout: int | None = typer.Option(None, "--check-timeout", metavar="SECONDS", help="Pin the verifier timeout."),
         trace_file: Path | None = typer.Option(None, "--trace-file"),
+        trace_http: bool = typer.Option(False, "--trace-http", help="Record supported model HTTP exchanges."),
+        trace_http_bodies: int | None = typer.Option(
+            None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
+            help="Retain private HTTP bodies from supported providers for this many minutes.",
+        ),
         json_output: bool = typer.Option(False, "--json")):
     """Run a workflow in a recorded Lite turn under the current approval policy."""
     from wairu.cli.commands.print_cmd import print_command
@@ -252,4 +257,5 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
         review_tools=review_tools, output_format="json" if json_output else "text",
         allowed_tools=",".join(allow_tool) if allow_tool else None,
         trace_file=trace_file, trace_context=trace_file is not None,
+        trace_http=trace_http, trace_http_bodies=trace_http_bodies,
     ))

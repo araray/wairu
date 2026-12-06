@@ -13202,6 +13202,10 @@ turn returns its saved result. Use `spec status` for the current files.
 For artifact edits, Wairu's tool schema requires `expected_revision`. Use
 the revision returned by `read_file_lines` or use `absent` to create a file.
 
+Add `--trace-http` with `--trace-file` to inspect supported provider
+exchanges. `--trace-http-bodies MINUTES` retains the private wire bodies
+for the selected time.
+
 OpenSpec 2.3.0 can optionally validate and merge the same stock artifacts
 through Wairu. Point `--upstream` to the installed executable or use the
 configured shell PATH for sync and archive.
