@@ -13226,6 +13226,21 @@ Use `--preview` to inspect the exact assignment text locally and
 `--request-id` reopens the original batch when the plan matches.
 Use `wairu swarm assignment BATCH MEMBER` to inspect what each worker received.
 
+Review a verified writer draft with Council before integrating it.
+
+```sh
+wairu council run --spec-draft "$batch/1@1" \
+  --seat "maintainer=$maintainer_route" --seat "verifier=$verifier_route"
+```
+
+The selector identifies the batch, worker ordinal, and generation.
+Append `#RESULT` to require a particular result receipt. Council receives
+the original task assignment, selected source lines, the patch from the
+draft Git commit, and its passing verifier receipt. Use `--preview-roster`
+to inspect the evidence digest and `--expect-evidence SHA256` to bind
+the run to that preview. Open a saved decision with `wairu council show ID`
+or export its evidence coordinates with `wairu council memo ID`.
+
 For artifact edits, Wairu's tool schema requires `expected_revision`. Copy
 the revision from a complete `read_file` result or from `read_file_lines`.
 Use `read_file_lines` for bounded ranges when the whole file exceeds the

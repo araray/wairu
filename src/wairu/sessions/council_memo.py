@@ -467,10 +467,13 @@ def _project(memo, rounds, seals, *, shareable):
     if not shareable:
         report["question"] = memo["question"]
         if isinstance(evidence := memo.get("review_evidence"), dict):
+            from wairu.sessions.council_spec_draft import SPEC_DRAFT_EVIDENCE, draft_metadata
             from wairu.sessions.council_swarm_edit import SWARM_EDIT_EVIDENCE, edit_metadata
 
             if evidence.get("schema") == SWARM_EDIT_EVIDENCE:
                 report["recorded_edit"] = {"batch_id": evidence["batch_id"], **edit_metadata(evidence["edit"])}
+            elif evidence.get("schema") == SPEC_DRAFT_EVIDENCE:
+                report["recorded_spec_draft"] = {"batch_id": evidence["batch_id"], **draft_metadata(evidence["draft"])}
         if rounds and "blind_swarm" in memo:
             report["blind_swarm"] = memo["blind_swarm"]
             report["blind_findings"] = memo["review_evidence"]["findings"]
@@ -607,6 +610,11 @@ def format_council_memo(report: dict) -> str:
                       f"operation {edit['operation']} · {_md(edit['state'])}",
                       f"`wairu swarm diff {edit['batch_id']} {edit['member']} --generation {edit['generation']} "
                       f"--receipt {edit['receipt']} --operation {edit['operation']}`"))
+    if draft := report.get("recorded_spec_draft"):
+        lines.extend(("", "## Verified specification draft", "",
+                      f"Task `{_md(draft['task_id'])}` · worker {draft['member']} · "
+                      f"generation {draft['generation']} · result #{draft['receipt']}",
+                      f"Draft `{draft['head']}` · check `{_md(draft['verification']['check'])}` passed"))
     if attribution := report.get("blind_swarm"):
         lines.extend(("", "## Blind swarm attribution", ""))
         findings = {row["id"]: row["summary"] for row in report["blind_findings"]}

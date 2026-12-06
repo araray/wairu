@@ -288,7 +288,7 @@ def read_failed_draft_in(db, workspace, seal, source, *, publisher=None):
     return evidence
 
 
-def passing_draft_in(db, receipt, member, origin, source):
+def passing_draft_in(db, receipt, member, origin, source, *, before_event=None):
     """Return evidence only if the admitted writer's latest check passed."""
     row = db.execute("""
         SELECT admitted.kind, admitted.body, admitted.digest, json_extract(settled.body,'$.state') AS state
@@ -296,13 +296,16 @@ def passing_draft_in(db, receipt, member, origin, source):
         JOIN streams run ON run.parent=turn.id AND run.workspace=turn.workspace AND run.category=?
         JOIN events admitted ON admitted.stream=run.id AND admitted.seq=1 AND admitted.kind='draft_check.admitted'
         LEFT JOIN events settled ON settled.stream=run.id AND settled.seq=2 AND settled.kind='draft_check.settled'
+          AND (? IS NULL OR settled.rowid<?)
         WHERE turn.workspace=? AND turn.parent=? AND turn.category='swarm-turn'
           AND json_extract(opening.body,'$.worker.batch')=?
           AND json_extract(opening.body,'$.worker.member')=?
           AND json_extract(opening.body,'$.worker.origin')=?
+          AND (? IS NULL OR admitted.rowid<?)
         ORDER BY json_extract(opening.body,'$.worker.iteration') DESC,
                  json_extract(admitted.body,'$.step') DESC LIMIT 1
-        """, (_CATEGORY, receipt.workspace, receipt.parent, receipt.id, member, origin)).fetchone()
+        """, (_CATEGORY, before_event, before_event, receipt.workspace, receipt.parent, receipt.id,
+              member, origin, before_event, before_event)).fetchone()
     if row and row["state"] == "passed":
         admitted = _event_body(row, label="draft check admission")
         calls = admitted["calls"]

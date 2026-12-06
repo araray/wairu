@@ -382,6 +382,12 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
     origin, writer = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "source.txt").write_text("original\ntwo\nthree\nfour\nfive\n")
+    spec = origin / "specs/001-source"
+    spec.mkdir(parents=True)
+    (origin / ".specify").mkdir()
+    (origin / ".specify/feature.json").write_text('{"feature_directory":"specs/001-source"}')
+    (spec / "spec.md").write_text("# Source\nUse verified as the first line.\n")
+    (spec / "tasks.md").write_text("- [ ] T001 Batch the reads and fix the first line.\n")
     (tmp_path / "outside.txt").write_text("outside the assignment\n")
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
@@ -398,9 +404,24 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         def __init__(self):
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
+            self.council_packets = []
 
         def answer(self, body):
             messages = body["messages"]
+            user = messages[-1]["content"]
+            if isinstance(user, str) and user.startswith("{"):
+                brief = json.loads(user)
+                evidence = brief["review_evidence"]
+                draft = evidence["draft"]
+                assert evidence["schema"] == "wairu.council.spec-draft.v1"
+                assert draft["assignment"]["task"]["id"] == "T001"
+                assert draft["assignment"]["sources"][0]["lines"] == ["Use verified as the first line."]
+                assert "+verified" in draft["diff"] and "LIVE_ONLY" not in user
+                assert draft["verification"]["state"] == "passed" and not body.get("tools")
+                self.council_packets.append(draft)
+                return json.dumps({"choice": "approve", "rationale": "The first line matches the requirement.",
+                                   "strongest_objection": "The check covers the first line only.",
+                                   "verification": "Compare the remaining lines with the base."})
             if pair := fixture.native_feedback(messages, "edit"):
                 assert json.loads(pair[-1][1])["draft_check"]["state"] == "passed"
                 return "Verified the assigned edit. GOAL_COMPLETE"
@@ -441,13 +462,35 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
 
         assignment = run("worktree", "create", str(writer), "--target", "main", "--owns", "source.txt",
                          "--verifier-profile", str(profile))["assignment"]
-        roster = run("swarm", "run", "--task", "Batch the reads and fix the first line.", "--model",
-                     f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--draft-check", "1=candidate")
+        roster = run("spec", "swarm", "speckit", "--task", "T001", "--model", f"deepseek:{fixture.MODEL}",
+                     "--source", "T001=specs/001-source/spec.md:2-2", "--worktree", f"T001={assignment}",
+                     "--draft-check", "T001=candidate")
+        assert len(script.requests) == 3
+        args = ("council", "run", "--spec-draft", f"{roster['batch_id']}/1@1",
+                "--seat", f"reader=deepseek:{fixture.MODEL}", "--seat", f"checker=deepseek:{fixture.MODEL}",
+                "--max-rounds", "1")
+        preview = run(*args, "--preview-roster")
+        info = preview["evidence_preview"]["swarm"]["draft"]
+        assert info["task_id"] == "T001" and "diff" not in info and "assignment" not in info
+        assert len(script.requests) == 3
+
+        original_spec = (spec / "spec.md").read_bytes()
+        writer_bytes = (writer / "source.txt").read_bytes()
+        try:
+            (spec / "spec.md").write_text("LIVE_ONLY spec content.\n")
+            (writer / "source.txt").write_text("LIVE_ONLY checkout content.\n")
+            result = run(*args, "--expect-evidence", preview["evidence_preview"]["sha256"])
+            assert len(script.council_packets) == 2
+            assert result["review_evidence"]["draft"]["verification"] == roster["members"][0]["result"]["verified_draft"]
+            assert all(row["diff_sha256"] == info["diff_sha256"] for row in script.council_packets)
+        finally:
+            (spec / "spec.md").write_bytes(original_spec)
+            (writer / "source.txt").write_bytes(writer_bytes)
 
     [member] = roster["members"]
     assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
     assert member["result"]["verified_draft"]["state"] == "passed"
-    assert len(script.requests) == 3
+    assert len(script.requests) == 5
     assert (origin / "source.txt").read_text().startswith("original\n")
     assert (writer / "source.txt").read_text().startswith("verified\n")
     database = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"

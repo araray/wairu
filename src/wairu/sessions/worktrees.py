@@ -1145,6 +1145,14 @@ class Worktrees:
         return review_packet(manifest["assignment"], base, head, patch, paths, touched, runs,
                              manifest.get("reviewer_profile"), limits=limits)
 
+    def review_swarm_draft(self, assignment: str, base: str, head: str, run: str) -> str:
+        """Read the recorded draft object under this assignment's diff limit."""
+        manifest = self._events(assignment)[0]["body"]
+        ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{run}"
+        if manifest["base"] != base or self._ref(ref) != head:
+            raise ValueError("The exact verified draft is no longer retained.")
+        return review_patch(self.origin, base, head, limits=manifest.get("review_limits"))
+
     def review(
         self,
         assignment: str,
