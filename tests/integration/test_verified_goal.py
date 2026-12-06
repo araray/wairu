@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import sys
+import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -874,16 +875,40 @@ app()
 @pytest.mark.skipif(os.name != "posix", reason="cuts a coordinator after a worktree history checkpoint")
 @pytest.mark.parametrize("candidate", ["compaction"], indirect=True)
 @pytest.mark.parametrize("rejected_again", [False, True], ids=["retry-passes", "retry-rejected"])
-async def test_goal_recovers_a_definitive_worker_context_rejection(plan_host, candidate, rejected_again):
+@pytest.mark.parametrize("adapter", ["deepseek", "vllm"])
+async def test_goal_recovers_a_definitive_worker_context_rejection(plan_host, candidate, rejected_again, adapter):
     workspace, _, model, transport, command, env = plan_host
     cli, assignment, checkout, _, entered = candidate
     session, goal = await _track_goal(plan_host, assignment)
     budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
     config = Path(command[-1])
-    config.write_text(config.read_text() + '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n')
+    settings = config.read_text() + '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
+    route = f"deepseek:{transport.MODEL}"
+    error = {"type": "invalid_request_error", "code": "context_length_exceeded",
+             "message": "This worker input exceeded the fixture context limit"}
+    if adapter == "vllm":
+        base_url = tomllib.loads(settings)["providers"]["deepseek"]["base_url"]
+        cards = workspace.parent / "cards"
+        (cards / "recovery-vllm").mkdir(parents=True)
+        (cards / "recovery-vllm" / f"{transport.MODEL}.json").write_text(json.dumps({
+            "provider": "recovery-vllm", "model_id": transport.MODEL, "model_type": "chat",
+            "context": {"max_input_tokens": 32768, "max_output_tokens": 4096},
+            "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+        }))
+        settings += (
+            f'\n[providers.recovery-vllm]\ntype="vllm"\ntransport="httpx"\nbase_url={json.dumps(base_url)}\n'
+            f'default_model="{transport.MODEL}"\nfallback_context_length=32768\n'
+            f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+        )
+        route = f"recovery-vllm:{transport.MODEL}"
+        error = {
+            "type": "BadRequestError", "param": "input_tokens", "code": 400,
+            "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
+                       "6145 input tokens, which exceeds this limit even without any output tokens.",
+        }
+    config.write_text(settings)
     requests = []
-    rejection = transport.HttpFailure(400, {"type": "invalid_request_error", "code": "context_length_exceeded",
-                                           "message": "This worker input exceeded the fixture context limit"})
+    rejection = transport.HttpFailure(400, error)
 
     def answer(body):
         assert body["model"] == transport.MODEL and body["stream"] is True
@@ -925,7 +950,7 @@ app()
 """
     child = await asyncio.create_subprocess_exec(
         sys.executable, "-c", cut, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
-        "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"],
+        "--rounds", "1", "--route", route, "--budget", budget["budget_id"],
         cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -952,6 +977,9 @@ app()
     events = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
     rejected = [row for row in events if row["kind"] == "attempt.context_rejected"]
     assert len(rejected) == (2 if rejected_again else 1)
+    if adapter == "vllm":
+        assert all(row["body"]["rejection"]["context_window"] == 6144 for row in rejected)
+        assert all(row["body"]["rejection"]["instance"] == "recovery-vllm" for row in rejected)
     [retry] = [row for row in events if row["kind"] == "context.retry.prepared"]
     assert retry["body"]["rejection_sequence"] == rejected[0]["seq"]
     assert len([row for row in events if row["kind"] == "effect.started"]) == (2 if rejected_again else 3)
