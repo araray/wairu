@@ -78,12 +78,17 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         assert len(model.requests) == total
 
 
-@pytest.mark.parametrize("framework,action,exit_code,drift", [
-    ("openspec", "apply", 0, None), ("speckit", "implement", 0, None), ("openspec", "apply", 1, None),
-    ("speckit", "implement", 0, "during"), ("openspec", "apply", 0, "before_close"),
+@pytest.mark.parametrize("framework,action,exit_code,drift,task_case", [
+    ("openspec", "apply", 0, None, "complete"),
+    ("speckit", "implement", 0, None, "partial"),
+    ("openspec", "apply", 1, None, None),
+    ("speckit", "implement", 0, "during", None),
+    ("openspec", "apply", 0, "before_close", None),
+    ("openspec", "apply", 0, None, "incomplete"),
+    ("speckit", "implement", 0, None, "checklist_changed"),
 ])
 def test_implementation_can_run_only_its_explicit_verifier(
-    tmp_path, monkeypatch, framework, action, exit_code, drift,
+    tmp_path, monkeypatch, framework, action, exit_code, drift, task_case,
 ):
     from wairu.specflow import SpecSettings, display_status, inspect_item, status
 
@@ -100,8 +105,9 @@ def test_implementation_can_run_only_its_explicit_verifier(
         (project / ".specify/feature.json").write_text('{"feature_directory":"specs/001-workflow-check"}')
         (item / "spec.md").write_text("# Feature\n")
     tasks = item / "tasks.md"
-    tasks.write_text("- [x] Run verification.\n")
-    revision = hashlib.sha256(tasks.read_bytes()).hexdigest()
+    checked = "- [x] Run verification.\n"
+    complete_only = task_case not in {"partial", "incomplete", "checklist_changed"}
+    tasks.write_text(checked if complete_only else checked + "- [ ] Report another task.\n")
     app = project / "app.py"
     app.write_text("VALUE = 42\n")
     (project / "verify.py").write_text(
@@ -136,6 +142,11 @@ def test_implementation_can_run_only_its_explicit_verifier(
             assert schema["properties"]["timeout"]["enum"] == [5]
             assert schema["additionalProperties"] is False
             if len(self.requests) == 1:
+                prompt = "\n".join(msg["content"] for msg in messages if isinstance(msg.get("content"), str))
+                assert "update the checklist marks before running the final verifier" in prompt
+                assert "check off only verified outcomes" not in prompt
+                if task_case == "checklist_changed":
+                    tasks.write_text(checked)
                 return "wrong", "run_command", {"command": "touch forbidden", "timeout": 5}
             return "verification", "run_command", {"command": command, "timeout": 5}
 
@@ -144,23 +155,40 @@ def test_implementation_can_run_only_its_explicit_verifier(
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
         config.write_text(config.read_text() + 'check_after_rounds=0\ncheck_checkpoint_command="touch forbidden"\n')
+        if task_case in {"partial", "checklist_changed"}:
+            with config.open("a") as stream:
+                stream.write("\n[wairu.spec_workflows]\nrequire_complete_tasks=true\n")
         cli = Path(sys.executable).with_name("wairu")
         launch = [*flags[:2], "spec", "run", framework, action, "Verify the project", "--item", item.name,
                   "--provider", "deepseek", "--model", fixture.MODEL, "--allow-tool", "run_command",
                   "--require-check", command, "--check-timeout", "5", "--json"]
+        if task_case in {"complete", "incomplete"}:
+            launch += ["--require-complete-tasks"]
+        elif task_case == "partial":
+            launch += ["--allow-incomplete-tasks"]
         if not git_scope:
             launch += ["--check-path", "app.py", "--check-path", "verify.py"]
         code, expired, output, error = fixture.invoke(cli, launch, env, project, 45)
-        expected_code = 9 if exit_code or drift else 0
+        strict_failed = task_case in {"incomplete", "checklist_changed"}
+        expected_code = 9 if exit_code or drift or strict_failed else 0
         assert code == expected_code and not expired and not model.failures, (output, error, model.failures)
         result = json.loads(output)
         verdict = "failed" if exit_code else "passed"
         assert result["required_check"]["status"] == verdict
         revision_state = {None: "matched", "during": "changed_during_check", "before_close": "changed"}[drift]
         freshness = result["spec_verification"]
-        assert freshness["status"] == ("unverified" if expected_code else "verified")
+        assert freshness["status"] == ("unverified" if exit_code or drift else "verified")
         assert freshness["inputs_revision"] == ("unavailable" if exit_code else revision_state)
         assert freshness["tasks_revision"] == ("unavailable" if exit_code else "matched")
+        completion = freshness["task_completion"]
+        revision = hashlib.sha256(tasks.read_bytes()).hexdigest()
+        assert completion["required"] == (strict_failed or task_case == "complete")
+        assert completion["status"] == ("incomplete" if task_case == "partial" else task_case or "complete")
+        assert completion["observed"]["completed"] == 1
+        assert completion["observed"]["total"] == (2 if task_case in {"partial", "incomplete"} else 1)
+        assert completion["observed"]["tasks_sha256"] == revision
+        if strict_failed:
+            assert b"Spec tasks" in error
         if drift:
             assert b"Spec completion unverified" in error
         assert result["required_check"]["verifier_only_run_command"] is True
@@ -190,12 +218,14 @@ def test_implementation_can_run_only_its_explicit_verifier(
         assert item_status["tasks"]["completed"] == 1
         assert item_status["verification"] == {
             **result["required_check"], "turn_id": result["turn_id"], "tasks_revision": "matched",
+            "task_completion": completion,
             "tasks_sha256": revision, "checked_tasks_unverified": bool(exit_code or drift),
             "inputs_basis": "git_working_files" if git_scope else "selected_files",
             "inputs_revision": revision_state,
             "inputs_sha256": inputs["after"],
         }
         assert f"Last verifier · {verdict}" in display_status({"projects": [project_status]})
+        assert ("Required checklist at turn close" in display_status({"projects": [project_status]})) == strict_failed
 
         total = len(model.requests)
         if drift == "before_close":

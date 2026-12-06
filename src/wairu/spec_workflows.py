@@ -149,5 +149,19 @@ def workflow_prompt(workflow: Workflow, admission: dict, runtime=None) -> str:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
         runtime = bundled_runtime()
-    return runtime.render("wairu/spec/workflow", operation=workflow.names[0], guidance=workflow.guidance,
+    guidance = workflow.guidance
+    verification = admission["scope"].get("verification_item")
+    if verification is not None:
+        guidance = (
+            "Implement the selected tasks and update the checklist marks before running the final verifier. "
+            "For a straightforward change, run one check with the intended edits and task marks in place. "
+            "The marks are provisional until the check passes. Use early checks when you need diagnostic feedback. "
+            "Repair failures and verify the final files. Leave unfinished tasks open and report them."
+        )
+        if verification.get("task_completion") is not None:
+            guidance += (
+                "\nCompletion requires all existing checklist rows to be checked. "
+                "Keep their descriptions and membership. Leave unfinished rows open and report them."
+            )
+    return runtime.render("wairu/spec/workflow", operation=workflow.names[0], guidance=guidance,
                           context=emit_json(admission))

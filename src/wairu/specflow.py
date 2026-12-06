@@ -47,6 +47,7 @@ class SpecSettings:
     verification_max_paths: int = 4096
     verification_max_bytes: int = 67_108_864
     verification_scan_seconds: int = 10
+    require_complete_tasks: bool = False
 
     @classmethod
     def from_config(cls, config) -> SpecSettings:
@@ -60,8 +61,11 @@ class SpecSettings:
         ))
         if any(type(value) is not int or value < 1 for value in (items, file_bytes, *verification)):
             raise SpecError("invalid_config", "Set positive integer spec workflow read limits.")
+        complete_tasks = section.get("require_complete_tasks", cls.require_complete_tasks)
+        if type(complete_tasks) is not bool:
+            raise SpecError("invalid_config", "Set wairu.spec_workflows.require_complete_tasks to a boolean.")
         return cls(section.get("enabled", True) is True, file_bytes, items, section.get("aliases", True) is True,
-                   *verification)
+                   *verification, complete_tasks)
 
 
 def _relative(root: Path, raw: str | Path) -> Path:
@@ -229,8 +233,8 @@ class SpecProject:
         return result
 
 
-def task_counts(text: str) -> dict:
-    total = completed = 0
+def task_entries(text: str):
+    """Yield each stock checklist row's mark and label, outside code fences."""
     fence = None
     for line in text.splitlines():
         if marker := FENCE.match(line):
@@ -240,8 +244,14 @@ def task_counts(text: str) -> dict:
             elif fence is None:
                 fence = char
         elif fence is None and (mark := TASK_MARK.match(line)):
-            total += 1
-            completed += mark.group(1).lower() == "x"
+            yield mark.group(1).lower() == "x", line[mark.end():].strip()
+
+
+def task_counts(text: str) -> dict:
+    total = completed = 0
+    for checked, _ in task_entries(text):
+        total += 1
+        completed += checked
     return {"total": total, "completed": completed, "remaining": total - completed}
 
 
@@ -357,6 +367,10 @@ def display_status(snapshot: dict) -> str:
             lines.append(f"  {item['id']}{detail}")
             if check := item.get("verification"):
                 lines.append(f"    Last verifier · {required_check_summary(check)} · turn {check['turn_id']}")
+                task_completion = check.get("task_completion")
+                if task_completion and task_completion["required"] and task_completion["status"] != "complete":
+                    state = task_completion["status"].replace("_", " ")
+                    lines.append(f"    Required checklist at turn close · {state}.")
                 if check.get("tasks_revision") == "changed":
                     lines.append("    tasks.md changed after the recorded check.")
                 message = {

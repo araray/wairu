@@ -486,6 +486,7 @@ max_items = 256
 verification_max_paths = 4096
 verification_max_bytes = 67108864
 verification_scan_seconds = 10
+require_complete_tasks = false
 
 [wairu.hooks]
 # Each hook is a shell command string (run through the shell) or an argv list

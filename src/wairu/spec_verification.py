@@ -8,16 +8,18 @@ from pathlib import Path
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.spec_check_inputs import observe_check_inputs, valid_input_scope
-from wairu.specflow import FRAMEWORKS, SpecProject, SpecSettings
+from wairu.specflow import FRAMEWORKS, SpecProject, SpecSettings, task_entries
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def valid_verification_item(item: object) -> bool:
     if (not isinstance(item, dict)
-            or item.keys() - {"inputs", "completion_freshness"} != {"framework", "path", "max_task_bytes"}
+            or item.keys() - {"inputs", "completion_freshness", "task_completion"} != {"framework", "path", "max_task_bytes"}
             or ("inputs" in item and not valid_input_scope(item["inputs"]))
             or ("completion_freshness" in item and (item["completion_freshness"] is not True or "inputs" not in item))
+            or ("task_completion" in item and (item.get("completion_freshness") is not True
+                 or (item["task_completion"] is not None and not valid_task_digest(item["task_completion"]))))
             or item["framework"] not in FRAMEWORKS or type(item["max_task_bytes"]) is not int
             or item["max_task_bytes"] < 1 or not isinstance(item["path"], str) or "\0" in item["path"]):
         return False
@@ -33,15 +35,55 @@ def valid_task_digest(value: object) -> bool:
     return isinstance(value, str) and _SHA256.fullmatch(value) is not None
 
 
-def observe_verified_tasks(root: Path, item: dict) -> str | None:
-    """Read the exact task bytes visible at native shell completion."""
+def _task_bytes(root: Path, item: dict) -> bytes | None:
     settings = SpecSettings(max_file_bytes=item["max_task_bytes"])
     project = SpecProject(item["framework"], root, settings)
     try:
-        data = project.read(Path(item["path"]) / "tasks.md")
+        return project.read(Path(item["path"]) / "tasks.md")
     except (OSError, ValueError, OverflowError):
         return None
+
+
+def observe_verified_tasks(root: Path, item: dict) -> str | None:
+    """Read the exact task bytes visible at native shell completion."""
+    data = _task_bytes(root, item)
     return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def observe_task_checklist(root: Path, item: dict) -> dict | None:
+    """Observe membership and marks from a single bounded task file read."""
+    if (data := _task_bytes(root, item)) is None:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    entries = list(task_entries(text))
+    return {
+        "tasks_sha256": hashlib.sha256(data).hexdigest(),
+        "checklist_sha256": contract_digest({"labels": sorted(label for _, label in entries)}),
+        "total": len(entries),
+        "completed": sum(checked for checked, _ in entries),
+    }
+
+
+def _task_completion(expected: str | None, observed: dict | None) -> dict:
+    status = "unavailable"
+    if observed is not None:
+        if expected is not None and observed["checklist_sha256"] != expected:
+            status = "checklist_changed"
+        elif observed["total"]:
+            status = "complete" if observed["completed"] == observed["total"] else "incomplete"
+    return {"required": expected is not None, "status": status, "observed": observed}
+
+
+def _valid_checklist(observed) -> bool:
+    return observed is None or (
+        isinstance(observed, dict) and observed.keys() == {"tasks_sha256", "checklist_sha256", "total", "completed"}
+        and valid_task_digest(observed["tasks_sha256"]) and valid_task_digest(observed["checklist_sha256"])
+        and type(observed["total"]) is int and type(observed["completed"]) is int
+        and 0 <= observed["completed"] <= observed["total"]
+    )
 
 
 def _revision(expected, current) -> str:
@@ -84,26 +126,39 @@ def observe_spec_completion(turn, check: dict) -> dict | None:
         return None
     receipt = _check_receipt(turn, check)
     inputs = tasks = None
+    root = Path(turn.workspace)
+    progress = {}
+    checklist = None
+    if "task_completion" in item:
+        checklist = observe_task_checklist(root, item)
+        progress["task_completion"] = _task_completion(item["task_completion"], checklist)
     if check["status"] == "passed":
-        root = Path(turn.workspace)
-        tasks = observe_verified_tasks(root, item)
+        tasks = (checklist and checklist["tasks_sha256"]) if progress else observe_verified_tasks(root, item)
         observed = receipt.get("spec_check_inputs", {})
         if observed.get("before") and observed.get("before") == observed.get("after"):
             inputs = observe_check_inputs(root, item["inputs"], f"{item['path']}/tasks.md")
-    return _completion_fields(check, receipt, inputs, tasks)
+    return {**_completion_fields(check, receipt, inputs, tasks), **progress}
 
 
 def valid_spec_completion(turn, check: dict | None, saved: dict | None) -> bool:
     """Recompute the verdict from recorded evidence without reopening files."""
-    if _completion_item(turn) is None:
+    if (item := _completion_item(turn)) is None:
         return saved is None
     if not isinstance(saved, dict) or check is None:
         return False
     inputs, tasks = saved.get("inputs_sha256"), saved.get("tasks_sha256")
     if check["status"] != "passed" and (inputs is not None or tasks is not None):
         return False
-    return (all(digest is None or valid_task_digest(digest) for digest in (inputs, tasks))
-            and saved == _completion_fields(check, _check_receipt(turn, check), inputs, tasks))
+    expected = _completion_fields(check, _check_receipt(turn, check), inputs, tasks)
+    if "task_completion" in item:
+        completion = saved.get("task_completion")
+        if (not isinstance(completion, dict) or type(completion.get("required")) is not bool
+                or not _valid_checklist(checklist := completion.get("observed"))):
+            return False
+        if check["status"] == "passed" and tasks != (checklist and checklist["tasks_sha256"]):
+            return False
+        expected["task_completion"] = _task_completion(item["task_completion"], checklist)
+    return all(digest is None or valid_task_digest(digest) for digest in (inputs, tasks)) and saved == expected
 
 
 def attach_verifications(project: dict) -> None:
@@ -174,6 +229,7 @@ def attach_verifications(project: dict) -> None:
 
 def _verified_tasks(turn, item: dict) -> tuple[dict, dict]:
     check = turn.closed["required_check"]
+    task_completion = (turn.closed.get("spec_verification") or {}).get("task_completion")
     observed = _check_receipt(turn, check)
     digest = observed.get("spec_tasks_sha256")
     task_path = f"{item['path']}/tasks.md"
@@ -182,6 +238,7 @@ def _verified_tasks(turn, item: dict) -> tuple[dict, dict]:
     return {
         **check, "turn_id": turn.id, "tasks_revision": revision,
         **({"tasks_sha256": digest} if digest is not None else {}),
+        **({"task_completion": task_completion} if task_completion is not None else {}),
         "checked_tasks_unverified": bool((item["tasks"] or {}).get("completed"))
         and (check["status"] != "passed" or revision != "matched"),
     }, observed

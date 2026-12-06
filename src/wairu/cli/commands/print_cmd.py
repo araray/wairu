@@ -1822,12 +1822,19 @@ def _emit_headless(
     check = payload.get("required_check")
     spec_check = payload.get("spec_verification")
     spec_unverified = spec_check is not None and spec_check["status"] != "verified"
+    tasks = (spec_check or {}).get("task_completion")
+    tasks_incomplete = tasks is not None and tasks["required"] and tasks["status"] != "complete"
     if check and check["status"] != "passed":
         print(f"Required shell check {check['status'].replace('_', ' ')}.", file=sys.stderr)
     elif spec_unverified:
         inputs = spec_check["inputs_revision"].replace("_", " ")
-        tasks = spec_check["tasks_revision"].replace("_", " ")
-        print(f"Spec completion unverified · inputs {inputs} · tasks.md {tasks}.", file=sys.stderr)
+        task_revision = spec_check["tasks_revision"].replace("_", " ")
+        print(f"Spec completion unverified · inputs {inputs} · tasks.md {task_revision}.", file=sys.stderr)
+    if tasks is not None and (tasks_incomplete or output_format == "text"):
+        counts = tasks["observed"]
+        progress = f"{counts['completed']}/{counts['total']} checked" if counts else "counts unavailable"
+        state = tasks["status"].replace("_", " ")
+        print(f"Spec tasks · {progress} · {state}.", file=sys.stderr)
     empty_response = (
         payload.get("engine") == "lite" and "response_validation" not in payload
         and not payload.get("tool_stop") and not payload.get("output_truncated")
@@ -1862,7 +1869,7 @@ def _emit_headless(
         stop_code = EXIT_OK
     if stop_code == EXIT_TOOL_REJECTED and empty_catalog_rejection and check and check["status"] == "failed":
         return EXIT_REQUIRED_CHECK_FAILED
-    if stop_code == EXIT_OK and (spec_unverified or (check and check["status"] != "passed")):
+    if stop_code == EXIT_OK and (spec_unverified or tasks_incomplete or (check and check["status"] != "passed")):
         return EXIT_REQUIRED_CHECK_FAILED
     if empty_response:
         return EXIT_OUTPUT_TRUNCATED

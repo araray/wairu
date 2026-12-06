@@ -13199,6 +13199,14 @@ verifier or unavailable or stale evidence for the delivered files. JSON
 keeps the original process exit under `required_check`. Reopening a closed
 turn returns its saved result. Use `spec status` for the current files.
 
+Add `--require-complete-tasks` to require a passing verifier and a fully
+checked `tasks.md`. Wairu pins the existing checklist labels and reports
+exit 9 if a row remains open or membership changes. Verified partial
+implementations report their task progress and can exit successfully.
+Set `require_complete_tasks = true` in `[wairu.spec_workflows]` to enable
+the gate for verified runs, or pass `--allow-incomplete-tasks` for a
+particular partial implementation.
+
 For artifact edits, Wairu's tool schema requires `expected_revision`. Copy
 the revision from a complete `read_file` result or from `read_file_lines`.
 Use `read_file_lines` for bounded ranges when the whole file exceeds the
