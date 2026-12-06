@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 from base64 import b64decode, b64encode
@@ -166,7 +167,7 @@ def _sync_images(edits):
     } for edit in edits]
 
 
-def _load_sync_images(project, effects, images):
+def _load_sync_images(project, effects, images, *, unstaged=False):
     if len(effects) != len(images) or len(effects) > MAX_FILES:
         raise SpecError("invalid_sync", "The retained sync has an invalid image count.")
     edits = []
@@ -177,9 +178,12 @@ def _load_sync_images(project, effects, images):
                          for key in ("before", "after"))
         mode, installed = image["mode"], image["installed_mode"]
         size += len(before or b"") + len(after or b"")
+        modes = [(mode, before)]
+        if not (unstaged and before is None and installed is None):
+            modes.append((installed, after))
         if (size > MAX_BYTES or before == after or (_digest(before), _digest(after)) != (effect["before"], effect["after"])
                 or any((value is not None if data is None else type(value) is not int or not 0 <= value <= 0o7777)
-                       for value, data in ((mode, before), (installed, after)))):
+                       for value, data in modes)):
             raise SpecError("invalid_sync", "The retained sync image differs from the approved change.")
         edits.append(PreparedFile(path, before, after, mode, installed_mode=installed))
     return tuple(edits)
@@ -335,7 +339,7 @@ def _forecast_merge(project, snapshot, timeout):
     if sum(len(before[name] or b"") + len(after[name] or b"") for name in paths) > MAX_BYTES:
         raise SpecError("artifact_limit", "This merge exceeds the native patch byte limit.")
     effects = [{"path": name, "before": _digest(before[name]), "after": _digest(after[name])} for name in sorted(paths)]
-    return effects, before, after, payload
+    return effects, {name: before[name] for name in paths}, {name: after[name] for name in paths}, payload
 
 
 def _preview_merge(project, change, *, executable, skip_specs, timeout, mode):
@@ -358,6 +362,16 @@ def _preview_merge(project, change, *, executable, skip_specs, timeout, mode):
             "root": {"path": str(project.root), "source": "nearest"},
         }
     return record, snapshot, before, after
+
+
+def _forecast_images(project, record, before, after):
+    edits = []
+    for effect in record["plan"]["specs"]:
+        name = effect["path"]
+        path = project.root / _sync_target(name)
+        mode = stat.S_IMODE(path.stat(follow_symlinks=False).st_mode) if before[name] is not None else None
+        edits.append(PreparedFile(path, before[name], after[name], mode))
+    return tuple(edits)
 
 
 def _merge(cwd, settings, change, *, executable, skip_specs, apply, timeout, mode):
@@ -384,13 +398,8 @@ def _merge(cwd, settings, change, *, executable, skip_specs, apply, timeout, mod
         record, basis, before, after = forecast
         if apply != record["sha256"]:
             raise SpecError("revision_conflict", f"The {mode} preview changed. Review it again.")
-        edits = []
-        for effect in record["plan"]["specs"]:
-            name = effect["path"]
-            path = project.root / _sync_target(name)
-            original_mode = stat.S_IMODE(path.stat(follow_symlinks=False).st_mode) if before[name] is not None else None
-            edits.append(PreparedFile(path, before[name], after[name], original_mode))
-        return _apply_merge(project, journal, stream, record, basis, tuple(edits), mode=mode, resume=False)
+        edits = _forecast_images(project, record, before, after)
+        return _apply_merge(project, journal, stream, record, basis, edits, mode=mode, resume=False)
 
 
 def sync(cwd: Path, settings: SpecSettings, change: str, *, executable: str | None = None,
@@ -406,33 +415,132 @@ def archive(cwd: Path, settings: SpecSettings, change: str, *, executable: str |
                   timeout=timeout, mode="archive")
 
 
-def bulk_archive(cwd: Path, settings: SpecSettings, changes: list[str], *, executable: str | None = None,
-                 apply: str | None = None, timeout: int = 45) -> dict:
-    project = resolve_project(cwd, settings, "openspec")
-    selected = list(dict.fromkeys(changes)) or [path.name for path in project.item_paths()]
-    if not selected:
-        raise SpecError("missing_item", "No active OpenSpec changes are available to archive.")
-    previews = [archive(cwd, settings, change, executable=executable, timeout=timeout) for change in selected]
-    targets = Counter(path for preview in previews for path in preview["plan"]["targets"])
+_BULK_CATEGORY = "spec-bulk-archive"
+_BULK_PREPARED = "spec.bulk_archive_prepared"
+_BULK_MEMBER = "spec.bulk_archive_member"
+_BULK_SETTLED = "spec.bulk_archive_settled"
+
+
+def _bulk_preview(plans):
+    targets = Counter(path for plan in plans for path in plan["targets"])
     overlaps = sorted(path for path, count in targets.items() if count > 1)
-    plans = [preview["plan"] for preview in previews]
-    revision = contract_digest(plans)
-    record = {"schema": "wairu.spec.bulk-archive/v1", "plans": plans, "overlaps": overlaps, "sha256": revision}
-    if apply is None:
-        return {**record, "state": "ready" if not overlaps else "overlap"}
-    if overlaps:
+    return {"schema": "wairu.spec.bulk-archive/v1", "plans": plans, "overlaps": overlaps,
+            "sha256": contract_digest(plans)}
+
+
+def _bulk_unoverlapped(record):
+    if record["overlaps"]:
         raise SpecError("overlapping_specs", "Choose an explicit sequence of individual archives for the overlapping specifications.",
-                        candidates=overlaps)
-    if apply != revision:
-        raise SpecError("revision_conflict", "The bulk archive preview changed. Review it again.")
+                        candidates=record["overlaps"])
+
+
+def _bulk_append(db, journal, workspace, stream, sequence, kind, body):
+    return journal.append_in_transaction(db, stream=stream, workspace=workspace, parent=workspace,
+                                         category=_BULK_CATEGORY, expected_tail=sequence,
+                                         command=f"{kind}/{sequence}", kind=kind, body=body)
+
+
+def _prepare_bulk(project, journal, workspace, stream, record, forecasts):
+    members = []
+    for child, basis, before, after in forecasts:
+        if _check_merge_inputs(project, basis, child["plan"]["specs"], archive_plan=child["plan"]):
+            raise SpecError("archive_path_changed", "A bulk archive member moved before admission.")
+        for name, value in before.items():
+            if project.read(_sync_target(name)) != value:
+                raise SpecError("revision_conflict", f"A bulk archive input changed at {name}.")
+        images = _sync_images(_forecast_images(project, child, before, after))
+        members.append({"record": child, "basis": basis, "images": images})
+    with journal.transaction(write=True) as db:
+        sequence = _bulk_append(db, journal, workspace, stream, 0, _BULK_PREPARED, record)
+        for member in members:
+            sequence = _bulk_append(db, journal, workspace, stream, sequence, _BULK_MEMBER, member)
+
+
+def _run_bulk(project, journal, workspace, stream, saved, requested, apply):
+    if not saved or saved[0]["kind"] != _BULK_PREPARED:
+        raise SpecError("invalid_merge", "The retained bulk archive opening is unavailable.")
+    record = saved[0]["body"]
+    plans = record["plans"]
+    selected = [Path(plan["item"]).name for plan in plans]
+    if (record != _bulk_preview(plans) or record["sha256"] != apply or not selected
+            or (requested and selected != requested) or any(plan["root"] != workspace for plan in plans)):
+        raise SpecError("invalid_merge", "This bulk digest belongs to a different workspace or change selection.")
+    _bulk_unoverlapped(record)
+    tail = len(plans) + 1
+    complete = len(saved) == tail + 1 and saved[-1]["kind"] == _BULK_SETTLED
+    members = saved[1:tail]
+    if (len(members) != len(plans) or (not complete and len(saved) != tail)
+            or any(row["kind"] != _BULK_MEMBER or row["body"]["record"]["plan"] != plan
+                   or contract_digest(row["body"]["basis"]) != plan["archive_preview"]
+                   for row, plan in zip(members, plans, strict=True))):
+        raise SpecError("invalid_merge", "The retained bulk archive has an invalid member list.")
+
     receipts = []
-    for change, preview in zip(selected, previews, strict=True):
+    for change, row in zip(selected, members, strict=True):
+        child, basis = row["body"]["record"], row["body"]["basis"]
+        digest = contract_digest(child["plan"])
+        if child["sha256"] != digest:
+            raise SpecError("invalid_merge", "A retained archive differs from its approved plan.")
+        child_stream = contract_digest({"spec_archive": digest})[:32]
         try:
-            receipt = archive(cwd, settings, change, executable=executable, apply=preview["sha256"], timeout=timeout)
-        except (SpecError, ValueError, OSError) as exc:
-            receipts.append({"state": "check_upstream", "change": change, "error": str(exc)})
-            return {**record, "state": "check_upstream", "receipts": receipts}
+            previous = _merge_events(journal, workspace, child_stream, "spec-archive")
+            if complete and (len(previous) != 2 or previous[-1]["kind"] != "spec.archive_settled"):
+                raise SpecError("invalid_merge", "The settled bulk archive is missing a child receipt.")
+            if previous:
+                receipt = _resume_merge(project, journal, child_stream, previous, change, digest, "archive", skip_specs=False)
+            else:
+                edits = _load_sync_images(project, child["plan"]["specs"], row["body"]["images"], unstaged=True)
+                receipt = _apply_merge(project, journal, child_stream, child, basis, edits, mode="archive", resume=False)
+        except (SpecError, OSError, ValueError, sqlite3.Error) as exc:
+            receipt = {"state": "check_upstream", "change": change, "error": str(exc)}
         receipts.append(receipt)
         if receipt["state"] != "archived":
             return {**record, "state": "check_upstream", "receipts": receipts}
+    if not complete:
+        with journal.transaction(write=True) as db:
+            _bulk_append(db, journal, workspace, stream, tail, _BULK_SETTLED, {})
     return {**record, "state": "archived", "receipts": receipts}
+
+
+def _bulk_forecasts(project, selected, executable, timeout, retain):
+    plans, forecasts = [], []
+    total = 0
+    for change in selected:
+        forecast = _preview_merge(project, change, executable=executable, skip_specs=False, timeout=timeout, mode="archive")
+        child, _, before, after = forecast
+        total += sum(len(data or b"") for images in (before, after) for data in images.values())
+        if total > project.settings.bulk_archive_max_bytes:
+            raise SpecError("artifact_limit", "The bulk archive exceeds wairu.spec_workflows.bulk_archive_max_bytes.")
+        plans.append(child["plan"])
+        if retain:
+            forecasts.append(forecast)
+    return _bulk_preview(plans), forecasts
+
+
+def bulk_archive(cwd: Path, settings: SpecSettings, changes: list[str], *, executable: str | None = None,
+                 apply: str | None = None, timeout: int = 45) -> dict:
+    project = resolve_project(cwd, settings, "openspec")
+    workspace = str(project.root)
+    requested = list(dict.fromkeys(changes))
+    journal = default_journal() if apply is not None else None
+    if apply is not None and not re.fullmatch(r"[0-9a-f]{64}", apply):
+        raise SpecError("invalid_merge", "Use the exact SHA-256 from the bulk archive preview.")
+    stream = contract_digest({"spec_bulk_archive": apply})[:32]
+    if journal is not None and _merge_events(journal, workspace, stream, _BULK_CATEGORY):
+        with PatchUndo(journal, project.root).claim():
+            saved = _merge_events(journal, workspace, stream, _BULK_CATEGORY)
+            return _run_bulk(project, journal, workspace, stream, saved, requested, apply)
+    selected = requested or [path.name for path in project.item_paths()]
+    if not selected:
+        raise SpecError("missing_item", "No active OpenSpec changes are available to archive.")
+    record, forecasts = _bulk_forecasts(project, selected, executable, timeout, retain=apply is not None)
+    if apply is None:
+        return {**record, "state": "overlap" if record["overlaps"] else "ready"}
+    _bulk_unoverlapped(record)
+    if apply != record["sha256"]:
+        raise SpecError("revision_conflict", "The bulk archive preview changed. Review it again.")
+    with PatchUndo(journal, project.root).claim():
+        if not (saved := _merge_events(journal, workspace, stream, _BULK_CATEGORY)):
+            _prepare_bulk(project, journal, workspace, stream, record, forecasts)
+            saved = _merge_events(journal, workspace, stream, _BULK_CATEGORY)
+        return _run_bulk(project, journal, workspace, stream, saved, requested, apply)

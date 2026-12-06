@@ -340,15 +340,17 @@ def sync_change(ctx: typer.Context, change: str, upstream: str | None = typer.Op
 @app.command("bulk-archive")
 def bulk_archive_changes(ctx: typer.Context, changes: list[str] | None = typer.Argument(None),
                          upstream: str | None = typer.Option(None, "--upstream"),
-                         apply: str | None = typer.Option(None, "--apply"),
+                         apply: str | None = typer.Option(None, "--apply", help="Apply or resume the original batch digest."),
                          timeout: int = typer.Option(45, "--timeout", min=1)):
     """Review or archive multiple active changes, with overlap detection."""
+    import sqlite3
+
     from wairu.spec_archive import bulk_archive
 
     try:
         result = bulk_archive(Path.cwd(), _settings(ctx), changes or [], executable=upstream,
                               apply=apply, timeout=timeout)
-    except (SpecError, OSError, ValueError) as exc:
+    except (SpecError, OSError, ValueError, sqlite3.Error) as exc:
         _error(exc, True)
     typer.echo(emit_json(result))
     if result["state"] == "check_upstream":

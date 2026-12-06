@@ -297,12 +297,12 @@ def test_bulk_archive_preflight_refuses_overlapping_targets(tmp_path, monkeypatc
     write(tmp_path, "openspec/config.yaml", "schema: spec-driven\n")
     calls = []
 
-    def preview(_cwd, _settings, change, **options):
+    def preview(_project, change, **options):
         calls.append((change, options.get("apply")))
-        return {"state": "ready", "sha256": change,
-                "plan": {"item": change, "targets": {"openspec/specs/health/spec.md": None}}}
+        return ({"state": "ready", "sha256": change,
+                 "plan": {"item": change, "targets": {"openspec/specs/health/spec.md": None}}}, None, {}, {})
 
-    monkeypatch.setattr("wairu.spec_archive.archive", preview)
+    monkeypatch.setattr("wairu.spec_archive._preview_merge", preview)
     first = bulk_archive(tmp_path, SpecSettings(), ["health-a", "health-b"])
     assert first["state"] == "overlap"
     with pytest.raises(SpecError, match="overlapping specifications"):
@@ -465,6 +465,52 @@ def test_open_spec_archive_recovers_after_the_move_and_keeps_an_existing_destina
     assert receipt["state"] == "archived" and receipt["sha256"] == preview["sha256"]
     assert receipt["upstream"]["archive"]["path"] == str(destination)
     assert spec_archive.archive(*args, **approved) == receipt
+
+
+def test_bulk_archive_admits_all_member_images_before_publishing(tmp_path, monkeypatch):
+    from wairu import spec_archive
+    from wairu.sessions.journal import SessionJournal, contract_digest
+
+    root = tmp_path / "project"
+    settings = SpecSettings()
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(spec_archive, "default_journal", lambda: journal)
+    write(root, "openspec/config.yaml", "schema: spec-driven\n")
+    for name in ("a", "b"):
+        write(root, f"openspec/changes/{name}/specs/{name}/spec.md", "delta\n")
+
+    def openspec(command, cwd, timeout):
+        if command[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout=b"2.3.0\n")
+        assert cwd != root
+        write(cwd, f"openspec/specs/{command[-1]}/spec.md", "canonical\n")
+        return SimpleNamespace(returncode=0, stdout=b'{"archive":{"specsUpdated":true}}')
+
+    monkeypatch.setattr(spec_archive, "_invoke", openspec)
+    options = {"executable": "/bin/true"}
+    with pytest.raises(SpecError, match="bulk_archive_max_bytes"):
+        bulk_archive(root, SpecSettings(bulk_archive_max_bytes=15), [], **options)
+    preview = bulk_archive(root, settings, [], **options)
+    approved = {**options, "apply": preview["sha256"]}
+    append = journal.append_in_transaction
+
+    def interrupted(db, **fields):
+        if fields["kind"] == "spec.bulk_archive_member" and fields["expected_tail"] == 2:
+            raise sqlite3.IntegrityError("bulk preparation interrupted")
+        return append(db, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "append_in_transaction", interrupted)
+        with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+            bulk_archive(root, settings, [], **approved)
+    stream = contract_digest({"spec_bulk_archive": preview["sha256"]})[:32]
+    assert not spec_archive._merge_events(journal, str(root), stream, "spec-bulk-archive")
+    assert not (root / "openspec/specs").exists()
+    assert all((root / "openspec/changes" / name).is_dir() for name in ("a", "b"))
+    assert bulk_archive(root, settings, [], **approved)["state"] == "archived"
+    with pytest.raises(SpecError, match="different workspace or change selection"):
+        bulk_archive(root, settings, ["b", "a"], **approved)
+    assert bulk_archive(root, settings, [], **approved)["state"] == "archived"
 
 
 def test_speckit_creation_counts_unfinished_sequential_features_and_skips_timestamps(tmp_path):

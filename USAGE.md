@@ -13370,6 +13370,14 @@ installed spec that still matches it, and finishes the pending files.
 If an input or target has changed, inspect the reported conflict before
 continuing. Reusing a settled digest prints the original receipt.
 
+Archive uses the same `--apply` recovery. Wairu finishes admitted canonical
+edits before moving the original change directory into the dated archive.
+If an archive or bulk archive is interrupted, repeat the original command
+with its reviewed digest. In a bulk run, Wairu reopens completed members
+and finishes the outstanding ones in the original order. The configured
+`[wairu.spec_workflows].bulk_archive_max_bytes` bounds the total size of
+the batch's retained pre- and post-images.
+
 ## Troubleshooting
 
 **No LLM providers configured** — set at least one provider API key in the

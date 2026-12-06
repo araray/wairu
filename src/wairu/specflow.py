@@ -50,6 +50,7 @@ class SpecSettings:
     require_complete_tasks: bool = False
     swarm_assignment_max_bytes: int = 12_288
     swarm_total_max_bytes: int = 262_144
+    bulk_archive_max_bytes: int = 67_108_864
 
     @classmethod
     def from_config(cls, config) -> SpecSettings:
@@ -64,13 +65,14 @@ class SpecSettings:
         swarm = tuple(section.get(key, getattr(cls, key)) for key in (
             "swarm_assignment_max_bytes", "swarm_total_max_bytes",
         ))
-        if any(type(value) is not int or value < 1 for value in (items, file_bytes, *verification, *swarm)):
+        bulk_bytes = section.get("bulk_archive_max_bytes", cls.bulk_archive_max_bytes)
+        if any(type(value) is not int or value < 1 for value in (items, file_bytes, *verification, *swarm, bulk_bytes)):
             raise SpecError("invalid_config", "Set positive integer spec workflow read limits.")
         complete_tasks = section.get("require_complete_tasks", cls.require_complete_tasks)
         if type(complete_tasks) is not bool:
             raise SpecError("invalid_config", "Set wairu.spec_workflows.require_complete_tasks to a boolean.")
         return cls(section.get("enabled", True) is True, file_bytes, items, section.get("aliases", True) is True,
-                   *verification, complete_tasks, *swarm)
+                   *verification, complete_tasks, *swarm, bulk_bytes)
 
 
 def _relative(root: Path, raw: str | Path) -> Path:

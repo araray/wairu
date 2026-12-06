@@ -494,6 +494,7 @@ verification_scan_seconds = 10
 require_complete_tasks = false
 swarm_assignment_max_bytes = 12288
 swarm_total_max_bytes = 262144
+bulk_archive_max_bytes = 67108864
 
 [wairu.hooks]
 # Each hook is a shell command string (run through the shell) or an argv list
