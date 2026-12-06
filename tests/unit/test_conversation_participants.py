@@ -12,6 +12,7 @@ from wairu.sessions.participant_guidance import (
     prepare_participant_guidance,
 )
 from wairu.sessions.participant_inbox import bind_participant_input, queued_participant_input
+from wairu.sessions.participant_memory import create_participant_memory, owner_participant_memory
 from wairu.sessions.participants import ConversationParticipants
 
 
@@ -160,3 +161,45 @@ def test_live_reply_and_delivery_commit_together_and_keep_late_advice(tmp_path):
     assert host.finish(member, second, record)["delivery_state"] == "saved"
     assert host.snapshot().outcomes[second["request_id"]]["status"] == "returned"
     assert not queued_participant_input(receipts)
+
+
+def test_taught_persona_memory_is_private_and_withdrawal_fences_spending(tmp_path):
+    pytest.importorskip("semantiscan.memory.persona")
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    persona = {"id": "reviewer", "origin": "catalog-a", "revision": 1}
+    seat = Seat.from_spec("reviewer=fixture:model")
+    limits = {"max_members": 3, "ttl_seconds": 60, "calls": 3, "question_chars": 80, "response_chars": 160,
+              "memory_top_k": 3, "memory_max_bytes": 256}
+    owner = ConversationParticipants(journal, workspace, "first-session")
+    second = ConversationParticipants(journal, workspace, "new-session")
+    with journal.transaction(write=True) as db:
+        space = create_participant_memory(db, workspace, persona)
+        lesson = owner_participant_memory(db, workspace, space).change(
+            "teach", operation="teach", text="Rollbacks require a signed test-camera checklist.",
+        )
+    owner.invite("reviewer", persona, seat, "budget", "Advice.", limits, memory_space=space)
+    member = second.invite("reviewer", {**persona, "revision": 2}, seat, "budget", "Advice.", limits, memory_space=space)
+    generic = second.invite("ordinary", persona, seat, "budget", "Advice.", limits)
+    with pytest.raises(ValueError, match="unavailable"):
+        second.invite("impostor", {**persona, "origin": "catalog-b"}, seat, "budget", "Advice.", limits, memory_space=space)
+    with pytest.raises(ValueError, match="privately"):
+        second.start(member, "What is required for rollbacks?", delivery_turn="parent")
+    ordinary = second.start(generic, "What is required for rollbacks?")
+    assert "memory_selection" not in ordinary
+    call = second.start(member, "What is required for rollbacks?")
+    assert call["audience"] == "owner" and call["memory_selection"] == [lesson.receipt()]
+    assert json.loads(second._brief(call, member))["private_owner_taught_lessons"][0]["text"] == lesson.text
+    with journal.transaction(write=True) as db:
+        owner_participant_memory(db, workspace, space).change(
+            "withdraw", operation="withdraw", lesson=lesson.id, expected_revision=1,
+        )
+        with pytest.raises(ValueError, match="changed before dispatch"):
+            second.permit(db, member, call)
+    assert not second.snapshot().memory_admissions
+    second.finish(member, call, {"status": "failed"})
+    new = second.start(member, "What is required for rollbacks?")
+    assert new["memory_selection"] == []
+    private = second.finish(member, new, {"status": "returned", "response": "Private reply."})
+    with pytest.raises(ValueError, match="returned participant reply"):
+        prepare_participant_guidance(second, [private["request_id"]], max_replies=2, max_bytes=1000)

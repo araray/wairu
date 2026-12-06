@@ -6349,6 +6349,36 @@ persona reply that finishes after the review closes remains in
 `/participants history`. The receipt limit also bounds the number of
 additional model requests for advice arriving near the end of the review.
 
+#### Teach a persona across sessions
+
+Create a memory space for a published conversation persona. Copy the space
+ID from the create command and the lesson ID from teach or list.
+
+```text
+/participants memory create persona:ID
+/participants memory teach SPACE_ID The migration rollback uses the archived schema.
+/participants memory list SPACE_ID
+/participants invite auditor persona:ID --route INSTANCE:MODEL --budget ID --memory SPACE_ID
+@auditor Which schema does the migration rollback use?
+/participants memory correct SPACE_ID LESSON_ID@1 The migration rollback uses the staging schema.
+/participants memory withdraw SPACE_ID LESSON_ID@2
+```
+
+The same local owner can reopen the space from a new session in the same
+workspace. Publishing a new revision of the same persona preserves its
+identity. Add `--memory` on each invitation that should recall lessons.
+Wairu sends relevant lessons to that invitation's configured model and
+keeps its replies private to the owner. Private replies are excluded from
+`--deliver`, `/participants use`, and other participants' reply chains.
+
+Corrections require the current lesson revision. Withdrawal removes the
+lesson from future requests and keeps the local audit record. Add
+`--op ID` with a 32-digit lowercase hexadecimal ID before the text (or
+at the end of `withdraw`) to retry a write under the same identity. Set
+`memory_top_k`, `memory_max_bytes`, and `memory_lesson_max_bytes` in
+`[wairu.coordination.participants]` to tune recall and lesson limits.
+Persona memory requires a Semantiscan build with persona support.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records

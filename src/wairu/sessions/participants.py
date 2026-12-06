@@ -12,7 +12,12 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from wairu.sessions.council import Seat, _ask
-from wairu.sessions.journal import JournalConflict, SessionJournal, UninitializedJournal, contract_digest
+from wairu.sessions.journal import (
+    JournalConflict,
+    SessionJournal,
+    UninitializedJournal,
+    contract_digest,
+)
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
@@ -35,6 +40,7 @@ class ParticipantState:
     closed: set = field(default_factory=set)
     requests: dict = field(default_factory=dict)
     outcomes: dict = field(default_factory=dict)
+    memory_admissions: dict = field(default_factory=dict)
     calls: Counter = field(default_factory=Counter)
 
     def active(self, alias, now):
@@ -77,6 +83,8 @@ class ConversationParticipants:
                 state.calls[body["membership_id"]] += 1
             elif event["kind"] == "participant.replied":
                 state.outcomes[body["request_id"]] = body
+            elif event["kind"] == "participant.memory_admitted":
+                state.memory_admissions[body["request_id"]] = body["lessons"]
         return state
 
     def snapshot(self) -> ParticipantState:
@@ -93,7 +101,7 @@ class ConversationParticipants:
             expected_tail=state.tail, command=command, kind=kind, body=body,
         )
 
-    def invite(self, alias, persona, seat, budget, system, limits):
+    def invite(self, alias, persona, seat, budget, system, limits, *, memory_space=None):
         alias = participant_alias(alias)
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
@@ -108,6 +116,11 @@ class ConversationParticipants:
                 "engine": "lite", "audience": "conversation", "input_scope": "explicit_question",
                 "expires_at": now + limits["ttl_seconds"], "limits": limits,
             }
+            if memory_space is not None:
+                from wairu.sessions.participant_memory import bound_participant_memory
+
+                bound_participant_memory(db, self.workspace, persona, memory_space)
+                membership.update(memory_space=memory_space, audience="owner")
             self._append(db, state, membership["membership_id"], "participant.invited", membership)
             return membership
 
@@ -137,7 +150,13 @@ class ConversationParticipants:
             if state.calls[identity] >= member["limits"]["calls"]:
                 raise ValueError("This participant used its admitted request allowance.")
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
-                    "actor": "owner", "question": question, "audience": "conversation"}
+                    "actor": "owner", "question": question, "audience": member["audience"]}
+            if "memory_space" in member:
+                from wairu.sessions.participant_memory import recalled_lessons
+
+                if delivery_turn is not None:
+                    raise ValueError("This memory invitation returns advice privately to the owner.")
+                call["memory_selection"] = [lesson.receipt() for lesson in recalled_lessons(db, self.workspace, member, question)]
             if delivery_turn is not None:
                 from wairu.sessions.participant_inbox import require_live_target
 
@@ -145,7 +164,7 @@ class ConversationParticipants:
                 call["delivery_turn"] = delivery_turn
             if reply_to is not None:
                 earlier = state.outcomes.get(reply_to)
-                if not earlier or earlier["status"] != "returned" or earlier["audience"] != call["audience"]:
+                if not earlier or earlier["status"] != "returned" or earlier["audience"] != "conversation":
                     raise ValueError("Choose a published participant reply from this conversation.")
                 depth = earlier.get("reply_depth", 0) + 1
                 if depth > member["limits"]["max_reply_depth"]:
@@ -154,19 +173,28 @@ class ConversationParticipants:
             self._append(db, state, call["request_id"], "participant.asked", call)
             return call
 
-    def _brief(self, call):
-        if "reply_to" not in call:
+    def _brief(self, call, member=None):
+        if "reply_to" not in call and not call.get("memory_selection"):
             return call["question"]
-        earlier = self.snapshot().outcomes.get(call["reply_to"])
-        if earlier is None or contract_digest(earlier) != call["reply_sha256"]:
-            raise ValueError("The cited participant reply changed.")
-        return json.dumps({
-            "owner_question": call["question"],
-            "earlier_advice": {
-                "actor": earlier["actor"], "alias": earlier["alias"],
-                "request_id": earlier["request_id"], "text": earlier["text"],
-            },
-        }, ensure_ascii=False)
+        material = {"owner_question": call["question"]}
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if "reply_to" in call:
+                earlier = self._read(db).outcomes.get(call["reply_to"])
+                if earlier is None or contract_digest(earlier) != call["reply_sha256"]:
+                    raise ValueError("The cited participant reply changed.")
+                material["earlier_advice"] = {
+                    "actor": earlier["actor"], "alias": earlier["alias"],
+                    "request_id": earlier["request_id"], "text": earlier["text"],
+                }
+            if pins := call.get("memory_selection"):
+                from wairu.sessions.participant_memory import member_memory
+
+                lessons = member_memory(db, self.workspace, member).resolve_current(pins)
+                material["private_owner_taught_lessons"] = [
+                    {"id": record.id, "revision": record.revision, "text": record.text} for record in lessons
+                ]
+        return json.dumps(material, ensure_ascii=False)
 
     def _current(self, state, member):
         if state.active(member["alias"], self.clock()) != member:
@@ -183,6 +211,11 @@ class ConversationParticipants:
             from wairu.sessions.participant_inbox import require_live_target
 
             require_live_target(db, self.workspace, self.conversation, turn)
+        if pins := call.get("memory_selection"):
+            from wairu.sessions.participant_memory import member_memory
+
+            member_memory(db, self.workspace, member).resolve_current(pins)
+            self._append(db, state, f"recall/{key}", "participant.memory_admitted", {"request_id": key, "lessons": pins})
 
     def finish(self, member, call, record):
         with self.journal.transaction(write=True) as db:
@@ -194,6 +227,10 @@ class ConversationParticipants:
             reply, clipped = None, False
             if state.active(member["alias"], self.clock()) != member:
                 status = "invitation_closed"
+            elif status == "returned" and call.get("memory_selection") and (
+                state.memory_admissions.get(key) != call["memory_selection"]
+            ):
+                status = "memory_unconfirmed"
             elif status == "returned":
                 text = record.get("response")
                 if not isinstance(text, str) or not text.strip():
@@ -204,13 +241,16 @@ class ConversationParticipants:
                     reply, clipped = safe[:maximum], len(safe) > maximum
             message = {
                 "request_id": key, "actor": "persona", "membership_id": member["membership_id"],
-                "persona": member["persona"], "alias": member["alias"], "audience": "conversation",
+                "persona": member["persona"], "alias": member["alias"], "audience": call["audience"],
                 "status": status, "text": reply, "truncated": clipped,
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
             if "delivery_turn" in call:
                 message["delivery_turn"] = call["delivery_turn"]
+            if "memory_selection" in call:
+                message["memory_selection"] = call["memory_selection"]
+                message["memory_admitted"] = state.memory_admissions.get(key, [])
             self._append(db, state, f"reply/{key}", "participant.replied", message)
             if status == "returned" and (turn := call.get("delivery_turn")):
                 from wairu.sessions.participant_guidance import participant_reply_input
@@ -239,7 +279,7 @@ class ConversationParticipants:
                 attempt_limit=1, check_admission=admit,
             )
             limits = member["limits"]
-            brief = await asyncio.to_thread(self._brief, call)
+            brief = await asyncio.to_thread(self._brief, call, member)
             record = await _ask(
                 client, Seat.from_record(member["seat"]), brief, member["system"],
                 limits["timeout_seconds"], guard, output_limit=min(limits["output_tokens"], guard.output_limit),

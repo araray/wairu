@@ -2490,15 +2490,16 @@ class REPLCommandHandler:
 
     @command(
         "participants",
-        options=("ask", "deliver", "history", "invite", "leave", "list", "personas", "use"),
+        options=("ask", "deliver", "history", "invite", "leave", "list", "memory", "personas", "use"),
         help=("Invite and address read-only personas in this conversation.\n"
               "/participants personas    List conversation personas\n"
-              "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID\n"
+              "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
               "@NAME [--deliver] [--reply-to REPLY_ID] QUESTION    Ask an invited persona for advice\n"
               "/participants history [@NAME]    Reopen attributed replies\n"
               "/participants use REPLY_ID[,REPLY_ID...] QUESTION    Use advice in a read-only assistant turn\n"
               "/participants use --live QUESTION    Accept advice during a read-only assistant turn\n"
               "/participants deliver REPLY_ID[,REPLY_ID...]    Send saved advice to the active live turn\n"
+              "/participants memory help    Manage private lessons across sessions\n"
               "/participants leave @NAME    Close an invitation"),
     )
     async def _cmd_participants(self, args: str) -> bool:

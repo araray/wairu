@@ -1401,6 +1401,91 @@ def test_terminal_owner_addresses_a_persona_with_scoped_context_and_recorded_usa
     assert settled["workloads"]["participant"]["attempts"] == 1
 
 
+def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("semantiscan.memory.persona")
+
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.participants import ADVICE, ConversationParticipants
+
+    pack = tmp_path / "persona-pack"
+    pack.mkdir()
+    GrimoireRepo.load(pack).write_spell(Spell(
+        id="review/cutover", name="Cutover adviser", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Explain the cutover gate briefly.")],
+    ))
+    persona = Grimoire(pack).persona_catalog().publish_persona(PersonaDraft.model_validate({
+        "display_name": "Cutover adviser",
+        "modes": [{"purpose": "conversation", "role_id": "review/cutover", "output": ADVICE}],
+    }), operation_id="publish")
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+    budget = council_http.cli("budget", "create", "--usd", "1", "--max-output-tokens", "512")["budget_id"]
+    selector = f"persona:{persona.persona_id}@{persona.sha256}"
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    original = "Cutover requires the SILVER-CHECK fixture."
+    corrected = "Cutover requires the BRONZE-CHECK fixture."
+    query = "What is the cutover gate?"
+
+    # Peer uses execv; the fixture executable is already an absolute path.
+    def terminal(name):
+        return Peer([*council_http.exe, "run", "--engine", "lite", "--session", name, "--no-tui"],
+                    council_http.env, tmp_path, 65, tmp_path / f"{name}.log")
+
+    def command(peer, name, line, completed):
+        peer.send((line + "\r").encode())
+        peer.terminal(completed)
+        peer.terminal(f"wairu [{name}]>".encode())
+
+    with terminal("teacher") as teacher:
+        teacher.terminal(b"wairu [teacher]>")
+        command(teacher, "teacher", f"/participants memory create {selector}", b"Created memory space")
+        with journal.transaction() as db:
+            space, = db.execute("SELECT id FROM semantiscan_persona_spaces").fetchone()
+        command(teacher, "teacher", f"/participants memory teach {space} {original}", b"accepted")
+        with journal.transaction() as db:
+            lesson, = db.execute("SELECT lesson FROM semantiscan_persona_lessons WHERE space=?", (space,)).fetchone()
+        assert not council_http.calls
+        teacher.send(b"/quit\r")
+        assert teacher.process.wait(timeout=10) == 0
+
+    with terminal("reader") as reader:
+        reader.terminal(b"wairu [reader]>")
+        invites = f"{selector} --route aa-kimi:moonshot-v1-8k --budget {budget}"
+        command(reader, "reader", f"/participants invite trained {invites} --memory {space}", b"Invited @trained")
+        command(reader, "reader", f"/participants invite ordinary {invites}", b"Invited @ordinary")
+        command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
+        command(reader, "reader", f"@ordinary {query}", b"Use incremental changes.")
+        command(reader, "reader", f"/participants memory correct {space} {lesson}@1 {corrected}", b"accepted")
+        command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
+        command(reader, "reader", f"/participants memory withdraw {space} {lesson}@2", b"withdrawn")
+        command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
+        reader.send(b"/quit\r")
+        assert reader.process.wait(timeout=10) == 0
+
+    wires = [wire["messages"][-1]["content"] for _, wire in council_http.calls]
+    first, ordinary, second, withdrawn = wires
+    assert ordinary == withdrawn == query
+    [before] = json.loads(first)["private_owner_taught_lessons"]
+    [after] = json.loads(second)["private_owner_taught_lessons"]
+    assert before == {"id": lesson, "revision": 1, "text": original}
+    assert after == {"id": lesson, "revision": 2, "text": corrected}
+    history = ConversationParticipants(journal, str(tmp_path), "reader").snapshot()
+    private = [row for row in history.outcomes.values() if row["audience"] == "owner"]
+    assert [row["status"] for row in private] == ["returned"] * 3
+    assert [[item["revision"] for item in row["memory_admitted"]] for row in private] == [[1], [2], []]
+    settled = council_http.cli("budget", "show", budget, "--attempts", "--by-workload")
+    assert settled["workloads"]["participant"]["attempts"] == 4 and settled["held"] == 0
+
+
 def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 from pathlib import Path
+from uuid import uuid4
 
 from wairu.config import load_default_config
 from wairu.sessions.coordination_roles import (
@@ -16,18 +18,30 @@ from wairu.sessions.coordination_roles import (
 )
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import default_journal
-from wairu.sessions.participant_guidance import live_participant_guidance, prepare_participant_guidance
+from wairu.sessions.participant_guidance import (
+    live_participant_guidance,
+    prepare_participant_guidance,
+)
 from wairu.sessions.participant_inbox import enqueue_participant_input, live_target
 from wairu.sessions.participants import ADVICE, ConversationParticipants, participant_alias
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
 _HELP = (
     "/participants list | personas | history [@NAME]\n"
-    "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID\n"
+    "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
     "/participants use REPLY_ID[,REPLY_ID...] QUESTION | use --live QUESTION\n"
-    "/participants deliver REPLY_ID[,REPLY_ID...]"
+    "/participants deliver REPLY_ID[,REPLY_ID...]\n"
+    "/participants memory help"
 )
+_MEMORY_HELP = (
+    "/participants memory create persona:ID\n"
+    "/participants memory list SPACE_ID\n"
+    "/participants memory teach SPACE_ID [--op ID] TEXT\n"
+    "/participants memory correct SPACE_ID LESSON_ID@REV [--op ID] TEXT\n"
+    "/participants memory withdraw SPACE_ID LESSON_ID@REV [--op ID]"
+)
+_LESSON = re.compile(r"([a-f0-9]{32})@([1-9][0-9]{0,8})")
 
 
 def _conversation(session):
@@ -59,12 +73,15 @@ def _client(session):
 
 
 async def _invite(session, participants, arguments):
+    usage = "Use /participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]"
     try:
-        alias, selector, route_flag, route, budget_flag, budget = shlex.split(arguments)
+        alias, selector, route_flag, route, budget_flag, budget, *memory = shlex.split(arguments)
     except ValueError:
-        raise ValueError("Use /participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID") from None
-    if (route_flag, budget_flag) != ("--route", "--budget") or not selector.startswith("persona:") or not ROLE_REFERENCE.fullmatch(selector):
-        raise ValueError("Use /participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID")
+        raise ValueError(usage) from None
+    if ((memory and (len(memory) != 2 or memory[0] != "--memory"))
+            or (route_flag, budget_flag) != ("--route", "--budget")
+            or not selector.startswith("persona:") or not ROLE_REFERENCE.fullmatch(selector)):
+        raise ValueError(usage)
     alias = participant_alias(alias)
     client = _client(session)
     limits = _limits(session)
@@ -83,14 +100,18 @@ async def _invite(session, participants, arguments):
     seat = await asyncio.to_thread(seat.pin, client, limits["output_tokens"], bind_destinations=True)
     system = runtime.render_system("wairu/participants/advice") + "\n\n" + bound.instructions
     persona = persona_receipt(bound)["persona"]
-    member = await asyncio.to_thread(participants.invite, alias, persona, seat, budget, system, limits)
+    space = memory[1] if memory else None
+    member = await asyncio.to_thread(participants.invite, alias, persona, seat, budget, system, limits, memory_space=space)
+    allowance = (f"Private owner advice · memory space {space}" if space else "Read-only conversation advice")
     return (f"Invited @{alias} · {persona['name']} · persona revision {persona['revision']}\n"
             f"Model {seat.target} · Lite · budget {budget} · up to {limits['output_tokens']} tokens per reply\n"
-            f"Ask @{member['alias']} QUESTION. This invitation covers read-only advice on the question you send.")
+            f"{allowance}. Ask @{member['alias']} QUESTION.")
 
 
 def _reply_text(result):
     label = f"@{result['alias']} · {result['persona']['name']} · persona revision {result['persona']['revision']}"
+    if result["audience"] == "owner":
+        label += " · private"
     if result["status"] != "returned":
         return f"{label} · {result['status'].replace('_', ' ')} · {result['request_id']}"
     suffix = "\n[Reply clipped at the admitted limit]" if result["truncated"] else ""
@@ -98,6 +119,8 @@ def _reply_text(result):
         suffix += "\nAdvice queued for the main assistant's next request."
     elif result.get("delivery_state") == "saved":
         suffix += "\nAdvice saved. " + result["delivery_detail"]
+    if lessons := result.get("memory_admitted"):
+        suffix += "\nRecalled lessons · " + ", ".join(f"{item['id']}@{item['revision']}" for item in lessons)
     relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
     return f"{label}\nReply {result['request_id']}{relation}\n{result['text']}{suffix}"
 
@@ -124,6 +147,67 @@ def live_participant_command(text):
     return None
 
 
+async def _memory_command(session, participants, arguments):
+    from wairu.sessions.participant_memory import (
+        create_participant_memory,
+        owner_participant_memory,
+    )
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    verb, scope, detail = (*arguments.split(maxsplit=2), "", "", "")[:3]
+    if verb in {"", "help", "--help"}:
+        return _MEMORY_HELP
+    journal, workspace = participants.journal, participants.workspace
+    if verb == "create" and scope.startswith("persona:") and ROLE_REFERENCE.fullmatch(scope) and not detail:
+        runtime = _runtime(session)
+        bound = await asyncio.to_thread(bind_coordination_role, runtime, runtime.grimoire, scope, "conversation")
+        persona = persona_receipt(bound)["persona"]
+
+        def create():
+            with journal.transaction(write=True) as db:
+                return create_participant_memory(db, workspace, persona)
+
+        space = await asyncio.to_thread(create)
+        return f"Created memory space {space} for {persona['name']} in this workspace."
+    if verb not in {"teach", "list", "correct", "withdraw"} or not re.fullmatch(r"[a-f0-9]{32}", scope):
+        raise ValueError(_MEMORY_HELP)
+    if verb == "list" and not detail:
+        def list_lessons():
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                return owner_participant_memory(db, workspace, scope).current()
+
+        rows = await asyncio.to_thread(list_lessons)
+        return "\n".join(f"{row.id}@{row.revision} · {row.state}" + (f" · {row.text}" if row.text else "")
+                         for row in rows) or "No lessons in this space yet."
+    if verb == "list":
+        raise ValueError(_MEMORY_HELP)
+    lesson, revision = None, None
+    if verb in {"correct", "withdraw"}:
+        key, detail = (*detail.split(maxsplit=1), "", "")[:2]
+        match = _LESSON.fullmatch(key)
+        if not match:
+            raise ValueError("Supply LESSON_ID@REV from /participants memory list.")
+        lesson, revision = match[1], int(match[2])
+    operation = uuid4().hex
+    if detail.split(maxsplit=1)[:1] == ["--op"]:
+        _, operation, detail = (*detail.split(maxsplit=2), "", "", "")[:3]
+        if not re.fullmatch(r"[a-f0-9]{32}", operation):
+            raise ValueError("Supply a 32-digit lowercase hexadecimal operation ID.")
+    maximum = _limits(session)["memory_lesson_max_bytes"]
+    if len(detail.encode()) > maximum or redact_known_secrets(detail) != detail:
+        raise ValueError(f"Use at most {maximum} UTF-8 bytes of lesson text and remove credentials.")
+
+    def change():
+        with journal.transaction(write=True) as db:
+            return owner_participant_memory(db, workspace, scope).change(
+                verb, operation=operation, lesson=lesson, expected_revision=revision, text=detail,
+            )
+
+    changed = await asyncio.to_thread(change)
+    return f"Lesson {changed.id}@{changed.revision} · {changed.state} · operation {operation}"
+
+
 async def participants_command(session, arguments):
     verb, rest = (arguments.split(maxsplit=1) + ["", ""])[:2]
     if verb in {"help", "--help"}:
@@ -132,6 +216,8 @@ async def participants_command(session, arguments):
         await participant_main_turn(session, rest)
         return None
     participants = _conversation(session)
+    if verb == "memory":
+        return await _memory_command(session, participants, rest)
     if verb == "invite":
         return await _invite(session, participants, rest)
     if verb == "personas" and not rest:

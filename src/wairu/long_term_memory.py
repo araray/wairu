@@ -55,6 +55,11 @@ logger = logging.getLogger(__name__)
 MEMORY_TENANT = "wairu"
 PROJECT_MEMORY_TENANT = "wairu-project"
 
+
+def local_memory_principal() -> list:
+    return ["local", gethostname(), str(Path.home().resolve()), os.getuid() if hasattr(os, "getuid") else None]
+
+
 #: Default number of memories recalled per turn/iteration.
 DEFAULT_RECALL_TOP_K = 3
 
@@ -148,9 +153,7 @@ class LongTermMemoryConfig:
         if self.scope != "project":
             raise ValueError("Invalid memory scope")
         root, _ = instruction_scope(workspace if workspace is not None else Path.cwd())
-        owner = ["configured", self.owner] if self.owner else [
-            "local", gethostname(), str(Path.home().resolve()), os.getuid() if hasattr(os, "getuid") else None,
-        ]
+        owner = ["configured", self.owner] if self.owner else local_memory_principal()
         key = json.dumps([owner, str(root), self.purpose], ensure_ascii=True, separators=(",", ":"))
         return MemoryScope(PROJECT_MEMORY_TENANT, f"p-{sha256(key.encode()).hexdigest()[:40]}", self.purpose)
 
