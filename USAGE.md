@@ -9206,6 +9206,14 @@ including when the council is split. The cited choice must match the
 operator's explicit decision. Preparation keeps the link to the closed
 memo and the serving model identities.
 
+For focused advice on a large patch, repeat
+`--worktree-focus verifier=path/to/file.py` for the named seat. Its brief
+includes the exact selected file patches, the omitted path names and
+the verifier receipts. Other seats can still review the complete patch.
+Use `--preview-roster` to check the selection and `--expect-evidence` to
+bind it when starting. Use a complete review when citing a council for
+integration.
+
 #### Pin a reviewer council to an assignment
 
 Choose a configured council preset and an existing guarded workspace

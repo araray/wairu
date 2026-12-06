@@ -90,7 +90,7 @@ from wairu.sessions.trace_catalog import index_council_capture
 from wairu.sessions.workflow_council_binding import (
     WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent,
 )
-from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA, reviewer_prompts_digest
+from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA, focused_review_view, reviewer_prompts_digest
 
 
 @dataclass(frozen=True)
@@ -1311,6 +1311,10 @@ async def deliberate(
         raise ValueError("Council pools require --budget, --guarded-stream and a journal")
     profiled = bool(evidence and evidence.get("reviewer_profile_sha256"))
     worktree_review = bool(evidence and evidence.get("schema") == WORKTREE_REVIEW_SCHEMA)
+    focused_views = (
+        {seat.name: focused_review_view(evidence, seat.name) for seat in seats}
+        if worktree_review and "focus" in evidence else {}
+    )
     workflow_owned = workflow_effect is not None
     finding_owned = previous.finding_owned if previous else finding_review is not None
     if decision_method:
@@ -2034,6 +2038,8 @@ async def deliberate(
                 record["worktree_delivery"] = {
                     "evidence_sha256": evidence["sha256"], "brief_sha256": brief_digest,
                 }
+                if focus := focused_views.get(seat.name, {}).get("focus"):
+                    record["worktree_delivery"]["focused_paths"] = focus["included_paths"]
             if role:
                 record.update(role_id=role["id"], role_sha256=role["sha256"], system_sha256=role["system_sha256"])
             if source_packet:
@@ -2077,6 +2083,8 @@ async def deliberate(
         seat_material = {}
         for seat in current_seats:
             scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
+            if focused_views:
+                scoped = {**scoped, "review_evidence": focused_views[seat.name]}
             if source_packet:
                 allowed = source_packet["seats"][seat.name]
                 scoped = scoped_material(scoped, source_packet, allowed, line_citations=line_citations)
@@ -2288,7 +2296,7 @@ async def deliberate(
             decision["facilitation"] = agenda
         if decision_method:
             record_method_outcome(decision, decision_method, number, agenda)
-        if agenda or source_packet or latest or blind_swarm is not None:
+        if agenda or source_packet or latest or blind_swarm is not None or focused_views:
             decision["seat_brief_sha256"] = {
                 name: hashlib.sha256(value.encode()).hexdigest()
                 for name, value in briefs.items()

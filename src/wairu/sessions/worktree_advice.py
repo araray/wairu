@@ -44,6 +44,9 @@ def worktree_council_arguments(packet):
     args = ["--worktree", packet["assignment"], "--base", packet["base"], "--head", packet["head"]]
     for check in packet["verifications"]:
         args.extend(("--verification", str(check["seq"])))
+    for seat, paths in packet.get("focus", {}).get("seats", {}).items():
+        for path in paths:
+            args.extend(("--worktree-focus", f"{seat}={path}"))
     return args
 
 
@@ -72,13 +75,13 @@ def reviewer_prompts_digest(voter_system: str, facilitator_system: str | None) -
     return contract_digest({"voter": voter_system, "facilitator": facilitator_system})
 
 
-async def _diff(origin: Path, base: str, head: str, limit: int) -> bytes:
+async def _diff(origin: Path, base: str, head: str, limit: int, *, path: str | None = None) -> bytes:
     try:
         return await read_git_output(
             origin, "-c", "core.quotePath=true", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
             "--no-color", "--no-relative", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3",
             "--diff-algorithm=myers", "--no-indent-heuristic", "--submodule=short", "--ignore-submodules=none",
-            base, head, "--", limit=limit,
+            base, head, "--", *([path] if path is not None else []), limit=limit,
         )
     except GitOutputLimit as exc:
         raise ValueError(f"The complete worktree diff exceeds {_limit_label(limit)}") from exc
@@ -88,9 +91,9 @@ async def _diff(origin: Path, base: str, head: str, limit: int) -> bytes:
         raise ValueError("Git could not produce the selected worktree diff") from exc
 
 
-def review_patch(origin: Path, base: str, head: str, *, limits=None) -> str:
+def review_patch(origin: Path, base: str, head: str, *, limits=None, path: str | None = None) -> str:
     configured = worktree_review_limits(limits)
-    diff = asyncio.run(_diff(origin, base, head, configured["max_diff_bytes"]))
+    diff = asyncio.run(_diff(origin, base, head, configured["max_diff_bytes"], path=path))
     unsupported = rb"^(?:Binary files .+ differ|(?:index |(?:new |old |deleted )?file mode |(?:new |old )mode ).*\b160000)$"
     if b"\0" in diff or re.search(unsupported, diff, re.M):
         raise ValueError("This review requires a textual diff without binary or submodule changes")
@@ -128,10 +131,65 @@ def review_packet(assignment, base, head, diff, paths, touched, runs, profile=No
     configured = worktree_review_limits(limits)
     if limits is not None:
         evidence["review_limits"] = configured
-    packet_limit = configured["max_packet_bytes"]
+    return _seal_review_packet(evidence, configured["max_packet_bytes"])
+
+
+def _seal_review_packet(evidence, packet_limit):
     if len(json.dumps(evidence, ensure_ascii=True).encode()) > packet_limit:
         raise ValueError(f"The complete worktree review packet exceeds {_limit_label(packet_limit)}")
     return {**evidence, "sha256": contract_digest(evidence)}
+
+
+def worktree_focus(selectors: list[str], seats: set[str]) -> dict[str, list[str]]:
+    scopes: dict[str, list[str]] = {}
+    for selection in selectors:
+        seat, separator, path = selection.partition("=")
+        if not separator or seat not in seats or not path:
+            raise ValueError("Choose a worktree focus as SEAT=PATH for a named voting seat")
+        paths = scopes.setdefault(seat, [])
+        if path in paths:
+            raise ValueError(f"Worktree focus repeats {path!r} for seat {seat!r}")
+        paths.append(path)
+    return scopes
+
+
+def focus_review_packet(origin: Path, packet: dict, scopes: dict[str, list[str]]) -> dict:
+    """Pin complete literal file patches by their spans in the shared evidence."""
+    diff = packet["diff"]
+    limits = packet.get("review_limits")
+    sections = {}
+    for path in sorted({path for paths in scopes.values() for path in paths}):
+        if path not in packet["paths"]:
+            raise ValueError(f"Worktree focus path {path!r} is absent from the candidate patch")
+        excerpt = review_patch(origin, packet["base"], packet["head"], limits=limits, path=path)
+        start = diff.find(excerpt)
+        end = start + len(excerpt)
+        if (not excerpt.startswith("diff --git ") or "\ndiff --git " in excerpt or start < 0
+                or (start and diff[start - 1] != "\n") or diff.rfind(excerpt) != start
+                or (end != len(diff) and not diff.startswith("diff --git ", end))):
+            raise ValueError(f"Cannot isolate the exact patch for worktree focus path {path!r}")
+        sections[path] = [start, end]
+    evidence = {key: value for key, value in packet.items() if key != "sha256"}
+    evidence["focus"] = {
+        "seats": {seat: sorted(paths, key=lambda path: sections[path][0]) for seat, paths in scopes.items()},
+        "sections": sections,
+    }
+    return _seal_review_packet(evidence, worktree_review_limits(limits)["max_packet_bytes"])
+
+
+def focused_review_view(packet: dict, seat: str) -> dict:
+    base = {key: value for key, value in packet.items() if key != "focus"}
+    paths = packet["focus"]["seats"].get(seat)
+    if paths is None:
+        return base
+    sections = packet["focus"]["sections"]
+    base["diff"] = "".join(packet["diff"][start:end] for start, end in (sections[path] for path in paths))
+    base["focus"] = {
+        "included_paths": paths,
+        "omitted_paths": [path for path in packet["paths"] if path not in paths],
+        "guidance": "Assess the included patches. The listed omitted paths are outside this seat's review.",
+    }
+    return base
 
 
 def _voted_with_evidence(events, selected, digest):
@@ -171,6 +229,8 @@ def council_advice(
         raise ValueError("The worktree council has no closed decision memo")
     opening, closing = events[0], events[-1]
     report = closing["body"]
+    if "focus" in opening["body"].get("review_evidence", {}):
+        raise ValueError("Focused worktree councils provide advice. Use a complete worktree review for integration.")
     if profile and (
         council != pinned_council_id(evidence)
         or stream["workspace"] != profile["workspace"]

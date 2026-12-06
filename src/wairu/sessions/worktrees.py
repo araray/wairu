@@ -23,7 +23,9 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch, worktree_review_limits
+from wairu.sessions.worktree_advice import (
+    council_advice, focus_review_packet, review_packet, review_patch, worktree_review_limits,
+)
 from wairu.sessions.worktree_retirement import (
     CANCELLED,
     REQUESTED,
@@ -1083,7 +1085,8 @@ class Worktrees:
             return pins
 
     def council_packet(self, assignment: str, base: str, head: str, verifications: list[int], *,
-                       pin: bool = True, expected: str | None = None) -> dict:
+                       pin: bool = True, expected: str | None = None,
+                       focus: dict[str, list[str]] | None = None) -> dict:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Worktree review requires the exact base and head object IDs")
         with self.coordinator.claim() if pin else nullcontext():
@@ -1094,10 +1097,14 @@ class Worktrees:
             self._check_revisions(manifest, base, head)
             self._check_ancestry(manifest, base, head)
             profile = manifest.get("reviewer_profile")
+            if focus and profile:
+                raise ValueError("The pinned reviewer profile requires the complete worktree patch")
             runs = _check_verifiers(events, base, head, verifications,
                                    required=bool(manifest.get("require_verification")), approving=bool(profile))
             paths, touched = self._changed_paths(manifest, base, head)
             packet = self._council_evidence(manifest, base, head, paths, touched, runs)
+            if focus:
+                packet = focus_review_packet(self.origin, packet, focus)
             if expected is not None and packet["sha256"] != expected:
                 raise ValueError("The worktree patch or verifier receipts changed.")
             if pin:

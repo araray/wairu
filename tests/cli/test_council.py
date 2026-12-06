@@ -73,6 +73,73 @@ def run_council(tmp_path, monkeypatch, specs, outcomes, *flags):
     return result, provider
 
 
+def test_worktree_focus_pins_literal_patches_as_advisory_only(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    def git(path, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(path), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+            text=True,
+        ).strip()
+
+    git(root, "init", "-q", "-b", "main")
+    path = "option [x]=é.txt"
+    for name in (path, "other.txt"):
+        (root / name).write_text("base\n")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "base")
+    runner = CliRunner()
+    candidate = tmp_path / "candidate"
+    result = runner.invoke(app, ["worktree", "create", str(candidate), "--target", "main",
+                                 "--owns", path, "--owns", "other.txt"])
+    assert result.exit_code == 0, result.output
+    created = json.loads(result.stdout)
+    for name, line in ((path, "focused bytes"), ("other.txt", "other bytes")):
+        (candidate / name).write_text(line + "\n")
+    git(candidate, "add", ".")
+    git(candidate, "commit", "-qm", "candidate")
+    head = git(candidate, "rev-parse", "HEAD")
+    identity = [created["assignment"], "--base", created["base"], "--head", head]
+    provider = Provider({"p:m1": ("approve", "m1", "m1"), "q:m2": ("approve", "m2", "m2")})
+
+    async def create(*args, **kwargs):
+        return provider
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    run = ["council", "run", "--worktree", *identity, "--seat", "focused=p:m1",
+           "--seat", "complete=q:m2", "--record"]
+    focused = ["--worktree-focus", f"focused={path}"]
+    preview = runner.invoke(app, [*run, *focused, "--preview-roster"])
+    assert preview.exit_code == 0, preview.output
+    packet = json.loads(preview.stdout)["evidence_preview"]
+    assert packet["worktree"]["focus"]["seats"] == {"focused": [path]}
+    assert "diff" not in packet["worktree"]
+
+    for wrong in ("focused=other.txt", "unknown=other.txt", "focused=missing.txt"):
+        changed = runner.invoke(app, [*run, "--worktree-focus", wrong, "--expect-evidence", packet["sha256"]])
+        assert changed.exit_code == 2, changed.output
+    assert provider.calls == []
+
+    result = runner.invoke(app, [*run, *focused, "--expect-evidence", packet["sha256"]])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["status"] == "advisory"
+    reviewed = {target: json.loads(prompt)["review_evidence"] for prompt, target, _ in provider.calls}
+    assert reviewed["p:m1"]["focus"]["omitted_paths"] == ["other.txt"]
+    assert "+focused bytes\n" in reviewed["p:m1"]["diff"]
+    assert "+other bytes\n" not in reviewed["p:m1"]["diff"]
+    assert reviewed["q:m2"]["diff"] == report["review_evidence"]["diff"]
+    assert "focus" not in reviewed["q:m2"]
+    assert report["seats"][0]["worktree_delivery"]["focused_paths"] == [path]
+    assert "focused_paths" not in report["seats"][1]["worktree_delivery"]
+    refused = runner.invoke(app, ["worktree", "review", *identity, "--reviewer", "fixture",
+                                  "--decision", "approve", "--council", report["council_id"]])
+    assert refused.exit_code == 2 and "Focused worktree councils provide advice" in refused.output
+
+
 def test_blind_council_keeps_dissent_and_unknown_usage(tmp_path, monkeypatch):
     result, provider = run_council(
         tmp_path,

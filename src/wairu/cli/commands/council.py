@@ -111,6 +111,7 @@ from wairu.sessions.worktree_advice import (
     pinned_council_id,
     reviewer_profile,
     reviewer_prompts_digest,
+    worktree_focus,
 )
 
 if TYPE_CHECKING:
@@ -1085,6 +1086,7 @@ async def consult_options(
     worktree: str | None = None,
     worktree_base: str | None = None,
     worktree_head: str | None = None,
+    worktree_focus_paths: list[str] | None = None,
     verification: list[int] | None = None,
     order: str | None = None,
     knowledge: str | None = None,
@@ -1147,7 +1149,7 @@ async def consult_options(
                     order is not None, knowledge is not None, custom_quorum,
                     facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
                     cite_search, cite_json, cite_receipt, source_ref, source_workspace, seat_seconds != 120,
-                    evidence_requests, require_citations)):
+                    evidence_requests, require_citations, worktree_focus_paths)):
                 raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
             budget, expected_roster = policy["budget"], policy["roster_sha256"]
             guarded_stream = True
@@ -1156,8 +1158,10 @@ async def consult_options(
         option = list(WORKTREE_REVIEW_OPTIONS)
         if question is None and question_file is None:
             question = WORKTREE_REVIEW_QUESTION
-    elif worktree_base is not None or worktree_head is not None or verification:
-        raise ValueError("--base, --head and --verification require --worktree")
+    elif worktree_base is not None or worktree_head is not None or verification or worktree_focus_paths:
+        raise ValueError("--base, --head, --verification and --worktree-focus require --worktree")
+    if worktree_focus_paths and worktree_base is None:
+        raise ValueError("--worktree-focus requires the exact --base and --head")
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -1212,6 +1216,7 @@ async def consult_options(
         "previous-round" if knowledge is None else knowledge, order,
     )
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
+    focused_paths = worktree_focus(worktree_focus_paths or [], {voter.name for voter in seats})
     quorum = selected.quorum if selected else (
         council_quorum(custom_quorum, [voter.name for voter in seats]) if custom_quorum else None
     )
@@ -1248,6 +1253,7 @@ async def consult_options(
         if worktrees is not None and worktree_base is not None and (preview_only or expected_evidence is not None):
             worktree_evidence = await asyncio.to_thread(
                 worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [], pin=False,
+                **({"focus": focused_paths} if focused_paths else {}),
             )
     except ValueError as exc:
         if expected_evidence is not None and (blind_swarm or swarm_edit or worktree):
@@ -1376,6 +1382,7 @@ async def consult_options(
             evidence = await asyncio.to_thread(
                 worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [],
                 expected=worktree_evidence["sha256"] if worktree_evidence is not None else None,
+                **({"focus": focused_paths} if focused_paths else {}),
             )
         except ValueError as exc:
             if expected_evidence is not None:
@@ -2283,6 +2290,9 @@ def run(
     worktree: str | None = typer.Option(None, "--worktree", help="Send the selected managed worktree diff to the reviewers."),
     worktree_base: str | None = typer.Option(None, "--base", help="Exact target base for the worktree review."),
     worktree_head: str | None = typer.Option(None, "--head", help="Exact worktree candidate to review."),
+    worktree_focus_paths: list[str] = typer.Option(
+        [], "--worktree-focus", help="Repeat SEAT=PATH for advisory review of exact file patches.",
+    ),
     verification: list[int] = typer.Option([], "--verification", help="Include a verifier receipt sequence. Repeat as needed."),
 ) -> None:
     """Consult the selected seats and print the decision memo, including dissent."""
@@ -2519,6 +2529,8 @@ def format_memo(report: dict) -> str:
             f"Base {evidence['base']} · head {evidence['head']}",
             "Verifier receipts " + (", ".join(f"#{run['seq']}" for run in evidence["verifications"]) or "none"),
         ))
+        if focus := evidence.get("focus"):
+            lines.extend(f"  {seat} · focused advice · {', '.join(paths)}" for seat, paths in focus["seats"].items())
     if report.get("transport"):
         lines.append("Transport · guarded text stream")
     if saved := report.get("preset"):
