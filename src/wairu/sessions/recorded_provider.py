@@ -1043,8 +1043,8 @@ def turn_attempt_rows(report):
                     rows.append(("Prepared Chat Completions input", estimate))
                 if packing := route.get("context_packing"):
                     rows.extend(context_packing_rows(packing))
-                if activity := format_stream_activity(route.get("stream_activity")):
-                    rows.append(("Stream activity", " · ".join(activity)))
+                if activity := _format_route_stream_activity(route):
+                    rows.append(("Stream activity", activity))
         if not outcome or not outcome["routes"]:
             rows.append(("Provider route", "No saved transport observation"))
         if change := format_prepared_change(request.get("context_change")):
@@ -1237,6 +1237,22 @@ def format_stream_activity(activity):
     )]
 
 
+def _format_route_stream_activity(route):
+    activity = route.get("stream_activity")
+    if activity:
+        parts = format_stream_activity(activity)
+        if (route["outcome"] != "returned" and activity["reasoning_chunks"]
+                and not (activity["text_chunks"] or activity["tool_call_chunks"])):
+            parts.append("no answer text or tool fragments observed")
+        return " · ".join(parts)
+    exchanges = route.get("http", {}).get("exchanges", ())
+    if (exchanges and exchanges[-1]["outcome"] in {"failed", "cancelled"}
+            and 200 <= exchanges[-1].get("status_code", 0) < 300
+            and any(phase["phase"] == "stream_consumed" for phase in route.get("phases", ()))):
+        return "HTTP response received · no stream chunks observed"
+    return ""
+
+
 def valid_provider_outcome(result, *, attempt_sequence, step):
     required = {"step", "attempt_sequence", "observed_routes", "routes"}
     return (
@@ -1295,6 +1311,8 @@ def provider_outcome_lines(observed):
             yield f"Prepared Chat Completions input · {estimate}"
         if "http" in route:
             yield format_wire(route["http"], transfers=route.get("http_transfers", ()))
+        if activity := _format_route_stream_activity(route):
+            yield f"Stream activity · {activity}"
 
 
 def provider_diagnostic_lines(summary):
@@ -1311,5 +1329,7 @@ def provider_diagnostic_lines(summary):
             yield f"  Prepared Chat Completions input · {estimate}"
         if "http" in route:
             yield "  " + format_wire(route["http"], transfers=route.get("http_transfers", ()))
+        if activity := _format_route_stream_activity(route):
+            yield f"  Stream activity · {activity}"
     if failure := summary.get("failure"):
         yield f"Provider diagnosis · {format_provider_failure(failure)}"

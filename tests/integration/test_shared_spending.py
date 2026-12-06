@@ -44,6 +44,7 @@ def routes(tmp_path, monkeypatch, request):
     class Calls(list):
         pause_on = None
         hold_ballot = None
+        ballot_read_timeout = False
         scripted_reply = None
         http_failure = None
         stream_workers = False
@@ -209,6 +210,17 @@ def routes(tmp_path, monkeypatch, request):
             frames.append({**header, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
             if usage is not None:
                 frames.append({**header, "choices": [], "usage": usage})
+            if calls.ballot_read_timeout:
+                class TimedOutBody(byte_stream_types[type(request)]):
+                    async def __aiter__(self):
+                        if model == "deepseek-fixture":
+                            reasoning = {**header, "choices": [{"index": 0, "delta": {"reasoning_content": "Private thought"}}]}
+                            yield f"data: {json.dumps(reasoning)}\n\n".encode()
+                        raise httpx.ReadTimeout("Private read-timeout detail", request=request)
+
+                return response_types[type(request)](
+                    200, stream=TimedOutBody(), headers={"Content-Type": "text/event-stream"},
+                )
             if calls.hold_ballot and model == calls.hold_ballot[0]:
                 _, entered, closed = calls.hold_ballot
                 prefix = f"data: {json.dumps(frames[0])}\n\n".encode()
@@ -540,6 +552,34 @@ def test_two_rounds_and_providers_return_metered_ballots(routes):
         for s in ("reader", "reviewer")
     }
     assert {a["quote"]["provider"] for a in saved["attempts"]} == {"kimi", "deepseek"}
+
+
+def test_guarded_council_preserves_read_timeout_and_stream_progress(routes):
+    from wairu.cli.commands.council import format_memo
+
+    config, calls = routes
+    calls.ballot_read_timeout = True
+    budget = create("0.0001")
+    args = ["--config", str(config), "council", "run", "--budget", budget,
+            "--question", "Release?", "--option", "A", "--option", "B", "--seat", f"reader={KIMI}",
+            "--seat", f"reviewer={DEEP}", "--max-rounds", "1", "--guarded-stream", "--seat-timeout", "30"]
+    report = cli(args, expected=1)
+    assert report["status"] == "unresolved" and len(calls) == 2
+    for seat in report["seats"]:
+        assert seat["status"] == "budget_unconfirmed"
+        assert seat["provider_diagnostics"]["failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
+    reopened = cli(["council", "show", report["council_id"]])
+    assert len(calls) == 2
+    text = format_memo(reopened)
+    assert text.count("Provider read timed out") == 2
+    assert "HTTP response received · no stream chunks observed" in text
+    assert "1 reasoning · no answer text or tool fragments observed" in text
+    assert "Private" not in text and "Private" not in json.dumps(reopened)
+    watch = CliRunner().invoke(app, ["council", "watch", report["council_id"], "--once"])
+    assert watch.exit_code == 0, watch.output
+    assert watch.stdout.count("Provider read timed out") == 2 and "budget unconfirmed" in watch.stdout
+    attempts = cli(["budget", "show", budget, "--attempts"])["attempts"]
+    assert [attempt["state"] for attempt in attempts] == ["unknown", "unknown"]
 
 
 @pytest.mark.parametrize("routes", ["council-output"], indirect=True)

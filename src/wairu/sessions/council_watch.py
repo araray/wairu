@@ -11,6 +11,7 @@ from wairu.sessions.council_memo import COMPLETION_ISSUES
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.provider_failure import format_provider_failure
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
@@ -70,11 +71,13 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 row["source_seal_sequence"] = entry["source_seal_sequence"]
         if "attempt" in entry:
             row["attempt"] = entry["attempt"]
-        row.update({key: entry[key] for key in ("finish_reason", "completion_issue", "citation_offsets_corrected")
+        row.update({key: entry[key] for key in ("outcome", "finish_reason", "completion_issue", "citation_offsets_corrected")
                     if key in entry})
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
             row.update(provider_activity_fields(summary))
+            if failure := summary.get("failure"):
+                row["provider_failure"] = failure
             if saved is not None and summary is not saved and summary["routes"] and saved["routes"]:
                 route = dict(saved["routes"][-1])
                 if route.pop("http_transfers", None) and route == summary["routes"][-1]:
@@ -166,6 +169,8 @@ def format_council_watch(snapshot):
         participants.insert(0, ("Facilitator", snapshot["facilitator"]))
     for label, row in participants:
         details = [label, row["state"].replace("_", " ")]
+        if outcome := row.get("outcome"):
+            details.append(outcome.replace("_", " "))
         if row.get("reused_after_pause"):
             details.append(f"reused after pause #{row['pause_sequence']}")
         if "attempt" in row:
@@ -185,6 +190,8 @@ def format_council_watch(snapshot):
         details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if "provider_outcome" in row:
             details.append(row["provider_outcome"].replace("_", " "))
+        if failure := row.get("provider_failure"):
+            details.append(format_provider_failure(failure))
         if message := COMPLETION_ISSUES.get(row.get("completion_issue")):
             details.append(message)
         if corrections := row.get("citation_offsets_corrected"):

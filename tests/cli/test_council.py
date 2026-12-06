@@ -1,5 +1,6 @@
 """Offline council runs through the public CLI and shared Grimoire pack."""
 
+import asyncio
 import hashlib
 import json
 import subprocess
@@ -679,6 +680,29 @@ def test_council_memo_keeps_a_facilitator_timeout_with_its_round(tmp_path, monke
     memo = read_council_memo(default_journal(), str(tmp_path), report["council_id"])
     assert memo["rounds"][1]["facilitator_failure"] == {"kind": "transport_timeout"}
     assert "Model request timed out" in format_council_memo(memo) and "private timeout details" not in result.stdout
+
+
+async def test_council_seat_deadline_covers_preparation(monkeypatch):
+    from wairu.sessions import council
+
+    entered = False
+
+    async def prepare(*args, **kwargs):
+        nonlocal entered
+        entered = True
+        await asyncio.Future()
+
+    class PreflightProvider:
+        async def chat_with_usage(self, *args, **kwargs):
+            pytest.fail("An expired seat must never dispatch after preparation")
+
+    monkeypatch.setattr(council, "_size_seat_generation", prepare)
+    report = await council._ask(
+        PreflightProvider(), council.Seat.from_spec("reviewer=provider:model"), "brief", "role", 0.02,
+        generation_policy=council.council_generation_policy(context_preflight=True),
+    )
+    assert entered and report["status"] == "timed_out"
+    assert report["provider_diagnostics"]["failure"] == {"kind": "transport_timeout", "timeout_scope": "seat"}
 
 
 def test_repeated_route_cannot_supply_two_distinct_supporters(tmp_path, monkeypatch):

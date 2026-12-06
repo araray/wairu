@@ -801,7 +801,7 @@ def _check_direct_destination(llm: Any, target: str, revision: str) -> None:
         raise DestinationChanged()
 
 
-def _record_provider_failure(record, error, *, observed_failure):
+def _record_provider_failure(record, error, *, observed_failure, seat_deadline=False):
     summary = record.get("provider_diagnostics", {"observed_routes": 0, "routes": []})
     last = summary["routes"][-1] if summary["routes"] else {}
     failure = provider_failure_metadata(
@@ -809,6 +809,8 @@ def _record_provider_failure(record, error, *, observed_failure):
         observed_failure=observed_failure,
     )
     if failure is not None:
+        if seat_deadline:
+            failure = {"kind": "transport_timeout", "timeout_scope": "seat"}
         record["provider_diagnostics"] = {**summary, "failure": failure}
 
 
@@ -861,7 +863,7 @@ async def _ask(
     response_format: dict | None = None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
-    deadline = asyncio.get_running_loop().time() + seat_seconds
+    deadline = asyncio.timeout(seat_seconds)
     if guarded_stream or seat.openrouter_quote:
         record["budget_owner"] = guard.owner
     if seat.pool:
@@ -877,7 +879,7 @@ async def _ask(
             chat, council_inputs=(trace_inputs, system, brief) if trace_inputs is not None else None,
             **(trace_scope or {}),
         ) if trace else {}
-        async with provider_capture or nullcontext() as diagnostics:
+        async with deadline, provider_capture or nullcontext() as diagnostics:
             if diagnostics is not None:
                 observation = observe_provider_options(chat, observation, diagnostics)
             observation = observed_usage.options(chat, observation)
@@ -899,12 +901,9 @@ async def _ask(
                     from llmcore.exceptions import ContextLengthError, RequiredContextOverflow
 
                     try:
-                        generation, context = await asyncio.wait_for(
-                            _size_seat_generation(
-                                llm, seat, brief, system, generation, response_format=response_format,
-                                reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
-                            ),
-                            timeout=seat_seconds,
+                        generation, context = await _size_seat_generation(
+                            llm, seat, brief, system, generation, response_format=response_format,
+                            reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
                         )
                     except ContextLengthError as exc:
                         if isinstance(exc, RequiredContextOverflow):
@@ -949,12 +948,12 @@ async def _ask(
                            if trace and trace_scope else None)
                 request = partial(_ask_managed_council_request, llm, seat, guard, started_at, request, observe)
             try:
-                answer = await asyncio.wait_for(request(), timeout=deadline - asyncio.get_running_loop().time())
+                answer = await request()
             finally:
                 if diagnostics is not None and (summary := diagnostics.summary()):
                     record["provider_diagnostics"] = summary
     except asyncio.TimeoutError as exc:
-        _record_provider_failure(record, exc, observed_failure=True)
+        _record_provider_failure(record, exc, observed_failure=True, seat_deadline=deadline.expired())
         if getattr(guard, "openrouter_completion_staged", False):
             return {**record, "status": "accounting_pending"}
         if guard and (guarded_stream or seat.openrouter_quote) and guard.admissions:

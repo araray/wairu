@@ -21,6 +21,13 @@ _DETAILS = {
     "provider_error": ("Provider request failed", "Check the selected route and credential source with /status providers."),
 }
 _HTTP_KINDS = {401: "authentication", 402: "quota", 403: "permission", 404: "missing_endpoint_or_model", 429: "rate_limit"}
+_TIMEOUT_DETAILS = {
+    "connect": ("Provider connection timed out", "Check the configured endpoint and network reachability."),
+    "read": ("Provider read timed out", "Check stream progress and the provider instance's timeout."),
+    "write": ("Provider request write timed out", "Check the connection and the provider instance's timeout."),
+    "pool": ("Timed out waiting for an HTTP connection", "Check the provider's HTTP connection limits and concurrency."),
+    "seat": ("Council seat deadline elapsed", "Check the seat timeout, route queue and request progress."),
+}
 _QUOTA_CODES = frozenset({"insufficient_quota", "billing_hard_limit_reached"})
 _MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
 
@@ -36,7 +43,7 @@ def _supports_retry_interval(kind, status):
 
 def provider_failure_metadata(error, *, observed_status=None, observed_failure=False):
     """Return only a known category and optional typed provider metadata."""
-    from httpx import NetworkError, RemoteProtocolError, TimeoutException
+    from httpx import ConnectTimeout, NetworkError, PoolTimeout, ReadTimeout, RemoteProtocolError, TimeoutException, WriteTimeout
     from llmcore.exceptions import (
         ConfigError, ContextLengthError, NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed,
     )
@@ -74,6 +81,10 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
     else:
         return None
     record = {"kind": kind}
+    if kind == "transport_timeout":
+        scopes = ((ConnectTimeout, "connect"), (ReadTimeout, "read"), (WriteTimeout, "write"), (PoolTimeout, "pool"))
+        if scope := next((scope for cls, scope in scopes if any(isinstance(exc, cls) for exc in chain)), None):
+            record["timeout_scope"] = scope
     if status is not None:
         record["status_code"] = status
     retry_after = getattr(provider, "retry_after_seconds", None)
@@ -85,9 +96,14 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
 
 def valid_provider_failure(record):
     if not (
-        isinstance(record, dict) and {"kind"} <= record.keys() <= {"kind", "status_code", "retry_after_ms"}
+        isinstance(record, dict) and {"kind"} <= record.keys() <= {"kind", "status_code", "retry_after_ms", "timeout_scope"}
         and isinstance(record["kind"], str) and record["kind"] in _DETAILS
         and ("status_code" not in record or _error_status(record["status_code"]))
+    ):
+        return False
+    if "timeout_scope" in record and not (
+        record["kind"] == "transport_timeout" and "status_code" not in record
+        and isinstance(record["timeout_scope"], str) and record["timeout_scope"] in _TIMEOUT_DETAILS
     ):
         return False
     if "retry_after_ms" not in record:
@@ -98,7 +114,7 @@ def valid_provider_failure(record):
 
 
 def provider_failure_advice(record):
-    advice = _DETAILS[record["kind"]][1]
+    advice = _TIMEOUT_DETAILS.get(record.get("timeout_scope"), _DETAILS[record["kind"]])[1]
     if (interval := record.get("retry_after_ms")) is None:
         return advice
     source = "Last provider" if record["kind"] == "routes_exhausted" else "Provider"
@@ -106,7 +122,7 @@ def provider_failure_advice(record):
 
 
 def format_provider_failure(record):
-    label = _DETAILS[record["kind"]][0]
+    label = _TIMEOUT_DETAILS.get(record.get("timeout_scope"), _DETAILS[record["kind"]])[0]
     if status := record.get("status_code"):
         source = "last " if record["kind"] == "routes_exhausted" else ""
         label += f" ({source}HTTP {status})"

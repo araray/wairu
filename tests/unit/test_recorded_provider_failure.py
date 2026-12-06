@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from httpx import ConnectError, ReadTimeout, RemoteProtocolError
+from httpx import ConnectError, ConnectTimeout, PoolTimeout, ReadTimeout, RemoteProtocolError, WriteTimeout
 from llmcore.exceptions import NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
@@ -50,6 +50,18 @@ def test_quota_error_uses_known_code_even_with_http_429():
     assert provider_failure_metadata(error) == {"kind": "quota", "status_code": 429}
     sdk_error.code = PRIVATE
     assert provider_failure_metadata(error)["kind"] == "rate_limit"
+
+
+@pytest.mark.parametrize(("error", "scope"), [
+    (ConnectTimeout, "connect"), (ReadTimeout, "read"), (WriteTimeout, "write"), (PoolTimeout, "pool"),
+])
+def test_timeout_specificity_is_typed_and_preserves_legacy_failure_records(error, scope):
+    result = provider_failure_metadata(ProviderError("fixture", PRIVATE, original_exception=error(PRIVATE)))
+    assert result == {"kind": "transport_timeout", "timeout_scope": scope}
+    assert valid_provider_failure(result) and valid_provider_failure({"kind": "transport_timeout"})
+    assert not valid_provider_failure({**result, "timeout_scope": PRIVATE})
+    assert not valid_provider_failure({**result, "kind": "rate_limit"})
+    assert PRIVATE not in format_provider_failure(result)
 
 
 @pytest.mark.parametrize("interval", [True, -1, float("nan"), float("inf"), 10**9])

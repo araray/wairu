@@ -4865,6 +4865,10 @@ with a start and no return is shown as in progress while a coordinator holds
 the lease. If the coordinator disappears, the same seat becomes unconfirmed
 and keeps its last observed transport state. An HTTP 200 can appear before a
 vote returns. Late returns after a pause are marked separately.
+For a recorded return, `watch` shows the ballot outcome and any provider
+failure, including a Council seat deadline or a provider read timeout.
+`council timeline COUNCIL_ID --tree` shows whether failed streams returned
+HTTP headers with no observed chunks or emitted reasoning before answer text.
 
 `--json` emits a line when the snapshot changes. The CLI keeps following during
 an owner pause or coordinator exit and stops when the council closes or you
