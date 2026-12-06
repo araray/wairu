@@ -11,6 +11,8 @@ from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
 from wairu.sessions.source_read_advice import SOURCE_READ_SUGGESTED
 
+RESEARCH_EVIDENCE_FEEDBACK = "research_evidence_v1"
+
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 ARTIFACT_TOOL_FAILURE_POLICY = 2
 UNCHANGED_READ_TOOL_FAILURE_POLICY = 3

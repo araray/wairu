@@ -52,6 +52,7 @@ from wairu.sessions.tool_dispatch import (  # noqa: E402
     format_tool_results_as_message,
     tool_role_mode_from_config,
 )
+from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK  # noqa: E402
 
 
 @dataclass
@@ -277,6 +278,36 @@ class TestToolRoleFeedback:
         assert str(tool_msg.role) == "tool"
         assert tool_msg.tool_call_id == "call_abc"
         assert "listed" in tool_msg.content
+
+    @pytest.mark.parametrize(
+        ("tool_name", "evidence"),
+        [
+            ("web_fetch", {"snapshot_id": "a" * 64, "extraction_id": "b" * 64}),
+            ("research_read", {"next_start": 42, "citation": {"quote_sha256": "c" * 64}}),
+        ],
+    )
+    async def test_host_research_feedback_preserves_evidence(self, tool_name, evidence):
+        payload = {
+            "content": "Evidence with café",
+            "feedback_format": RESEARCH_EVIDENCE_FEEDBACK,
+            "untrusted_content": True,
+            **evidence,
+        }
+        tool = _make_tool(tool_name, AsyncMock(return_value=payload))
+        llm = ToolRoleLLMCore(
+            chat_texts=["", "final answer"],
+            raw_seq=[_openai_raw(("call_evidence", tool_name, {"path": "source"})), None],
+        )
+        dispatcher = ToolDispatcher(llm, "sid", tools=[tool])
+        await dispatcher.run_turn("read the source", "SYS")
+
+        tool_message = llm.chat_calls[1]["extra_messages"][1]
+        assert tool_message.tool_call_id == "call_evidence"
+        assert json.loads(tool_message.content) == payload
+        receipt = {"tool_name": tool_name, "call_id": "call_evidence", "success": True, "result": payload}
+        assert tool_message.content in format_tool_results_as_message([receipt])
+        old_payload = {key: value for key, value in payload.items() if key != "feedback_format"}
+        assert format_tool_result_content({**receipt, "result": old_payload}) == "--- content ---\nEvidence with café"
 
     async def test_multi_tool_round_pairs_ids_in_order(self):
         ok = AsyncMock(return_value="fine")

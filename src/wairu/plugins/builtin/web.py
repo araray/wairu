@@ -27,9 +27,9 @@ Host-native research (opt-in): when the session injects an llmcore
 ``ResearchClient`` via :meth:`WebPlugin.set_host_research`, ``web_search`` and
 ``web_fetch`` route exclusively through that client (no provider/DuckDuckGo/curl
 fallback), results carry durable provenance (job, snapshot and extraction ids,
-SHA-256 digests) and are marked as untrusted external content, and two extra
-tools are advertised: ``research_collect`` and ``research_report``. Without an
-injected client the plugin behaves exactly as before and those tools are hidden.
+SHA-256 digests) and are marked as untrusted external content. The host
+adds collection and reporting tools. An owned research store can also
+provide verified quotations and pages.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from typing import Any, Callable, ClassVar
 from urllib.parse import urlsplit
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK
 from wairu.sessions.tool_routes import (
     active_tool_provider,
     provider_tool_chat,
@@ -586,6 +587,7 @@ class WebPlugin(WairuPlugin):
         anchor = page.anchor
         return {
             "status": "success",
+            "feedback_format": RESEARCH_EVIDENCE_FEEDBACK,
             "content": anchor.exact,
             "next_start": page.next_start,
             "text_chars": page.text_chars,
@@ -755,6 +757,7 @@ class WebPlugin(WairuPlugin):
         return {
             **result,
             "status": "success",
+            "feedback_format": RESEARCH_EVIDENCE_FEEDBACK,
             "content": self._truncate(text, cap),
             "extraction_id": page.extraction.extraction_id,
             "text_sha256": page.extraction.text_sha256,
