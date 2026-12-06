@@ -772,8 +772,9 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         assert status["context_pressure"]["outcome"] == "below_watermark"
         assert "image_source_ids" not in status["last_context_rejection"]["rejection"]
         entries, _, _ = project_coding_timeline(events)
-        label, totals = format_timeline_entry(entries[refusal["seq"]]).splitlines()
-        assert "Native image limit before send" in label and "2 present · 1 to offload" in totals
+        label, *details = format_timeline_entry(entries[refusal["seq"]]).splitlines()
+        assert "Native image limit before send" in label
+        assert any("2 present · 1 to offload" in line for line in details)
     finally:
         if host.is_alive():
             host.kill()
