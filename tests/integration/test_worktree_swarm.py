@@ -387,7 +387,8 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
     (origin / ".specify").mkdir()
     (origin / ".specify/feature.json").write_text('{"feature_directory":"specs/001-source"}')
     (spec / "spec.md").write_text("# Source\nUse verified as the first line.\n")
-    (spec / "tasks.md").write_text("- [ ] T001 Batch the reads and fix the first line.\n")
+    checklist = b"- [ ] T001 Batch the reads and fix the first line.\r\n- [ ] T002 Independent work.\r\n"
+    (spec / "tasks.md").write_bytes(checklist)
     (tmp_path / "outside.txt").write_text("outside the assignment\n")
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
@@ -487,11 +488,74 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
             (spec / "spec.md").write_bytes(original_spec)
             (writer / "source.txt").write_bytes(writer_bytes)
 
+        def refuse(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 40)
+            assert not expired and code == 2, (output, error)
+            return json.loads(output)
+
+        batch = roster["batch_id"]
+        coordinate = f"{batch}/1@1"
+        reconcile = ("spec", "reconcile", coordinate)
+        assert "settled Wairu landing" in refuse(*reconcile)["message"]
+        assert (spec / "tasks.md").read_bytes() == checklist
+        assert (origin / "source.txt").read_text().startswith("original\n")
+        fixture.git(origin, "config", "user.name", "fixture")
+        fixture.git(origin, "config", "user.email", "fixture@example.invalid")
+        commit_args = ("swarm", "commit", batch, "1", "--generation", "1", "--json")
+        commit_preview = run(*commit_args)
+        committed = run(*commit_args, "--apply", commit_preview["sha256"])
+        base, head = committed["source"]["checkpoint"]["head"], committed["head"]
+        revision_args = ("--base", base, "--head", head)
+        run("worktree", "verify-profile", assignment, *revision_args)
+        approved = run("worktree", "review", assignment, *revision_args, "--reviewer", "fixture", "--decision", "approve")
+        land = ("worktree", "land", assignment, str(approved["seq"]))
+        landing = run(*land)
+        assert run(*land, "--apply", landing["digest"])["state"] == "integrated"
+
+        (origin / "disjoint.txt").write_text("A later, disjoint change.\n")
+        fixture.git(origin, "add", "disjoint.txt")
+        fixture.git(origin, "commit", "-qm", "Disjoint follow-up")
+        plan = run(*reconcile)
+        assert plan["landing"]["digest"] == landing["digest"] and plan["source"]["task_id"] == "T001"
+        assert (spec / "tasks.md").read_bytes() == checklist
+        assert refuse(*reconcile, "--apply", "0" * 64)["code"] == "plan_changed"
+        (origin / "source.txt").write_text("Changed the landed path.\n")
+        try:
+            assert "reviewed path" in refuse(*reconcile, "--apply", plan["sha256"])["message"]
+        finally:
+            (origin / "source.txt").write_bytes(writer_bytes)
+        assert (spec / "tasks.md").read_bytes() == checklist
+
+        cut_program = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+
+append = SessionJournal.append
+def cut(self, **kwargs):
+    if kwargs.get("kind") == "spec.task_reconciliation_settled":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return append(self, **kwargs)
+
+SessionJournal.append = cut
+main()
+"""
+        apply = (*reconcile, "--apply", plan["sha256"])
+        code, expired, output, error = fixture.invoke(
+            Path(sys.executable), ["-B", "-c", cut_program, *flags[:2], *apply], env, origin, 55,
+        )
+        assert not expired and code == -signal.SIGKILL, (output, error)
+        assert (spec / "tasks.md").read_bytes() == checklist.replace(b"[ ] T001", b"[x] T001")
+        delivered = run(*apply)
+        assert delivered["state"] == "reconciled" and delivered["target_head"] != head
+        assert run(*apply) == delivered
+
     [member] = roster["members"]
     assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
     assert member["result"]["verified_draft"]["state"] == "passed"
     assert len(script.requests) == 5
-    assert (origin / "source.txt").read_text().startswith("original\n")
+    assert (origin / "source.txt").read_text().startswith("verified\n")
     assert (writer / "source.txt").read_text().startswith("verified\n")
     database = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
     with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as journal:

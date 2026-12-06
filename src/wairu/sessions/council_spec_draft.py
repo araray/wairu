@@ -50,6 +50,7 @@ def _task_assignment(opening, member):
             or packet["framework"] not in ("openspec", "speckit")
             or not isinstance(packet["item"], str) or not isinstance(packet["task"], dict)
             or not isinstance(packet["task"].get("id"), str) or not isinstance(packet["sources"], list)
+            or not isinstance(packet["task"].get("label"), str) or type(packet["task"].get("checked")) is not bool
             or type(packet["task"].get("line")) is not int or packet["task"]["line"] < 1
             or not _source_coordinates(packet["task"]) or not all(map(_source_range, packet["sources"]))
             or opening.get("description") != f"{packet['framework']} tasks from {packet['item']}"):
@@ -57,15 +58,16 @@ def _task_assignment(opening, member):
     return packet, sha256(prompt.encode("utf-8")).hexdigest()
 
 
-def freeze_spec_draft(selector: str, *, journal=None, workspace=None):
+def parse_spec_draft_selector(selector: str):
     match = _SELECTOR.fullmatch(selector)
     if not match:
-        raise ValueError("Use --spec-draft 'BATCH/MEMBER@GENERATION[#RESULT]'")
-    batch = UUID(match[1]).hex
-    member, generation = int(match[2]), int(match[3])
-    expected = int(match[4]) if match[4] else None
-    workspace = str(Path(workspace or Path.cwd()).resolve())
-    journal = journal if journal is not None else default_journal()
+        raise ValueError("Use the writer selector 'BATCH/MEMBER@GENERATION[#RESULT]'.")
+    return UUID(match[1]).hex, int(match[2]), int(match[3]), int(match[4]) if match[4] else None
+
+
+def read_spec_draft(selector: str, *, journal, workspace):
+    """Read the worker's exact committed verifier evidence without inspecting Git."""
+    batch, member, generation, expected = parse_spec_draft_selector(selector)
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -95,10 +97,8 @@ def freeze_spec_draft(selector: str, *, journal=None, workspace=None):
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded swarm journal in this workspace.") from None
 
-    worktrees = Worktrees(journal, Path(workspace))
     head = verdict["draft_commit"]
     base = source["base"]
-    diff = worktrees.review_swarm_draft(binding["assignment"], base, head, verdict["run"])
     return {
         "schema": SPEC_DRAFT_EVIDENCE, "batch_id": batch, "through_seq": receipt, "members": [],
         "provenance": "Recorded specification assignment and textual Git patch from a passing draft verifier.",
@@ -106,9 +106,19 @@ def freeze_spec_draft(selector: str, *, journal=None, workspace=None):
             "member": member, "generation": generation, "receipt": receipt,
             "worktree": binding["assignment"], "base": base, "head": head,
             "assignment": packet, "assignment_sha256": assignment_sha256, "verification": verdict,
-            "diff": diff, "diff_sha256": sha256(diff.encode("utf-8")).hexdigest(),
         },
     }, opening.get("budget_id")
+
+
+def freeze_spec_draft(selector: str, *, journal=None, workspace=None):
+    workspace = str(Path(workspace or Path.cwd()).resolve())
+    journal = journal if journal is not None else default_journal()
+    packet, budget = read_spec_draft(selector, journal=journal, workspace=workspace)
+    draft = packet["draft"]
+    worktrees = Worktrees(journal, Path(workspace))
+    diff = worktrees.review_swarm_draft(draft["worktree"], draft["base"], draft["head"], draft["verification"]["run"])
+    draft.update(diff=diff, diff_sha256=sha256(diff.encode("utf-8")).hexdigest())
+    return packet, budget
 
 
 def draft_metadata(draft: dict) -> dict:

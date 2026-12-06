@@ -175,6 +175,27 @@ def init_project(ctx: typer.Context, framework: str, json_output: bool = typer.O
     ))
 
 
+@app.command()
+def reconcile(
+    ctx: typer.Context,
+    writer: str = typer.Argument(..., metavar="BATCH/MEMBER@GENERATION[#RESULT]"),
+    landing: str | None = typer.Option(None, "--landing", metavar="SHA256", help="Select a settled landing digest."),
+    apply: str | None = typer.Option(None, "--apply", metavar="SHA256", help="Apply the exact checkbox preview."),
+):
+    """Mark a stock task from a verified and landed Swarm draft."""
+    import sqlite3
+
+    from wairu.sessions.journal import default_journal
+    from wairu.spec_reconcile import reconcile_task
+
+    try:
+        result = reconcile_task(default_journal(), Path.cwd(), _settings(ctx), writer,
+                                landing_digest=landing, apply=apply)
+    except (SpecError, OSError, ValueError, sqlite3.Error) as exc:
+        _error(exc, True)
+    typer.echo(emit_json(result))
+
+
 @app.command("archive")
 def archive_change(ctx: typer.Context, change: str, upstream: str | None = typer.Option(None, "--upstream"),
                    skip_specs: bool = typer.Option(False, "--skip-specs"),

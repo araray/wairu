@@ -427,3 +427,55 @@ def landing_progress(tower, *, assignment=None):
                 if artifact := plan.get("artifact"):
                     progress[row["parent"]]["artifact"] = {key: artifact[key] for key in ("batch", "member")}
     return progress
+
+
+def settled_landing(tower, assignment, digest=None):
+    """Read and verify a published landing, including its immutable path images."""
+    if digest is None:
+        digest = landing_progress(tower, assignment=assignment).get(assignment, {}).get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Select a settled Wairu landing for the assignment.")
+    events = _stream_events(tower, _stream_id(tower, digest))
+    if not events or events[0]["kind"] != _ADMITTED or events[-1]["kind"] != _SETTLED:
+        raise ValueError("Select a settled Wairu landing for the assignment.")
+    plan = events[0]["body"]
+    marker = _landing_ref(assignment, digest)
+    if (plan["assignment"] != assignment or contract_digest(plan) != digest
+            or events[-1]["body"] != {"state": "integrated", **plan, "ref": marker}
+            or tower.worktrees._ref(marker) != plan["head"]):
+        raise ValueError("The saved landing does not match its retained Git reference.")
+    return {**plan, "digest": digest, "receipt": events[-1]["seq"]}
+
+
+def require_landed_paths(worktrees, checkout: Path, plan):
+    """Require the live target to still contain the integrated path images."""
+    if str(checkout) != plan["checkout"]:
+        raise ValueError("Reconcile from the target checkout that received the landing.")
+    _require_target(checkout, plan["target"])
+    current = worktrees._ref(plan["target"])
+    if current is None or _git(checkout, "merge-base", "--is-ancestor", plan["head"], current, allowed=(0, 1)).returncode:
+        raise ValueError("The current target no longer contains the landed commit.")
+    if _checkout_phase(checkout, plan, started=True) != "head":
+        raise ValueError("The landed paths no longer match the target checkout.")
+    paths = [f":(literal){path}" for path in sorted(plan["entries"])]
+    if _git(checkout, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none",
+            plan["head"], current, "--", *paths, allowed=(0, 1)).returncode:
+        raise ValueError("The target changed a landed path after integration.")
+    return current
+
+
+def require_matching_landed_draft(worktrees, landing, base, draft, run):
+    """Compare the draft's changed path images with the applied landing."""
+    ref = f"refs/wairu/worktrees/{landing['assignment']}/draft-checks/{run}"
+    if (worktrees._ref(ref) != draft or not landing["entries"]
+            or _entries(worktrees.origin, base, draft) != landing["entries"]):
+        raise ValueError("The landing differs from the verified draft's changed paths.")
+
+
+@contextmanager
+def guard_landed_paths(worktrees, checkout: Path, landing):
+    head = require_landed_paths(worktrees, checkout, landing)
+    with _prepared_refs(checkout, landing["target"], head, head, ()):
+        if require_landed_paths(worktrees, checkout, landing) != head:
+            raise ValueError("The target advanced before task reconciliation.")
+        yield head

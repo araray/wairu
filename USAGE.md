@@ -13241,6 +13241,20 @@ to inspect the evidence digest and `--expect-evidence SHA256` to bind
 the run to that preview. Open a saved decision with `wairu council show ID`
 or export its evidence coordinates with `wairu council memo ID`.
 
+Once the reviewed candidate has landed through `wairu worktree land`,
+reconcile its task from the target checkout.
+
+```sh
+wairu spec reconcile "$batch/1@1"
+wairu spec reconcile "$batch/1@1" --apply "$preview_sha256"
+```
+
+Use the `sha256` returned by the preview. The command checks that the
+landed paths match the verified draft and still match the target, then
+updates only the original task checkbox. Use `--landing SHA256` to select
+a particular settled landing. Repeat the same `--apply` after an interruption
+or to read the saved reconciliation receipt.
+
 For artifact edits, Wairu's tool schema requires `expected_revision`. Copy
 the revision from a complete `read_file` result or from `read_file_lines`.
 Use `read_file_lines` for bounded ranges when the whole file exceeds the
