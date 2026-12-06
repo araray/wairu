@@ -1,6 +1,7 @@
 """Exercise a spec workflow through the installed Lite turn and its journal."""
 
 import json
+import shlex
 import sys
 import threading
 from pathlib import Path
@@ -52,7 +53,7 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         cli = Path(sys.executable).with_name("wairu")
         launch = [*flags[:2], "spec", "run", framework, action, "Workflow check", "--provider", "deepseek",
-                  "--model", fixture.MODEL, "--allow-tool", "patch_file", "--json"]
+                  "--model", fixture.MODEL, "--allow-tool", "patch_file", "--allow-tool", "run_command", "--json"]
         code, expired, output, error = fixture.invoke(cli, launch, env, project, 45)
         assert code == 0 and not expired and not model.failures, (output, error, model.failures)
         result = json.loads(output)
@@ -65,8 +66,81 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         assert scope["directories"] == [Path(target).parent.as_posix()]
         total = len(model.requests)
         resumed = [*flags[:2], "--resume-turn", result["turn_id"], "--engine", "lite", "--provider", "deepseek",
-                   "--model", fixture.MODEL, "--allowed-tools", "patch_file", "--output-format", "json"]
+                   "--model", fixture.MODEL, "--allowed-tools", "patch_file,run_command", "--output-format", "json"]
         code, expired, output, error = fixture.invoke(cli, resumed, env, project, 45)
         assert code == 0 and not expired and not model.failures, (output, error, model.failures)
         assert json.loads(output)["response"] == result["response"]
         assert len(model.requests) == total
+
+
+@pytest.mark.parametrize("framework,action", [("openspec", "apply"), ("speckit", "implement")])
+def test_implementation_can_run_only_its_explicit_verifier(tmp_path, framework, action):
+    project = tmp_path / "project"
+    project.mkdir()
+    if framework == "openspec":
+        item = project / "openspec/changes/workflow-check"
+        item.mkdir(parents=True)
+        (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
+    else:
+        item = project / "specs/001-workflow-check"
+        item.mkdir(parents=True)
+        (project / ".specify").mkdir()
+        (project / ".specify/feature.json").write_text('{"feature_directory":"specs/001-workflow-check"}')
+        (item / "spec.md").write_text("# Feature\n")
+    (item / "tasks.md").write_text("- [ ] Run verification.\n")
+    (project / "verify.py").write_text(
+        "from pathlib import Path\nwith Path('verified').open('a') as f:\n    f.write('checked\\n')\n"
+    )
+    command = f"{shlex.quote(sys.executable)} -B verify.py"
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if pair := fixture.native_feedback(messages, "verification"):
+                assert "Exit code: 0" in pair[-1][1], pair
+                return "The project verifier passed."
+            schema = next(tool["function"]["parameters"] for tool in body.get("tools", ())
+                          if tool["function"]["name"] == "run_command")
+            assert schema["properties"]["command"]["enum"] == [command]
+            assert schema["properties"]["timeout"]["enum"] == [5]
+            assert schema["additionalProperties"] is False
+            if len(self.requests) == 1:
+                return "wrong", "run_command", {"command": "touch forbidden", "timeout": 5}
+            return "verification", "run_command", {"command": command, "timeout": 5}
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        config.write_text(config.read_text() + 'check_after_rounds=0\ncheck_checkpoint_command="touch forbidden"\n')
+        cli = Path(sys.executable).with_name("wairu")
+        launch = [*flags[:2], "spec", "run", framework, action, "Verify the project", "--item", item.name,
+                  "--provider", "deepseek", "--model", fixture.MODEL, "--allow-tool", "run_command",
+                  "--require-check", command, "--check-timeout", "5", "--json"]
+        code, expired, output, error = fixture.invoke(cli, launch, env, project, 45)
+        assert code == 0 and not expired and not model.failures, (output, error, model.failures)
+        result = json.loads(output)
+        assert result["required_check"]["status"] == "passed"
+        assert result["required_check"]["verifier_only_run_command"] is True
+        assert result["response"] == "The project verifier passed."
+        assert not (project / "forbidden").exists()
+        assert (project / "verified").read_text() == "checked\n"
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        events = journal.events(str(project), "coding", result["turn_id"])
+        assert events[0]["body"]["spec_workflow_scope"]["required_check"] == command
+        assert "check_after_rounds" not in events[0]["body"]
+        assert any(event["body"].get("tool_rejection", {}).get("repair") for event in events)
+        total = len(model.requests)
+        resumed = [*flags[:2], "--resume-turn", result["turn_id"], "--engine", "lite", "--provider", "deepseek",
+                   "--model", fixture.MODEL, "--allowed-tools", "run_command", "--output-format", "json"]
+        code, expired, output, error = fixture.invoke(cli, resumed, env, project, 45)
+        assert code == 0 and not expired and not model.failures, (output, error, model.failures)
+        assert json.loads(output)["required_check"] == result["required_check"]
+        assert len(model.requests) == total
+        assert (project / "verified").read_text() == "checked\n"

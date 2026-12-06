@@ -6830,7 +6830,7 @@ class ToolDispatcher:
             else:
                 blocked = spec_call_error(
                     name, call["arguments"], workspace=receipts.workspace if receipts is not None else Path.cwd(),
-                    local=tool_source is None,
+                    local=tool_source is None, opening=receipts.opened if receipts is not None else None,
                 )
             if blocked:
                 logger.warning("%s", blocked)

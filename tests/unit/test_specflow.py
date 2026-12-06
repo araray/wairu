@@ -138,6 +138,23 @@ def test_headless_spec_run_reuses_the_recorded_lite_entry(tmp_path, monkeypatch)
     assert options["record_turn"] and options["engine"] == "lite" and options["route"] == "local"
 
 
+@pytest.mark.parametrize("action,options,reason", [
+    ("propose", ("--require-check", "python -m unittest"), "available for OpenSpec apply"),
+    ("apply", ("--check-timeout", "5"), "requires --require-check"),
+    ("apply", ("--require-check", "python -m unittest"), "from its project root"),
+])
+def test_verifier_cli_refuses_unbound_execution(tmp_path, monkeypatch, action, options, reason):
+    (tmp_path / ".git").mkdir()
+    write(tmp_path, "openspec/config.yaml", "schema: spec-driven\n")
+    change = tmp_path / "openspec/changes/check"
+    write(change, "tasks.md", "- [ ] Verify\n")
+    monkeypatch.chdir(change)
+    result = CliRunner().invoke(app, ["run", "openspec", action, "Verify", "--item", "check", *options, "--json"])
+    assert result.exit_code == 2, result.output
+    assert reason in result.output
+    assert json.loads(result.output)["code"] == "invalid_check"
+
+
 @pytest.mark.asyncio
 async def test_spec_scope_accepts_the_actual_revision_format(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

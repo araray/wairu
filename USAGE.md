@@ -12966,14 +12966,25 @@ or feature.
 wairu spec status --json
 wairu spec context speckit plan --item 001-service-health
 wairu spec run speckit plan --item 001-service-health --review-tools
-wairu spec run openspec apply --item service-health --allow-tool patch_file
+wairu spec run openspec apply --item service-health --allow-tool patch_file \
+  --require-check 'python -m unittest discover -s tests' --check-timeout 60 \
+  --allow-tool run_command
 ```
 
 The context command displays the artifact revisions and tool scope before
 sending any request. Workflow turns use the Lite file tools with the
 existing approval policy. The recorded scope follows the turn across
-recovery. Planning writes stay within the selected artifacts. Use a
-regular Wairu turn or your project's existing verifier for shell commands.
+recovery. Planning writes stay within the selected artifacts.
+
+From the project root, `spec run openspec apply` and `spec run speckit implement`
+accept `--require-check COMMAND` to pin a single local verifier and reserve a
+tool round for it. Specify `--check-timeout SECONDS` to pin the timeout, or use
+the configured shell timeout. Approve the shell with `--allow-tool run_command`
+or review its call with `--review-tools`. Review is useful when the verifier
+executes project code that the workflow can edit. Wairu records the exit and
+uses it to determine whether the implementation was verified. Resume with
+`wairu --resume-turn TURN_ID` from the root and reuse the original route and
+approval options.
 
 OpenSpec 2.3.0 can optionally validate and merge the same stock artifacts
 through Wairu. Point `--upstream` to the installed executable or use the

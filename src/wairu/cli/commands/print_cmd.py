@@ -457,7 +457,10 @@ def print_command(
         )
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
         if reserve_check_round and resume_turn is None:
-            check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
+            if spec_workflow_scope is not None and "required_check" in spec_workflow_scope:
+                check_fields["verifier_only_run_command"] = True
+            else:
+                check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
             check_fields["reserved_check_guidance"] = True
         if check_tail_lines is not None and resume_turn is None:
             check_fields["required_check_tail_lines"] = check_tail_lines

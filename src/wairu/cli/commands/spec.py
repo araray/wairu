@@ -201,15 +201,32 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
         route: str | None = typer.Option(None, "--route"),
         review_tools: bool = typer.Option(False, "--review-tools"),
         allow_tool: list[str] | None = typer.Option(None, "--allow-tool", help="Approve this scoped tool by name."),
+        require_check: str | None = typer.Option(None, "--require-check", help="Pin one local verification command for implementation."),
+        check_timeout: int | None = typer.Option(None, "--check-timeout", metavar="SECONDS", help="Pin the verifier timeout."),
         trace_file: Path | None = typer.Option(None, "--trace-file"),
         json_output: bool = typer.Option(False, "--json")):
     """Run a workflow in a recorded Lite turn under the current approval policy."""
     from wairu.cli.commands.print_cmd import print_command
+    from wairu.sessions.required_check import valid_check_command, valid_check_timeout
 
     options = ctx.obj or {}
     try:
         workflow = workflow_for(framework, action)
+        if check_timeout is not None:
+            if require_check is None:
+                raise SpecError("invalid_check", "--check-timeout requires --require-check.")
+            if not valid_check_timeout(check_timeout):
+                raise SpecError("invalid_check", "--check-timeout requires a supported positive whole-second timeout.")
+        if require_check is not None:
+            if workflow.scope != "implementation":
+                raise SpecError("invalid_check", "--require-check is available for OpenSpec apply and Spec Kit implement.")
+            if not valid_check_command(require_check):
+                raise SpecError("invalid_check", "--require-check needs a nonempty command of at most 8192 characters.")
         admission = prepare(Path.cwd(), _settings(ctx), workflow, request, selector=item)
+        if require_check is not None:
+            if Path.cwd().resolve() != Path(admission["root"]):
+                raise SpecError("invalid_check", "Start a workflow with --require-check from its project root.")
+            admission["scope"]["required_check"] = require_check
         prompt = workflow_prompt(workflow, admission)
     except (SpecError, OSError, ValueError) as exc:
         _error(exc, json_output)
@@ -217,6 +234,7 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
         prompt, config=options.get("config_path"), early_config=options.get("early_config"),
         provider=provider, model=model, route=route, engine="lite", record_turn=True,
         spec_workflow_scope=admission["scope"],
+        require_check=require_check, reserve_check_round=require_check is not None, check_timeout=check_timeout,
         review_tools=review_tools, output_format="json" if json_output else "text",
         allowed_tools=",".join(allow_tool) if allow_tool else None,
         trace_file=trace_file, trace_context=trace_file is not None,

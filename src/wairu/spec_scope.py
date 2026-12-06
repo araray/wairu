@@ -5,10 +5,18 @@ from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 
+from wairu.sessions.required_check import (
+    RESERVED_HEADLESS_CHECK_TURN_VERSION,
+    matches_scoped_verifier_call,
+    valid_check_command,
+)
+
 READ_TOOLS = frozenset({"list_dir", "glob", "grep", "read_file", "read_file_lines"})
 WRITE_TOOLS = frozenset({"patch_file", "edit_file", "patch_files", "write_file"})
 _SCOPE = ContextVar("wairu_spec_scope", default=None)
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}|absent")
+_SCOPE_FIELDS = frozenset({"version", "root", "files", "directories"})
+_CHECKPOINT_FIELDS = frozenset({"check_after_rounds", "check_checkpoint_command", "checkpoints"})
 
 
 def scope_for_admission(admission: dict) -> dict:
@@ -27,8 +35,8 @@ def scope_for_admission(admission: dict) -> dict:
     return {"version": 1, "root": admission["root"], "files": files, "directories": directories}
 
 
-def validate_spec_scope(scope: dict, workspace: str | Path) -> None:
-    if (not isinstance(scope, dict) or scope.keys() != {"version", "root", "files", "directories"}
+def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | None = None) -> None:
+    if (not isinstance(scope, dict) or scope.keys() - {"required_check"} != _SCOPE_FIELDS
             or type(scope["version"]) is not int or scope["version"] != 1
             or not isinstance(scope["root"], str) or not Path(scope["root"]).is_absolute()):
         raise ValueError("Invalid recorded spec workflow scope.")
@@ -41,6 +49,15 @@ def validate_spec_scope(scope: dict, workspace: str | Path) -> None:
                 or any(not isinstance(value, str) or not value or Path(value).is_absolute()
                        or ".." in Path(value).parts for value in paths)):
             raise ValueError("Invalid recorded spec workflow paths.")
+    if "required_check" in scope:
+        command = scope["required_check"]
+        if (not valid_check_command(command) or root != Path(workspace).resolve()
+                or scope["directories"] != ["."] or scope["files"] or opening is None
+                or opening.get("required_check") != command
+                or opening.get("version") != RESERVED_HEADLESS_CHECK_TURN_VERSION
+                or opening.get("verifier_only_run_command") is not True
+                or _CHECKPOINT_FIELDS & opening.keys()):
+            raise ValueError("The recorded spec workflow verifier must match the sole reserved project check.")
 
 
 def scoped_spec_turn(function):
@@ -54,7 +71,8 @@ def scoped_spec_turn(function):
                 raise ValueError("The spec workflow scope differs from the recorded turn.")
             scope = saved
         if scope is not None:
-            validate_spec_scope(scope, receipts.workspace if receipts is not None else Path.cwd())
+            validate_spec_scope(scope, receipts.workspace if receipts is not None else Path.cwd(),
+                                opening=receipts.opened if receipts is not None else None)
         token = _SCOPE.set(scope)
         try:
             return await function(dispatcher, *args, **kwargs)
@@ -69,15 +87,23 @@ def spec_tool_allowed(name: str) -> bool:
 
 
 def scope_tool_allowed(scope: dict | None, name: str) -> bool:
-    return scope is None or name in READ_TOOLS or (bool(scope["files"] or scope["directories"]) and name in WRITE_TOOLS)
+    return (scope is None or name in READ_TOOLS
+            or (name in WRITE_TOOLS and bool(scope["files"] or scope["directories"]))
+            or (name == "run_command" and "required_check" in scope))
 
 
-def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local: bool = True) -> str | None:
+def spec_call_error(name: str, arguments: dict, *, workspace: str | Path, local: bool = True,
+                    opening: dict | None = None) -> str | None:
     scope = _SCOPE.get()
     if scope is None:
         return None
     if not local:
-        return "Use Wairu's local file tools in a spec workflow."
+        return "Use Wairu's local tools in a spec workflow."
+    if name == "run_command":
+        if ("required_check" not in scope or opening is None
+                or not matches_scoped_verifier_call(opening, {"name": name, "arguments": arguments})):
+            return "Use the exact verifier and arguments pinned for this spec workflow."
+        return None
     root = Path(scope["root"])
     write = name in WRITE_TOOLS
     if name == "patch_files":
