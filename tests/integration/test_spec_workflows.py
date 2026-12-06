@@ -75,12 +75,12 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         assert len(model.requests) == total
 
 
-@pytest.mark.parametrize("framework,action,exit_code,changes_inputs", [
-    ("openspec", "apply", 0, False), ("speckit", "implement", 0, False), ("openspec", "apply", 1, False),
-    ("speckit", "implement", 0, True),
+@pytest.mark.parametrize("framework,action,exit_code,drift", [
+    ("openspec", "apply", 0, None), ("speckit", "implement", 0, None), ("openspec", "apply", 1, None),
+    ("speckit", "implement", 0, "during"), ("openspec", "apply", 0, "before_close"),
 ])
 def test_implementation_can_run_only_its_explicit_verifier(
-    tmp_path, monkeypatch, framework, action, exit_code, changes_inputs,
+    tmp_path, monkeypatch, framework, action, exit_code, drift,
 ):
     from wairu.specflow import SpecSettings, display_status, inspect_item, status
 
@@ -104,7 +104,7 @@ def test_implementation_can_run_only_its_explicit_verifier(
     (project / "verify.py").write_text(
         "from pathlib import Path\nfrom app import VALUE\nassert VALUE == 42\n"
         "with Path('verified').open('a') as f:\n    f.write('checked\\n')\n"
-        + ("Path('app.py').write_text('VALUE = 0\\n')\n" if changes_inputs else "")
+        + ("Path('app.py').write_text('VALUE = 0\\n')\n" if drift == "during" else "")
         + f"raise SystemExit({exit_code})\n"
     )
     git_scope = framework == "openspec"
@@ -124,6 +124,8 @@ def test_implementation_can_run_only_its_explicit_verifier(
             messages = body["messages"]
             if pair := fixture.native_feedback(messages, "verification"):
                 assert f"Exit code: {exit_code}" in pair[-1][1], pair
+                if drift == "before_close":
+                    app.write_text("VALUE = 0\n")
                 return "Verification ran."
             schema = next(tool["function"]["parameters"] for tool in body.get("tools", ())
                           if tool["function"]["name"] == "run_command")
@@ -146,10 +148,18 @@ def test_implementation_can_run_only_its_explicit_verifier(
         if not git_scope:
             launch += ["--check-path", "app.py", "--check-path", "verify.py"]
         code, expired, output, error = fixture.invoke(cli, launch, env, project, 45)
-        assert code == (9 if exit_code else 0) and not expired and not model.failures, (output, error, model.failures)
+        expected_code = 9 if exit_code or drift else 0
+        assert code == expected_code and not expired and not model.failures, (output, error, model.failures)
         result = json.loads(output)
         verdict = "failed" if exit_code else "passed"
         assert result["required_check"]["status"] == verdict
+        revision_state = {None: "matched", "during": "changed_during_check", "before_close": "changed"}[drift]
+        freshness = result["spec_verification"]
+        assert freshness["status"] == ("unverified" if expected_code else "verified")
+        assert freshness["inputs_revision"] == ("unavailable" if exit_code else revision_state)
+        assert freshness["tasks_revision"] == ("unavailable" if exit_code else "matched")
+        if drift:
+            assert b"Spec completion unverified" in error
         assert result["required_check"]["verifier_only_run_command"] is True
         assert result["response"] == "Verification ran."
         assert not (project / "forbidden").exists()
@@ -164,8 +174,9 @@ def test_implementation_can_run_only_its_explicit_verifier(
         assert observation["seq"] == result["required_check"]["result_sequence"]
         assert observation["body"]["spec_tasks_sha256"] == revision
         inputs = observation["body"]["spec_check_inputs"]
-        assert (inputs["before"] == inputs["after"]) is not changes_inputs
+        assert (inputs["before"] != inputs["after"]) == (drift == "during")
         assert all(len(digest) == 64 for digest in inputs.values())
+        assert events[-1]["body"]["spec_verification"] == freshness
 
         code, expired, output, error = fixture.invoke(
             cli, [*flags[:2], "spec", "status", "--framework", framework, "--json"], env, project, 30,
@@ -176,24 +187,27 @@ def test_implementation_can_run_only_its_explicit_verifier(
         assert item_status["tasks"]["completed"] == 1
         assert item_status["verification"] == {
             **result["required_check"], "turn_id": result["turn_id"], "tasks_revision": "matched",
-            "tasks_sha256": revision, "checked_tasks_unverified": bool(exit_code or changes_inputs),
+            "tasks_sha256": revision, "checked_tasks_unverified": bool(exit_code or drift),
             "inputs_basis": "git_working_files" if git_scope else "selected_files",
-            "inputs_revision": "changed_during_check" if changes_inputs else "matched",
+            "inputs_revision": revision_state,
             "inputs_sha256": inputs["after"],
         }
         assert f"Last verifier · {verdict}" in display_status({"projects": [project_status]})
 
         total = len(model.requests)
+        if drift == "before_close":
+            app.write_text("VALUE = 42\n")
         resumed = [*flags[:2], "--resume-turn", result["turn_id"], "--engine", "lite", "--provider", "deepseek",
                    "--model", fixture.MODEL, "--allowed-tools", "run_command", "--output-format", "json"]
         code, expired, output, error = fixture.invoke(cli, resumed, env, project, 45)
-        assert code == (9 if exit_code else 0) and not expired and not model.failures, (output, error, model.failures)
+        assert code == expected_code and not expired and not model.failures, (output, error, model.failures)
         assert json.loads(output)["required_check"] == result["required_check"]
+        assert json.loads(output)["spec_verification"] == freshness
         assert len(model.requests) == total
         assert (project / "verified").read_text() == "checked\n"
 
         monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
-        if not changes_inputs:
+        if not drift:
             app.write_text("VALUE = -1\n")
             stale = inspect_item(project, SpecSettings(), framework, item.name)["items"][0]["verification"]
             assert stale["tasks_revision"] == "matched" and stale["inputs_revision"] == "changed"

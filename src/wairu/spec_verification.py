@@ -14,8 +14,10 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def valid_verification_item(item: object) -> bool:
-    if (not isinstance(item, dict) or item.keys() - {"inputs"} != {"framework", "path", "max_task_bytes"}
+    if (not isinstance(item, dict)
+            or item.keys() - {"inputs", "completion_freshness"} != {"framework", "path", "max_task_bytes"}
             or ("inputs" in item and not valid_input_scope(item["inputs"]))
+            or ("completion_freshness" in item and (item["completion_freshness"] is not True or "inputs" not in item))
             or item["framework"] not in FRAMEWORKS or type(item["max_task_bytes"]) is not int
             or item["max_task_bytes"] < 1 or not isinstance(item["path"], str) or "\0" in item["path"]):
         return False
@@ -40,6 +42,68 @@ def observe_verified_tasks(root: Path, item: dict) -> str | None:
     except (OSError, ValueError, OverflowError):
         return None
     return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def _revision(expected, current) -> str:
+    if expected is None or current is None:
+        return "unavailable"
+    return "matched" if expected == current else "changed"
+
+
+def _inputs_revision(observed: dict, current: str | None) -> str:
+    before, after = observed.get("before"), observed.get("after")
+    if before is None or after is None:
+        return "unavailable"
+    return "changed_during_check" if before != after else _revision(after, current)
+
+
+def _check_receipt(turn, check: dict) -> dict:
+    sequence = check.get("result_sequence")
+    return next((turn.results[key] for key, seq in turn.result_sequences.items() if sequence == seq), {})
+
+
+def _completion_fields(check: dict, receipt: dict, inputs: str | None, tasks: str | None) -> dict:
+    inputs_revision = _inputs_revision(receipt.get("spec_check_inputs", {}), inputs)
+    tasks_revision = _revision(receipt.get("spec_tasks_sha256"), tasks)
+    verified = check["status"] == "passed" and inputs_revision == tasks_revision == "matched"
+    return {
+        "status": "verified" if verified else "unverified",
+        "inputs_revision": inputs_revision, "tasks_revision": tasks_revision,
+        "inputs_sha256": inputs, "tasks_sha256": tasks,
+    }
+
+
+def _completion_item(turn) -> dict | None:
+    item = turn.opened.get("spec_workflow_scope", {}).get("verification_item")
+    return item if item and item.get("completion_freshness") is True else None
+
+
+def observe_spec_completion(turn, check: dict) -> dict | None:
+    """Observe final input bytes once, before committing the headless reply."""
+    if (item := _completion_item(turn)) is None:
+        return None
+    receipt = _check_receipt(turn, check)
+    inputs = tasks = None
+    if check["status"] == "passed":
+        root = Path(turn.workspace)
+        tasks = observe_verified_tasks(root, item)
+        observed = receipt.get("spec_check_inputs", {})
+        if observed.get("before") and observed.get("before") == observed.get("after"):
+            inputs = observe_check_inputs(root, item["inputs"], f"{item['path']}/tasks.md")
+    return _completion_fields(check, receipt, inputs, tasks)
+
+
+def valid_spec_completion(turn, check: dict | None, saved: dict | None) -> bool:
+    """Recompute the verdict from recorded evidence without reopening files."""
+    if _completion_item(turn) is None:
+        return saved is None
+    if not isinstance(saved, dict) or check is None:
+        return False
+    inputs, tasks = saved.get("inputs_sha256"), saved.get("tasks_sha256")
+    if check["status"] != "passed" and (inputs is not None or tasks is not None):
+        return False
+    return (all(digest is None or valid_task_digest(digest) for digest in (inputs, tasks))
+            and saved == _completion_fields(check, _check_receipt(turn, check), inputs, tasks))
 
 
 def attach_verifications(project: dict) -> None:
@@ -93,33 +157,28 @@ def attach_verifications(project: dict) -> None:
     for item, scope, observed in pending:
         check = item["verification"]
         check["inputs_basis"] = "selected_files" if scope["paths"] else "git_working_files"
-        revision = "unavailable"
+        observed_now = None
         before, after = observed.get("before"), observed.get("after")
         if before is not None and after is not None:
-            if before != after:
-                revision = "changed_during_check"
-            else:
+            if before == after:
                 task_path = f"{item['path']}/tasks.md"
                 cache_key = contract_digest({"scope": scope, "task_path": task_path})
                 if cache_key not in current:
                     current[cache_key] = observe_check_inputs(Path(workspace), scope, task_path)
-                if current[cache_key] is not None:
-                    revision = "matched" if current[cache_key] == after else "changed"
+                observed_now = current[cache_key]
             check["inputs_sha256"] = after
+        revision = _inputs_revision(observed, observed_now)
         check["inputs_revision"] = revision
         check["checked_tasks_unverified"] |= bool((item["tasks"] or {}).get("completed")) and revision != "matched"
 
 
 def _verified_tasks(turn, item: dict) -> tuple[dict, dict]:
     check = turn.closed["required_check"]
-    receipt = check.get("result_sequence")
-    observed = next((turn.results[key] for key, seq in turn.result_sequences.items() if receipt == seq), {})
+    observed = _check_receipt(turn, check)
     digest = observed.get("spec_tasks_sha256")
     task_path = f"{item['path']}/tasks.md"
     current = next((row["sha256"] for row in item["artifacts"] if row["path"] == task_path), None)
-    revision = "unavailable"
-    if digest is not None and current is not None:
-        revision = "matched" if digest == current else "changed"
+    revision = _revision(digest, current)
     return {
         **check, "turn_id": turn.id, "tasks_revision": revision,
         **({"tasks_sha256": digest} if digest is not None else {}),

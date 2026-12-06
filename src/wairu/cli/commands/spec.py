@@ -239,7 +239,7 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
                 raise SpecError("invalid_check", "Supply literal project-relative files within the verification path limit.")
             admission["scope"].update(required_check=require_check, verification_item={
                 "framework": workflow.framework, "path": admission["item"], "max_task_bytes": settings.max_file_bytes,
-                "inputs": inputs,
+                "inputs": inputs, "completion_freshness": True,
             })
         prompt = workflow_prompt(workflow, admission)
     except (SpecError, OSError, ValueError) as exc:

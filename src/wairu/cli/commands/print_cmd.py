@@ -30,7 +30,7 @@ Exit codes:
     4  response schema validation failed
     5  a recorded program needs approval
     8  the saved response is incomplete
-    9  the required shell check lacks a qualifying successful exit
+    9  the required check or its spec input evidence did not qualify
 """
 
 from __future__ import annotations
@@ -40,10 +40,10 @@ import json
 import logging
 import shlex
 import signal
+import sqlite3
 import sys
 import threading
 import uuid
-from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from functools import partial
@@ -1775,6 +1775,11 @@ async def _record_headless_result(receipts, payload):
         payload["pool"] = receipts.pool_name
     if check := required_check_report(receipts):
         payload["required_check"] = check
+        item = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
+        if item.get("completion_freshness") is True:
+            from wairu.spec_verification import observe_spec_completion
+
+            payload["spec_verification"] = await asyncio.to_thread(observe_spec_completion, receipts, check)
     before_insert = partial(require_steering_drained, receipts=receipts) if receipts.steering_enabled else None
     await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
 
@@ -1815,8 +1820,14 @@ def _emit_headless(
     if invalid:
         print(f"Response validation failed ({validation['reason']})", file=sys.stderr)
     check = payload.get("required_check")
+    spec_check = payload.get("spec_verification")
+    spec_unverified = spec_check is not None and spec_check["status"] != "verified"
     if check and check["status"] != "passed":
         print(f"Required shell check {check['status'].replace('_', ' ')}.", file=sys.stderr)
+    elif spec_unverified:
+        inputs = spec_check["inputs_revision"].replace("_", " ")
+        tasks = spec_check["tasks_revision"].replace("_", " ")
+        print(f"Spec completion unverified · inputs {inputs} · tasks.md {tasks}.", file=sys.stderr)
     empty_response = (
         payload.get("engine") == "lite" and "response_validation" not in payload
         and not payload.get("tool_stop") and not payload.get("output_truncated")
@@ -1848,10 +1859,10 @@ def _emit_headless(
         return EXIT_OUTPUT_TRUNCATED
     stop_code = _tool_stop_code(payload.get("tool_stop"))
     if stop_code == EXIT_TOOL_STALLED and _verified_completion(payload):
-        return EXIT_OK
+        stop_code = EXIT_OK
     if stop_code == EXIT_TOOL_REJECTED and empty_catalog_rejection and check and check["status"] == "failed":
         return EXIT_REQUIRED_CHECK_FAILED
-    if stop_code == EXIT_OK and check and check["status"] != "passed":
+    if stop_code == EXIT_OK and (spec_unverified or (check and check["status"] != "passed")):
         return EXIT_REQUIRED_CHECK_FAILED
     if empty_response:
         return EXIT_OUTPUT_TRUNCATED

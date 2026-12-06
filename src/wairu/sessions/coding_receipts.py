@@ -2604,6 +2604,11 @@ class CodingReceipts(JournalWriter):
                 self._check_structured_result(body)
             if body.get("required_check") != required_check_report(self):
                 raise ValueError("The required check outcome differs from its shell receipt")
+            if "spec_workflow_scope" in self.opened or "spec_verification" in body:
+                from wairu.spec_verification import valid_spec_completion
+
+                if not valid_spec_completion(self, body.get("required_check"), body.get("spec_verification")):
+                    raise ValueError("The spec completion verdict differs from its input evidence")
             final_step = self.steps.get(max(self.steps, default=-1), {})
             last = final_step.get("tool_rejection")
             post_rejection_check = check_follows_rejected_proposal(self, self.check_reminder_step)
@@ -4374,6 +4379,8 @@ class CodingReceipts(JournalWriter):
             ]} if self.opened.get("headless_review") else {}),
             **({"headless_review_only": self.opened["headless_review_only"]} if "headless_review_only" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
+            **({"spec_verification": self.closed["spec_verification"]}
+               if self.closed and "spec_verification" in self.closed else {}),
             **self.checkpoint_status_fields(),
             **({"check_finish": self.check_finish} if self.check_finish is not None else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
