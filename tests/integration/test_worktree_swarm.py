@@ -573,7 +573,9 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
-@pytest.mark.parametrize("case", ["follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked"])
+@pytest.mark.parametrize("case", [
+    "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit",
+])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
@@ -590,7 +592,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "commit", "-qm", "base")
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
-    check_base = case in {"base", "watch", "target-advanced", "draft-blocked"}
+    check_base = case in {"base", "watch", "target-advanced", "draft-blocked", "inherit"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     limit = 1 if case == "follow" else 2
     count = tmp_path / "check-count.txt"
@@ -670,6 +672,20 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                     "new_string": "verified", "expected_revision": edit["revision"]}
                 return "Candidate ready. GOAL_COMPLETE"
+            if case == "inherit":
+                if step in (3, 4):
+                    assert "Wairu runs the pinned draft check candidate after successful edits." in messages[-1]["content"]
+                    if step == 3:
+                        return "Read-only advice. GOAL_COMPLETE"
+                    return "follow-read", "read_file_lines", {"path": "source.txt"}
+                if step == 5:
+                    read = json.loads(fixture.native_feedback(messages, "follow-read")[-1][1])
+                    return "follow-edit", "patch_file", {"path": "source.txt", "old_string": "verified\n",
+                                                          "new_string": "verified\n\n", "expected_revision": read["revision"]}
+                assert step == 6
+                result = json.loads(fixture.native_feedback(messages, "follow-edit")[-1][1])
+                assert result["draft_check"]["state"] == "passed"
+                return "The follow-up draft passed. GOAL_COMPLETE"
             if case == "resume":
                 first = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
                 last = json.loads(fixture.native_feedback(messages, "repair")[-1][1])
@@ -915,6 +931,28 @@ main()
         if check_base:
             assert committed["checks"][0]["counters"] == {"faults_rejected": 9}
         assert (origin / "source.txt").read_text() == "original\n"
+        if case == "inherit":
+            agent = settled["members"][0]["agent_id"]
+            checked = count.read_text().splitlines()
+            advice = run("swarm", "follow", agent, "Explain the next change without editing", "--request-id", uuid.uuid4().hex)
+            assert advice["state"] == "completed"
+            result = advice["members"][0]["result"]
+            assert result["worktree_checkpoint"]["head"] == head
+            assert result["worktree_writes"] == 0 and "verified_draft" not in result
+            assert count.read_text().splitlines() == checked
+
+            follow = ("swarm", "follow", agent, "Add a blank line and verify it", "--request-id", uuid.uuid4().hex)
+            changed = run(*follow)
+            assert changed["state"] == "completed"
+            result = changed["members"][0]["result"]
+            assert result["worktree_writes"] == 1 and result["worktree_checkpoint"]["head"] == head
+            assert result["verified_draft"]["check"] == "candidate" and result["verified_draft"]["state"] == "passed"
+            assert result["verified_draft"]["run"] != verified["run"]
+            assert (checkout / "source.txt").read_text() == "verified\n\n"
+            assert count.read_text().splitlines() == checked + ["checked"]
+            replay = run(*follow)
+            assert replay["submission_reused"] and replay["batch_id"] == changed["batch_id"]
+            assert len(script.requests) == 7
 
 
 @pytest.mark.parametrize("surface", ["cli", "recheck-recovery", "recheck-failed", "recheck-continue", "avui"])

@@ -109,6 +109,13 @@ Flags that imply recording: `--require-check`, `--swarm`,
 | `council` | Operator-selected model council with a sealed memo. | `run`, `show`, `list`, `watch`, `timeline`, `resume`, `review`, `pause`, `memo`, `ballots`, `rank`, `diff`, `compare`, `usage`, `poll`, `polls`, `workgroup(s)`, `requests`, `presets`, `roles`, `sources`, `index-register`, `index-search`, `discuss`, `plan`, `inspect`, `reads` |
 | `budget` | Workspace USD budgets shared by turns, swarms and councils. | `create --usd N`, `extend`, `show ID [--attempts] [--by-workload] [--by-route]`, `list`, `quote`, `reconcile` |
 
+Launch a checked writer with `swarm run --worktree 1=ASSIGNMENT --draft-check 1=CHECK`.
+Use `swarm follow AGENT_ID "instruction"` to keep the original worktree and
+named check. Wairu reruns the check after successful edit rounds. A follow-up
+that leaves the checkout unchanged reuses its checkpoint without rerunning
+the check. Select an explicit failed run with `--verification RUN_ID --recheck`
+to check edits against that run's verifier.
+
 ### Setup and integration
 
 | Command | Purpose |

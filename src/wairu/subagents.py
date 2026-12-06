@@ -1052,7 +1052,10 @@ class SubagentRunner:
         """Frame the delegated task as the worker's first user message."""
         task = f"Task: {str(description).strip()}"
         worker = self._recorded_worker
-        if worker and worker.draft_check and worker.checkout and "checkpoint" not in worker.checkout.binding:
+        if worker and worker.continued_draft_check:
+            task += (f"\n\nWairu runs the pinned draft check {worker.draft_check['check']} after successful edits. "
+                     "If you edit files, report completion after a passing check.")
+        elif worker and worker.draft_check and worker.checkout and "checkpoint" not in worker.checkout.binding:
             completion = (
                 "Use the base result to diagnose any failure and the results after edits to verify your repair."
                 if worker.draft_check.get("check_base") else

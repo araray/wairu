@@ -155,11 +155,27 @@ class SwarmReceipts(JournalWriter):
                     elif seal := result.get("failed_draft"):
                         worker_settlement(binding, result, draft_failure=seal)
                         read_failed_draft_in(db, self.workspace, seal, pin, publisher=(self.id, ordinal))
-            if kind == "batch.opened" and (verifications or body.get("fresh_draft_checks")):
-                from wairu.sessions.worktree_verifiers import require_draft_verifier
+            if kind == "batch.opened" and (
+                verifications or body.get("fresh_draft_checks") or body.get("continued_draft_checks")
+            ):
+                from wairu.sessions.worktree_verifiers import continue_profile_draft_pin, require_draft_verifier
 
                 for position, pin in body.get("fresh_draft_checks", {}).items():
                     require_draft_verifier(db, self.journal, worktrees[int(position) - 1], pin)
+
+                for position, pin in body.get("continued_draft_checks", {}).items():
+                    i = int(position) - 1
+                    binding = worktrees[i]
+                    batch, ordinal = member_ref(body["continuations"][i]["source_id"])
+                    prior = db.execute(
+                        """SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+                           WHERE s.id=? AND s.workspace=? AND s.category='swarm' AND e.kind='batch.opened'""",
+                        (batch, self.workspace),
+                    ).fetchone()
+                    source = admitted_draft_check(json.loads(prior["body"]), ordinal) if prior else None
+                    if continue_profile_draft_pin(source, binding) != pin:
+                        raise ValueError("The continued draft check differs from the source writer's check")
+                    require_draft_verifier(db, self.journal, binding, pin)
 
                 for position, check in verifications.items():
                     i = int(position) - 1

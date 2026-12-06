@@ -115,6 +115,7 @@ from wairu.sessions.swarm_streams import (
 )
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
+    admitted_draft_check,
     bound_verifications,
     comparison_routes,
     operator_manifest,
@@ -1530,6 +1531,7 @@ class LocalSwarm:
                         target=target, goal_handoff=_goal_handoff, goal_baseline=_goal_baseline,
                     )
                 fresh_draft_checks = {}
+                continued_draft_checks = {}
                 if _operator_submission and _operator_submission.member_draft_checks:
                     from wairu.sessions.worktree_verifiers import pin_profile_draft_check
 
@@ -1540,6 +1542,18 @@ class LocalSwarm:
                                 pin_profile_draft_check, checkout.worktrees, checkout.binding, check,
                                 check_base=_operator_submission.check_base,
                             )
+                if _operator_submission and writers:
+                    from wairu.sessions.worktree_verifiers import continue_profile_draft_pin
+
+                    for ordinal, (_, _, previous) in writers.items():
+                        position = str(ordinal)
+                        if position in verifications:
+                            continue
+                        _, prior_ordinal = member_ref(sources[ordinal - 1]["source_id"])
+                        prior_pin = admitted_draft_check(previous, prior_ordinal)
+                        pin = continue_profile_draft_pin(prior_pin, checkout_mounts[ordinal].binding)
+                        if pin:
+                            continued_draft_checks[position] = pin
                 if verifications:
                     from wairu.sessions.swarm_follow_up import verifier_feedback_prompt
 
@@ -1727,6 +1741,7 @@ class LocalSwarm:
                         **({"review_commits": commits, "review_source_receipts": REVIEW_SOURCE_RECEIPTS} if commits else {}),
                         **worktree_manifest,
                         **({"fresh_draft_checks": fresh_draft_checks} if fresh_draft_checks else {}),
+                        **({"continued_draft_checks": continued_draft_checks} if continued_draft_checks else {}),
                         **nested,
                         **(
                             {"continuations": sources, "member_prompts": prompts} if sources else {}
@@ -1819,6 +1834,7 @@ class LocalSwarm:
                     worktree_system=worktree_manifest.get("worktree_system"),
                     verifications=verifications,
                     fresh_draft_checks=fresh_draft_checks,
+                    continued_draft_checks=continued_draft_checks,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2230,6 +2246,7 @@ class LocalSwarm:
                     worktree_system=manifest.get("worktree_system"),
                     verifications=bound_verifications(manifest.get("operator_submission", {})),
                     fresh_draft_checks=manifest.get("fresh_draft_checks"),
+                    continued_draft_checks=manifest.get("continued_draft_checks"),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2562,6 +2579,7 @@ class LocalSwarm:
         worktree_system: str | None = None,
         verifications: dict | None = None,
         fresh_draft_checks: dict | None = None,
+        continued_draft_checks: dict | None = None,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -2580,6 +2598,8 @@ class LocalSwarm:
         draft_checks = {int(position): check["verification"] for position, check in (verifications or {}).items()
                         if check.get("recheck")}
         draft_checks.update({int(position): pin for position, pin in (fresh_draft_checks or {}).items()})
+        continued_checks = {int(position): pin for position, pin in (continued_draft_checks or {}).items()}
+        draft_checks.update(continued_checks)
         self._active_peers = bool(
             (nested_peers and not nested_parent) or (inboxes and inboxes[0].peers and inboxes[0].peers.grant)
         )
@@ -2615,7 +2635,7 @@ class LocalSwarm:
                 result.error = "The checked writer has no settled transcript"
             if result and result.ok and result.transcript and checkout:
                 try:
-                    if draft_check:
+                    if draft_check and (ordinal not in continued_checks or result.worktree_writes):
                         from wairu.sessions.swarm_draft_checks import verified_checkpoint
 
                         checkpoint, verification = await asyncio.to_thread(
@@ -2624,7 +2644,10 @@ class LocalSwarm:
                         result.worktree_checkpoint = checkpoint
                         result.verified_draft = verification
                     else:
-                        result.worktree_checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
+                        checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
+                        if ordinal in continued_checks and checkpoint != checkout.binding["checkpoint"]:
+                            raise ValueError("The continued writer's draft changed without a recorded edit")
+                        result.worktree_checkpoint = checkpoint
                 except (OSError, ValueError) as exc:
                     if draft_check:
                         result.ok = False
@@ -2706,6 +2729,7 @@ class LocalSwarm:
                     on_receipt=self._on_worker_receipt,
                     native_stream=native_stream,
                     draft_check=draft_checks.get(ordinal),
+                    continued_draft_check=ordinal in continued_checks,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

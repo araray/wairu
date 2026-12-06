@@ -115,6 +115,7 @@ class RecordedWorker:
     finding_policy: dict | None = None
     native_stream: bool = False
     draft_check: dict | None = None
+    continued_draft_check: bool = False
 
     @property
     def review_depth(self) -> int:
@@ -196,6 +197,8 @@ class RecordedWorker:
         manifest = json.loads(opened["body"])
         if self.draft_check != admitted_draft_check(manifest, self.member):
             raise ValueError("The worker's draft check differs from admission")
+        if self.continued_draft_check != (str(self.member) in manifest.get("continued_draft_checks", {})):
+            raise ValueError("The worker's continued draft check differs from admission")
         if manifest.get("worker_checkpoint", {}).get("transport") != (
             OPERATOR_WORKER_STREAM if self.native_stream else None
         ):

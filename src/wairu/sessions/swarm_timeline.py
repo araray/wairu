@@ -261,6 +261,7 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     return replace(
         worker, generation=generation, checkout=WorkerCheckout(None, binding) if binding else None,
         draft_check=admitted_draft_check(manifest, worker.member),
+        continued_draft_check=str(worker.member) in manifest.get("continued_draft_checks", {}),
         steering=manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS or bool(
             manifest.get("worker_checkpoint") and manifest.get("steering") == 1
         ),

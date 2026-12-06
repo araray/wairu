@@ -280,10 +280,23 @@ def pin_profile_draft_check(manager, binding, check, *, check_base=False):
 def valid_profile_draft_pin(pin):
     return (isinstance(pin, dict) and pin.keys() - {"check_base"} == {"assignment", "base", "head", "check", "profile_sha256"}
             and pin.get("check_base", True) is True
-            and valid_check_name(pin["check"]) and pin["base"] == pin["head"]
+            and ("check_base" not in pin or pin["base"] == pin["head"])
+            and valid_check_name(pin["check"])
             and all(isinstance(pin[key], str) and re.fullmatch(pattern, pin[key])
                     for key, pattern in (("assignment", r"[0-9a-f]{32}"), ("base", r"[0-9a-f]{40}|[0-9a-f]{64}"),
+                                         ("head", r"[0-9a-f]{40}|[0-9a-f]{64}"),
                                          ("profile_sha256", r"[0-9a-f]{64}"))))
+
+
+def continue_profile_draft_pin(pin, binding):
+    if not (valid_profile_draft_pin(pin) or valid_failure_pin(pin)):
+        return None
+    if pin["assignment"] != binding["assignment"]:
+        raise ValueError("The continued verifier belongs to a different worktree")
+    return {
+        "assignment": binding["assignment"], "base": binding["base"], "head": binding["checkpoint"]["head"],
+        "check": pin["check"], "profile_sha256": pin["profile_sha256"],
+    }
 
 
 def require_draft_verifier(db, journal, binding, pin):

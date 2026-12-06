@@ -419,6 +419,8 @@ def bound_verifications(marker):
 def admitted_draft_check(manifest, ordinal):
     if source := manifest.get("fresh_draft_checks", {}).get(str(ordinal)):
         return source
+    if source := manifest.get("continued_draft_checks", {}).get(str(ordinal)):
+        return source
     check = bound_verifications(manifest.get("operator_submission", {})).get(str(ordinal), {})
     return check["verification"] if check.get("recheck") else None
 
@@ -475,14 +477,16 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "fresh_draft_checks"}:
+        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
+                          "fresh_draft_checks", "continued_draft_checks"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         return None
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
         from wairu.sessions.tower_missions import validate_launch
 
-        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "fresh_draft_checks"}:
+        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
+                          "fresh_draft_checks", "continued_draft_checks"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -542,10 +546,25 @@ def operator_admission(body, workspace):
         bindings = member_worktrees(body)
         fresh = {str(ordinal): binding for ordinal, binding in enumerate(bindings, 1) if binding and "checkpoint" not in binding}
         if (marker["version"] != 4 or not isinstance(checks, dict) or not checks or checks.keys() - fresh.keys()
-                or any(not valid_profile_draft_pin(pin) or (pin["assignment"], pin["base"]) != (
-                    fresh[position]["assignment"], fresh[position]["base"],
+                or any(not valid_profile_draft_pin(pin) or (pin["assignment"], pin["base"], pin["head"]) != (
+                    fresh[position]["assignment"], fresh[position]["base"], fresh[position]["base"],
                 ) for position, pin in checks.items())):
             raise ValueError("Invalid pinned profile check for a fresh writer")
+    if "continued_draft_checks" in body:
+        checks = body["continued_draft_checks"]
+        sources = continuation_records(body)
+        continued = {
+            str(i): binding for i, binding in enumerate(member_worktrees(body)[:len(sources)], 1)
+            if binding and "checkpoint" in binding
+        }
+        if (marker["version"] != 4 or not isinstance(checks, dict) or not checks or checks.keys() - continued.keys()
+                or checks.keys() & bound_verifications(marker).keys()
+                or any(not valid_profile_draft_pin(pin) or "check_base" in pin
+                       or (pin["assignment"], pin["base"], pin["head"]) != (
+                           continued[position]["assignment"], continued[position]["base"],
+                           continued[position]["checkpoint"]["head"],
+                       ) for position, pin in checks.items())):
+            raise ValueError("Invalid pinned profile check for a continued writer")
     if marker["version"] == 3:
         if not valid_reader_grants(workspace, marker["readers"]) or body.get("policy", {}).get("readers") != marker["readers"]:
             raise ValueError("The background swarm exceeds its admitted reader scope")
