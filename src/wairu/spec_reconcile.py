@@ -1,6 +1,7 @@
 """Mark a stock task from an exact verified and landed Swarm result."""
 
 import re
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
@@ -69,13 +70,48 @@ def _events(journal, workspace, stream):
     return []
 
 
+def _stream_for_digest(digest: str):
+    if not _DIGEST.fullmatch(digest):
+        raise SpecError("invalid_reconciliation", "Use the exact SHA-256 from the reconciliation preview.")
+    return uuid5(NAMESPACE_URL, f"wairu:spec-task-reconcile:{digest}").hex
+
+
+def read_task_reconciliation(journal, workspace, digest):
+    """Load a settled checkbox change by its exact plan digest."""
+    saved = _events(journal, workspace, _stream_for_digest(digest))
+    if (len(saved) != 2 or saved[0]["kind"] != _PREPARED or saved[1]["kind"] != _SETTLED
+            or contract_digest(saved[0]["body"]) != digest or saved[1]["body"].get("state") != "reconciled"):
+        raise SpecError("invalid_reconciliation", "Select a settled spec reconciliation in this workspace.")
+    return {**saved[0]["body"], **saved[1]["body"], "sha256": digest}
+
+
+@contextmanager
+def guard_reconciled_task(journal, cwd, settings, receipt):
+    """Reopen the original requirement and protect its current landed images."""
+    workspace = str(cwd)
+    source = receipt["source"]
+    selector = f"{source['batch']}/{source['member']}@{source['generation']}#{source['receipt']}"
+    worktrees = Worktrees(journal, cwd)
+    with worktrees.coordinator.claim():
+        evidence, _ = read_spec_draft(selector, journal=journal, workspace=workspace)
+        draft = evidence["draft"]
+        landing = settled_landing(Tower(worktrees), draft["worktree"], receipt["landing"]["digest"])
+        require_matching_landed_draft(worktrees, landing, draft["base"], draft["head"], draft["verification"]["run"])
+        reconciled_path = receipt["tasks_path"]
+        with guard_landed_paths(worktrees, cwd, landing, reconciled_path=reconciled_path) as head:
+            path, raw, updated = _read_task_context(cwd, settings, draft["assignment"])
+            if path.as_posix() != reconciled_path or updated is not None:
+                raise SpecError("task_changed", "The reconciled specification task is no longer checked.")
+            if reconciled_path in landing["entries"] and byte_revision(raw) != receipt["after"]:
+                raise SpecError("task_changed", "The landed checklist changed after reconciliation.")
+            yield draft["assignment"], head
+
+
 def reconcile_task(journal, cwd: Path, settings, selector, *, landing_digest=None, apply=None):
     cwd = cwd.resolve()
     workspace = str(cwd)
     batch, member, generation, result_seq = parse_spec_draft_selector(selector)
-    if apply is not None and not _DIGEST.fullmatch(apply):
-        raise SpecError("invalid_reconciliation", "Use the exact SHA-256 from the reconciliation preview.")
-    stream = uuid5(NAMESPACE_URL, f"wairu:spec-task-reconcile:{apply}").hex if apply else None
+    stream = _stream_for_digest(apply) if apply is not None else None
     worktrees = Worktrees(journal, cwd)
     with worktrees.coordinator.claim():
         saved = _events(journal, workspace, stream) if stream else []

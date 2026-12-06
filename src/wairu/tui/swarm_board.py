@@ -76,6 +76,8 @@ def _detail(task):
         lines.extend(("", f"Operator · {decision['action']}", decision["reason"]))
         if verification := decision.get("verification"):
             lines.extend(_verification_lines(verification))
+        if reconciliation := decision.get("reconciliation"):
+            lines.append(f"Spec reconciliation · {reconciliation['sha256']}")
     if proposal := task.get("proposal"):
         lines.extend(("", f"Proposed graph · {proposal['id']}", f"Coordinator turn · {proposal['turn']}"))
     if owner := task.get("coordinator"):

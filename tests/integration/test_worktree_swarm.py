@@ -461,6 +461,9 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
             assert not expired and code == 0 and not script.failures, (output, error, script.failures)
             return json.loads(output)
 
+        board = run("spec", "board", "speckit", "--parent", "operator",
+                    "--source", "T001=specs/001-source/spec.md:2-2", "--depends", "T002=T001")["board"]
+        board_show = ("swarm", "board", "show", board, "--parent", "operator")
         assignment = run("worktree", "create", str(writer), "--target", "main", "--owns", "source.txt",
                          "--verifier-profile", str(profile))["assignment"]
         roster = run("spec", "swarm", "speckit", "--task", "T001", "--model", f"deepseek:{fixture.MODEL}",
@@ -550,6 +553,23 @@ main()
         delivered = run(*apply)
         assert delivered["state"] == "reconciled" and delivered["target_head"] != head
         assert run(*apply) == delivered
+
+        [first, second] = run(*board_show)["tasks"]
+        assert first["ready"] and not second["ready"] and second["blocked_by"] == ["T001"]
+        complete = ("spec", "board-complete", board, delivered["sha256"], "--parent", "operator", "--revision")
+        assert "at revision 1" in refuse(*complete, "2")["message"]
+        (spec / "tasks.md").write_bytes(checklist)
+        try:
+            assert refuse(*complete, "1")["code"] == "task_changed"
+        finally:
+            (spec / "tasks.md").write_bytes(checklist.replace(b"[ ] T001", b"[x] T001"))
+        completion = run(*complete, "1")
+        assert not completion["reused"]
+        [first, second] = run(*board_show)["tasks"]
+        assert first == completion["task"] and first["state"] == "completed" and first["revision"] == 2
+        assert first["decision"]["reconciliation"]["sha256"] == delivered["sha256"]
+        assert second["ready"] and not second["blocked_by"]
+        assert run(*complete, "1") == {**completion, "reused": True}
 
     [member] = roster["members"]
     assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1

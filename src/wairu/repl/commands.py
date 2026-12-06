@@ -3409,7 +3409,8 @@ class REPLCommandHandler:
 
     @command(
         "spec",
-        options=("status", "detect", "list", "show", "context", "init", "run", "board", "sync", "archive", "bulk-archive", "help"),
+        options=("status", "detect", "list", "show", "context", "init", "run", "board", "board-complete", "sync",
+                 "archive", "bulk-archive", "help"),
         help="Inspect and run OpenSpec and Spec Kit workflows.",
     )
     async def _cmd_spec(self, args: str) -> bool:
@@ -3434,14 +3435,19 @@ class REPLCommandHandler:
             elif action == "init" and len(fields) == 1:
                 result = await asyncio.to_thread(initialize, Path.cwd(), settings, fields[0])
                 output = f"Created {result['created'][0]}" if result["created"] else f"{fields[0]} already initialized."
-            elif action == "board":
+            elif action in {"board", "board-complete"}:
                 from wairu.cli.commands.spec import spec_board_in_session
 
-                report = await asyncio.to_thread(spec_board_in_session, fields, settings, self.session.llmcore_session_id)
-                output = "\n".join([
-                    f"Spec board {report['board']} · {report['state']} · {report['sha256']}",
-                    *(f"{row['id']} · {row['subject']}" for row in report["tasks"]),
-                ])
+                report = await asyncio.to_thread(spec_board_in_session, action, fields, settings,
+                                                 self.session.llmcore_session_id)
+                if action == "board":
+                    output = "\n".join([
+                        f"Spec board {report['board']} · {report['state']} · {report['sha256']}",
+                        *(f"{row['id']} · {row['subject']}" for row in report["tasks"]),
+                    ])
+                else:
+                    task = report["task"]
+                    output = f"Spec board {report['board']} · {task['id']} {task['state']} · revision {task['revision']}"
             elif action in {"sync", "archive", "bulk-archive"}:
                 return await self._run_spec_transaction(action, fields, settings)
             elif action in {"context", "run"} and len(fields) >= 2:
@@ -3450,6 +3456,7 @@ class REPLCommandHandler:
             elif action == "help":
                 output = "\n".join([
                     "/spec board FRAMEWORK · Import open specification tasks into the conversation's Swarm board.",
+                    "/spec board-complete BOARD SHA256 --revision N · Complete a task from a settled reconciliation.",
                     *(f"/{workflow.names[0]} · {workflow.guidance}" for workflow in WORKFLOWS),
                 ])
             else:

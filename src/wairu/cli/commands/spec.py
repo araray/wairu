@@ -147,21 +147,50 @@ def spec_board_options(settings, *, framework, parent, item, task, board, source
                              source=source, depends=depends, preview=preview, expect_plan=expect_plan)
 
 
-def spec_board_in_session(fields, settings, parent):
+@app.command("board-complete")
+def board_complete_command(
+    ctx: typer.Context,
+    board: str,
+    digest: str = typer.Argument(..., metavar="RECONCILIATION_SHA256"),
+    parent: str | None = typer.Option(None, "--parent", help="Owning recorded conversation ID."),
+    revision: int = typer.Option(..., "--revision", min=1, help="Current board task revision."),
+) -> None:
+    """Complete an imported board task from a settled specification reconciliation."""
+    import sqlite3
+
+    try:
+        result = spec_board_complete_options(_settings(ctx), board=board, digest=digest, parent=parent,
+                                             revision=revision)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _error(exc, True)
+    typer.echo(emit_json(result))
+
+
+def spec_board_complete_options(settings, *, board, digest, parent, revision):
+    from wairu.sessions.journal import default_journal
+    from wairu.spec_board import complete_spec_board_task
+
+    if not parent:
+        raise SpecError("invalid_board", "Choose the owning conversation with --parent.")
+    return complete_spec_board_task(default_journal(), Path.cwd(), settings, board, parent, revision, digest)
+
+
+def spec_board_in_session(action, fields, settings, parent):
     from typer.main import get_command
 
-    parser = get_command(app).commands["board"]
+    parser = get_command(app).commands[action]
     try:
-        context = parser.make_context("/spec board", fields, help_option_names=[])
+        context = parser.make_context(f"/spec {action}", fields, help_option_names=[])
     except Exception as exc:
         # The parser can use either Click or Typer's vendored implementation.
         raise ValueError(str(exc)) from exc
     with context:
         options = dict(context.params)
     if options["parent"] not in (None, parent):
-        raise SpecError("invalid_board", "Use the current conversation for /spec board.")
+        raise SpecError("invalid_board", f"Use the current conversation for /spec {action}.")
     options["parent"] = parent
-    return spec_board_options(settings, **options)
+    operation = spec_board_options if action == "board" else spec_board_complete_options
+    return operation(settings, **options)
 
 
 @app.command("swarm")

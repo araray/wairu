@@ -163,12 +163,12 @@ def test_stock_workflow_resolves_and_renders_without_mutating(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_classic_and_avui_registry_share_spec_aliases(tmp_path, monkeypatch):
+async def test_classic_and_avui_registry_share_spec_commands(tmp_path, monkeypatch, capsys):
     write(tmp_path, ".specify/feature.json", '{"feature_directory":"specs/001-first"}\n')
     write(tmp_path, "specs/001-first/spec.md", "# Feature\n")
     monkeypatch.delenv("SPECIFY_FEATURE_DIRECTORY", raising=False)
     monkeypatch.chdir(tmp_path)
-    session = SimpleNamespace(_config={}, _chat=AsyncMock())
+    session = SimpleNamespace(_config={}, _chat=AsyncMock(), llmcore_session_id="owner")
     commands = REPLCommandHandler(session)
     assert any(name == "/speckit.plan" for name, _ in commands.registry.complete("/speckit.p"))
     await commands.handle("/speckit-plan Use local storage")
@@ -176,6 +176,21 @@ async def test_classic_and_avui_registry_share_spec_aliases(tmp_path, monkeypatc
     _, handoff = session._chat.await_args
     assert '"item": "specs/001-first"' in handoff["model_prompt"]
     assert "Use local storage" in handoff["model_prompt"]
+
+    digest = "8" * 64
+    board = "a" * 32
+    calls = []
+
+    def complete(settings, **options):
+        calls.append(options)
+        return {"board": board, "task": {"id": "T001", "revision": 2, "state": "completed"}}
+
+    monkeypatch.setattr("wairu.cli.commands.spec.spec_board_complete_options", complete)
+    await commands.handle(f"/spec board-complete {board} {digest} --revision 1 --parent other")
+    assert not calls and "Use the current conversation" in capsys.readouterr().out
+    await commands.handle(f"/spec board-complete {board} {digest} --revision 1")
+    assert calls == [{"board": board, "digest": digest, "parent": "owner", "revision": 1}]
+    assert "T001 completed" in capsys.readouterr().out
 
 
 def test_headless_spec_run_reuses_the_recorded_lite_entry(tmp_path, monkeypatch):

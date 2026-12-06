@@ -13272,6 +13272,20 @@ updates only the original task checkbox. Use `--landing SHA256` to select
 a particular settled landing. Repeat the same `--apply` after an interruption
 or to read the saved reconciliation receipt.
 
+If you imported that task into a Swarm board, close its ready board row
+using the settled reconciliation’s `sha256` and the current board task
+revision. Its dependents become ready when their other prerequisites pass.
+
+```sh
+wairu spec board-complete "$board" "$reconciliation_sha256" --parent "$conversation" --revision "$revision"
+```
+
+In the owning conversation, use `/spec board-complete BOARD SHA256 --revision N`.
+The command checks the original task and requirement excerpts against the
+approved delivery and verifies that the landed changes and checked row are
+still present. It preserves outstanding offers, claims, and submissions.
+Rerunning the same command returns the recorded decision.
+
 For artifact edits, Wairu's tool schema requires `expected_revision`. Copy
 the revision from a complete `read_file` result or from `read_file_lines`.
 Use `read_file_lines` for bounded ranges when the whole file exceeds the
