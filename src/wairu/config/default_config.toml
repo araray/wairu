@@ -472,6 +472,12 @@ git = true
 # -----------------------------------------------------------------------------
 # Lifecycle hooks (F3): user-configurable shell commands, disabled by default
 # -----------------------------------------------------------------------------
+[wairu.spec_workflows]
+enabled = true
+aliases = true
+max_file_bytes = 131072
+max_items = 256
+
 [wairu.hooks]
 # Each hook is a shell command string (run through the shell) or an argv list
 # (run directly). All hooks are optional; with no commands configured this

@@ -39,6 +39,7 @@ from wairu.cli.commands.jobs import jobs_app
 from wairu.cli.commands.model import model_app
 from wairu.cli.commands.persona import app as persona_app
 from wairu.cli.commands.session import app as session_app
+from wairu.cli.commands.spec import app as spec_app
 from wairu.cli.commands.swarm import app as swarm_app
 from wairu.cli.commands.turn import app as turn_app
 from wairu.cli.commands.workflow import app as workflow_app
@@ -105,6 +106,7 @@ app.add_typer(jobs_app, name="jobs")
 app.add_typer(model_app, name="model")
 app.add_typer(persona_app, name="persona")
 app.add_typer(session_app, name="session")
+app.add_typer(spec_app, name="spec")
 app.add_typer(swarm_app, name="swarm")
 app.add_typer(turn_app, name="turn")
 app.add_typer(workflow_app, name="workflow")
