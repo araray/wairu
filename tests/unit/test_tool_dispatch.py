@@ -730,7 +730,7 @@ class TestToolDispatcher:
         {"risk_level": "high"},
         {"parameters": {"mode": {"type": "string"}}},
     ])
-    async def test_recorded_approval_blocks_a_changed_native_policy(self, change):
+    async def test_recorded_approval_blocks_a_changed_native_policy(self, change, tmp_path):
         from types import SimpleNamespace
 
         from wairu.sessions.coding_receipts import UnsettledTurn
@@ -747,6 +747,7 @@ class TestToolDispatcher:
 
         receipts = SimpleNamespace(
             opened={"host_tool_validation": TOOL_POLICY_BINDING_POLICY},
+            workspace=str(tmp_path),
             approval=AsyncMock(),
             interactive=False,
             step_scoped=False,
