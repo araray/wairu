@@ -319,7 +319,7 @@ def _grouped_evidence_notes(options, grouped_refs):
     return tuple(notes)
 
 
-def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **options):
+def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, archive_notice=None, **options):
     """Bounded rendering for an interval no literal variant can render in full.
 
     Distinct user text stays exact, and complete native exchange groups are
@@ -397,12 +397,13 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **o
         return selected
 
     header_bytes += pointer_bytes
+    prefix_notes = (archive_notice,) if archive_notice else ()
     selected, note_bytes = set(), 0
     for _ in range(8):
         candidate = fit(byte_limit - header_bytes - note_bytes)
         grouped = [saved_command_refs[message.id] for message in sources
                    if message.id not in candidate and message.id in saved_command_refs]
-        notes = _grouped_evidence_notes(options, grouped)
+        notes = (*prefix_notes, *_grouped_evidence_notes(options, grouped))
         updated = sum(1 + len(note.encode()) for note in notes)
         if candidate == selected and updated == note_bytes:
             break
@@ -412,7 +413,7 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, **o
         selected, note_bytes = fit(byte_limit - header_bytes), 0
         grouped = [saved_command_refs[message.id] for message in sources
                    if message.id not in selected and message.id in saved_command_refs]
-        notes = _grouped_evidence_notes(options, grouped)
+        notes = (*prefix_notes, *_grouped_evidence_notes(options, grouped))
         note_bytes = sum(1 + len(note.encode()) for note in notes)
         candidate = fit(byte_limit - header_bytes - note_bytes)
         if all(message.id in candidate for message in sources if message.id in selected):
@@ -800,7 +801,7 @@ async def _model_proposal(
 
 async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
                             compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False,
-                            required_read_excerpts=None):
+                            required_read_excerpts=None, archive_worker_history=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
@@ -811,11 +812,26 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     excerpt_limits = {"head_chars": 160, "tail_chars": 256} if suffix else {}
     if compact_worker_reads:
         excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
-    literal, excerpts = await asyncio.to_thread(
-        _bounded_literal_extract, covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence,
-        worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history,
-        required_read_excerpts=required_read_excerpts, **excerpt_limits,
-    )
+    budget = MAX_HANDOFF_BYTES - len(suffix.encode())
+    try:
+        literal, excerpts = await asyncio.to_thread(
+            _bounded_literal_extract, covered, budget, worker_evidence=worker_evidence,
+            worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history,
+            required_read_excerpts=required_read_excerpts, **excerpt_limits,
+        )
+    except HandoffSizeExceeded:
+        if not archive_worker_history:
+            raise
+        # Render each retained worktree page independently so it cannot refer
+        # to a page whose native group was archived.
+        literal, excerpts = await asyncio.to_thread(
+            _archive_extract, covered, budget, worker_evidence=worker_evidence,
+            worktree_read_pages=worktree_read_pages, alias_repeated_user_text=coalesce_worktree_history,
+            required_read_excerpts=required_read_excerpts, exact_tool_feedback=frozenset(required_read_excerpts or ()),
+            archive_notice=("Older native exchanges remain in the saved conversation. Reopen workspace evidence "
+                            "with the assigned read tools and verify the current file revision."),
+            **excerpt_limits,
+        )
     literal += suffix
     estimate = await _local_estimate(covered, literal, images=len(images))
     body = {**review, "text": literal, "estimate": estimate}

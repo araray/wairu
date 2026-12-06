@@ -381,6 +381,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             coalesce_worktree_history=(exact_pages is not None and
                                       policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY),
             required_read_excerpts=protected_reads,
+            archive_worker_history=exact_pages is not None and policy.get("worktree_archive_overflow", False),
         )
     except JournalConflict:
         raise

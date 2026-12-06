@@ -54,6 +54,12 @@ def _base_policy(settings):
         raise ValueError("Worker context retries use the recorded route and a literal history cut")
     if policy and policy["auto"] == "model" and not policy.get("summary_budget"):
         raise ValueError("Swarm model compaction needs an explicit summary budget")
+    if "worktree_archive_overflow" in settings:
+        archive = settings["worktree_archive_overflow"]
+        if type(archive) is not bool or policy is None or policy["auto"] != "literal":
+            raise ValueError("worktree_archive_overflow requires literal Swarm compaction and a boolean")
+        if archive:
+            policy["worktree_archive_overflow"] = True
     return policy
 
 
@@ -63,6 +69,8 @@ def worker_compaction_policy(settings):
         return None
     if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
+    if policy["auto"] == "literal" and settings.get("worktree_archive_overflow", True):
+        policy["worktree_archive_overflow"] = True
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 

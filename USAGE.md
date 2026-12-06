@@ -3472,6 +3472,12 @@ The handoff into the next iteration also carries exact numbered pages from
 the writable worker's owned files. In model mode Wairu attaches those pages
 after rendering the summary so the next edit can use their saved revisions.
 
+If a literal worktree handoff exceeds its byte limit, Wairu keeps distinct
+user instructions, required read evidence and as many recent complete
+exchanges as fit. Older groups stay in the saved conversation. Set
+`worktree_archive_overflow = false` in a literal `[wairu.swarm_compaction]`
+policy to keep the original history when the full handoff exceeds the limit.
+
 Both handoff modes keep previously delivered peer observations as attributed
 historical evidence. For newly recorded guarded deliveries, `wairu swarm
 timeline BATCH` and `/swarm lineage WORKER` list original inbox receipt numbers,

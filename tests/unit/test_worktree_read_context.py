@@ -5,7 +5,7 @@ import pytest
 from llmcore.context.history_handoff import HistoryHandoff, history_handoff_digest
 from llmcore.models import ChatSession, Message, Role
 
-from wairu.sessions.coding_handoff import _literal_extract
+from wairu.sessions.coding_handoff import HandoffSizeExceeded, _literal_extract, _literal_proposal
 from wairu.sessions.headless_compaction import _prepare_cut, valid_rolling_cut, worker_rolling_policy
 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy, worker_compaction_policy
 from wairu.sessions.swarm_worktrees import WorkerCheckout
@@ -86,6 +86,47 @@ def test_coalescing_retains_occurrences_and_only_references_identical_rows():
               "disjoint": page(5, ["fifth"])}
     retained, references = coalesce_worktree_read_pages({"narrow": narrow, "wide": wide, **others})
     assert retained == {"wide": wide, **others} and references == {"narrow": "wide"}
+
+
+@pytest.mark.asyncio
+async def test_worker_handoff_archives_complete_groups_when_owned_pages_exceed_the_cap():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    instruction = Message(role=Role.USER, content="Preserve the refusal receipt and scope.")
+    messages = [instruction]
+    pages = {}
+    for number in range(4):
+        call = f"read-{number}"
+        page = {"path": f"/repo/file-{number}.txt", "revision": "sha256:" + "a" * 64,
+                "offset": 1, "total_lines": 1, "truncated": False, "lines": [f"1|{str(number) * 24000}"]}
+        response = Message(role=Role.TOOL, content=json.dumps(page), tool_call_id=call)
+        messages.extend((Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "type": "function", "id": call, "function": {"name": "read_file_lines", "arguments": "{}"},
+        }]), response))
+        pages[response.id] = page
+
+    review = {"source_ids": [message.id for message in messages], "source_digest": history_handoff_digest(messages)}
+    session = ChatSession(name="writer with long history", messages=messages)
+    options = dict(worker_evidence=True, compact_worker_reads=True, worktree_read_pages=pages,
+                   coalesce_worktree_history=True)
+    with pytest.raises(HandoffSizeExceeded):
+        await _literal_proposal(session, messages, review, **options)
+    body, quotes = await _literal_proposal(session, messages, review, archive_worker_history=True, **options)
+    assert len(body["text"].encode()) <= MAX_HANDOFF_BYTES
+    assert "Older native exchanges remain in the saved conversation." in body["text"]
+    assert body["source_ids"] == review["source_ids"]
+    assert quotes[0] == {"source": instruction.id, "role": "user", "text": instruction.content}
+    retained = [quote for quote in quotes if "numbered_read" in quote]
+    assert 0 < len(retained) < len(pages)
+    assert retained[-1]["numbered_read"] == pages[messages[-1].id]
+    assert {quote["result_for"] for quote in retained} == {
+        call["id"] for quote in quotes for call in quote.get("calls", ())
+    }
+    policy = worker_compaction_policy({"auto": "literal"})
+    assert validate_worker_compaction_policy(policy)["worktree_archive_overflow"] is True
+    assert "worktree_archive_overflow" not in worker_compaction_policy({
+        "auto": "literal", "worktree_archive_overflow": False,
+    })
 
 
 @pytest.mark.asyncio
