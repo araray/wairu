@@ -7978,12 +7978,18 @@ class ToolDispatcher:
             result = self._with_shell_outputs({"success": True, "result": payload})
             result = {"tool_name": "run_command", "call_id": call_id, **result}
             recover_command = cwd is not None and shell_receipt_allowed(self._llmcore, arguments["command"], result)
+            task_digest = None
+            if workspace_matches and (item := receipts.opened.get("spec_workflow_scope", {}).get("verification_item")):
+                from wairu.spec_verification import observe_verified_tasks
+
+                task_digest = await asyncio.to_thread(observe_verified_tasks, Path(receipts.workspace), item)
             await receipts.add_call(
                 "tool.result", step, call_id,
                 result=result, executed=True,
                 pending=None, shell_completion=receipts.effect_sequences[key],
                 **({"resource_usage": resource_usage} if resource_usage is not None else {}),
                 **({"local_shell_workspace": str(cwd)} if recover_command else {}),
+                **({"spec_tasks_sha256": task_digest} if task_digest is not None else {}),
             )
 
         eligible = (

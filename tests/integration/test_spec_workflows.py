@@ -1,5 +1,6 @@
 """Exercise a spec workflow through the installed Lite turn and its journal."""
 
+import hashlib
 import json
 import shlex
 import sys
@@ -73,8 +74,12 @@ def test_headless_spec_authoring_fences_edits_and_can_reopen(tmp_path, framework
         assert len(model.requests) == total
 
 
-@pytest.mark.parametrize("framework,action", [("openspec", "apply"), ("speckit", "implement")])
-def test_implementation_can_run_only_its_explicit_verifier(tmp_path, framework, action):
+@pytest.mark.parametrize("framework,action,exit_code", [
+    ("openspec", "apply", 0), ("speckit", "implement", 0), ("openspec", "apply", 1),
+])
+def test_implementation_can_run_only_its_explicit_verifier(tmp_path, monkeypatch, framework, action, exit_code):
+    from wairu.specflow import SpecSettings, display_status, inspect_item, status
+
     project = tmp_path / "project"
     project.mkdir()
     if framework == "openspec":
@@ -87,9 +92,12 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, framework, 
         (project / ".specify").mkdir()
         (project / ".specify/feature.json").write_text('{"feature_directory":"specs/001-workflow-check"}')
         (item / "spec.md").write_text("# Feature\n")
-    (item / "tasks.md").write_text("- [ ] Run verification.\n")
+    tasks = item / "tasks.md"
+    tasks.write_text("- [x] Run verification.\n")
+    revision = hashlib.sha256(tasks.read_bytes()).hexdigest()
     (project / "verify.py").write_text(
         "from pathlib import Path\nwith Path('verified').open('a') as f:\n    f.write('checked\\n')\n"
+        f"raise SystemExit({exit_code})\n"
     )
     command = f"{shlex.quote(sys.executable)} -B verify.py"
 
@@ -102,8 +110,8 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, framework, 
         def answer(self, body):
             messages = body["messages"]
             if pair := fixture.native_feedback(messages, "verification"):
-                assert "Exit code: 0" in pair[-1][1], pair
-                return "The project verifier passed."
+                assert f"Exit code: {exit_code}" in pair[-1][1], pair
+                return "Verification ran."
             schema = next(tool["function"]["parameters"] for tool in body.get("tools", ())
                           if tool["function"]["name"] == "run_command")
             assert schema["properties"]["command"]["enum"] == [command]
@@ -123,11 +131,12 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, framework, 
                   "--provider", "deepseek", "--model", fixture.MODEL, "--allow-tool", "run_command",
                   "--require-check", command, "--check-timeout", "5", "--json"]
         code, expired, output, error = fixture.invoke(cli, launch, env, project, 45)
-        assert code == 0 and not expired and not model.failures, (output, error, model.failures)
+        assert code == (9 if exit_code else 0) and not expired and not model.failures, (output, error, model.failures)
         result = json.loads(output)
-        assert result["required_check"]["status"] == "passed"
+        verdict = "failed" if exit_code else "passed"
+        assert result["required_check"]["status"] == verdict
         assert result["required_check"]["verifier_only_run_command"] is True
-        assert result["response"] == "The project verifier passed."
+        assert result["response"] == "Verification ran."
         assert not (project / "forbidden").exists()
         assert (project / "verified").read_text() == "checked\n"
 
@@ -136,11 +145,36 @@ def test_implementation_can_run_only_its_explicit_verifier(tmp_path, framework, 
         assert events[0]["body"]["spec_workflow_scope"]["required_check"] == command
         assert "check_after_rounds" not in events[0]["body"]
         assert any(event["body"].get("tool_rejection", {}).get("repair") for event in events)
+        [observation] = [event for event in events if "spec_tasks_sha256" in event["body"]]
+        assert observation["seq"] == result["required_check"]["result_sequence"]
+        assert observation["body"]["spec_tasks_sha256"] == revision
+
+        code, expired, output, error = fixture.invoke(
+            cli, [*flags[:2], "spec", "status", "--framework", framework, "--json"], env, project, 30,
+        )
+        assert code == 0 and not expired, (output, error)
+        [project_status] = json.loads(output)["projects"]
+        [item_status] = project_status["items"]
+        assert item_status["tasks"]["completed"] == 1
+        assert item_status["verification"] == {
+            **result["required_check"], "turn_id": result["turn_id"], "tasks_revision": "matched",
+            "tasks_sha256": revision, "checked_tasks_unverified": bool(exit_code),
+        }
+        assert f"Last verifier · {verdict}" in display_status({"projects": [project_status]})
+
         total = len(model.requests)
         resumed = [*flags[:2], "--resume-turn", result["turn_id"], "--engine", "lite", "--provider", "deepseek",
                    "--model", fixture.MODEL, "--allowed-tools", "run_command", "--output-format", "json"]
         code, expired, output, error = fixture.invoke(cli, resumed, env, project, 45)
-        assert code == 0 and not expired and not model.failures, (output, error, model.failures)
+        assert code == (9 if exit_code else 0) and not expired and not model.failures, (output, error, model.failures)
         assert json.loads(output)["required_check"] == result["required_check"]
         assert len(model.requests) == total
         assert (project / "verified").read_text() == "checked\n"
+
+        monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+        tasks.write_text("- [x] A different change to the checked task.\n")
+        show = inspect_item(project, SpecSettings(), framework, item.name)
+        assert show["items"][0]["verification"]["tasks_revision"] == "changed"
+        terminal = display_status(status(project, SpecSettings(), framework))
+        assert "tasks.md changed after the recorded check" in terminal
+        assert "Checked tasks lack a passing receipt" in terminal

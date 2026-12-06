@@ -36,7 +36,7 @@ def scope_for_admission(admission: dict) -> dict:
 
 
 def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | None = None) -> None:
-    if (not isinstance(scope, dict) or scope.keys() - {"required_check"} != _SCOPE_FIELDS
+    if (not isinstance(scope, dict) or scope.keys() - {"required_check", "verification_item"} != _SCOPE_FIELDS
             or type(scope["version"]) is not int or scope["version"] != 1
             or not isinstance(scope["root"], str) or not Path(scope["root"]).is_absolute()):
         raise ValueError("Invalid recorded spec workflow scope.")
@@ -58,6 +58,11 @@ def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | N
                 or opening.get("verifier_only_run_command") is not True
                 or _CHECKPOINT_FIELDS & opening.keys()):
             raise ValueError("The recorded spec workflow verifier must match the sole reserved project check.")
+    if "verification_item" in scope:
+        from wairu.spec_verification import valid_verification_item
+
+        if "required_check" not in scope or not valid_verification_item(scope["verification_item"]):
+            raise ValueError("The recorded verifier needs a valid spec workflow item.")
 
 
 def scoped_spec_turn(function):

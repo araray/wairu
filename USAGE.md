@@ -12986,6 +12986,12 @@ uses it to determine whether the implementation was verified. Resume with
 `wairu --resume-turn TURN_ID` from the root and reuse the original route and
 approval options.
 
+`wairu spec status`, `wairu spec show`, and their `/spec` equivalents show the
+latest recorded verification for each change or feature. A checked box can still
+lack a passing receipt for the current `tasks.md` revision. The status shows the
+recorded exit and turn ID. JSON also includes the result receipt and whether the
+task file matches the bytes Wairu observed when the verifier finished.
+
 OpenSpec 2.3.0 can optionally validate and merge the same stock artifacts
 through Wairu. Point `--upstream` to the installed executable or use the
 configured shell PATH for sync and archive.

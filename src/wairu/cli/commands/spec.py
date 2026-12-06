@@ -222,11 +222,14 @@ def run(ctx: typer.Context, framework: str, action: str, request: str = typer.Ar
                 raise SpecError("invalid_check", "--require-check is available for OpenSpec apply and Spec Kit implement.")
             if not valid_check_command(require_check):
                 raise SpecError("invalid_check", "--require-check needs a nonempty command of at most 8192 characters.")
-        admission = prepare(Path.cwd(), _settings(ctx), workflow, request, selector=item)
+        cwd, settings = Path.cwd(), _settings(ctx)
+        admission = prepare(cwd, settings, workflow, request, selector=item)
         if require_check is not None:
-            if Path.cwd().resolve() != Path(admission["root"]):
+            if cwd.resolve() != Path(admission["root"]):
                 raise SpecError("invalid_check", "Start a workflow with --require-check from its project root.")
-            admission["scope"]["required_check"] = require_check
+            admission["scope"].update(required_check=require_check, verification_item={
+                "framework": workflow.framework, "path": admission["item"], "max_task_bytes": settings.max_file_bytes,
+            })
         prompt = workflow_prompt(workflow, admission)
     except (SpecError, OSError, ValueError) as exc:
         _error(exc, json_output)

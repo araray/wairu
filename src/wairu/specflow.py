@@ -268,6 +268,8 @@ def resolve_project(cwd: Path, settings: SpecSettings, framework: str) -> SpecPr
 
 def status(cwd: Path, settings: SpecSettings, framework: str | None = None, *,
            archived: bool = False, include_items: bool = True) -> dict:
+    from wairu.spec_verification import attach_verifications
+
     projects = []
     for project in discover(cwd, settings, framework):
         row = {"framework": project.framework, "root": str(project.root), "issues": [], "items": [],
@@ -288,16 +290,23 @@ def status(cwd: Path, settings: SpecSettings, framework: str | None = None, *,
                             row["issues"].append(exc.record())
         except SpecError as exc:
             row["issues"].append(exc.record())
+        if include_items and not archived:
+            attach_verifications(row)
         projects.append(row)
     return {"schema": "wairu.spec.status/v1", "projects": projects}
 
 
 def inspect_item(cwd: Path, settings: SpecSettings, framework: str, selector: str | None, *,
                  archived: bool = False) -> dict:
+    from wairu.spec_verification import attach_verifications
+
     project = resolve_project(cwd, settings, framework)
     path = project.select_item(selector, archived=archived)
-    return {"schema": "wairu.spec.item/v1", "framework": framework, "root": str(project.root),
-            "active_item": path.as_posix(), "items": [project.inventory(path)]}
+    result = {"schema": "wairu.spec.item/v1", "framework": framework, "root": str(project.root),
+              "active_item": path.as_posix(), "items": [project.inventory(path)]}
+    if not archived:
+        attach_verifications(result)
+    return result
 
 
 def initialize(cwd: Path, settings: SpecSettings, framework: str) -> dict:
@@ -326,6 +335,8 @@ def emit_json(data: dict) -> str:
 
 
 def display_status(snapshot: dict) -> str:
+    from wairu.sessions.required_check import required_check_summary
+
     lines = []
     for project in snapshot["projects"]:
         lines.append(f"{project['framework']} · {project['root']}")
@@ -337,6 +348,12 @@ def display_status(snapshot: dict) -> str:
             tasks = item["tasks"]
             detail = f" · {tasks['completed']}/{tasks['total']} tasks" if tasks else ""
             lines.append(f"  {item['id']}{detail}")
+            if check := item.get("verification"):
+                lines.append(f"    Last verifier · {required_check_summary(check)} · turn {check['turn_id']}")
+                if check.get("tasks_revision") == "changed":
+                    lines.append("    tasks.md changed after the recorded check.")
+                if check.get("checked_tasks_unverified"):
+                    lines.append("    Checked tasks lack a passing receipt for this tasks.md revision.")
             lines.extend(f"    {artifact['path']}" for artifact in item["artifacts"])
             lines.extend(f"    {issue['code']} · {issue.get('message', issue.get('path', ''))}" for issue in item["issues"])
             if item["unsupported"]:
