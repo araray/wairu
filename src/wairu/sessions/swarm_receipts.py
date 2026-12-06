@@ -207,6 +207,10 @@ class SwarmReceipts(JournalWriter):
                 from wairu.sessions.tower_missions import require_launch_admission
 
                 require_launch_admission(db, self.id, body["operator_submission"])
+            if kind == "batch.opened" and (binding := body.get("operator_submission", {}).get("spec_board")):
+                from wairu.spec_board import require_spec_board_launch
+
+                require_spec_board_launch(db, self.workspace, binding, body, worktrees)
             if kind == "batch.resumed" or (kind == "batch.closed" and body.get("coding_result") is not None):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
@@ -998,6 +1002,7 @@ def read_swarm(
             journal, workspace, opened["session_id"], opened["peer_group"]
         )} if "peer_group" in opened else {}),
         **({"task_board": board} if board is not None else {}),
+        **({"spec_board": operator["spec_board"]} if operator and "spec_board" in operator else {}),
         "batch_id": batch,
         "session_id": opened["session_id"],
         "description": opened["description"],

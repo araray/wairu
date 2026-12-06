@@ -53,6 +53,42 @@ def test_spec_board_publishes_the_new_board_and_graph_atomically(tmp_path, monke
     assert not import_spec_board(*args, depends=["T002=T001"])["published"]
 
 
+def test_board_swarm_pins_requirements_and_rechecks_tasks_at_admission(tmp_path):
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_tasks import update_task
+    from wairu.spec_board import import_spec_board, require_spec_board_launch
+    from wairu.spec_swarm import prepare_spec_swarm
+
+    root = tmp_path / "project"
+    artifact = "specs/001-stock/spec.md"
+    write(root, ".specify/feature.json", '{"feature_directory":"specs/001-stock"}')
+    write(root, artifact, "Pinned requirement.\n")
+    write(root, "specs/001-stock/tasks.md", "- [ ] T001 Read.\n- [ ] T002 Report.\n")
+    settings = SpecSettings()
+    journal = SessionJournal(tmp_path / "journal")
+    report = import_spec_board(journal, root, settings, "speckit", None, "owner", [],
+                               source=[f"T001={artifact}:1-1"], depends=["T002=T001"])
+    board_args = {"board": report["board"], "parent": "owner", "journal": journal}
+    write(root, artifact, "New requirement.\n")
+    prepare_args = (root, settings, "speckit", None)
+    plan = prepare_spec_swarm(*prepare_args, ["T001"], **board_args)
+    assert "Pinned requirement." in plan["manifest"]["items"][0]
+    assert "New requirement." not in plan["manifest"]["items"][0]
+    with pytest.raises(SpecError, match="differs from the board"):
+        prepare_spec_swarm(*prepare_args, ["T001"], **board_args, worktree=["T001=assignment"])
+    with pytest.raises(SpecError, match="ready and unclaimed"):
+        prepare_spec_swarm(*prepare_args, ["T002"], **board_args)
+
+    def verify_admission():
+        with journal.transaction(write=True) as db:
+            require_spec_board_launch(db, str(root), plan["board"], plan["manifest"], ())
+
+    verify_admission()
+    update_task(journal, str(root), "owner", report["board"], "T001", 1, "dependencies", depends=[])
+    with pytest.raises(SpecError, match="revision changed"):
+        verify_admission()
+
+
 def test_verifier_fingerprint_fails_closed_on_excess_or_linked_inputs(tmp_path):
     root = tmp_path / "project"
     task_path = "openspec/changes/example/tasks.md"

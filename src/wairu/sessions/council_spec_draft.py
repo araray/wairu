@@ -94,6 +94,7 @@ def read_spec_draft(selector: str, *, journal, workspace):
             ):
                 raise ValueError("The saved writer result does not match its draft verifier.")
             packet, assignment_sha256 = _task_assignment(opening, member)
+            board = opening.get("operator_submission", {}).get("spec_board")
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded swarm journal in this workspace.") from None
 
@@ -106,6 +107,7 @@ def read_spec_draft(selector: str, *, journal, workspace):
             "member": member, "generation": generation, "receipt": receipt,
             "worktree": binding["assignment"], "base": base, "head": head,
             "assignment": packet, "assignment_sha256": assignment_sha256, "verification": verdict,
+            **({"board": {"id": board["id"], **board["tasks"][member - 1]}} if board else {}),
         },
     }, opening.get("budget_id")
 

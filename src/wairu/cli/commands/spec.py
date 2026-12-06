@@ -198,6 +198,8 @@ def spec_swarm(
     ctx: typer.Context,
     framework: str,
     item: str | None = typer.Option(None, "--item"),
+    board: str | None = typer.Option(None, "--board", help="Use the exact task packets saved on this Swarm board."),
+    parent: str | None = typer.Option(None, "--parent", help="The board's owning conversation ID."),
     task: list[str] = typer.Option(..., "--task", help="Assign one stock task ID. Repeat for more workers."),
     source: list[str] = typer.Option([], "--source", metavar="TASK=PATH:FIRST-LAST",
                                     help="Attach an exact line range from the selected spec item."),
@@ -219,14 +221,16 @@ def spec_swarm(
     """Assign revision-pinned OpenSpec or Spec Kit tasks to native Swarm workers."""
     import sqlite3
 
+    from wairu.sessions.journal import default_journal
     from wairu.spec_swarm import prepare_spec_swarm
 
     try:
         if not preview and model is None:
             raise SpecError("invalid_assignment", "Choose an explicit --model INSTANCE:MODEL for the swarm.")
+        journal = default_journal() if board is not None or not preview else None
         plan = prepare_spec_swarm(Path.cwd(), _settings(ctx), framework, item, task, source=source,
                                   worktree=worktree, draft_check=draft_check, model=model, role=role,
-                                  budget=budget, member_timeout=member_timeout)
+                                  budget=budget, member_timeout=member_timeout, board=board, parent=parent, journal=journal)
         if expect_plan is not None and plan["sha256"] != expect_plan:
             raise SpecError("plan_changed", "The assignments changed. Preview the current spec swarm plan.")
         if preview:
@@ -234,10 +238,13 @@ def spec_swarm(
             return
 
         from wairu.cli.commands.swarm import _submit_operator
-        from wairu.sessions.journal import default_journal
+        from wairu.sessions.swarm_submissions import OperatorSubmission
 
-        report = _submit_operator(ctx, default_journal(), plan["root"], plan["manifest"], plan.get("budget"), request_id,
-                                  trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
+        binding = plan.get("board")
+        submission = (OperatorSubmission.bind(plan["root"], request_id, plan["manifest"], plan.get("budget"),
+                                              spec_board=binding) if binding else None)
+        report = _submit_operator(ctx, journal, plan["root"], plan["manifest"], plan.get("budget"), request_id,
+                                  submission=submission, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
         typer.echo(emit_json({**report, "spec_plan_sha256": plan["sha256"], "spec_tasks": plan["tasks"]}))
     except (SpecError, ValueError, OSError, sqlite3.Error) as exc:
         _error(exc, True)

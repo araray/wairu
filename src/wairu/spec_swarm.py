@@ -100,25 +100,54 @@ def prepare_spec_tasks(cwd, settings, framework, item, task_ids, *, source, limi
     } for key in task_ids]
 
 
+def spec_task_prompt(packet, *, writer):
+    instruction = ("Implement this task within your granted worktree. Preserve the spec and checklist. "
+                   "Report your edits and verification evidence."
+                   if writer else
+                   "Review this task and identify implementation or verification needs. Report findings without editing.")
+    return instruction + SPEC_TASK_PREAMBLE + json.dumps(packet, ensure_ascii=True, indent=2, sort_keys=True)
+
+
+def _check_board_writer_sources(root, settings, framework, packets, writers):
+    selected = {packet["task"]["id"]: packet for packet in packets if packet["task"]["id"] in writers}
+    item = packets[0]["item"]
+    selector = Path(item).name if framework == "openspec" else item
+    options = [f"{key}={source['path']}:{source['first']}-{source['last']}"
+               for key, packet in selected.items() for source in packet["sources"]]
+    _, current = prepare_spec_tasks(root, settings, framework, selector, list(selected), source=options,
+                                    limit=len(selected))
+    for packet in current:
+        task = packet["task"]
+        original = selected[task["id"]]
+        if (packet["sources"] != original["sources"] or task["checked"]
+                or any(task[field] != original["task"][field] for field in ("label", "path"))):
+            raise SpecError("source_changed", f"The current task or requirement evidence for {task['id']} differs from the board.")
+
+
 def prepare_spec_swarm(cwd, settings, framework, item, task_ids, *, source=(), worktree=(), draft_check=(), role=None,
-                       model=None, budget=None, member_timeout=None) -> dict:
+                       model=None, budget=None, member_timeout=None, board=None, parent=None, journal=None) -> dict:
     from wairu.plugins.swarm import MAX_MEMBERS
     from wairu.sessions.swarm_submissions import validate_submission
 
-    root, packets = prepare_spec_tasks(cwd, settings, framework, item, task_ids, source=source, limit=MAX_MEMBERS)
+    binding = None
+    if board is not None:
+        from wairu.spec_board import read_board_assignments
+
+        if not parent or source or item is not None:
+            raise SpecError("invalid_assignment", "Use --parent with --board. The board supplies the item and sources.")
+        root = cwd.resolve()
+        packets, binding = read_board_assignments(journal, str(root), parent, board, framework, task_ids, MAX_MEMBERS)
+    else:
+        if parent is not None:
+            raise SpecError("invalid_assignment", "Use --parent with --board.")
+        root, packets = prepare_spec_tasks(cwd, settings, framework, item, task_ids, source=source, limit=MAX_MEMBERS)
     writers = _task_options(worktree, task_ids, "--worktree")
     checkpoints = _task_options(draft_check, writers, "--draft-check")
     if any(packet["task"]["checked"] and packet["task"]["id"] in writers for packet in packets):
         raise SpecError("invalid_assignment", "Choose open tasks for writers. Checked tasks can be reviewed.")
-    assignments = []
-    for data in packets:
-        key = data["task"]["id"]
-        verb = ("Implement this task within your granted worktree. Preserve the spec and checklist. "
-                "Report your edits and verification evidence."
-                if key in writers else
-                "Review this task and identify implementation or verification needs. Report findings without editing.")
-        assignments.append(verb + SPEC_TASK_PREAMBLE
-                           + json.dumps(data, ensure_ascii=True, indent=2, sort_keys=True))
+    if binding and writers:
+        _check_board_writer_sources(root, settings, framework, packets, writers)
+    assignments = [spec_task_prompt(packet, writer=packet["task"]["id"] in writers) for packet in packets]
     lengths = [len(value.encode("utf-8")) for value in assignments]
     if max(lengths) > settings.swarm_assignment_max_bytes or sum(lengths) > settings.swarm_total_max_bytes:
         raise SpecError("assignment_limit", "Select smaller source ranges or submit fewer assignments.")
@@ -132,5 +161,6 @@ def prepare_spec_swarm(cwd, settings, framework, item, task_ids, *, source=(), w
         **({"member_draft_checks": [checkpoints.get(key) for key in task_ids]} if checkpoints else {}),
     }, member_timeout=member_timeout)
     plan = {"schema": "wairu.spec.swarm/v1", "root": str(root), "tasks": task_ids, "manifest": manifest,
+            **({"board": binding} if binding else {}),
             **({"budget": budget} if budget is not None else {})}
     return {**plan, "sha256": contract_digest(plan)}

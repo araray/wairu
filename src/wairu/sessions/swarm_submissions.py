@@ -327,6 +327,7 @@ class OperatorSubmission:
     legacy_review_sha256: str | None = None
     member_draft_checks: list[str | None] | None = None
     check_base: bool = False
+    spec_board: dict | None = None
 
     @property
     def verification_run(self):
@@ -334,7 +335,8 @@ class OperatorSubmission:
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
-             continued_worktrees=(), verification=None, recheck=False, draft_failure=None, member_verifications=None):
+             continued_worktrees=(), verification=None, recheck=False, draft_failure=None, member_verifications=None,
+             spec_board=None):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
@@ -345,6 +347,8 @@ class OperatorSubmission:
             request.update(readers=readers, destinations=destinations)
         if source_pins is not None:
             request["source_pins"] = source_pins
+        if spec_board is not None:
+            request["spec_board"] = spec_board
         worktrees = (*continued_worktrees, *(value for value in args.get("member_worktrees", ()) if value is not None))
         if worktrees:
             if len(worktrees) != len(set(worktrees)) or readers is not None or "preset" in args:
@@ -381,7 +385,7 @@ class OperatorSubmission:
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
                    member_verifications=member_verifications, review_commits=review_commits,
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
-                   check_base=args.get("check_base") is True)
+                   check_base=args.get("check_base") is True, spec_board=spec_board)
 
     def record(self):
         if self.tower_plan is not None:
@@ -391,6 +395,8 @@ class OperatorSubmission:
             options["requires_reads"] = True
         if self.requires_findings:
             options["requires_findings"] = True
+        if self.spec_board is not None:
+            options["spec_board"] = self.spec_board
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
@@ -494,7 +500,7 @@ def operator_admission(body, workspace):
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
             or marker.keys() - {"source_pins", "key_destination", "requires_reads", "requires_findings", "verification",
                                 "recheck", "draft_failure",
-                                "member_verifications"} !=
+                                "member_verifications", "spec_board"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
@@ -503,6 +509,12 @@ def operator_admission(body, workspace):
                                                "task_board", "wake_request", "nested_reviewers"))
             or ("member_worktrees" in body) != (marker["version"] == 4)):
         raise ValueError("Invalid operator swarm admission")
+    if "spec_board" in marker:
+        from wairu.spec_board import validate_board_launch
+
+        if marker["version"] not in (1, 4) or "continuations" in body:
+            raise ValueError("A specification board launch requires fresh operator assignments")
+        validate_board_launch(marker["spec_board"], len(body["items"]))
     if "member_required_reads" in body or "requires_reads" in marker:
         if marker.get("requires_reads") is not True:
             raise ValueError("Required reads need an operator submission")

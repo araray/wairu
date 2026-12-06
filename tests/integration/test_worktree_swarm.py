@@ -467,8 +467,9 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         assignment = run("worktree", "create", str(writer), "--target", "main", "--owns", "source.txt",
                          "--verifier-profile", str(profile))["assignment"]
         roster = run("spec", "swarm", "speckit", "--task", "T001", "--model", f"deepseek:{fixture.MODEL}",
-                     "--source", "T001=specs/001-source/spec.md:2-2", "--worktree", f"T001={assignment}",
+                     "--board", board, "--parent", "operator", "--worktree", f"T001={assignment}",
                      "--draft-check", "T001=candidate")
+        assert roster["spec_board"]["tasks"][0]["revision"] == 1
         assert len(script.requests) == 3
         args = ("council", "run", "--spec-draft", f"{roster['batch_id']}/1@1",
                 "--seat", f"reader=deepseek:{fixture.MODEL}", "--seat", f"checker=deepseek:{fixture.MODEL}",
@@ -476,6 +477,7 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         preview = run(*args, "--preview-roster")
         info = preview["evidence_preview"]["swarm"]["draft"]
         assert info["task_id"] == "T001" and "diff" not in info and "assignment" not in info
+        assert info["board"] == {"id": board, **roster["spec_board"]["tasks"][0]}
         assert len(script.requests) == 3
 
         original_spec = (spec / "spec.md").read_bytes()

@@ -13243,6 +13243,20 @@ Use `--preview` to inspect the exact assignment text locally and
 `--request-id` reopens the original batch when the plan matches.
 Use `wairu swarm assignment BATCH MEMBER` to inspect what each worker received.
 
+If the tasks are already on a Swarm board, use the saved assignments
+directly. The board supplies the item and exact requirement excerpts.
+
+```sh
+wairu spec swarm speckit --board "$board" --parent "$conversation" \
+  --task T001 --model lan-qwen4:qwen4 --preview
+```
+
+The selection must contain ready, unclaimed tasks from one item. Add
+`--worktree` and `--draft-check` for a writer. The launch rechecks the
+selected board revisions and writers require current matching specs.
+The worker receives the saved excerpts in its opening assignment. The
+batch is available under `wairu swarm status BATCH` after the board advances.
+
 Review a verified writer draft with Council before integrating it.
 
 ```sh
