@@ -598,6 +598,7 @@ class CodingReceipts(JournalWriter):
         self.checkpoint_allocations: dict[int, dict[str, int]] = {}
         self.check_finish: dict[str, int] | None = None
         self.opened: dict[str, Any] = {}
+        self.participant_steps: dict[int, list[dict]] = {}
         self.headless_prompt: dict[str, Any] | None = None
         self.headless_prompt_sequence: int | None = None
         self.program_admission: dict[str, Any] | None = None
@@ -677,9 +678,10 @@ class CodingReceipts(JournalWriter):
             if "participant_guidance" in body:
                 from wairu.sessions.participant_guidance import validate_participant_guidance
 
-                if (self.stream_category != "coding" or not self.parent or
-                        {"spec_workflow_scope", "swarm_scope", "private_council_scope", "program_profile",
-                         "task_policy", "required_check"} & body.keys()):
+                if (self.stream_category != "coding" or not body.get("parent_session")
+                        or body.get("version") not in _INTERACTIVE_VERSIONS
+                        or {"spec_workflow_scope", "swarm_scope", "private_council_scope", "program_profile",
+                            "task_policy", "required_check"} & body.keys()):
                     raise ValueError("Participant guidance requires a recorded read-only conversation turn.")
                 validate_participant_guidance(body["participant_guidance"])
             if "headless_local_stall" in body and (
@@ -1443,6 +1445,22 @@ class CodingReceipts(JournalWriter):
                 self.steering_steps[step] = steering
             elif "steering" in body:
                 raise ValueError("Steering is unavailable for this turn profile")
+            if limits := self.opened.get("participant_guidance", {}).get("live"):
+                from wairu.sessions.participant_guidance import render_participant_guidance, validate_reply_inputs
+
+                current = body.get("participant_input")
+                validate_reply_inputs(current)
+                if step in self.participant_steps and current != self.participant_steps[step]:
+                    raise ValueError("A replay changed its recorded participant input")
+                messages = [item for number, rows in self.participant_steps.items() if number != step for item in rows]
+                messages.extend(current)
+                validate_reply_inputs(messages)
+                if (len(messages) > limits["max_replies"] or
+                        messages and len(render_participant_guidance({"replies": messages}).encode()) > limits["max_bytes"]):
+                    raise ValueError("Recorded participant input exceeds the admitted limit")
+                self.participant_steps[step] = current
+            elif "participant_input" in body:
+                raise ValueError("Live participant input is unavailable for this turn")
             if self.pool_name and self.pool is None:
                 raise ValueError("The guarded pool must be admitted before dispatch")
             retry = self.pending_provider_retry
@@ -4445,6 +4463,11 @@ class CodingReceipts(JournalWriter):
                     {"step": step, "commands": [item["command_id"] for item in messages]}
                     for step, messages in self.steering_steps.items() if messages
                 ]} if self.steering_enabled else {}),
+                **({"participant_deliveries": [
+                    {"step": step, "state": "delivered" if step in self.steps else "admitted",
+                     "replies": [item["request_id"] for item in messages]}
+                    for step, messages in self.participant_steps.items() if messages
+                ]} if self.opened.get("participant_guidance", {}).get("live") else {}),
                 **({"questions": [
                     {"question_id": request["question_id"], "sequence": request["sequence"], "step": request["step"],
                      **({"items": [item["id"] for item in request["questions"]]} if "questions" in request else {}),

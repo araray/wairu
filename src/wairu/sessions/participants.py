@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from wairu.sessions.council import Seat, _ask
-from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest
+from wairu.sessions.journal import JournalConflict, SessionJournal, UninitializedJournal, contract_digest
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
@@ -120,7 +120,7 @@ class ConversationParticipants:
             identity = member["membership_id"]
             self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity})
 
-    def start(self, member, question, *, reply_to=None):
+    def start(self, member, question, *, reply_to=None, delivery_turn=None):
         question = question.strip()
         maximum = member["limits"]["question_chars"]
         if not question or len(question) > maximum:
@@ -138,6 +138,11 @@ class ConversationParticipants:
                 raise ValueError("This participant used its admitted request allowance.")
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
                     "actor": "owner", "question": question, "audience": "conversation"}
+            if delivery_turn is not None:
+                from wairu.sessions.participant_inbox import require_live_target
+
+                require_live_target(db, self.workspace, self.conversation, delivery_turn)
+                call["delivery_turn"] = delivery_turn
             if reply_to is not None:
                 earlier = state.outcomes.get(reply_to)
                 if not earlier or earlier["status"] != "returned" or earlier["audience"] != call["audience"]:
@@ -174,6 +179,10 @@ class ConversationParticipants:
         key = call["request_id"]
         if state.requests.get(key) != call or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
+        if turn := call.get("delivery_turn"):
+            from wairu.sessions.participant_inbox import require_live_target
+
+            require_live_target(db, self.workspace, self.conversation, turn)
 
     def finish(self, member, call, record):
         with self.journal.transaction(write=True) as db:
@@ -200,14 +209,25 @@ class ConversationParticipants:
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
+            if "delivery_turn" in call:
+                message["delivery_turn"] = call["delivery_turn"]
             self._append(db, state, f"reply/{key}", "participant.replied", message)
+            if status == "returned" and (turn := call.get("delivery_turn")):
+                from wairu.sessions.participant_guidance import participant_reply_input
+                from wairu.sessions.participant_inbox import enqueue_participant_input
+
+                try:
+                    enqueue_participant_input(db, self.workspace, self.conversation, turn, [participant_reply_input(message)])
+                except (ValueError, JournalConflict) as exc:
+                    return {**message, "delivery_state": "saved", "delivery_detail": str(exc)}
+                return {**message, "delivery_state": "queued"}
             return message
 
-    async def ask(self, client, member, question, *, check_persona, reply_to=None):
+    async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None):
         require_guarded_chat(client)
         ledger = BudgetLedger(self.journal, self.workspace)
         await asyncio.to_thread(check_persona)
-        call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to)
+        call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn)
 
         def admit(db):
             self.permit(db, member, call)

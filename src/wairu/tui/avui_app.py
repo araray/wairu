@@ -653,6 +653,8 @@ class WairuAvui:
                 self.side_chat.attention.set_text("")
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
+        from wairu.repl.participants import live_participant_command
+
         self._cancel_prediction()
         command = draft.strip()
         token = command_token(command)
@@ -694,6 +696,11 @@ class WairuAvui:
         elif token == "steer":
             self._start_steering(command, done)
             return
+        elif participant_action := live_participant_command(command):
+            self._append(TranscriptRole.USER, draft)
+            action = asyncio.create_task(self._report_live_participant(participant_action))
+            self.member_actions.add(action)
+            action.add_done_callback(self.member_actions.discard)
         elif token in {"goal", "g"} and (goal_parts := command.split(maxsplit=2))[1:2] == ["next"]:
             self._start_queue_action(self._upcoming_goal_command, done, goal_parts[2] if len(goal_parts) == 3 else "")
             return
@@ -3464,6 +3471,16 @@ class WairuAvui:
         elif command:
             self._append(TranscriptRole.USER, f"Consult council · {picker.question}")
             self.turn = asyncio.create_task(self._council(command, picker))
+
+    async def _report_live_participant(self, arguments):
+        from wairu.repl.participants import participants_command
+
+        try:
+            report = await participants_command(self.session, arguments)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error(str(exc))
+        else:
+            self._append(TranscriptRole.SYSTEM, report)
 
     async def _report_message(self, request, done) -> None:
         try:

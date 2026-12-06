@@ -1,14 +1,17 @@
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from wairu.sessions.council import Seat
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.participant_guidance import (
     bind_participant_guidance,
+    live_participant_guidance,
     prepare_participant_guidance,
 )
+from wairu.sessions.participant_inbox import bind_participant_input, queued_participant_input
 from wairu.sessions.participants import ConversationParticipants
 
 
@@ -123,3 +126,37 @@ def test_guidance_is_bound_to_the_published_reply_and_fences_effects(tmp_path):
                                       body={"participant_guidance": selection})
         with pytest.raises(sqlite3.IntegrityError, match="read-only"):
             journal.append_in_transaction(db, **fields, expected_tail=1, command="effect", kind="effect.started", body={})
+
+
+def test_live_reply_and_delivery_commit_together_and_keep_late_advice(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    host = ConversationParticipants(journal, workspace, "owner")
+    seat = Seat.from_spec("reviewer=fixture:model")
+    member = host.invite("reviewer", {"revision": 1}, seat, "budget", "Advice.", {
+        "max_members": 1, "ttl_seconds": 30, "calls": 2, "question_chars": 60, "response_chars": 80,
+    })
+    selection = live_participant_guidance(max_replies=2, max_bytes=2000)
+    fields = {"stream": "guided", "workspace": workspace, "category": "coding", "parent": "owner"}
+    with journal.transaction(write=True) as db:
+        bind_participant_guidance(db, journal, workspace, "owner", selection)
+        journal.append_in_transaction(db, **fields, expected_tail=0, command="open", kind="turn.opened",
+                                      body={"participant_guidance": selection})
+    first = host.start(member, "Check the migration.", delivery_turn="guided")
+    record = {"status": "returned", "response": "Verify the previous reader."}
+    assert host.finish(member, first, record)["delivery_state"] == "queued"
+    receipts = SimpleNamespace(journal=journal, id="guided", tail=1)
+    [published] = queued_participant_input(receipts)
+    assert published["request_id"] == first["request_id"]
+    assert published["sha256"] == contract_digest(host.snapshot().outcomes[first["request_id"]])
+    second = host.start(member, "Identify another check.", delivery_turn="guided")
+    with journal.transaction(write=True) as db:
+        with pytest.raises(sqlite3.IntegrityError, match="compatible turn owner"):
+            journal.append_in_transaction(db, **fields, expected_tail=1, command="close", kind="turn.closed", body={})
+        bind_participant_input(db, receipts, [published])
+        journal.append_in_transaction(db, **fields, expected_tail=1, command="attempt", kind="attempt.started",
+                                      body={"participant_input": [published]})
+        journal.append_in_transaction(db, **fields, expected_tail=2, command="close", kind="turn.closed", body={})
+    assert host.finish(member, second, record)["delivery_state"] == "saved"
+    assert host.snapshot().outcomes[second["request_id"]]["status"] == "returned"
+    assert not queued_participant_input(receipts)

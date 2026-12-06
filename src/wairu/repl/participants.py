@@ -16,15 +16,17 @@ from wairu.sessions.coordination_roles import (
 )
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import default_journal
-from wairu.sessions.participant_guidance import prepare_participant_guidance
+from wairu.sessions.participant_guidance import live_participant_guidance, prepare_participant_guidance
+from wairu.sessions.participant_inbox import enqueue_participant_input, live_target
 from wairu.sessions.participants import ADVICE, ConversationParticipants, participant_alias
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
 _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID\n"
-    "/participants ask @NAME [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
-    "/participants use REPLY_ID[,REPLY_ID...] QUESTION"
+    "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
+    "/participants use REPLY_ID[,REPLY_ID...] QUESTION | use --live QUESTION\n"
+    "/participants deliver REPLY_ID[,REPLY_ID...]"
 )
 
 
@@ -92,6 +94,10 @@ def _reply_text(result):
     if result["status"] != "returned":
         return f"{label} · {result['status'].replace('_', ' ')} · {result['request_id']}"
     suffix = "\n[Reply clipped at the admitted limit]" if result["truncated"] else ""
+    if result.get("delivery_state") == "queued":
+        suffix += "\nAdvice queued for the main assistant's next request."
+    elif result.get("delivery_state") == "saved":
+        suffix += "\nAdvice saved. " + result["delivery_detail"]
     relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
     return f"{label}\nReply {result['request_id']}{relation}\n{result['text']}{suffix}"
 
@@ -101,11 +107,21 @@ async def participant_main_turn(session, arguments):
     if len(fields) != 2 or fields[1].startswith(("/", "!")):
         raise ValueError("Use /participants use REPLY_ID[,REPLY_ID...] QUESTION.")
     limits = _limits(session)
-    guidance = await asyncio.to_thread(
-        prepare_participant_guidance, _conversation(session), fields[0].split(","),
-        max_replies=limits["guidance_max_replies"], max_bytes=limits["guidance_max_bytes"],
-    )
+    allowance = {"max_replies": limits["guidance_max_replies"], "max_bytes": limits["guidance_max_bytes"]}
+    guidance = (live_participant_guidance(**allowance) if fields[0] == "--live" else await asyncio.to_thread(
+        prepare_participant_guidance, _conversation(session), fields[0].split(","), **allowance,
+    ))
     return await session._chat(fields[1], participant_guidance=guidance)
+
+
+def live_participant_command(text):
+    fields = text.split()
+    if fields[0:2] == ["/participants", "deliver"] or (fields[0:2] == ["/participants", "ask"]
+                                                        and fields[3:4] == ["--deliver"]):
+        return text.split(maxsplit=1)[1]
+    if text.startswith("@") and fields[1:2] == ["--deliver"]:
+        return "ask " + text
+    return None
 
 
 async def participants_command(session, arguments):
@@ -128,6 +144,21 @@ async def participants_command(session, arguments):
         alias = participant_alias(rest.strip())
         await asyncio.to_thread(participants.leave, alias)
         return f"@{alias} left this conversation."
+    if verb == "deliver":
+        limits = _limits(session)
+
+        def deliver():
+            journal, workspace, conversation = participants.journal, participants.workspace, participants.conversation
+            target = live_target(journal, workspace, conversation)
+            selection = prepare_participant_guidance(
+                participants, rest.split(","), max_replies=limits["guidance_max_replies"],
+                max_bytes=limits["guidance_max_bytes"],
+            )
+            with journal.transaction(write=True) as db:
+                return enqueue_participant_input(db, workspace, conversation, target, selection["replies"])
+
+        count = await asyncio.to_thread(deliver)
+        return f"Queued {count} participant replies." if count else "Those replies are already queued or delivered."
 
     state = await asyncio.to_thread(participants.snapshot)
     if verb in {"", "list"} and not rest:
@@ -147,6 +178,15 @@ async def participants_command(session, arguments):
     if verb == "ask":
         target, question = (rest.split(maxsplit=1) + ["", ""])[:2]
         reply_to = None
+        delivery_turn = None
+        if question.split(maxsplit=1)[:1] == ["--deliver"]:
+            fields = question.split(maxsplit=1)
+            if len(fields) != 2:
+                raise ValueError("Supply a question after --deliver.")
+            question = fields[1]
+            delivery_turn = await asyncio.to_thread(
+                live_target, participants.journal, participants.workspace, participants.conversation,
+            )
         if question.split(maxsplit=1)[:1] == ["--reply-to"]:
             fields = question.split(maxsplit=2)
             if len(fields) != 3:
@@ -165,7 +205,7 @@ async def participants_command(session, arguments):
                 raise ValueError(f"The persona for @{alias} is no longer available.")
 
         return _reply_text(await participants.ask(
-            _client(session), member, question, check_persona=check_persona, reply_to=reply_to,
+            _client(session), member, question, check_persona=check_persona, reply_to=reply_to, delivery_turn=delivery_turn,
         ))
     raise ValueError(_HELP)
 

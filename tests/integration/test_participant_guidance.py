@@ -1,9 +1,12 @@
 """Qualify owner-selected persona advice in a recorded AVUI Lite turn."""
 
 import json
+import signal
 import sys
 import threading
 from pathlib import Path
+
+import pytest
 
 from benchmarks import replacement as fixture
 from tests.unit.test_avui_app import run_terminal_case
@@ -82,3 +85,101 @@ def test_avui_main_assistant_uses_selected_persona_replies_without_effect_author
         ]
         assert not guided.effects and not guided.approvals
         assert not (workspace / "advice-effect").exists()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatch, restart):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    entered = threading.Event()
+    release = threading.Event()
+    advice = "Compare the previous reader against the migrated schema."
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            query = body["messages"][-1]["content"]
+            if len(self.requests) == 1:
+                assert advice not in query
+                entered.set()
+                assert release.wait(timeout=15)
+                return "Initial review without the pending advice."
+            assert len(self.requests) == 2
+            assert query.count(advice) == 1 and '"actor": "persona"' in query
+            assert "newly delivered participant advice" in query
+            return "Revised review with the saved advice."
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        seat = Seat.from_spec(f"role=deepseek:{fixture.MODEL}")
+        limits = {"max_members": 1, "ttl_seconds": 60, "calls": 3, "question_chars": 100, "response_chars": 500}
+        member = host.invite("verifier", {"name": "Verifier", "revision": 1}, seat, "fixture", "Advice.", limits)
+        call = host.start(member, "What should we verify?")
+        reply = host.finish(member, call, {"status": "returned", "response": advice})
+        command = f"/participants deliver {reply['request_id']}\r".encode()
+
+        def return_initial_answer():
+            release.set()
+            return b""
+
+        start = b"/participants use --live Recommend a go/no-go criterion.\r"
+        final = [(b"Revised review with the saved advice.", b"/quit --after-turn\r")]
+        cli = str(Path(sys.executable).with_name("wairu"))
+        run = [*flags[:2], "run", "--tui-backend", "avui", "--engine", "lite"]
+        origin = [*run, "--session", "owner", "--record-turns"]
+        try:
+            if restart:
+                monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+                from replacement_interactive import Peer
+
+                cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+record = JournalWriter.record
+async def interrupt(self, command, kind, body, **kwargs):
+    sequence = await record(self, command, kind, body, **kwargs)
+    if kind == 'attempt.settled' and body['step'] == 0:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return sequence
+JournalWriter.record = interrupt
+main()
+"""
+                with Peer([sys.executable, "-B", "-c", cut, *origin], env | {"TERM": "xterm-256color"},
+                          workspace, 30, tmp_path / "cut.log") as peer:
+                    peer.terminal(b"Enter sends")
+                    peer.send(start)
+                    assert entered.wait(timeout=10)
+                    peer.send(command)
+                    peer.terminal(b"Queued 1 participant replies.")
+                    release.set()
+                    assert peer.process.wait(timeout=10) == -signal.SIGKILL
+                [interrupted] = journal.streams(str(workspace), "coding")
+                assert len(model.requests) == 1
+                run_terminal_case([cli, *run, "--resume-turn", interrupted["id"]], env, final,
+                                  cwd=workspace, dimensions=(32, 132), line_input=False)
+            else:
+                run_terminal_case(
+                    [cli, *origin], env,
+                    [(b"Enter sends", start), (entered.is_set, command), (b"Queued 1 participant replies.", command),
+                     (b"Those replies are already queued or delivered.", return_initial_answer), *final],
+                    cwd=workspace, dimensions=(32, 132), line_input=False,
+                )
+        finally:
+            release.set()
+        assert not model.failures and len(model.requests) == 2
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream=stream["id"], parent="owner")
+        turn.load()
+        assert turn.closed["response"] == "Revised review with the saved advice."
+        assert turn.participant_steps[0] == []
+        assert [item["sha256"] for item in turn.participant_steps[1]] == [contract_digest(reply)]
+        assert not turn.effects and not turn.approvals

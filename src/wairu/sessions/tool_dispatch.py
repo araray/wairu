@@ -3266,6 +3266,15 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        live_advice = receipts.opened.get("participant_guidance", {}).get("live") if receipts else None
+        owner_inbox = bool(receipts and receipts.steering_enabled)
+        follow_input = owner_inbox or bool(live_advice)
+
+        async def participant_pending():
+            from wairu.sessions.participant_inbox import queued_participant_input
+
+            return bool(live_advice and await asyncio.to_thread(queued_participant_input, receipts))
+
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         from wairu.plugins.builtin.files import symbol_suggestion_scope
         from wairu.sessions.required_check import (
@@ -3858,7 +3867,7 @@ class ToolDispatcher:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
                 cut_off = output_redraft and output_limited_answer(cached)
-                if (cached["calls"] or cached.get("tool_rejection") or worker_turn or receipts.steering_enabled
+                if (cached["calls"] or cached.get("tool_rejection") or worker_turn or follow_input
                         or (check_reminder_enabled and cached.get("history") is not None)
                         or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit,
                                                          worker_cutoff=worker_cutoff)) and not recovered:
@@ -3920,7 +3929,7 @@ class ToolDispatcher:
         peers = worker_inbox.peers if worker_inbox else None
         if guarded_peers and peers is None:
             raise UnsettledTurn("contract_changed", "The guarded worker's peer scope is unavailable")
-        steering_enabled = bool(receipts and receipts.steering_enabled)
+        steering_enabled = owner_inbox
         legacy_searches = _legacy_search_names(llmcore_tools) if receipts else set()
         repair_step = receipts.response_repair["step"] if receipts and receipts.response_repair else None
         stop_on_repeat = self.coding_loop and (receipts is None or
@@ -3936,6 +3945,8 @@ class ToolDispatcher:
         proposal_rejections = ({number: step["tool_rejection"] for number, step in receipts.steps.items()
                                 if "tool_rejection" in step} if receipts else {})
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if steering_enabled else 0)
+        if live_advice:
+            round_limit += live_advice["max_replies"]
         if response_schema:
             round_limit += 1
         redraft_step = redraft_instruction = None
@@ -4384,7 +4395,7 @@ class ToolDispatcher:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage, binding.get("model_usage"))
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
-                elif (tool_calls or tool_rejection or steering_enabled or response_schema or redraft or needs_check
+                elif (tool_calls or tool_rejection or follow_input or response_schema or redraft or needs_check
                       or checkpoint_round) and reply is None:
                     history = await self._history_digest()
                 if receipts.interactive and not tool_calls and not rejected_round and not checkpoint_round:
@@ -4409,7 +4420,7 @@ class ToolDispatcher:
                             recovered=saved is not None, session=saved_session,
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
-                        history=history if (tool_calls or tool_rejection or worker_turn or steering_enabled
+                        history=history if (tool_calls or tool_rejection or worker_turn or follow_input
                                             or response_schema or redraft or needs_check or checkpoint_round) else None,
                         **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
                         **({"tool_rejection": tool_rejection} if tool_rejection else {}),
@@ -4485,7 +4496,8 @@ class ToolDispatcher:
                         continue
                     if response_schema:
                         structured_output = response_schema.result(AnswerCheck("tool_proposal_rejected"), repair_step is not None)
-                    if steering_enabled and await asyncio.to_thread(queued_steering, receipts):
+                    if ((steering_enabled and await asyncio.to_thread(queued_steering, receipts))
+                            or await participant_pending()):
                         raise UnsettledTurn("steering_boundary", "The preceding native tool group was rejected")
                     if (reserves_check and check_step in (None, _round + 1)
                             and check_follows_rejected_proposal(receipts, _round + 1)
@@ -4521,12 +4533,17 @@ class ToolDispatcher:
                     if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
                         redraft_step, redraft_instruction = _round + 1, redraft
                         continue
-                if steering_enabled and _round + 1 < round_limit and (
+                steer_next = bool(steering_enabled and (
                     _round + 1 in receipts.steering_steps or await asyncio.to_thread(queued_steering, receipts)
-                ):
+                ))
+                advice_next = bool(live_advice and (
+                    _round + 1 in receipts.participant_steps or await participant_pending()
+                ))
+                if _round + 1 < round_limit and (steer_next or advice_next):
                     if rejected_round:
                         raise UnsettledTurn("steering_boundary", "The preceding native tool group was rejected")
-                    request_text = CONTINUE_STEERED_TURN
+                    request_text = (CONTINUE_STEERED_TURN if steer_next else
+                                    "Continue the owner's task with the newly delivered participant advice.")
                     request_options = {}
                     if _round + 1 >= ordinary_round_limit:
                         llmcore_tools = None
@@ -4626,7 +4643,7 @@ class ToolDispatcher:
 
             if receipts and receipts.local_stall_at is not None and (
                 not steering_enabled or not await asyncio.to_thread(queued_steering, receipts)
-            ):
+            ) and not await participant_pending():
                 break
 
             if reserves_check and tool_stall is None and (checkpoint := await asyncio.to_thread(
@@ -4878,6 +4895,7 @@ class ToolDispatcher:
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
         from wairu.sessions.headless_compaction import rolling_compaction_options, worker_rolling_policy
+        from wairu.sessions.participant_inbox import ParticipantInputAdvanced, bind_participant_input, queued_participant_input
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -5031,17 +5049,34 @@ class ToolDispatcher:
                     guidance = f"{prior_guidance}\n\n{guidance}"
                 prepared_options = {**prepared_options, "request_guidance": guidance}
             worker_options = prepared_options if worker_turn and reactive else None
+            participant_input = None
             if selection := receipts.opened.get("participant_guidance"):
                 from wairu.sessions.participant_guidance import render_participant_guidance
 
                 if not supports_request_guidance(self._llmcore):
                     raise UnsettledTurn("contract_changed", "Participant advice requires llmcore request-local guidance")
-                participant_text = render_participant_guidance(selection)
-                if prior_guidance := prepared_options.get("request_guidance"):
-                    participant_text = f"{prior_guidance}\n\n{participant_text}"
-                if len(participant_text.encode()) > MAX_GUIDANCE_BYTES:
-                    raise UnsettledTurn("context_instructions_overflow", "Participant advice and required guidance exceed the provider input allowance")
-                prepared_options = {**prepared_options, "request_guidance": participant_text}
+                if "live" in selection:
+                    if step in receipts.participant_steps:
+                        participant_input = receipts.participant_steps[step]
+                    else:
+                        participant_input = await asyncio.to_thread(queued_participant_input, receipts)
+
+                        def bind(db, selected=participant_input, earlier=bind):
+                            if earlier is not None:
+                                earlier(db)
+                            bind_participant_input(db, receipts, selected)
+
+                    prior = [item for number, rows in receipts.participant_steps.items() if number < step for item in rows]
+                    selection = {**selection, "replies": [*prior, *participant_input]}
+                if selection["replies"]:
+                    participant_text = render_participant_guidance(selection)
+                    if prior_guidance := prepared_options.get("request_guidance"):
+                        participant_text = f"{prior_guidance}\n\n{participant_text}"
+                    if len(participant_text.encode()) > MAX_GUIDANCE_BYTES:
+                        raise UnsettledTurn(
+                            "context_instructions_overflow", "Participant advice and required guidance exceed the provider input allowance",
+                        )
+                    prepared_options = {**prepared_options, "request_guidance": participant_text}
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
@@ -5051,7 +5086,7 @@ class ToolDispatcher:
                     self._llmcore, receipts, step, attempt_text, prepared_options, interactive_compaction, interactive=True,
                 )
             if reactive:
-                input_options = (prepared_options if receipts.steering_enabled or reviews is not None
+                input_options = (prepared_options if receipts.steering_enabled or reviews is not None or selection
                                  or interactive_compaction or worker_turn else options)
                 request = request_fingerprint(request_text, runtime_digest, input_options)
                 if worker_turn and (handoff := input_options.get("history_handoff")):
@@ -5193,11 +5228,12 @@ class ToolDispatcher:
                     **({"peer_input": peer_input} if peer_input is not None else {}),
                     **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
                     **({"steering": steering} if steering is not None else {}),
+                    **({"participant_input": participant_input} if participant_input is not None else {}),
                     **({"review_notices": reviews} if reviews is not None else {}),
                     **receipts.question_markers,
                     **({"before_insert": bind} if bind is not None else {}),
                 )
-            except (SteeringAdvanced, QueuedInstructionWithdrawn):
+            except (SteeringAdvanced, ParticipantInputAdvanced, QueuedInstructionWithdrawn):
                 continue
             try:
                 with (

@@ -26,8 +26,18 @@ def _selection(state, identifiers):
         reply = state.outcomes.get(identifier)
         if not reply or reply["status"] != "returned" or reply["audience"] != "conversation":
             raise ValueError("Select a returned participant reply from this conversation.")
-        replies.append({key: reply[key] for key in sorted(_FIELDS)} | {"sha256": contract_digest(reply)})
+        replies.append(participant_reply_input(reply))
     return {"version": 1, "replies": replies}
+
+
+def participant_reply_input(reply):
+    return {key: reply[key] for key in sorted(_FIELDS)} | {"sha256": contract_digest(reply)}
+
+
+def live_participant_guidance(*, max_replies, max_bytes):
+    return {"version": 1, "replies": [], "live": {
+        "max_replies": max_replies, "max_bytes": min(max_bytes, MAX_GUIDANCE_BYTES),
+    }}
 
 
 def prepare_participant_guidance(host, identifiers, *, max_replies, max_bytes):
@@ -42,12 +52,24 @@ def prepare_participant_guidance(host, identifiers, *, max_replies, max_bytes):
 
 
 def validate_participant_guidance(selection):
-    if (not isinstance(selection, dict) or selection.keys() != {"version", "replies"}
+    if (not isinstance(selection, dict) or selection.keys() - {"live"} != {"version", "replies"}
             or type(selection["version"]) is not int or selection["version"] != 1
-            or not isinstance(selection["replies"], list) or not selection["replies"]):
+            or not isinstance(selection["replies"], list) or not (selection["replies"] or selection.get("live"))):
         raise ValueError("Invalid recorded participant guidance.")
+    if "live" in selection:
+        limits = selection["live"]
+        if (not isinstance(limits, dict) or limits.keys() != {"max_replies", "max_bytes"}
+                or any(type(value) is not int or value < 1 for value in limits.values())
+                or limits["max_bytes"] > MAX_GUIDANCE_BYTES or selection["replies"]):
+            raise ValueError("Invalid recorded live participant limits.")
+    validate_reply_inputs(selection["replies"])
+
+
+def validate_reply_inputs(replies):
+    if not isinstance(replies, list):
+        raise ValueError("Invalid recorded participant reply selection.")
     identifiers = set()
-    for reply in selection["replies"]:
+    for reply in replies:
         if (not isinstance(reply, dict) or reply.keys() != _FIELDS | {"sha256"} or reply["actor"] != "persona"
                 or any(not isinstance(reply[key], str) or not reply[key]
                        for key in ("request_id", "alias", "membership_id", "text", "sha256"))
@@ -62,8 +84,12 @@ def bind_participant_guidance(db, journal, workspace, conversation, selection):
     from wairu.sessions.participants import ConversationParticipants
 
     state = ConversationParticipants(journal, workspace, conversation)._read(db)
-    if selection != _selection(state, [reply["request_id"] for reply in selection["replies"]]):
+    if selection["replies"] != _selection(state, [reply["request_id"] for reply in selection["replies"]])["replies"]:
         raise ValueError("The selected participant replies changed. Select them again.")
+    if "live" in selection:
+        from wairu.sessions.participant_inbox import install_participant_inbox
+
+        install_participant_inbox(db)
     # Old clients can't turn a read-only advice opening into a writable turn.
     db.execute("""CREATE TRIGGER IF NOT EXISTS protect_participant_guidance BEFORE INSERT ON events
                   WHEN NEW.kind='effect.started' AND EXISTS (

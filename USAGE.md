@@ -6334,6 +6334,21 @@ model requests. Enter a separate ordinary request when you want the assistant
 to make changes. Use `guidance_max_replies` and `guidance_max_bytes` under
 `[wairu.coordination.participants]` to adjust selection size.
 
+For advice that arrives while the assistant is working, start a live read-only
+turn. In AVUI, send a saved reply or ask a persona to contribute while that
+turn is active.
+
+```text
+/participants use --live Check whether we can roll this migration back.
+/participants deliver REPLY_ID
+@auditor --deliver What compatibility check should the assistant run?
+```
+
+Wairu includes queued replies at the next model request boundary. A fresh
+persona reply that finishes after the review closes remains in
+`/participants history`. The receipt limit also bounds the number of
+additional model requests for advice arriving near the end of the review.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records

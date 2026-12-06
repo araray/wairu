@@ -1071,7 +1071,8 @@ class REPLSession:
                 self._transcript.pop()
                 if selected_skill is None:
                     if participant_guidance is not None:
-                        reply_ids = ",".join(row["request_id"] for row in participant_guidance["replies"])
+                        reply_ids = ("--live" if "live" in participant_guidance else
+                                     ",".join(row["request_id"] for row in participant_guidance["replies"]))
                         message = f"/participants use {reply_ids} {message}"
                     if self.can_edit_terminal_draft:
                         self._next_prompt_draft = message
@@ -2183,7 +2184,8 @@ class REPLSession:
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
             if participant_guidance is not None:
                 names = ", ".join(f"@{row['alias']}" for row in participant_guidance["replies"])
-                self._recorded_notice(f"Participant advice from {names} · read-only workspace review")
+                label = f"Participant advice from {names}" if names else "Live participant advice enabled"
+                self._recorded_notice(f"{label} · read-only workspace review")
             tracked, self._tracked_context = self._tracked_context, None
             if tracked is not None and not tracked.matches(
                 (receipts.workspace, self.session_id, self.llmcore_session_id),
@@ -2452,11 +2454,13 @@ class REPLSession:
     ) -> str:
         from wairu.credentials import missing_recorded_provider_credential
         from wairu.sessions.followups import pause_followups
+        from wairu.sessions.participant_inbox import ParticipantInputAdvanced, require_participant_input_drained
         from wairu.sessions.recorded_provider import observe_request_activity
         from wairu.sessions.turn_recovery import recorded_startup_provider, recorded_turn_route
         from wairu.sessions.turn_steering import SteeringAdvanced, require_steering_drained
 
         opened = receipts.opened
+        participant_live = bool(opened.get("participant_guidance", {}).get("live"))
         if requirement := await asyncio.to_thread(
             missing_recorded_provider_credential, self, recorded_turn_route(receipts).get("provider"),
             recorded_startup_provider(receipts),
@@ -2556,6 +2560,8 @@ class REPLSession:
                 def close_turn(db):
                     if receipts.steering_enabled:
                         require_steering_drained(db, receipts)
+                    if participant_live:
+                        require_participant_input_drained(db, receipts)
                     if incomplete:
                         pause_followups(db, receipts.workspace, receipts.parent)
 
@@ -2570,9 +2576,9 @@ class REPLSession:
                         **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
                         **({"output_truncated": True} if turn.output_truncated else {}),
                         **({"truncated_tool_stream": True} if receipts.truncated_tool_stream else {}),
-                        before_insert=close_turn if receipts.steering_enabled or incomplete else None,
+                        before_insert=close_turn if receipts.steering_enabled or participant_live or incomplete else None,
                     )
-                except SteeringAdvanced as exc:
+                except (SteeringAdvanced, ParticipantInputAdvanced) as exc:
                     if receipts.saved_answer_only:
                         raise SavedAnswerNeedsReview from exc
                     if receipts.exit_after_reply:
