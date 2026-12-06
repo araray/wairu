@@ -13207,6 +13207,25 @@ Set `require_complete_tasks = true` in `[wairu.spec_workflows]` to enable
 the gate for verified runs, or pass `--allow-incomplete-tasks` for a
 particular partial implementation.
 
+To give Swarm workers stock task assignments, repeat `--task` with
+OpenSpec IDs such as `1.1` or Spec Kit IDs such as `T001`.
+`--source TASK=PATH:FIRST-LAST` attaches the selected lines and their
+file digest. Use paths relative to the project root. For example:
+
+```sh
+wairu spec swarm speckit --item 001-temperature --model lan-qwen4:qwen4 \
+  --task T001 --source T001=specs/001-temperature/spec.md:3-3 \
+  --task T002 --source T002=specs/001-temperature/spec.md:5-5
+```
+
+Each listed task gets one read-only reviewer. Add `--worktree TASK=ID`
+to give that task a writer with an existing managed worktree.
+`--draft-check TASK=CHECK` pins a named verifier for that writer.
+Use `--preview` to inspect the exact assignment text locally and
+`--expect-plan SHA256` to launch the same plan. A repeated
+`--request-id` reopens the original batch when the plan matches.
+Use `wairu swarm assignment BATCH MEMBER` to inspect what each worker received.
+
 For artifact edits, Wairu's tool schema requires `expected_revision`. Copy
 the revision from a complete `read_file` result or from `read_file_lines`.
 Use `read_file_lines` for bounded ranges when the whole file exceeds the

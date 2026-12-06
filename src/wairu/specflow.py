@@ -48,6 +48,8 @@ class SpecSettings:
     verification_max_bytes: int = 67_108_864
     verification_scan_seconds: int = 10
     require_complete_tasks: bool = False
+    swarm_assignment_max_bytes: int = 12_288
+    swarm_total_max_bytes: int = 262_144
 
     @classmethod
     def from_config(cls, config) -> SpecSettings:
@@ -59,13 +61,16 @@ class SpecSettings:
         verification = tuple(section.get(key, getattr(cls, key)) for key in (
             "verification_max_paths", "verification_max_bytes", "verification_scan_seconds",
         ))
-        if any(type(value) is not int or value < 1 for value in (items, file_bytes, *verification)):
+        swarm = tuple(section.get(key, getattr(cls, key)) for key in (
+            "swarm_assignment_max_bytes", "swarm_total_max_bytes",
+        ))
+        if any(type(value) is not int or value < 1 for value in (items, file_bytes, *verification, *swarm)):
             raise SpecError("invalid_config", "Set positive integer spec workflow read limits.")
         complete_tasks = section.get("require_complete_tasks", cls.require_complete_tasks)
         if type(complete_tasks) is not bool:
             raise SpecError("invalid_config", "Set wairu.spec_workflows.require_complete_tasks to a boolean.")
         return cls(section.get("enabled", True) is True, file_bytes, items, section.get("aliases", True) is True,
-                   *verification, complete_tasks)
+                   *verification, complete_tasks, *swarm)
 
 
 def _relative(root: Path, raw: str | Path) -> Path:
@@ -234,9 +239,9 @@ class SpecProject:
 
 
 def task_entries(text: str):
-    """Yield each stock checklist row's mark and label, outside code fences."""
+    """Yield each stock checklist row's line, mark and label outside code fences."""
     fence = None
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         if marker := FENCE.match(line):
             char = marker.group(1)
             if fence == char:
@@ -244,12 +249,12 @@ def task_entries(text: str):
             elif fence is None:
                 fence = char
         elif fence is None and (mark := TASK_MARK.match(line)):
-            yield mark.group(1).lower() == "x", line[mark.end():].strip()
+            yield number, mark.group(1).lower() == "x", line[mark.end():].strip()
 
 
 def task_counts(text: str) -> dict:
     total = completed = 0
-    for checked, _ in task_entries(text):
+    for _, checked, _ in task_entries(text):
         total += 1
         completed += checked
     return {"total": total, "completed": completed, "remaining": total - completed}

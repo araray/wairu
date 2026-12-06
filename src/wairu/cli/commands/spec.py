@@ -113,6 +113,56 @@ def context(ctx: typer.Context, framework: str, action: str | None = typer.Argum
     typer.echo(emit_json(record))
 
 
+@app.command("swarm")
+def spec_swarm(
+    ctx: typer.Context,
+    framework: str,
+    item: str | None = typer.Option(None, "--item"),
+    task: list[str] = typer.Option(..., "--task", help="Assign one stock task ID. Repeat for more workers."),
+    source: list[str] = typer.Option([], "--source", metavar="TASK=PATH:FIRST-LAST",
+                                    help="Attach an exact line range from the selected spec item."),
+    worktree: list[str] = typer.Option([], "--worktree", metavar="TASK=ASSIGNMENT",
+                                      help="Grant a task an existing managed worktree."),
+    draft_check: list[str] = typer.Option([], "--draft-check", metavar="TASK=CHECK",
+                                         help="Pin a named check for a writable task."),
+    model: str | None = typer.Option(None, "--model", metavar="INSTANCE:MODEL"),
+    role: str | None = typer.Option(None, "--role"),
+    budget: str | None = typer.Option(None, "--budget"),
+    member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS"),
+    request_id: str | None = typer.Option(None, "--request-id"),
+    preview: bool = typer.Option(False, "--preview", help="Print the assignments without launching workers."),
+    expect_plan: str | None = typer.Option(None, "--expect-plan", metavar="SHA256",
+                                          help="Require the exact previously previewed plan."),
+    trace_dir: Path | None = typer.Option(None, "--trace-dir"),
+    trace_http_bodies: int | None = typer.Option(None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES"),
+) -> None:
+    """Assign revision-pinned OpenSpec or Spec Kit tasks to native Swarm workers."""
+    import sqlite3
+
+    from wairu.spec_swarm import prepare_spec_swarm
+
+    try:
+        if not preview and model is None:
+            raise SpecError("invalid_assignment", "Choose an explicit --model INSTANCE:MODEL for the swarm.")
+        plan = prepare_spec_swarm(Path.cwd(), _settings(ctx), framework, item, task, source=source,
+                                  worktree=worktree, draft_check=draft_check, model=model, role=role,
+                                  budget=budget, member_timeout=member_timeout)
+        if expect_plan is not None and plan["sha256"] != expect_plan:
+            raise SpecError("plan_changed", "The assignments changed. Preview the current spec swarm plan.")
+        if preview:
+            typer.echo(emit_json(plan))
+            return
+
+        from wairu.cli.commands.swarm import _submit_operator
+        from wairu.sessions.journal import default_journal
+
+        report = _submit_operator(ctx, default_journal(), plan["root"], plan["manifest"], plan.get("budget"), request_id,
+                                  trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
+        typer.echo(emit_json({**report, "spec_plan_sha256": plan["sha256"], "spec_tasks": plan["tasks"]}))
+    except (SpecError, ValueError, OSError, sqlite3.Error) as exc:
+        _error(exc, True)
+
+
 @app.command("init")
 def init_project(ctx: typer.Context, framework: str, json_output: bool = typer.Option(False, "--json")):
     """Initialize the stock workflow in the current directory."""

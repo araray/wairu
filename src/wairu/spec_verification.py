@@ -61,9 +61,9 @@ def observe_task_checklist(root: Path, item: dict) -> dict | None:
     entries = list(task_entries(text))
     return {
         "tasks_sha256": hashlib.sha256(data).hexdigest(),
-        "checklist_sha256": contract_digest({"labels": sorted(label for _, label in entries)}),
+        "checklist_sha256": contract_digest({"labels": sorted(label for _, _, label in entries)}),
         "total": len(entries),
-        "completed": sum(checked for checked, _ in entries),
+        "completed": sum(checked for _, checked, _ in entries),
     }
 
 

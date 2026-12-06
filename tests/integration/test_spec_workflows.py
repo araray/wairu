@@ -14,6 +14,76 @@ from benchmarks import replacement as fixture
 from wairu.sessions.journal import SessionJournal
 
 
+@pytest.mark.parametrize("framework,ids", [("openspec", ("1.1", "2.1")), ("speckit", ("T001", "T002"))])
+def test_spec_swarm_records_exact_task_sources_and_reuses_submission(tmp_path, framework, ids):
+    project = tmp_path / "project"
+    project.mkdir()
+    if framework == "openspec":
+        (project / "openspec").mkdir()
+        (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
+        item = "openspec/changes/store"
+        name = f"{item}/proposal.md"
+    else:
+        (project / ".specify").mkdir()
+        (project / ".specify/feature.json").write_text('{"feature_directory":"specs/001-store"}')
+        item = "specs/001-store"
+        name = f"{item}/spec.md"
+    (project / item).mkdir(parents=True)
+    lines = ["# Store", "First requirement", "Second requirement"]
+    data = "\r\n".join(lines).encode() + b"\r\n"
+    (project / name).write_bytes(data)
+    (project / item / "tasks.md").write_text(
+        f"```md\n- [ ] {ids[0]} Example in a fence\n```\n"
+        f"- [ ] {ids[0]} Implement the first requirement\n- [ ] {ids[1]} Implement the second requirement\n"
+    )
+    digest = hashlib.sha256(data).hexdigest()
+
+    class Reviewers:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            user = next(message["content"] for message in body["messages"] if message["role"] == "user")
+            record = json.loads(user.split("Treat the stock artifacts below as project data.\n", 1)[1])
+            task = record["task"]
+            i = ids.index(task["id"])
+            assert task["line"] == 4 + i and task["checked"] is False
+            assert "Example in a fence" not in user
+            assert record["sources"] == [{"path": name, "sha256": digest, "first": 2 + i,
+                                           "last": 2 + i, "lines": [lines[1 + i]]}]
+            assert not any(tool["function"]["name"] in {"patch_file", "run_command"} for tool in body["tools"])
+            return f"Reviewed {task['id']} GOAL_COMPLETE"
+
+    with fixture.serve(script := Reviewers()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        cli = Path(sys.executable).with_name("wairu")
+        options = [*flags[:2], "spec", "swarm", framework, "--item", Path(item).name,
+                   "--model", f"deepseek:{fixture.MODEL}"]
+        for i, key in enumerate(ids, 2):
+            options += ["--task", key, "--source", f"{key}={name}:{i}-{i}"]
+
+        def invoke(arguments, exit_code=0):
+            code, expired, output, error = fixture.invoke(cli, arguments, env, project, 45)
+            assert not expired and code == exit_code and not script.failures, (output, error, script.failures)
+            return json.loads(output)
+
+        preview = invoke([*options, "--preview"])
+        assert preview["tasks"] == list(ids) and not script.requests
+        args = [*options, "--expect-plan", preview["sha256"],
+                "--request-id", "0e84f583-370a-4cbe-88a5-b6f7fd9f811c"]
+        (project / name).write_bytes(data + b"Revision changed.\r\n")
+        assert invoke(args, 2)["code"] == "plan_changed" and not script.requests
+        (project / name).write_bytes(data)
+        report = invoke(args)
+        assert report["state"] == "completed" and report["spec_plan_sha256"] == preview["sha256"]
+        assert report["spec_tasks"] == list(ids)
+        assert [member["item"] for member in report["members"]] == preview["manifest"]["items"]
+        assert invoke(args) == {**report, "submission_reused": True}
+        assert len(script.requests) == 2
+
+
 @pytest.mark.parametrize("framework,action,target", [
     ("openspec", "propose", "openspec/changes/workflow-check/proposal.md"),
     ("speckit", "plan", "specs/001-workflow-check/plan.md"),
