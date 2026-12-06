@@ -257,6 +257,45 @@ class RecordedWorker:
     def turn(self, iteration: int) -> RecordedWorkerTurn:
         return RecordedWorkerTurn(self, iteration)
 
+    def read_repair_iteration(self) -> int:
+        """Recover the next turn index authorized by a settled read failure."""
+        if not self.required_reads or self.checkout or self.generation <= self.origin:
+            return 0
+        with self.journal.transaction() as db:
+            self.require_current(db)
+            failed = db.execute(
+                """SELECT result.body FROM events result
+                   JOIN events started ON started.stream=result.stream AND started.kind='member.started'
+                     AND started.command=json_extract(result.body,'$.generation') || ':start-' || ?
+                   JOIN events resume ON resume.stream=result.stream AND resume.command=?
+                     AND resume.kind='batch.resumed' AND result.seq<resume.seq
+                   JOIN events opened ON opened.stream=result.stream AND opened.seq=1
+                   WHERE result.stream=? AND result.kind='member.result'
+                     AND json_extract(opened.body,'$.operator_submission') IS NOT NULL
+                     AND json_extract(result.body,'$.ordinal')=?
+                     AND json_extract(started.body,'$.stream_origin')=?
+                     AND json_extract(result.body,'$.result.error')='required_read_evidence_missing'
+                   ORDER BY result.seq DESC LIMIT 1""",
+                (self.member, f"{self.generation}:resume", self.batch, self.member, self.origin),
+            ).fetchone()
+        if not failed:
+            return 0
+        result = json.loads(failed["body"])["result"]
+        iterations, evidence = result.get("iterations"), result.get("read_evidence")
+        if (
+            result.get("session_id") != self.session or result.get("ok") is not False
+            or type(iterations) is not int or iterations <= 0
+            or not valid_read_evidence(evidence, self.required_reads) or evidence["verified"]
+        ):
+            raise ValueError("The failed worker result lacks its required read evidence")
+        turn = self.turn(iterations - 1)
+        if not turn.load_if_started() or not turn.closed or (
+            turn.closed.get("read_evidence") != evidence or turn.closed.get("output_truncated")
+            or turn.closed.get("tool_stop") or worker_completion(turn.closed["response"]) is None
+        ):
+            raise ValueError("The failed worker result differs from its sealed read evidence")
+        return iterations
+
 
 class RecordedWorkerTurn(CodingReceipts):
     """Reuse the coding journal for a worker without exposing a user turn."""

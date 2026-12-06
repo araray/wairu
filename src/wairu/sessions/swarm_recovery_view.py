@@ -63,6 +63,12 @@ def _worker_action(roster, member):
     elif (member.get("result") or {}).get("recovery_state") == WORKER_REPLY_PENDING:
         action = "resume"
         reason = "The provider reply is retained. Resume to record it and confirm its read evidence."
+    elif (
+        roster.get("submission") == "operator" and member.get("required_reads") and not member.get("worktree")
+        and (member.get("result") or {}).get("error") == "required_read_evidence_missing"
+    ):
+        action = "resume"
+        reason = "Resume from the saved reply with a turn to collect the missing required reads."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."

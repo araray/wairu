@@ -1486,11 +1486,15 @@ main()
         assert not script.failures
 
 
-@pytest.mark.parametrize(("recover", "transport", "batch_reads"), [
-    (False, "buffered", False), (True, "buffered", False), (True, "guarded", False), (True, "native", False),
-    (True, "buffered", True), (True, "guarded", True),
-], ids=["refuse-incomplete", "recover-buffered", "recover-guarded", "recover-native", "batch-buffered", "batch-guarded"])
-def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, transport, batch_reads):
+@pytest.mark.parametrize(("recovery", "transport", "batch_reads"), [
+    (None, "buffered", False), ("cut", "buffered", False), ("cut", "guarded", False), ("cut", "native", False),
+    ("cut", "buffered", True), ("cut", "guarded", True), ("settled", "buffered", False),
+    ("repair-cut", "native", False),
+], ids=[
+    "refuse-incomplete", "recover-buffered", "recover-guarded", "recover-native", "batch-buffered",
+    "batch-guarded", "settled-buffered", "settled-native-repair-cut",
+])
+def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recovery, transport, batch_reads):
     from benchmarks import replacement
 
     from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
@@ -1499,6 +1503,9 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, tran
 
     guarded = transport == "guarded"
     native = transport == "native"
+    recover = recovery is not None
+    initial_cut = recovery == "cut"
+    repair_cut = recovery == "repair-cut"
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -1565,8 +1572,12 @@ if price is not None:
 record = RecordedWorkerTurn.add
 async def stop_before_more_reads(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if (kind == "turn.closed" and (kwargs.get("read_evidence") or {}).get("verified") is False
-            and os.getenv("WAIRU_TEST_WORKER_RESUMING") is None):
+    evidence = kwargs.get("read_evidence") or {}
+    if kind != "turn.closed":
+        return
+    if evidence.get("verified") is False and os.getenv("WAIRU_TEST_WORKER_RESUMING") is None:
+        os._exit(74)
+    if evidence.get("verified") is True and os.getenv("WAIRU_TEST_WORKER_REPAIR_CUT") == "1":
         os._exit(74)
 
 RecordedWorkerTurn.add = stop_before_more_reads
@@ -1587,7 +1598,7 @@ main()
             env["WAIRU_TEST_WORKER_PRICE"] = "0.00002"
         profile = Path(flags[1])
         with profile.open("a") as config:
-            config.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if recover else 1}\n")
+            config.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if initial_cut else 1}\n")
             if batch_reads:
                 config.write('allow_tools=["read_file_lines", "read_file_ranges"]\n[wairu.plugins.files]\nbatch_reads=true\n')
         manifest.write_text(json.dumps(spec))
@@ -1601,9 +1612,9 @@ main()
             budget = ["--budget", json.loads(output)["budget_id"]]
         launch = ["run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *budget,
                   *(["--stream"] if native else [])]
-        args = ["-B", "-c", crash, *common, *launch] if recover else [*common, *launch]
-        code, expired, output, error = replacement.invoke(sys.executable if recover else entry, args, env, workspace, 45)
-        assert code == (74 if recover else 0) and not expired, (error, output, script.failures)
+        args = ["-B", "-c", crash, *common, *launch] if initial_cut else [*common, *launch]
+        code, expired, output, error = replacement.invoke(sys.executable if initial_cut else entry, args, env, workspace, 45)
+        assert code == (74 if initial_cut else 0) and not expired, (error, output, script.failures)
         assert len(script.requests) == 2
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
@@ -1611,21 +1622,34 @@ main()
         assert roster.get("worker_stream") == (OPERATOR_WORKER_STREAM if native else None)
         assert roster["members"][0]["required_reads"][0]["revision"] == script.continuation["expected_revision"]
         if recover:
-            if not guarded:
+            if initial_cut and not guarded:
                 assert roster["members"][0]["dispatch_state"] == SAVED_READ_CHECK
+            if not initial_cut:
+                saved = roster["members"][0]["result"]
+                assert saved["error"] == "required_read_evidence_missing" and saved["iterations"] == 1
+                assert saved["read_evidence"]["ranges"][0]["missing"] == [1, 6]
             resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
             resume_entry = entry
             if native:
                 env.update(WAIRU_TEST_WORKER_PRICE="0.00003", WAIRU_TEST_WORKER_RESUMING="1")
                 resume = ["-B", "-c", crash, *resume]
                 resume_entry = sys.executable
+            if repair_cut:
+                env["WAIRU_TEST_WORKER_REPAIR_CUT"] = "1"
             code, expired, output, error = replacement.invoke(
                 resume_entry, resume, env, workspace, 45,
             )
-            assert code == 0 and not expired, (error, output, script.failures)
+            assert code == (74 if repair_cut else 0) and not expired, (error, output, script.failures)
             assert len(script.requests) == 4
+            if repair_cut:
+                code, expired, output, error = replacement.invoke(
+                    entry, [*common, "resume", batch["id"], "--generation", "2", "--member", "1"],
+                    env, workspace, 45,
+                )
+                assert code == 0 and not expired, (error, output, script.failures)
+                assert len(script.requests) == 4
         [member] = json.loads(output)["members"]
-        if native:
+        if native and not repair_cut:
             from wairu.sessions.swarm_usage import read_swarm_usage
 
             lifetime = member["result"]["usage"]

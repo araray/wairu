@@ -649,7 +649,14 @@ class SubagentRunner:
             on_tool_activity=self._child_activity if self._on_activity else None,
         )
 
-        breaker = _make_circuit_breaker(self._max_iterations)
+        iteration_limit = self._max_iterations
+        if self._recorded_worker:
+            try:
+                repair_at = await asyncio.to_thread(self._recorded_worker.read_repair_iteration)
+            except StopBeforeDispatch:
+                raise asyncio.CancelledError(MEMBER_STOP) from None
+            iteration_limit = max(iteration_limit, repair_at + 1)
+        breaker = _make_circuit_breaker(iteration_limit)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
         required_reads = self._recorded_worker.required_reads if self._recorded_worker else ()
         finding_policy = self._recorded_worker.finding_policy if self._recorded_worker else None
@@ -684,7 +691,7 @@ class SubagentRunner:
                 )
         compaction = self._recorded_worker.compaction if self._recorded_worker else None
         focused_continuation = "continuation_threshold_tokens" in (compaction or {}).get("policy", {})
-        hard_cap = self._max_iterations + 3
+        hard_cap = iteration_limit + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
         worker_output = None
@@ -694,15 +701,15 @@ class SubagentRunner:
             if breaker is not None:
                 check = breaker.check(
                     iteration=turns,
-                    progress=min(0.99, turns / float(self._max_iterations)),
+                    progress=min(0.99, turns / float(iteration_limit)),
                     error=pending_error,
                 )
                 pending_error = None
                 if check.tripped:
                     result.error = f"circuit breaker tripped: {check.message}"
                     break
-            elif turns >= self._max_iterations:
-                result.error = f"reached max_iterations={self._max_iterations} without completion"
+            elif turns >= iteration_limit:
+                result.error = f"reached max_iterations={iteration_limit} without completion"
                 break
             if turns >= hard_cap:  # absolute safety net
                 result.error = result.error or "subagent exceeded hard iteration cap"
@@ -716,7 +723,7 @@ class SubagentRunner:
                 if self._recorded_worker:
                     turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
-                        protocol=protocol,
+                        protocol=protocol, iteration_limit=iteration_limit,
                     )
                     repair_input = None
                 else:
@@ -798,7 +805,7 @@ class SubagentRunner:
             escalate = escalation is not None
             continue_after_limit = (
                 escalation is not None and turn.tool_round_limit_reached is not None
-                and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY and turns < self._max_iterations
+                and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY and turns < iteration_limit
                 and (not escalation or worker_escalated_at_tool_limit(escalation))
             )
             if continue_after_limit:
@@ -810,7 +817,7 @@ class SubagentRunner:
                     break
                 if not result.read_evidence["verified"]:
                     result.summary = completion
-                    if turns >= self._max_iterations:
+                    if turns >= iteration_limit:
                         result.error = "required_read_evidence_missing"
                         break
                     message = required_read_prompt(required_reads, review=result.read_evidence, batch_reads=batch_reads)
@@ -824,7 +831,7 @@ class SubagentRunner:
                 if not findings_pass(turn.finding_evidence):
                     result.finding_evidence = turn.finding_evidence
                     result.summary = finding_summary(result.finding_evidence)
-                    if turns >= self._max_iterations:
+                    if turns >= iteration_limit:
                         result.error = "required_findings_failed"
                         break
                     message = finding_prompt(finding_policy, required_reads, result.finding_evidence)
@@ -917,7 +924,7 @@ class SubagentRunner:
         return session_id, instruction, prefix
 
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
-                                        repair_input=None, protocol=None):
+                                        iteration_limit, repair_input=None, protocol=None):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -973,7 +980,7 @@ class SubagentRunner:
                 reserve = dispatcher.worker_response_token_reserve(output_limit, protocol)
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
-                }, send_system=pin["digest"] is None, can_continue=iteration + 1 < self._max_iterations,
+                }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
                     output_limit=output_limit, response_token_reserve=reserve)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
