@@ -13364,6 +13364,12 @@ previews the move and any spec updates. Repeat the chosen command with its
 displayed `--apply` digest. Bulk archive reports overlapping canonical
 targets so you can review those changes individually.
 
+If `spec sync` is interrupted, repeat `wairu spec sync CHANGE --apply DIGEST`
+using the digest you approved. Wairu reuses the saved merge, keeps any
+installed spec that still matches it, and finishes the pending files.
+If an input or target has changed, inspect the reported conflict before
+continuing. Reusing a settled digest prints the original receipt.
+
 ## Troubleshooting
 
 **No LLM providers configured** — set at least one provider API key in the

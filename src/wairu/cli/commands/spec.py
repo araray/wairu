@@ -313,15 +313,17 @@ def archive_change(ctx: typer.Context, change: str, upstream: str | None = typer
 
 @app.command("sync")
 def sync_change(ctx: typer.Context, change: str, upstream: str | None = typer.Option(None, "--upstream"),
-                apply: str | None = typer.Option(None, "--apply"),
+                apply: str | None = typer.Option(None, "--apply", help="Apply or resume the original preview digest."),
                 timeout: int = typer.Option(45, "--timeout", min=1),
                 json_output: bool = typer.Option(False, "--json")):
     """Preview or apply canonical OpenSpec changes and retain the active change."""
+    import sqlite3
+
     from wairu.spec_archive import sync
 
     try:
         result = sync(Path.cwd(), _settings(ctx), change, executable=upstream, apply=apply, timeout=timeout)
-    except (SpecError, OSError, ValueError) as exc:
+    except (SpecError, OSError, ValueError, sqlite3.Error) as exc:
         _error(exc, json_output)
     if json_output or result["state"] != "ready":
         typer.echo(emit_json(result))

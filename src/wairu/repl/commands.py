@@ -3555,11 +3555,14 @@ class REPLCommandHandler:
             else:
                 if len(selectors) > 1:
                     raise SpecError("arguments", f"Use one change with /opsx:{action}.")
-                project = await asyncio.to_thread(resolve_project, Path.cwd(), settings, "openspec")
-                change = await asyncio.to_thread(project.select_item, selectors[0] if selectors else None)
+                if selectors:
+                    change = selectors[0]
+                else:
+                    project = await asyncio.to_thread(resolve_project, Path.cwd(), settings, "openspec")
+                    change = (await asyncio.to_thread(project.select_item, None)).name
                 operation = archive if action == "archive" else sync
-                result = await asyncio.to_thread(operation, Path.cwd(), settings, change.name, **options)
-        except (SpecError, OSError, ValueError) as exc:
+                result = await asyncio.to_thread(operation, Path.cwd(), settings, change, **options)
+        except (SpecError, OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
         else:
             console.print(Text(emit_json(result)), soft_wrap=True)

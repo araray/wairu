@@ -310,6 +310,87 @@ def test_bulk_archive_preflight_refuses_overlapping_targets(tmp_path, monkeypatc
     assert [application for _, application in calls] == [None, None, None, None]
 
 
+@pytest.mark.asyncio
+async def test_open_spec_sync_recovers_exact_images_and_replays_its_settlement(tmp_path, monkeypatch, capsys):
+    from wairu import spec_archive
+    from wairu.plugins.patch_files import _Target
+    from wairu.sessions.journal import SessionJournal
+
+    root = tmp_path / "project"
+    settings = SpecSettings()
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(spec_archive, "default_journal", lambda: journal)
+    write(root, "openspec/config.yaml", "schema: spec-driven\n")
+    change = "openspec/changes/update"
+    for name in ("a", "b"):
+        write(root, f"{change}/specs/{name}/spec.md", f"{name} delta\n")
+    write(root, f"{change}/tasks.md", "- [x] Deliver\n")
+    first, second = (root / f"openspec/specs/{name}/spec.md" for name in ("a", "b"))
+    write(root, first.relative_to(root).as_posix(), "original\n")
+
+    def openspec(command, cwd, timeout):
+        if command[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout=b"2.3.0\n")
+        assert cwd != root, "Upstream must write only into an isolated copy"
+        for name in ("a", "b"):
+            write(cwd, f"openspec/specs/{name}/spec.md", f"canonical {name}\n")
+        return SimpleNamespace(returncode=0, stdout=b'{"archive":"update"}')
+
+    monkeypatch.setattr(spec_archive, "_invoke", openspec)
+    args = (root, settings, "update")
+    options = {"executable": "/bin/true"}
+    original = spec_archive.sync(*args, **options)
+    assert original["state"] == "ready" and not (tmp_path / "journal").exists()
+    approved = {**options, "apply": original["sha256"]}
+    native_install = _Target.install
+
+    def cut(target, stage, edit):
+        native_install(target, stage, edit)
+        raise SystemExit("interrupted after first install")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Target, "install", cut)
+        with pytest.raises(SystemExit, match="interrupted"):
+            spec_archive.sync(*args, **approved)
+    assert first.read_text() == "canonical a\n" and not second.exists()
+    assert len(journal.streams(str(root), "spec-sync")) == 1
+
+    with pytest.raises(SpecError, match="different change"):
+        spec_archive.sync(root, settings, "unrelated", **approved)
+    tasks = root / change / "tasks.md"
+    initial_tasks = tasks.read_bytes()
+    tasks.write_text("- [ ] Replaced task\n")
+    with pytest.raises(SpecError, match="change artifacts or configuration changed"):
+        spec_archive.sync(*args, **approved)
+    tasks.write_bytes(initial_tasks)
+    first.write_text("later independent edits\n")
+    blocked = spec_archive.sync(*args, **approved)
+    assert blocked["state"] == "check_patch"
+    assert first.read_text() == "later independent edits\n" and not second.exists()
+    first.write_text("canonical a\n")
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("Resume must reuse admitted images without invoking upstream")
+
+    monkeypatch.setattr(spec_archive, "_invoke", unavailable)
+    resumed = spec_archive.sync(*args, **approved)
+    assert resumed["state"] == "synced" and resumed["sha256"] == original["sha256"]
+    assert [row["state"] for row in resumed["files"]] == ["after", "after"]
+    assert second.read_text() == "canonical b\n"
+    assert tasks.read_bytes() == initial_tasks
+    first.write_text("an independent edit after settlement\n")
+    assert spec_archive.sync(*args, **approved) == resumed
+    assert first.read_text() == "an independent edit after settlement\n"
+    archived = root / "openspec/changes/archive"
+    archived.mkdir()
+    (root / change).rename(archived / "update")
+    monkeypatch.chdir(root)
+    session = SimpleNamespace(_config={}, _chat=AsyncMock())
+    await REPLCommandHandler(session).handle(f"/opsx:sync update --apply {original['sha256']}")
+    assert json.loads(capsys.readouterr().out) == resumed
+    session._chat.assert_not_awaited()
+
+
 def test_speckit_creation_counts_unfinished_sequential_features_and_skips_timestamps(tmp_path):
     write(tmp_path, ".specify/memory/constitution.md", "# Constitution\n")
     write(tmp_path, "specs/20261206-121300-timestamp/spec.md", "# Feature\n")
