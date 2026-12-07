@@ -7410,8 +7410,9 @@ class ToolDispatcher:
                                               **({"denial_reason": reason} if reason is not None else {})})
                         continue
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
+                        checkout = receipts.worker.checkout
                         error = "Worktree edit denied by the assigned path or revision policy"
-                        if preview and preview.revision and receipts.worker.checkout.owns(Path(preview.path)):
+                        if preview and preview.revision and checkout.owns(Path(preview.path)):
                             if call["name"] == "patch_file" and preview.revision == "absent":
                                 error = (
                                     'To create this assigned file, use patch_file with old_string="", '
@@ -7422,6 +7423,16 @@ class ToolDispatcher:
                                     f"{preview.error}. Re-read the assigned file with read_file_lines "
                                     "and use an exact, unique replacement anchor."
                                 )
+                        elif (
+                            tool_source is None and local_edit(tool_def)
+                            and isinstance(path := call["arguments"].get("path"), str)
+                            and not checkout.owns(checkout.root / path)
+                        ):
+                            error = (
+                                "The proposed file is outside your editable worktree scope. "
+                                f"Use a worktree-relative path within {checkout.binding['owned_paths']!r}, "
+                                "including the assigned directory prefix."
+                            )
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"],
                             **tool_failure("denied", error),

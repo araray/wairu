@@ -200,8 +200,9 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
 
 
 @pytest.mark.parametrize(("repair", "failure"), [(True, "create"), (False, "create"), (True, "anchor"),
-                                                (True, "unchanged")],
-                         ids=["creation-repaired", "false-creation-claim", "missing-anchor", "unchanged"])
+                                                (True, "unchanged"), (True, "scope")],
+                         ids=["creation-repaired", "false-creation-claim", "missing-anchor", "unchanged",
+                              "missing-owned-prefix"])
 def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, failure):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -209,7 +210,8 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "existing.txt").write_text("base\n")
-    target = "new.txt" if failure == "create" else "existing.txt"
+    target = {"create": "new.txt", "scope": "prototypes/ledger/intake.py"}.get(failure, "existing.txt")
+    owned = "prototypes/ledger" if failure == "scope" else target
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -226,6 +228,15 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
             messages = body["messages"]
             if fixture.native_feedback(messages, "fixed-create"):
                 return "Edited the assigned file. GOAL_COMPLETE"
+            if failure == "scope":
+                patch = {"old_string": "", "new_string": "worker result\n", "expected_revision": "absent"}
+                if pair := fixture.native_feedback(messages, "wrong-path"):
+                    assert "outside your editable worktree scope" in pair[-1][1]
+                    assert owned in pair[-1][1]
+                    assert not (checkout / "intake.py").exists()
+                    assert not (checkout / owned).exists()
+                    return "fixed-create", "patch_file", {**patch, "path": target}
+                return "wrong-path", "patch_file", {**patch, "path": "intake.py"}
             if failure == "unchanged":
                 if pair := fixture.native_feedback(messages, "unchanged-edit"):
                     assert "identical file bytes" in pair[-1][1]
@@ -276,7 +287,7 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
             assert exit_code == 0 and not expired, (out + err).decode(errors="replace")
             return json.loads(out)
 
-        assignment = command(["worktree", "create", str(checkout), "--target", "main", "--owns", target])
+        assignment = command(["worktree", "create", str(checkout), "--target", "main", "--owns", owned])
         roster = command([
             "swarm", "run", "--task", "Write the assigned file.", "--model", f"deepseek:{fixture.MODEL}",
             "--worktree", f"1={assignment['assignment']}", "--member-role", "1=wairu/subagents/roles/worktree-coder",
@@ -293,6 +304,8 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
         else:
             assert not (checkout / "new.txt").exists()
         assert not (origin / "new.txt").exists()
+        assert not (origin / "intake.py").exists()
+        assert not (checkout / "intake.py").exists()
         assert (origin / "existing.txt").read_text() == "base\n"
 
 
