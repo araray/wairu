@@ -23,6 +23,20 @@ def resolve(tmp_path):
     return lambda path, *, write: resolve_workspace_path(path, [str(tmp_path)])
 
 
+def test_batch_and_pinned_writer_keep_canonical_receipts_for_bare_digest(tmp_path, resolve):
+    target = tmp_path / "document"
+    target.write_bytes(b"old")
+    before = byte_revision(b"old")
+    digest = before.removeprefix("sha256:")
+    operand = {**observed(target, "old", "new"), "expected_revision": digest}
+    [plan] = patch_files.prepare_files([operand], resolve)
+    assert plan.receipt()["before"] == before
+    assert patch_files.write_revision(target, b"new", digest) == byte_revision(b"new")
+    with pytest.raises(patch_files.StalePatchTarget, match="Stale file revision"):
+        patch_files.write_revision(target, b"different", digest)
+    assert target.read_bytes() == b"new"
+
+
 def test_pinned_write_replaces_complete_image_and_preserves_metadata(tmp_path):
     target = tmp_path / "document"
     original = b"old\n" * (patch_files.MAX_BYTES // 4 + 1)

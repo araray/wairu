@@ -32,6 +32,7 @@ from wairu.plugins.text_edits import (
     EditReadLocation,
     apply_text_edits,
     byte_revision,
+    canonical_file_revision,
     decode_editable,
     rejected_edit_batch,
     rejected_edit_locations,
@@ -204,7 +205,7 @@ def bind_mutation_revision(arguments: dict[str, Any], preview: MutationPreview) 
     if preview.revision is None:
         raise ValueError("The file preview has no revision")
     requested = arguments.get("expected_revision")
-    if requested and requested != preview.revision:
+    if requested and (not isinstance(requested, str) or canonical_file_revision(requested) != preview.revision):
         raise ValueError("Stale file revision: re-read the file before editing")
     return {**arguments, "path": preview.path, "expected_revision": preview.revision}
 

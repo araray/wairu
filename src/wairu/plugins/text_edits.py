@@ -11,6 +11,7 @@ from wairu.plugins.line_reader import LINE_BREAK_RE
 from wairu.plugins.workspace import open_canonical_file
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
+_SHA256_HEX = re.compile(r"[a-fA-F0-9]{64}")
 _EDIT_HINT_ANCHORS = 2
 _EDIT_HINT_MATCHES = 3
 
@@ -28,6 +29,14 @@ REVISIONED_TEXT_FEEDBACK = "revisioned_text_v1"
 
 def byte_revision(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def canonical_file_revision(revision: str) -> str:
+    """Normalize a complete SHA-256 digest supplied as a file revision."""
+    digest = revision.removeprefix("sha256:")
+    if _SHA256_HEX.fullmatch(digest):
+        return "sha256:" + digest.lower()
+    return revision
 
 
 def file_revision(path: Path) -> str:
@@ -55,7 +64,7 @@ def read_editable(path: Path, expected: str = "") -> str:
         return decode_editable(path.read_bytes())
     with open_canonical_file(path) as source:
         data = source.read()
-    if byte_revision(data) != expected:
+    if byte_revision(data) != canonical_file_revision(expected):
         raise ValueError("Stale file revision: re-read the file before editing")
     return decode_editable(data)
 

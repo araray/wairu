@@ -23,6 +23,7 @@ import pytest
 
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
+    bind_mutation_revision,
     compute_mutation_preview,
     literal_replacement_diff,
     mutation_preview_is_current,
@@ -30,6 +31,20 @@ from wairu.sessions.mutation_preview import (
     unified_diff_text,
 )
 from wairu.sessions.tool_dispatch import ApprovalContext, ToolDispatcher
+
+
+def test_reviewed_edit_accepts_only_the_complete_matching_digest(tmp_path):
+    target = tmp_path / "owned.txt"
+    target.write_text("before\n")
+    arguments = {"path": str(target), "old_string": "before", "new_string": "after"}
+    preview = compute_mutation_preview("patch_file", arguments)
+    digest = preview.revision.removeprefix("sha256:")
+    for revision in (digest, digest.upper(), preview.revision):
+        bound = bind_mutation_revision({**arguments, "expected_revision": revision}, preview)
+        assert bound["expected_revision"] == preview.revision
+    for revision in (digest[:20], "0" * 64, "absent"):
+        with pytest.raises(ValueError, match="Stale file revision"):
+            bind_mutation_revision({**arguments, "expected_revision": revision}, preview)
 
 
 def test_literal_replacement_diff_omits_oversized_excerpts_and_keeps_later_small_changes():

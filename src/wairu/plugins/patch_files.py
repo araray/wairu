@@ -17,7 +17,7 @@ from threading import Event, Lock
 from time import monotonic
 from uuid import uuid4
 
-from wairu.plugins.text_edits import apply_text_edits, byte_revision, decode_editable
+from wairu.plugins.text_edits import apply_text_edits, byte_revision, canonical_file_revision, decode_editable
 from wairu.plugins.workspace import open_canonical_directory
 
 PATCH_FILES = "patch_files"
@@ -368,6 +368,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
         path.write_bytes(data)
         return byte_revision(data)
 
+    expected = canonical_file_revision(expected)
     create = expected == "absent"
     with _PATCH_WRITER, ExitStack() as cleanup:
         _check_file_stop(stop)
@@ -469,8 +470,9 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
     for spec in files:
         if not isinstance(spec, dict):
             raise ValueError("A patch file requires a path")
-        revision = spec.get("expected_revision")
-        if not isinstance(revision, str) or (revision != "absent" and not _REVISION.fullmatch(revision)):
+        requested = spec.get("expected_revision")
+        revision = canonical_file_revision(requested) if isinstance(requested, str) else ""
+        if revision != "absent" and not _REVISION.fullmatch(revision):
             raise ValueError("Each patch file requires its exact expected_revision or absent")
         fields = set(spec) - {"path", "expected_revision"}
         allowed = ({"content"},) if revision == "absent" else ({"edits"},)
