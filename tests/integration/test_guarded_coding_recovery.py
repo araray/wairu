@@ -507,6 +507,45 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
     assert private not in capture.read_text()
 
 
+@pytest.mark.parametrize(("provider", "model", "provider_settings"), [
+    ("deepseek", "deepseek-chat", ""),
+    ("vllm", "qwen4", 'transport="httpx"\nfallback_context_length=32768\n'),
+])
+def test_headless_progress_preserves_a_typed_read_timeout_after_headers(tmp_path, provider, model, provider_settings):
+    accepted, release = threading.Event(), threading.Event()
+
+    def respond(request, wire):
+        assert wire["stream"] is True
+        request.send_response(200)
+        request.send_header("Content-Type", "text/event-stream")
+        request.end_headers()
+        request.wfile.flush()
+        accepted.set()
+        assert release.wait(20)
+
+    with guarded_coding(tmp_path, provider, model, settings="stream_tools=true\n", respond=respond) as harness:
+        config = harness.config.read_text().replace('[wairu.protocol]', f'timeout=2\n{provider_settings}[wairu.protocol]')
+        harness.config.write_text(config)
+        try:
+            result = subprocess.run(
+                [*harness.exe, "--engine", "lite", "--record-turn", "--max-tool-rounds", "0",
+                 "--output-format", "jsonl", "-p", "Return an answer."],
+                cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=25,
+            )
+        finally:
+            release.set()
+        assert accepted.is_set() and len(harness.calls) == 1
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        [ended] = [row for row in rows if row.get("state") == "wait_ended"]
+        assert ended["type"] == "model.progress" and ended["status_code"] == 200
+        assert ended["activity"] == "awaiting_payload" and "since_payload_ms" not in ended
+        assert ended["failure"]["kind"] == "transport_timeout"
+        if provider == "vllm":
+            assert ended["failure"]["timeout_scope"] == "read"
+        assert rows[-1]["type"] == "result" and rows[-1]["exit_code"] == result.returncode != 0
+        assert not any(row["type"] == "model.settled" for row in rows)
+
+
 @pytest.mark.parametrize("capacity", ["account", "route"])
 def test_recorded_avui_stream_and_headless_turns_share_one_slot(tmp_path, monkeypatch, capacity):
     pytest.importorskip("avui")

@@ -484,7 +484,7 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
 
     def checkpoint(summary, *, final=False, progress=False):
         nonlocal deferred, transfer_timer, transfer_due
-        if activity is not None and not final:
+        if activity is not None and (not final or "failure" in summary):
             change = prepared_request_change(summary, previous)
             activity.observe({**summary, "context_change": change} if change is not None else summary)
         result = {"step": step, "attempt_sequence": sequence, **summary}
@@ -529,8 +529,6 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         if transfer_timer is not None:
             transfer_timer.cancel()
             deferred = transfer_timer = None
-        if activity is not None:
-            activity.finish()
         summary = observation.summary(include_transfers=True)
         if failure is not None:
             summary = {**(summary or {"observed_routes": 0, "routes": []}), "failure": failure}
@@ -538,6 +536,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
             checkpoint(summary, final=True)
         elif first_text_ns is not None:
             queue(None, final=True)
+        if activity is not None:
+            activity.finish()
         if task is not None:
             if start_kind == "step.started" and writer.category == "workflow":
                 # A successor can replace an unadmitted dispatch's checkpoint.
@@ -1105,11 +1105,13 @@ def provider_activity_in(db, turn_id, *, attempt_sequence, step):
 
 def provider_activity_fields(summary):
     """Project the latest validated route as metadata for a running monitor."""
+    failure = summary.get("failure")
+    fields = {"failure": failure} if valid_provider_failure(failure) else {}
     if not (routes := summary["routes"]):
-        return {}
+        return fields
     route = routes[-1]
-    fields = {"observed_routes": summary["observed_routes"], "provider_outcome": route["outcome"],
-              "instance": route["instance"], "model": route["model"]}
+    fields.update(observed_routes=summary["observed_routes"], provider_outcome=route["outcome"],
+                  instance=route["instance"], model=route["model"])
     if phases := route.get("phases"):
         fields["provider_phase"] = phases[-1]["phase"]
     if timing := route.get("dispatch_timing"):

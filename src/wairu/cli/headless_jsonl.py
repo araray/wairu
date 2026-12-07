@@ -169,7 +169,7 @@ class _ModelProgress:
 
     def finish(self):
         self.timer.cancel()
-        if self.sampled:
+        if self.sampled or "failure" in self.fields:
             self._sample("wait_ended")
 
 
