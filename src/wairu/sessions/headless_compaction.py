@@ -604,6 +604,18 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         line_formats = (True,) if worker and byte_policy else (True, False)
     excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if byte_policy else ((96, 192),)
     alias_repeats = not worker and byte_policy
+    candidate_measurements = {}
+
+    def fits_prompt(decision):
+        return prompt_limit is None or decision["after_tokens"] <= prompt_limit
+
+    def prefer(candidate, previous):
+        if previous is None:
+            return True
+        if (candidate["after_tokens"] != previous["after_tokens"]
+                and not (fits_prompt(candidate) and fits_prompt(previous))):
+            return candidate["after_tokens"] < previous["after_tokens"]
+        return byte_policy and reactive_step is None and candidate["after_bytes"] < previous["after_bytes"]
 
     async def attempt(alias_repeated_user_text, omit_tool_roles=False, archive=False, sizes=None, budget=None,
                       refresh_prefix=False):
@@ -666,30 +678,36 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     candidate = resolve_history_handoff(session, _handoff(cut))
             except (ValueError, ContextError):
                 continue
-            after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
+            # The source interval and pending exchange are fixed during this
+            # comparison. Some rendering variants produce identical text.
+            after = candidate_measurements.get(cut["text"])
+            if after is None:
+                after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
+                candidate_measurements[cut["text"]] = after
             reduced = (after["tokens"] < before["tokens"] if reactive_step is not None else
                        _reduces_pressure(before, after, watermarks, refresh=bool(retired_reads), reported=reported))
             if reduced:
                 decision = {**cut, "outcome": "compacted", **observation,
                             **{f"after_{unit}": count for unit, count in after.items()}}
-                if not byte_policy or all(after[unit] < bound for unit, bound in watermarks.items()):
+                if fits_prompt(decision) and (
+                    not byte_policy or all(after[unit] < bound for unit, bound in watermarks.items())
+                ):
                     return decision, declined
-                # Watermarks are unreachable: take the first acceptable reduction,
-                # then (outside reactive mode) keep only strictly smaller byte cuts.
-                if fallback is None or (reactive_step is None and decision["after_bytes"] < fallback["after_bytes"]):
+                # Keep the best reduction while trying to fit the serving window.
+                if prefer(decision, fallback):
                     fallback = decision
             declined = "no_reduction"
         return fallback, declined
 
     decision, declined = await attempt(False, refresh_prefix=bool(retired_reads))
     remaining_pressure = decision["after_tokens"] if decision else before["tokens"]
-    if worker and prompt_limit is not None and remaining_pressure >= prompt_limit:
+    if worker and prompt_limit is not None and remaining_pressure > prompt_limit:
         # An inherited handoff can take most of a slot after several worker
         # iterations. Re-render its bound occurrences with shorter optional
         # excerpts while keeping exact user instructions and current feedback.
         if refreshed := (await attempt(False, sizes=((8, 16), (0, 0)), refresh_prefix=True))[0]:
-            if decision is None or refreshed["after_tokens"] < decision["after_tokens"]:
-                return refreshed
+            if prefer(refreshed, decision):
+                decision = refreshed
     if decision is None and alias_repeats:
         # Repeated exact user text can keep the literal handoff over the hard cap.
         # Retry by aliasing later occurrences to an earlier one with the same text.
@@ -698,14 +716,17 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         # Final byte-cap fallback: native tool-result rows with result_for imply
         # the tool role, so the repeated "role" field may be omitted entirely.
         decision, declined = await attempt(True, omit_tool_roles=True)
-    if decision is None and worker and reactive_step is None and policy.get("worktree_archive_overflow"):
+    if ((decision is None or not fits_prompt(decision)) and worker
+            and reactive_step is None and policy.get("worktree_archive_overflow")):
         # An opening handoff can leave too little space to append any exact
         # page. Rebuild over the same bound prefix and newly settled exchanges.
         for budget in (MAX_HANDOFF_BYTES, MAX_HANDOFF_BYTES // 2):
-            decision, declined = await attempt(
+            archived, declined = await attempt(
                 False, archive=True, sizes=excerpt_sizes[:1], budget=budget, refresh_prefix=True,
             )
-            if decision is not None:
+            if archived is not None and prefer(archived, decision):
+                decision = archived
+            if decision is not None and fits_prompt(decision):
                 break
     if (decision is None and byte_policy and not interactive and not worker
             and reactive_step is None and declined == "compaction_unavailable"):

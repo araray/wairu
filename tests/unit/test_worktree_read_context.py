@@ -504,7 +504,8 @@ def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_w
 
 
 @pytest.mark.asyncio
-async def test_worker_refreshes_an_inherited_handoff_that_fills_the_provider_window():
+@pytest.mark.parametrize("tightest_input_tokens", [9100, 32768, 32850])
+async def test_worker_refreshes_an_inherited_handoff_that_fills_the_provider_window(tightest_input_tokens):
     task = "Apply the approved patch."
     historical = Message(role=Role.USER, content="Keep the earlier acceptance conditions.")
     old_answer = Message(role=Role.ASSISTANT, content="Previous source analysis. " * 100)
@@ -532,12 +533,16 @@ async def test_worker_refreshes_an_inherited_handoff_that_fills_the_provider_win
         text = "\n".join(message.content for message in messages)
         if prior.text not in text:
             assert historical.content in text and task in text
-            return SimpleNamespace(input_tokens=9100, context_window=32768)
+            rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+            optional_excerpt = any(row.get("head") or row.get("tail") for row in rows)
+            return SimpleNamespace(
+                input_tokens=32900 if optional_excerpt else tightest_input_tokens, context_window=32768,
+            )
         tokens = 33411 if critique in messages else 33000
         return SimpleNamespace(input_tokens=tokens, context_window=32768)
 
     cut = await _prepare_cut(session, rolling, None, task, "Continue.", options, worker=True, native_tokenizer=measure)
-    assert cut["before_tokens"] == 33411 and cut["after_tokens"] == 9100
+    assert cut["before_tokens"] == 33411 and cut["after_tokens"] == tightest_input_tokens
     assert cut["source_ids"] == [message.id for message in covered]
     assert cut["source_digest"] == history_handoff_digest(covered)
     assert cut["retain_assignment"] is True

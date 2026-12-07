@@ -2025,7 +2025,7 @@ main()
             assert sample == {"value": max(wire) if wire else None, "measured": len(wire), "possible": side["host_requests"]}
 
 
-@pytest.mark.parametrize("mode", ["auto", "disabled", "failed_comparison"])
+@pytest.mark.parametrize("mode", ["auto", "tight_window", "disabled", "failed_comparison"])
 def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
 
@@ -2039,21 +2039,28 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
     (workspace / "current.txt").write_text("current evidence\n")
     scripted = DirectReviews(False)
     tokenizer_requests = []
+    tokenizer_counts = []
+    expect_cut = mode in {"auto", "tight_window"}
 
     def answer(body):
         messages = body["messages"]
         if feedback := fixture.native_feedback(messages, "current-read"):
             assert json.loads(feedback[-1][1])["lines"] == ["1|current evidence"]
             old_feedback = fixture.native_feedback(messages, "old-read")
-            if mode == "auto":
+            if expect_cut:
                 assert not old_feedback
                 assert any("Handoff from settled conversation history" in (row.get("content") or "") for row in messages)
             else:
                 assert json.loads(old_feedback[-1][1])["lines"] == ["1|" + earlier]
             return "Verified the two evidence files. GOAL_COMPLETE"
         if feedback := fixture.native_feedback(messages, "old-read"):
-            assert json.loads(feedback[-1][1])["lines"] == ["1|" + earlier]
+            if mode == "tight_window":
+                assert feedback[-1][1].endswith("\n" + earlier.rstrip())
+            else:
+                assert json.loads(feedback[-1][1])["lines"] == ["1|" + earlier]
             return "current-read", "read_file_lines", {"path": "current.txt", "limit": 1}
+        if mode == "tight_window":
+            return "old-read", "read_file", {"path": "old.txt"}
         return "old-read", "read_file_lines", {"path": "old.txt", "limit": 1}
 
     def tokenize(body):
@@ -2065,7 +2072,16 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
         full = bool(fixture.native_feedback(messages, "old-read"))
         if not full and mode == "failed_comparison":
             return fixture.HttpFailure(503, {"message": "fixture tokenizer unavailable"})
-        return {"count": 8000 if full else 2500, "max_model_len": 8192}
+        count = 8000 if full else 2500
+        if not full and mode == "tight_window":
+            handoff, = [row["content"] for row in messages
+                        if (row.get("content") or "").startswith("Handoff from settled conversation history")]
+            [old_result] = [row for line in handoff.splitlines() if line.startswith("{")
+                            and (row := json.loads(line)).get("result_for") == "old-read"]
+            excerpt = len(old_result.get("head", "")) + len(old_result.get("tail", ""))
+            count = 7500 if excerpt > 24 else 7300 if excerpt else 7168
+        tokenizer_counts.append(count)
+        return {"count": count, "max_model_len": 8192}
 
     scripted.answer = answer
     stop_after_cut = """
@@ -2099,10 +2115,10 @@ main()
             'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n')
         common = [*flags[:2], "swarm"]
         entry = Path(sys.executable).with_name("wairu")
-        launcher = [sys.executable, "-B", "-c", stop_after_cut] if mode == "auto" else [entry]
+        launcher = [sys.executable, "-B", "-c", stop_after_cut] if expect_cut else [entry]
         args = [*common, "run", "--task", "Inspect both evidence files.", "--model", f"vllm:{fixture.MODEL}"]
         code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *args], env, workspace, 45)
-        assert not expired and code == (74 if mode == "auto" else 0), (out, err, scripted.failures)
+        assert not expired and code == (74 if expect_cut else 0), (out, err, scripted.failures)
         saved = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [batch] = saved.streams(str(workspace), "swarm")
         [turn] = saved.streams(str(workspace), "swarm-turn")
@@ -2110,23 +2126,29 @@ main()
         def events():
             return list(saved.replay(str(workspace), "swarm-turn", turn["id"]))
 
-        if mode != "auto":
+        if not expect_cut:
             assert json.loads(out)["state"] == "completed"
             assert len(scripted.requests) == 3 and not scripted.failures
             assert len(tokenizer_requests) == (0 if mode == "disabled" else 2)
             assert not any(row["kind"] == WORKER_COMPACTION_EVENT for row in events())
             return
 
-        assert len(scripted.requests) == len(tokenizer_requests) == 2
+        assert len(scripted.requests) == 2
+        probes_at_cut = len(tokenizer_requests)
+        expected_count = 7168 if mode == "tight_window" else 2500
+        if mode == "tight_window":
+            assert tokenizer_counts == [8000, 7500, 7300, 7168]
+        else:
+            assert probes_at_cut == 2
         [cut] = [row for row in events() if row["kind"] == WORKER_COMPACTION_EVENT]
         assert cut["body"]["tokenizer_window"] == 8192
         assert cut["body"]["watermark_tokens"] == 8192 - 1024
-        assert cut["body"]["before_tokens"] == 8000 and cut["body"]["after_tokens"] == 2500
+        assert cut["body"]["before_tokens"] == 8000 and cut["body"]["after_tokens"] == expected_count
         resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
         code, expired, out, err = fixture.invoke(entry, resume, env, workspace, 45)
         assert code == 0 and not expired and not scripted.failures, (err, scripted.failures)
         assert json.loads(out)["state"] == "completed"
-        assert len(scripted.requests) == 3 and len(tokenizer_requests) == 2
+        assert len(scripted.requests) == 3 and len(tokenizer_requests) == probes_at_cut
         final_request = scripted.requests[-1]["body"]
         assert tokenizer_requests[-1]["messages"] == final_request["messages"]
         assert tokenizer_requests[-1]["tools"] == final_request["tools"]
