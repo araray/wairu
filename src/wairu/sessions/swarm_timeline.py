@@ -387,6 +387,12 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["original_attempt_sequence"] = body["attempt_sequence"]
         if len(body.get("calls", ())) > 1:
             entry["darwin_native_calls"] = len(body["calls"])
+        if rejection := body.get("darwin_reply", {}).get("proposal_rejection"):
+            entry["darwin_proposal_rejection"] = {
+                **rejection, **({"issue": body["darwin_proposal_issue"]} if "darwin_proposal_issue" in body else {}),
+            }
+        if "darwin_repair_of" in body:
+            entry["darwin_repair_of"] = body["darwin_repair_of"]
         if group := body.get("darwin_read_group"):
             entry["darwin_read_group"] = {
                 "calls": len(group), "ranges": sum(len(call["arguments"]["ranges"]) for call in group),
@@ -898,6 +904,10 @@ def format_swarm_worker_entry(entry):
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
     if phase := entry.get("darwin_phase"):
         heading += f" · Darwin {phase.removeprefix('cognitive.')}"
+    if rejection := entry.get("darwin_proposal_rejection"):
+        details += ("\n" if details else "") + f"  Tool proposal rejected · {rejection['detail']}"
+    if repair := entry.get("darwin_repair_of"):
+        details += ("\n" if details else "") + f"  Corrects model request {repair}"
     if context := entry.get("darwin_context"):
         details += ("\n" if details else "") + (
             f"  Input · system {context['system_bytes']:,} B · user {context['user_bytes']:,} B · "

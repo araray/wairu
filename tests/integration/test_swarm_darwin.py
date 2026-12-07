@@ -341,6 +341,9 @@ original = RecordedWorkerTurn.add
 
 async def cut(self, kind, key, **options):
     boundary = os.environ["DARWIN_BATCH_CUT"]
+    if boundary == "repair-cut" and kind == "attempt.settled" and options["darwin_reply"].get("proposal_rejection"):
+        await original(self, kind, key, **options)
+        os.kill(os.getpid(), signal.SIGKILL)
     if kind == "tool.result" and options["result"]["success"]:
         call = options["result"]["call_id"]
         if boundary == "after-first" and call.endswith("/tool/2/2"):
@@ -355,7 +358,9 @@ main()
 """
 
 
-@pytest.mark.parametrize("boundary", ["after-first", "second-post-image", "failed-read", "invalid-args", "reverted"])
+@pytest.mark.parametrize("boundary", [
+    "after-first", "second-post-image", "failed-read", "invalid-args", "reverted", "repair-cut", "repair-unknown",
+])
 def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boundary):
     from llmcore.agents.cognitive.hosted_replay import HostedReplay
 
@@ -375,7 +380,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
     failure = boundary == "failed-read"
     invalid = boundary == "invalid-args"
     reverted = boundary == "reverted"
-    interrupted = boundary in {"after-first", "second-post-image"}
+    repair = boundary in {"repair-cut", "repair-unknown"}
+    interrupted = boundary in {"after-first", "second-post-image", "repair-cut"}
     expected = byte_revision(b"pending\n")
     counter = tmp_path / "verifier-calls"
     profile = tmp_path / "verifier.toml"
@@ -399,8 +405,17 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             if phase == 1:
                 return "Plan:\n1. Read, edit, and verify the two files.\nReasoning:\nPrivate plan."
-            if phase == 2:
+            if phase == 2 or (repair and phase == 3):
                 assert {entry["function"]["name"] for entry in wire["tools"]} >= {"read_file_lines", "patch_files", "patch_file"}
+                if repair and phase == 3:
+                    assert "rejected before any call executed" in text
+                    if boundary == "repair-cut":
+                        assert "Call 3 used `patch_file` with invalid arguments." in text
+                        assert "`new_string` is required." in text
+                    else:
+                        assert "Use the declared fields for `grep`" in text and "max_results" in text
+                    assert "PRIVATE_ARGUMENT_SAMPLE" not in text
+                    assert (checkout / "first.txt").read_text() == (checkout / "second.txt").read_text() == "pending\n"
                 edits = [{"path": "first.txt", "expected_revision": expected,
                           "edits": [{"old": "pending", "new": "done"}]}]
                 middle = "pending"
@@ -413,12 +428,18 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
                 if reverted:
                     second.update(path="first.txt", expected_revision=byte_revision(b"done\n"),
                                   old_string="done", new_string="pending")
-                if invalid:
+                if invalid or (boundary == "repair-cut" and phase == 2):
                     second.pop("new_string")
+                    second["old_string"] = "PRIVATE_ARGUMENT_SAMPLE"
+                patch_second = ("patch-second", "patch_file", second)
+                if boundary == "repair-unknown" and phase == 2:
+                    patch_second = ("unadmitted-args", "grep", {
+                        "path": "first.txt", "pattern": "pending", "limit": "PRIVATE_ARGUMENT_SAMPLE",
+                    })
                 return [
                     ("read-first", "read_file_lines", {"path": "missing.txt" if failure else "first.txt"}),
                     ("patch-first", "patch_files", {"files": edits}),
-                    ("patch-second", "patch_file", second),
+                    patch_second,
                     ("read-second", "read_file_lines", {"path": "second.txt"}),
                 ]
             if phase == 3 and failure:
@@ -453,6 +474,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
             if boundary == "after-first":
                 stream.write("\n[wairu.swarm_darwin.history_limits]\niterations=2\n")
+            if invalid:
+                stream.write("\n[wairu.swarm_darwin]\nmax_proposal_repairs=0\n")
 
         def command(*args, cut=False):
             code, expired, stdout, stderr = fixture.invoke(
@@ -470,14 +493,16 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
                          "--member-engine", "1=darwin", "--require-edit", "1", *checked, cut=interrupted)
         if interrupted:
             assert len(writer.requests) == 2 and not counter.exists()
-            assert (checkout / "first.txt").read_text() == "done\n"
-            assert (checkout / "second.txt").read_text() == ("intermediate\n" if boundary == "after-first" else "done\n")
+            assert (checkout / "first.txt").read_text() == ("pending\n" if repair else "done\n")
+            assert (checkout / "second.txt").read_text() == (
+                "pending\n" if repair else "intermediate\n" if boundary == "after-first" else "done\n"
+            )
             [prior] = command("swarm", "list")
             # A new profile policy cannot shrink an already admitted batch.
             if boundary == "after-first":
                 config.write_text(config.read_text().replace("iterations=2", "iterations=1"))
             with config.open("a") as stream:
-                stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\n")
+                stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\nmax_proposal_repairs=0\n")
             result = command("swarm", "resume", prior["id"], "--generation", "1", "--retry-unknown", "--member", "1")
         [member] = result["members"]
         if invalid:
@@ -493,7 +518,7 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             assert member["result"]["transcript"] and member["result"]["worktree_checkpoint"]
         assert member["engine_policy"]["max_calls_per_reply"] == 4
         assert member["result"]["worktree_writes"] == (0 if failure else 2)
-        assert len(writer.requests) == (4 if failure else 3)
+        assert len(writer.requests) == (4 if failure or repair else 3)
         for name in ("first.txt", "second.txt"):
             assert (checkout / name).read_text() == ("pending\n" if failure or reverted else "done\n")
             assert (origin / name).read_text() == "pending\n"
@@ -507,6 +532,15 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
         assert [event["darwin_native_calls"] for event in timeline["worker_events"] if "darwin_native_calls" in event] == [4]
         starts = [event for event in timeline["worker_events"] if event["kind"] == "attempt.started"]
         settlements = [event for event in timeline["worker_events"] if event["kind"] == "attempt.settled"]
+        if repair:
+            assert member["engine_policy"]["max_proposal_repairs"] == 3
+            rejected = settlements[1]["darwin_proposal_rejection"]
+            assert rejected["status"] == "invalid_tool_arguments"
+            if boundary == "repair-cut":
+                assert rejected["issue"]["call"] == 3
+            assert settlements[1]["proposed_tools"] == 0 and starts[2]["darwin_repair_of"] == 2
+            assert "PRIVATE_ARGUMENT_SAMPLE" not in json.dumps(timeline)
+            assert {event["step"] for event in calls} == {2}
         for request, start, settled in zip(writer.requests, starts, settlements, strict=True):
             wire = request["body"]
             summary = start["darwin_context"]

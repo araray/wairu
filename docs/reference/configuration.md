@@ -100,6 +100,14 @@ every proposal against the offered schema. Each dispatched call keeps its
 individual receipt and approvals. `swarm timeline` shows the batch size and
 any positions that never ran.
 
+`max_proposal_repairs` defaults to three corrections across a fresh
+Darwin worker turn. If a tool proposal fails validation, Wairu rejects
+the entire group before dispatch and returns a diagnostic based on the
+tool schema. Each correction uses a model attempt. The repair loop stops
+if the same diagnostic repeats within a decision. Set the limit to zero
+for the earlier stop-on-rejection behavior. The roster pins the limit
+and `swarm timeline` shows the rejection and the correcting request.
+
 Darwin timeline entries pair a settled phase's token usage with the request
 that produced it. Run `swarm timeline BATCH --member POSITION --tree` for
 the text view. New requests also record UTF-8 text and tool schema sizes

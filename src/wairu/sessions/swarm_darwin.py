@@ -16,7 +16,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
-from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
 from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.usage import (
     UsageRoute,
@@ -27,12 +27,13 @@ from wairu.sessions.usage import (
 
 _PROTOCOL = "llmcore.hosted-darwin-tools.v2"
 _BATCH_PROTOCOL = "llmcore.hosted-darwin-tools.v3"
+_REPAIR_PROTOCOL = "llmcore.hosted-darwin-tools.v4"
 _PHASES = frozenset({"cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"})
 _CONTEXT_COUNTS = frozenset({
     "system_bytes", "user_bytes", "prior_message_bytes", "prior_messages", "tool_schema_bytes", "tool_count",
 })
 _HISTORY_LIMITS = frozenset({"iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars"})
-_DESCRIPTOR_OPTIONS = ("reflection_mode", "require_final_answer", "compact_context", "history_limits")
+_DESCRIPTOR_OPTIONS = ("reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs")
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
@@ -63,9 +64,11 @@ def read_darwin_binding(binding):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
     batch_limit = descriptor.get("native_calls_per_reply") if isinstance(descriptor, dict) else None
+    repairs = descriptor.get("max_proposal_repairs", 0) if isinstance(descriptor, dict) else None
     if (
         type(batch_limit) is not int or batch_limit < 1
-        or descriptor.get("protocol") != (_BATCH_PROTOCOL if batch_limit > 1 else _PROTOCOL)
+        or type(repairs) is not int or repairs < 0 or ("max_proposal_repairs" in descriptor and not repairs)
+        or descriptor.get("protocol") != (_REPAIR_PROTOCOL if repairs else _BATCH_PROTOCOL if batch_limit > 1 else _PROTOCOL)
         or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
@@ -109,6 +112,11 @@ def admit_darwin_binding(client, config, runtime=None):
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
     if batch_limit > 1:
         policy["max_calls_per_reply"] = batch_limit
+    repairs = config.get("max_proposal_repairs", 0)
+    if type(repairs) is not int or repairs < 0:
+        raise ValueError("Set wairu.swarm_darwin.max_proposal_repairs to a nonnegative integer")
+    if repairs:
+        policy["max_proposal_repairs"] = repairs
     history_limits = config.get("history_limits", {})
     if not _valid_history_limits(history_limits):
         raise ValueError("Set wairu.swarm_darwin.history_limits fields to positive integers")
@@ -276,6 +284,7 @@ def project_phase(receipts, kind, body, sequence=None):
 
     step, identity = body["step"], body["darwin_input"]
     binding = read_darwin_binding(receipts.worker.engine)
+    repair_limit = binding["descriptor"].get("max_proposal_repairs", 0)
     prior = receipts.provider_attempt
     if (
         not receipts.opened or receipts.closed or type(step) is not int or step != len(receipts.steps)
@@ -287,6 +296,7 @@ def project_phase(receipts, kind, body, sequence=None):
         raise ValueError("Darwin phase does not match its recorded worker turn")
     if kind == "attempt.started":
         completion = body.get("completion", {})
+        rejected = receipts.steps.get(step - 1, {}).get("darwin_reply", {}).get("proposal_rejection")
         if (
             "darwin_read_group" in body or receipts.inflight is not None or not all(
                 receipts.call_key(step - 1, proposal["id"]) in receipts.results
@@ -302,6 +312,14 @@ def project_phase(receipts, kind, body, sequence=None):
             or completion["runtime"] != contract_digest(receipts.worker.route.record())
         ):
             raise ValueError("Darwin cannot open a phase before the previous operation settles")
+        if ("darwin_repair_of" in body) != (rejected is not None) or (
+            rejected is not None and (
+                type(body["darwin_repair_of"]) is not int or body["darwin_repair_of"] != step
+                or identity["operation"] != "cognitive.think"
+                or sum("darwin_repair_of" in row for row in receipts.steps.values()) >= repair_limit
+            )
+        ):
+            raise ValueError("The Darwin proposal repair differs from its preceding rejection")
         evidence = post_edit_evidence(
             receipts, step, identity["operation"], binding.get("post_edit_evidence"),
         )
@@ -318,6 +336,16 @@ def project_phase(receipts, kind, body, sequence=None):
         return
     phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
     proposals = phase_calls(receipts, step, phase.tool_calls)
+    rejection = getattr(phase, "proposal_rejection", None)
+    if rejection is not None and (
+        not repair_limit or phase.operation != "cognitive.think" or phase.text or proposals or "darwin_read_group" in body
+    ):
+        raise ValueError("A rejected Darwin proposal cannot contain callable tools or answer text")
+    if "darwin_proposal_issue" in body and (
+        rejection is None or not valid_tool_proposal_issue(issue := body["darwin_proposal_issue"])
+        or rejection.detail != format_tool_proposal_issue(issue)
+    ):
+        raise ValueError("Darwin's saved schema issue differs from its correction feedback")
     if "darwin_read_group" in body:
         combined = combine_range_calls(body["darwin_read_group"])
         if combined is None or contract_digest({"calls": [combined]}) != contract_digest({
@@ -326,6 +354,7 @@ def project_phase(receipts, kind, body, sequence=None):
             raise ValueError("Darwin's grouped range reads differ from the admitted native feedback")
     if (
         receipts.inflight != step or not prior or identity != prior["darwin_input"]
+        or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
         or "darwin_edit_evidence" in body or "darwin_context" in body
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
@@ -361,9 +390,26 @@ def validate_darwin_close(receipts, body):
         text = text[len(marker):].strip() if text.startswith(marker) else ""
     if (
         receipts.inflight is not None or phase not in {"cognitive.think", "cognitive.finalize"}
-        or latest.get("calls") or not text or body["response"] != text
+        or latest.get("calls") or latest.get("darwin_reply", {}).get("proposal_rejection")
+        or not text or body["response"] != text
     ):
         raise ValueError("Darwin worker closure requires its settled final answer")
+
+
+def _proposal_rejection(status, issue, fallback, *, catalog=None, calls=()):
+    from llmcore.agents.cognitive.hosted_replay import HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT, HostedProposalRejection
+
+    if valid_tool_proposal_issue(issue):
+        detail = format_tool_proposal_issue(issue)
+        if catalog and issue["code"] == "argument_schema" and "violations" not in issue:
+            tool = calls[issue["call"] - 1]["name"]
+            fields = sorted(catalog[tool].get("properties", {}))
+            if fields:
+                detail += f" Use the declared fields for `{tool}` ({', '.join(fields)})."
+                issue = None
+        if len(detail) <= HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT and detail.isprintable():
+            return HostedProposalRejection(status=status, detail=detail), issue
+    return HostedProposalRejection(status=status, detail=fallback), None
 
 
 async def _complete_phase(dispatcher, receipts, request, attempt, phase_input):
@@ -373,7 +419,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input):
     from llmcore.sessions import SessionInputPin
 
     from wairu.sessions.coding_archive import read_bound_saved_completion
-    from wairu.sessions.tool_dispatch import _validate_coding_group, extract_tool_calls
+    from wairu.sessions.tool_dispatch import _ToolProposalError, _validate_coding_group, extract_tool_calls
     from wairu.sessions.turn_usage import capture_model_usage
 
     client = dispatcher._llmcore
@@ -416,18 +462,39 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input):
     dispatcher._verify_worker_reply(route, reply.usage)
     if reply.stream_finish_reason == "length" or getattr(reply.usage, "finish_reason", None) == "length":
         raise AdviceModelRefused("output_limit")
-    if reply.assistant.metadata.get("llmcore_tool_proposal_rejection"):
-        raise AdviceModelRefused("invalid_model_reply")
-    calls = extract_tool_calls({"message": {"tool_calls": reply.assistant.tool_calls}}, strict=True)
+    descriptor = receipts.worker.engine["descriptor"]
+    repairable = bool(descriptor.get("max_proposal_repairs") and request.operation == "cognitive.think" and request.tools)
+    rejection = issue = None
+    provider_rejection = reply.assistant.metadata.get("llmcore_tool_proposal_rejection")
+    try:
+        if provider_rejection:
+            raise ValueError("The provider reported an invalid proposal")
+        calls = extract_tool_calls({"message": {"tool_calls": reply.assistant.tool_calls}}, strict=True)
+    except ValueError:
+        if not repairable:
+            if provider_rejection:
+                raise AdviceModelRefused("invalid_model_reply") from None
+            raise
+        calls = []
+        rejection, issue = _proposal_rejection(
+            "invalid_model_reply", reply.assistant.metadata.get("llmcore_tool_proposal_issue"),
+            "Return complete native calls with JSON object arguments.",
+        )
     if await dispatcher._moderate_model_output(reply.assistant.content, calls):
         raise AdviceModelRefused("policy_blocked")
-    if len(calls) > 1 and receipts.worker.engine["descriptor"]["native_calls_per_reply"] > 1:
+    if calls and (repairable or (len(calls) > 1 and descriptor["native_calls_per_reply"] > 1)):
+        catalog = {tool.name: tool.parameters for tool in request.tools}
         try:
-            _validate_coding_group(
-                calls, {tool.name: tool.parameters for tool in request.tools}, schema_limits=True, schema_fields=True,
+            _validate_coding_group(calls, catalog, schema_limits=True, schema_fields=True)
+        except ValueError as exc:
+            if not repairable:
+                raise AdviceModelRefused("invalid_tool_arguments") from None
+            rejection, issue = _proposal_rejection(
+                "invalid_tool_arguments", exc.issue if isinstance(exc, _ToolProposalError) else None,
+                "Use the declared tool fields and their JSON types.",
+                catalog=catalog, calls=calls,
             )
-        except ValueError:
-            raise AdviceModelRefused("invalid_tool_arguments") from None
+            calls = []
     model_usage = capture_model_usage(reply)
     usage = receipts.usage_record(reply.usage, model_usage)
     priced = UsageRoute.observed(usage["adapter_provider"], usage["model"], usage["configured_instance"])
@@ -439,15 +506,18 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input):
             if priced and prompt_count is not None and completion_count is not None else None
         ),
     }
-    if (receipts.worker.engine["descriptor"]["native_calls_per_reply"] == 1
+    if (descriptor["native_calls_per_reply"] == 1
             and len(calls) > 1 and (combined := combine_range_calls(calls))):
         if request.operation != "cognitive.think" or combined["name"] not in {tool.name for tool in request.tools}:
             raise AdviceModelRefused("unadmitted_tool_call")
         fields["darwin_read_group"] = calls
         calls = [combined]
+    if issue is not None:
+        fields["darwin_proposal_issue"] = issue
     return HostedToolModelReply(
-        reply.assistant.content, prompt_count or 0, completion_count or 0,
+        reply.assistant.content if rejection is None else "", prompt_count or 0, completion_count or 0,
         tuple(ToolCall.model_validate(call) for call in calls),
+        **({"proposal_rejection": rejection} if rejection is not None else {}),
     ), fields
 
 
@@ -534,9 +604,11 @@ async def run_darwin_worker(dispatcher, receipts):
                 receipts, step, request.operation, binding.get("post_edit_evidence"),
             )
             phase_input = _phase_input(request, evidence, binding)
+            repair_of = getattr(request, "repair_of", None)
             await receipts.add(
                 "attempt.started", str(step), step=step, darwin_input=identity, completion=completion,
                 darwin_context=_phase_context(phase_input, request.tools),
+                **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
                 **({"darwin_edit_evidence": evidence} if evidence else {}),
             )
             attempt = receipts.provider_attempt
@@ -549,10 +621,14 @@ async def run_darwin_worker(dispatcher, receipts):
 
     async def save(phase):
         step = len(receipts.steps)
+        start = receipts.provider_attempt
+        reject_field = {"proposal_rejection"} if getattr(phase, "proposal_rejection", None) is None else None
         await receipts.add(
             "attempt.settled", str(step), step=step, darwin_input=phase_identity(phase),
-            darwin_reply=phase.model_dump(mode="json"), attempt_sequence=receipts.provider_attempt["sequence"],
+            darwin_reply=phase.model_dump(mode="json", exclude=reject_field),
+            attempt_sequence=start["sequence"],
             text=phase.text, calls=phase_calls(receipts, step, phase.tool_calls),
+            **({"darwin_repair_of": start["darwin_repair_of"]} if "darwin_repair_of" in start else {}),
             **({"darwin_provider_recovered": True} if recovered_phase else {}), **phase_usage,
         )
         dispatcher._record_usage(
