@@ -82,6 +82,11 @@ Provider endpoints and their default models live under
 
 ## Section index
 
+`[wairu.swarm_darwin]` sets `max_iterations`, `max_model_attempts`,
+`max_tool_attempts`, and `planning_mode` for managed workers selected
+with `swarm run --member-engine POSITION=darwin`. Resume uses the values
+recorded at the original launch.
+
 | Section | Controls |
 |---|---|
 | `[wairu]` | Default provider/model for Wairu, log level, data dir. |

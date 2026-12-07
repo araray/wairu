@@ -47,6 +47,25 @@ required lines in the worker's context under an explicit byte budget. The
 host pins those lines to the source revision and read receipt, so a later
 file edit leaves the saved evidence intact.
 
+### Use different engines in one swarm
+
+Create or choose a managed worktree, then assign it to a writer. Other
+members can keep the default Lite engine.
+
+```sh
+wairu swarm run --model INSTANCE:MODEL \
+  --task "Review the original parser and report any edge cases." \
+  --task "Fix the parser in your assigned worktree and verify the change." \
+  --worktree 2=ASSIGNMENT --member-engine 2=darwin
+```
+
+This launch uses a direct provider route with persistent session storage.
+Set the phase limits in `[wairu.swarm_darwin]`. Use `swarm timeline BATCH
+--member 2` to inspect model phases, approvals and edits. To reopen that
+writer after an interruption, select its ordinal and the inspected
+generation in `swarm resume`. The existing phase and edit receipts decide
+which operations can continue. Shared workspace budgets currently use Lite.
+
 ### Require an evidence-backed answer
 
 Use `--findings FILE` with exact required read ranges. For example, save
