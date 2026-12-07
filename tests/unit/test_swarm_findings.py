@@ -7,6 +7,7 @@ import pytest
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_findings import (
+    MAX_QUOTE,
     _binding,
     _complete_row,
     finding_prompt,
@@ -33,6 +34,12 @@ def _review(rows):
 def _saved_checks(prompt):
     [line] = [line for line in prompt.splitlines() if line.startswith("Saved checks: ")]
     return json.loads(line.removeprefix("Saved checks: "))
+
+
+def test_finding_prompt_announces_required_citation_and_character_limit():
+    prompt = finding_prompt(_POLICY, _RANGES)
+    assert "Every finding must include a citation and a short claim" in prompt
+    assert f"each claim and quote to {MAX_QUOTE} characters on one line" in prompt
 
 
 def test_finding_row_can_be_rebuilt_from_overlapping_confirmed_fragments():
