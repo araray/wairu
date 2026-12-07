@@ -33,8 +33,9 @@ def private_council_limits(config, preset):
     projection = limits.setdefault("council_tool_source_projection", SOURCE_COVERAGE_PROJECTION)
     if projection not in SOURCE_COVERAGE_PROJECTIONS:
         raise ValueError("Invalid private Council source projection")
-    if type(limits.setdefault("council_tool_retain_verified_findings", True)) is not bool:
-        raise ValueError("council_tool_retain_verified_findings must be a boolean")
+    for key in ("council_tool_retain_verified_findings", "council_tool_record_prior_findings"):
+        if type(limits.setdefault(key, True)) is not bool:
+            raise ValueError(f"{key} must be a boolean")
     for key in ("council_tool_calls", "council_tool_ttl_seconds", "council_tool_requests_per_call", "council_tool_seat_seconds"):
         if type(limits[key]) is not int or limits[key] < 1:
             raise ValueError("Private Council limits must be positive integers.")
@@ -84,6 +85,7 @@ async def freeze_private_council_sources(limits, seats, config):
 
 
 def private_council_source(session_id, budget, preset, roster, limits, consult, generation, *, automatic=False, source_packet=None):
+    retain_findings = bool(source_packet and limits["council_tool_retain_verified_findings"])
     admission = CouncilConsultAdmission(
         session_id=session_id, preset_sha256=preset["sha256"], roster_sha256=roster["sha256"], budget_id=budget,
         max_calls=limits["council_tool_calls"], expires_at=monotonic() + limits["council_tool_ttl_seconds"], automatic=automatic,
@@ -94,7 +96,8 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         owner_memory=bool(preset.get("seat_memory")),
         source_sha256=source_packet["sha256"] if source_packet else None,
         source_projection=limits["council_tool_source_projection"] if source_packet and not preset.get("seat_memory") else None,
-        retain_verified_findings=bool(source_packet and limits["council_tool_retain_verified_findings"]),
+        retain_verified_findings=retain_findings,
+        record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"],
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     if source_packet is not None:

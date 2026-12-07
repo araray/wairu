@@ -81,6 +81,9 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 row["source_seal_sequence"] = entry["source_seal_sequence"]
         if "attempt" in entry:
             row["attempt"] = entry["attempt"]
+        start = entries.get(row.get("start_sequence"), {})
+        if "prior_findings" in start:
+            row["prior_findings"] = start["prior_findings"]
         row.update({key: entry[key] for key in ("outcome", "finish_reason", "completion_issue", "citation_offsets_corrected")
                     if key in entry})
         if rejection := entry.get("preflight_context_rejection"):
@@ -197,6 +200,9 @@ def read_council_watch(journal, workspace, stream):
             times[row["seq"]] = row["at"]
     opened = rows[0]["body"]
     review = CouncilReview(stream, rows) if opened.get("version") in OWNER_VERSIONS else None
+    if review:
+        for sequence, links in review.prior_finding_links.items():
+            timeline.entries[sequence]["prior_findings"] = links
     state, number, revision = _boundary(rows, opened, timeline.entries, review, active)
     active = active and state != "closed" and writer.claimed()
     if state == "running" and not active:
@@ -282,6 +288,10 @@ def format_council_watch(snapshot):
             details.append(f"model call {phase['model_call']} · {phase['phase']} · {outcome}")
         if "sequence" in row:
             details.append(f"journal #{row['sequence']}")
+        if "prior_findings" in row:
+            findings = row["prior_findings"]
+            rounds = ", ".join(f"round {number}" for number in sorted({item["round"] for item in findings}))
+            details.append(f"{len(findings)} prior findings" + (f" from {rounds}" if rounds else ""))
         if slot := row.get("route_slot"):
             state = "Queued for" if slot["state"] == "queued" else "Route slot granted for"
             details.append(f"{state} {slot['instance']}:{slot['model']} (capacity {slot['route_capacity']})")

@@ -17,7 +17,8 @@ from wairu.sessions.council_blind import (
 )
 from wairu.sessions.council_catalog import VLLM_IDENTITY_POLICY
 from wairu.sessions.council_consultation import (
-    CONSULTATION_SCHEMA, consultation_round, require_consultation_packet, valid_consultation, validate_findings,
+    CONSULTATION_SCHEMA, consultation_round, prior_finding_refs, require_consultation_packet, retain_verified_findings,
+    scoped_prior_findings, valid_consultation, validate_findings,
 )
 from wairu.sessions.council_decision import (
     active_seats,
@@ -185,6 +186,7 @@ class CouncilReview:
     events: list[dict]
     writer: JournalWriter | None = None
     recovered: dict[tuple[str, str | None], RecoveredCouncilReply] = field(default_factory=dict)
+    prior_finding_links: dict[int, list[dict]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
         if (
@@ -508,6 +510,14 @@ class CouncilReview:
         source_starts = {}
         source_returns = {}
         rounds = []
+        record_prior = contract.get("record_prior_findings", False)
+        retained = {}
+        sealed_sources = {}
+        prior_records = []
+        prior_by_grant = {}
+        if record_prior:
+            ordinals = {row["seat"]: ordinal for ordinal, row in enumerate(opened["roster"], 1)}
+            deliverables = {label: ordinal for ordinal, label in enumerate(contract["deliverables"], 1)}
 
         def validate_record(row):
             if row["status"] == "consulted":
@@ -520,6 +530,25 @@ class CouncilReview:
                 if body["seat"] not in packet["seats"] or body.get("source_entries") != packet["seats"][body["seat"]]:
                     raise ValueError("Recorded consultation request has different source grants")
                 source_starts[body["round"], body["seat"], body.get("attempt", 1)] = body["brief_sha256"]
+                if record_prior:
+                    if body["round"] != len(rounds) + 1:
+                        raise ValueError("Recorded Council prior findings need an earlier sealed round")
+                    grant = frozenset(body["source_entries"])
+                    if grant not in prior_by_grant:
+                        prior_by_grant[grant] = prior_finding_refs(scoped_prior_findings(
+                            prior_records, retained, len(rounds), contract, packet["seats"], grant,
+                        ))
+                    expected = prior_by_grant[grant]
+                    if contract_digest(body.get("prior_finding_refs")) != contract_digest(expected):
+                        raise ValueError("Recorded Council prior findings differ from the scoped sealed selection")
+                    self.prior_finding_links[event["seq"]] = [
+                        {"round": ref["round"], "ordinal": ordinals[ref["seat"]],
+                         "deliverable": deliverables[ref["deliverable"]], "cited": "citation" in ref,
+                         **sealed_sources[ref["round"], ref["seat"]]}
+                        for ref in expected
+                    ]
+                elif "prior_finding_refs" in body:
+                    raise ValueError("Recorded Council prior findings require the admitted receipt policy")
             if kind == "seat.started" and body["seat"] in private_seats:
                 pins = body.get("memory_selection")
                 if not isinstance(pins, list) or len(pins) > memory_policy["top_k"]:
@@ -540,7 +569,7 @@ class CouncilReview:
                             or delivery.get("entries") != (packet["seats"][row["seat"]] if delivery_status == "returned" else [])
                             or (row["status"] == "consulted" and delivery_status != "returned")):
                         raise ValueError("Recorded consultation source delivery differs from its request")
-                    source_returns[attempt_key] = row
+                    source_returns[attempt_key] = (event["seq"], row)
                 if row["seat"] in private_seats:
                     chosen = selections.get(attempt_key)
                     admitted = row.get("memory_admitted")
@@ -552,13 +581,22 @@ class CouncilReview:
             elif kind == "round.sealed":
                 decision = body["decision"]
                 for row in decision["seats"]:
-                    if packet and source_returns.get((body["round"], row["seat"], row.get("attempt", 1))) != row:
-                        raise ValueError("Sealed consultation source outcome differs from its returned receipt")
+                    if packet:
+                        number, name = body["round"], row["seat"]
+                        returned = source_returns.get((number, name, row.get("attempt", 1)))
+                        if returned is None or returned[1] != row:
+                            raise ValueError("Sealed consultation source outcome differs from its returned receipt")
+                        if record_prior and row["status"] == "consulted" and name not in private_seats:
+                            sealed_sources[number, name] = {"return_sequence": returned[0], "seal_sequence": event["seq"]}
                     validate_record(row)
                 expected = consultation_round(question, contract, decision["seats"])
                 if any(decision.get(key) != value for key, value in expected.items()):
                     raise ValueError("Sealed Council consultation differs from its admitted brief")
                 rounds.append(decision)
+                if record_prior:
+                    prior_records = [row for row in decision["seats"] if row["seat"] not in private_seats]
+                    retain_verified_findings(retained, prior_records, body["round"])
+                    prior_by_grant.clear()
             elif kind == "council.closed":
                 expected = (consultation_round(question, contract, []) | {"status": "ended"}
                             if body.get("status") == "ended" else rounds[-1] if rounds else {})

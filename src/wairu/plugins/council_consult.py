@@ -51,6 +51,7 @@ class CouncilConsultAdmission:
     source_sha256: str | None = None
     source_projection: str | None = None
     retain_verified_findings: bool = False
+    record_prior_findings: bool = False
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -75,6 +76,8 @@ class CouncilConsultAdmission:
             raise ValueError("Invalid private Council source projection.")
         if type(self.retain_verified_findings) is not bool or (self.retain_verified_findings and self.source_sha256 is None):
             raise ValueError("Retaining verified Council findings requires committed sources.")
+        if type(self.record_prior_findings) is not bool or (self.record_prior_findings and not self.retain_verified_findings):
+            raise ValueError("Recording prior Council findings requires verified finding retention.")
         for value, minimum in (
             (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
@@ -99,6 +102,8 @@ class CouncilConsultAdmission:
             fields.pop("source_projection")
         if not self.retain_verified_findings:
             fields.pop("retain_verified_findings")
+        if not self.record_prior_findings:
+            fields.pop("record_prior_findings")
         return fields
 
     def consultation(self, labels: tuple[str, ...]) -> dict | None:
@@ -106,6 +111,7 @@ class CouncilConsultAdmission:
             return consultation_contract(
                 labels, self.finding_chars, self.max_findings, self.source_sha256,
                 retain_verified_findings=self.retain_verified_findings,
+                record_prior_findings=self.record_prior_findings,
             )
         return None
 

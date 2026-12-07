@@ -1496,7 +1496,7 @@ async def deliberate(
 ) -> dict:
     from wairu.sessions.council_consultation import (
         bounded_findings, consultation_round, findings_response_format,
-        require_consultation_packet, retain_verified_findings, scoped_prior_findings, valid_consultation,
+        prior_finding_refs, require_consultation_packet, retain_verified_findings, scoped_prior_findings, valid_consultation,
     )
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -1712,11 +1712,13 @@ async def deliberate(
         if previous
         else owner_review
     )
-    material = {"question": question, **({"consultation": consultation} if consultation else {"options": options})}
+    consultation_brief = {key: value for key, value in (consultation or {}).items() if key != "record_prior_findings"}
+    material = {"question": question, **({"consultation": consultation_brief} if consultation else {"options": options})}
     previous_consultation_records = []
     previous_consultation_round = 0
     retained_consultation_findings = {}
     retain_consultation_citations = bool(consultation and consultation.get("retain_verified_findings"))
+    record_consultation_findings = bool(consultation and consultation.get("record_prior_findings"))
 
     def share_prior(records, number):
         nonlocal previous_consultation_round
@@ -2262,7 +2264,7 @@ async def deliberate(
                 ),
                 **({"budget_id": budget_id} if budget_id else {}),
                 **material,
-                **({"options": []} if consultation else {}),
+                **({"consultation": consultation, "options": []} if consultation else {}),
                 "round_limit": rounds,
                 "roster": [{"seat": seat.name, "target": seat.target} for seat in seats],
                 "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
@@ -2388,6 +2390,8 @@ async def deliberate(
                 **({"engine": "darwin", "engine_sha256": contract_digest(seat.engine_descriptor)} if hosted else {}),
                 **({"source_entries": source_ids} if source_packet else {}),
                 **({"memory_selection": pins} if memory else {}),
+                **({"prior_finding_refs": prior_finding_refs(seat_material[seat.name].get("previous_findings", ()))}
+                   if record_consultation_findings else {}),
             }
             if recovered:
                 reply = recovered.for_start(opening, revision, attempt)

@@ -241,6 +241,7 @@ def _journal_timeline(journal, workspace, stream, category, needed):
         from wairu.sessions.council_review import (
             WORKFLOW_COUNCIL_VERSION,
             WORKFLOW_POOL_COUNCIL_VERSION,
+            CouncilReview,
         )
         from wairu.sessions.journal import JournalWriter
         from wairu.sessions.workflow_council_binding import council_workflow_receipts
@@ -249,10 +250,15 @@ def _journal_timeline(journal, workspace, stream, category, needed):
         tail = 0
         workflow = None
         workflow_versions = (WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION)
+        review_rows = None
         with journal.transaction() as db:
             db.execute("BEGIN")
             for row in journal.replay_in(db, workspace, category, stream):
                 tail, kind, body = row["seq"], row["kind"], row["body"]
+                if tail == 1 and (body.get("consultation") or {}).get("record_prior_findings"):
+                    review_rows = []
+                if review_rows is not None:
+                    review_rows.append(row)
                 if kind not in COUNCIL_LABELS or not isinstance(body, dict):
                     continue
                 if tail == 1 and kind == "council.opened" and (
@@ -267,6 +273,10 @@ def _journal_timeline(journal, workspace, stream, category, needed):
                 if (entry and entry["kind"] in ("seat.started", "seat.phase_started", "facilitator.started")
                         and entry.get("round") == summary["step"] + 1 and "return_sequence" not in entry):
                     entry["provider_diagnostics"] = provider_summary(summary)
+        if review_rows is not None:
+            review = CouncilReview(stream, review_rows)
+            for sequence, links in review.prior_finding_links.items():
+                council.entries[sequence]["prior_findings"] = links
         return council.entries, {}, tail, workflow
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc
@@ -1060,6 +1070,12 @@ def format_timeline_entry(entry):
     for ballot in entry.get("peer_ballots", ()):
         state = ballot["state"].replace("_", " ")
         lines.append(f"  Earlier seat {ballot['ordinal']} · {state} · journal #{ballot['return_sequence']}")
+    for finding in entry.get("prior_findings", ()):
+        status = "verified citation" if finding["cited"] else "uncited"
+        lines.append(
+            f"  Prior finding {finding['deliverable']} · seat {finding['ordinal']} · round {finding['round']}"
+            f" · {status} · result #{finding['return_sequence']} · seal #{finding['seal_sequence']}"
+        )
     if "phase" in entry:
         lines.append(f"  Model call {entry['model_call']} · {entry['phase']}")
     if entry["kind"] in ("seat.started", "seat.phase_started", "facilitator.started") and "return_sequence" not in entry:

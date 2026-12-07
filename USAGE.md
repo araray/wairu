@@ -5790,6 +5790,13 @@ original round. Set `council_tool_retain_verified_findings = false` under
 `[wairu.coordination]` to use only the immediately preceding round for a
 new grant.
 
+Use `wairu council timeline ID --tree` to follow each selected earlier
+finding to its source seat result and round seal. `wairu council watch
+ID --once --json` shows the same links for the current round. These
+receipts describe the prepared brief. Use the request outcome to check
+whether the seat returned. Set `council_tool_record_prior_findings =
+false` to disable these receipts for a new grant.
+
 `wairu council memo ID` exports the private findings by round. The existing
 admission limits control deliverable count, field size and how many findings
 reach the parent. `structured_ballots = true` under `[wairu.council]` requests

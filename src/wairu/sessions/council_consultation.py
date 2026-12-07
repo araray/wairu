@@ -51,15 +51,17 @@ def require_consultation_packet(packet, digest, seats=None):
 
 
 def consultation_contract(labels, field_chars: int, max_findings: int, source_sha256=None, *,
-                          retain_verified_findings: bool = False) -> dict:
+                          retain_verified_findings: bool = False, record_prior_findings: bool = False) -> dict:
     return {"deliverables": list(labels), "field_chars": field_chars, "max_findings": max_findings,
             **({"source_sha256": source_sha256} if source_sha256 else {}),
-            **({"retain_verified_findings": True} if retain_verified_findings else {})}
+            **({"retain_verified_findings": True} if retain_verified_findings else {}),
+            **({"record_prior_findings": True} if record_prior_findings else {})}
 
 
 def valid_consultation(contract: object) -> bool:
     if (not isinstance(contract, dict)
-            or contract.keys() - {"source_sha256", "retain_verified_findings"} != {"deliverables", "field_chars", "max_findings"}
+            or contract.keys() - {"source_sha256", "retain_verified_findings", "record_prior_findings"}
+            != {"deliverables", "field_chars", "max_findings"}
             or type(contract["field_chars"]) is not int or contract["field_chars"] < 1
             or type(contract["max_findings"]) is not int or contract["max_findings"] < 0):
         return False
@@ -68,6 +70,10 @@ def valid_consultation(contract: object) -> bool:
         return False
     if "retain_verified_findings" in contract and (
         contract["retain_verified_findings"] is not True or "source_sha256" not in contract
+    ):
+        return False
+    if "record_prior_findings" in contract and (
+        contract["record_prior_findings"] is not True or not contract.get("retain_verified_findings")
     ):
         return False
     labels = contract["deliverables"]
@@ -243,6 +249,16 @@ def scoped_prior_findings(records, retained, number, contract, grants, allowed):
             candidates.append({"seat": author, "status": "consulted", "findings": [*current, *earlier]})
     selected, _ = _evidence_first_findings(candidates, contract["max_findings"], redact=False)
     return selected
+
+
+def prior_finding_refs(findings):
+    """Record the exact ordered selection without copying finding text."""
+    return [
+        {"seat": finding["seat"], "round": finding["round"], "deliverable": finding["deliverable"],
+         **({"citation": {"entry_id": citation["entry_id"], "line": citation["line"]}}
+            if (citation := finding.get("source_citation")) else {})}
+        for finding in findings
+    ]
 
 
 def consultation_source_coverage(seats, rounds, contract, packet, *, projection=SOURCE_COVERAGE_PROJECTION):

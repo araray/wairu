@@ -327,6 +327,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             config.write_text(config.read_text().replace('source-coverage-v1', 'source-coverage-v2'))
         if history:
             assert turn.opened["private_council_scope"].get("retain_verified_findings", False) is preserve
+            assert turn.opened["private_council_scope"].get("record_prior_findings", False) is preserve
             content = config.read_text()
             if preserve:
                 content = content.replace('[wairu.coordination]\n',
@@ -404,6 +405,35 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                               if event["kind"] == "seat.started" and "private_resumed_from" in event["body"]]
             assert {event["body"]["round"] for event in resumed_starts} == {3}
             assert len(resumed_starts) == 2
+            watch = invoke(cli, [*flags[:2], "council", "watch", child, "--once", "--json"])
+            timeline = invoke(cli, [*flags[:2], "council", "timeline", child])
+            rows = {row["sequence"]: row for row in timeline["events"]}
+            for ordinal, (seat, start) in enumerate(zip(watch["seats"], resumed_starts, strict=True), 1):
+                assert seat["start_sequence"] == start["seq"] and seat["ordinal"] == ordinal
+                assert ("prior_findings" in seat) is preserve
+                assert ("prior_findings" in rows[start["seq"]]) is preserve
+                if preserve:
+                    prior = seat["prior_findings"]
+                    assert prior == rows[start["seq"]]["prior_findings"] and len(prior) == 2
+                    assert [(item["round"], item["ordinal"], item["deliverable"], item["cited"]) for item in prior] == [
+                        (ordinal, ordinal, 1, True), (ordinal, ordinal, 2, True),
+                    ]
+                    for link in prior:
+                        assert rows[link["seal_sequence"]]["kind"] == "round.sealed"
+                        assert rows[link["return_sequence"]]["kind"] == "seat.returned"
+                        assert rows[link["return_sequence"]]["round"] == ordinal
+                        assert rows[link["return_sequence"]]["ordinal"] == ordinal
+            if preserve:
+                from wairu.sessions.council_review import CouncilReview
+
+                changed = deepcopy(events)
+                analyst_start = next(event for event in changed if event["seq"] == resumed_starts[0]["seq"])
+                analyst_start["body"]["prior_finding_refs"][0]["seat"] = "reviewer"
+                with pytest.raises(ValueError, match="prior findings differ from the scoped sealed selection"):
+                    CouncilReview(child, changed)
+                analyst_start["body"].pop("prior_finding_refs")
+                with pytest.raises(ValueError, match="prior findings differ from the scoped sealed selection"):
+                    CouncilReview(child, changed)
         elif not cut_at_seat_return:
             assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
         else:
