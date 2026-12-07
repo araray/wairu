@@ -314,6 +314,11 @@ def line_page_handoff(content: str) -> dict | None:
         page = json.loads(content)
     except ValueError:
         return None
+    return numbered_page_handoff(page)
+
+
+def numbered_page_handoff(page: object) -> dict | None:
+    """Validate a decoded single or batched numbered-file observation."""
     if not isinstance(page, dict) or "error" in page:
         return None
     path, revision, rows = (page.get(key) for key in ("path", "revision", "lines"))

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from pathlib import Path
 
-from wairu.plugins.line_reader import line_page_handoff
+from wairu.plugins.line_reader import numbered_page_handoff
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.handoff_summary import json_line
 
 COALESCED_WORKTREE_HISTORY = 2
+BATCHED_WORKTREE_HISTORY = 3
 _PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
 _NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
 
@@ -42,14 +44,47 @@ def _object(content):
 
 def active_worktree_read_pages(checkout, messages, covered_ids):
     """Return full pages in the proposed cut that cover the latest known file revisions."""
+    return {source: page for (source, _), page in _active_pages(checkout, messages, covered_ids).items()}
+
+
+def _batch_observations(payload):
+    from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
+    pages = payload.get("results")
+    if isinstance(pages, list) and 1 <= len(pages) <= READ_FILE_RANGES_LIMIT and "error" not in payload:
+        for index, page in enumerate(pages, 1):
+            if summary := numbered_page_handoff(page):
+                yield index, page, summary
+
+
+def batch_read_cursors(content, retained):
+    """Quote original read and continuation coordinates for unquoted batch results."""
+    selected = {item["range"] for item in retained}
+    return [
+        {"range": index, **{key: summary[key] for key in ("read_again", "next_read") if key in summary}}
+        for index, _, summary in _batch_observations(_object(content)) if index not in selected
+    ]
+
+
+def _active_pages(checkout, messages, covered_ids, *, batches=False):
+    from wairu.plugins.builtin.files import READ_FILE_RANGES
     from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
     by_path = {}
+    reads = {"read_file_lines", READ_FILE_RANGES} if batches else {"read_file_lines"}
+    relevant = reads | WORKTREE_EDITS | {PATCH_FILES}
     for message, tool in _native_results(messages):
+        if tool not in relevant:
+            continue
+        result = _object(message.content)
         if tool == "read_file_lines":
-            summary = line_page_handoff(message.content)
-            if not summary:
-                continue
+            summary = numbered_page_handoff(result)
+            observations = [(None, result, summary)] if summary else ()
+        elif tool == READ_FILE_RANGES:
+            observations = _batch_observations(result)
+        else:
+            observations = ()
+        for index, page, summary in observations:
             coordinates = summary["read_again"]
             path = Path(coordinates["path"])
             if not checkout.owns(path):
@@ -58,23 +93,21 @@ def active_worktree_read_pages(checkout, messages, covered_ids):
             if path not in by_path or by_path[path][0] != revision:
                 by_path[path] = (revision, {})
             window = tuple(coordinates[key] for key in ("offset", "limit", "column_offset", "max_chars"))
-            by_path[path][1][window] = message
-        elif tool in WORKTREE_EDITS:
-            result = _object(message.content)
+            by_path[path][1][window] = ((message.id, index), page)
+        if tool in WORKTREE_EDITS:
             if isinstance(raw_path := result.get("path"), str) and (revision := result.get("revision")):
                 path = Path(raw_path)
                 if path in by_path and by_path[path][0] != revision:
                     del by_path[path]
         elif tool == PATCH_FILES:
-            result = _object(message.content)
             if not isinstance(files := result.get("files"), list):
                 continue
             for file in files:
                 if (isinstance(file, dict) and file.get("state") == "after"
                         and isinstance(raw_path := file.get("path"), str)):
                     by_path.pop(checkout.root / raw_path, None)
-    return {message.id: _object(message.content) for _, windows in by_path.values()
-            for message in windows.values() if message.id in covered_ids}
+    return {ref: page for _, windows in by_path.values()
+            for ref, page in windows.values() if ref[0] in covered_ids}
 
 
 def coalesce_worktree_read_pages(pages):
@@ -125,12 +158,13 @@ def _focus_line(checkout, page, diagnostics):
     ), None)
 
 
-def _quote_bytes(field, payload):
-    return len(json_line({field: payload}).encode())
+def _quote_bytes(field, payload, index):
+    quote = {field: payload} if index is None else {"numbered_ranges": [{"range": index, field: payload}]}
+    return len(json_line(quote).encode())
 
 
-def _focused_excerpt(page, focus, limit):
-    coordinates = line_page_handoff(json.dumps(page))["read_again"]
+def _focused_excerpt(page, focus, limit, index):
+    summary = numbered_page_handoff(page)
     rows = page["lines"]
     center = focus - page["offset"]
     retained = None
@@ -141,9 +175,11 @@ def _focused_excerpt(page, focus, limit):
         excerpt = {
             "path": page["path"], "revision": page["revision"], "offset": page["offset"] + first,
             "column_offset": page.get("column_offset", 0) if first == 0 else 0,
-            "lines": rows[first:first + size], "read_again": coordinates,
+            "lines": rows[first:first + size], "read_again": summary["read_again"],
         }
-        if _quote_bytes("numbered_excerpt", excerpt) <= limit:
+        if index is not None and "next_read" in summary:
+            excerpt["next_read"] = summary["next_read"]
+        if _quote_bytes("numbered_excerpt", excerpt, index) <= limit:
             retained = excerpt
             low = size + 1
         else:
@@ -172,11 +208,44 @@ def bounded_worktree_read_pages(checkout, pages, prompt, limit):
         allowance = remaining // focus_count if focus is not None else remaining
         if focus is not None:
             focus_count -= 1
-        size = _quote_bytes("numbered_read", page)
+        index = source[1] if isinstance(source, tuple) else None
+        size = _quote_bytes("numbered_read", page, index)
         if size <= allowance:
             full[source] = page
             remaining -= size
-        elif focus is not None and (excerpt := _focused_excerpt(page, focus, allowance)):
+        elif focus is not None and (excerpt := _focused_excerpt(page, focus, allowance, index)):
             excerpts[source] = excerpt
-            remaining -= _quote_bytes("numbered_excerpt", excerpt)
+            remaining -= _quote_bytes("numbered_excerpt", excerpt, index)
     return full, excerpts, limit - remaining
+
+
+def opening_worktree_read_evidence(checkout, messages, covered, prompt, limit, *, batches=False):
+    order = {message.id: index for index, message in enumerate(covered)}
+    pages = _active_pages(checkout, messages, order, batches=batches)
+    ordered = dict(sorted(pages.items(), key=lambda item: (order[item[0][0]], item[0][1] or 0)))
+    full, excerpts, _ = bounded_worktree_read_pages(checkout, ordered, prompt, limit)
+    ranges = defaultdict(list)
+    singles = {}
+    for field, selected in (("numbered_read", full), ("numbered_excerpt", excerpts)):
+        singles[field] = {source: page for (source, index), page in selected.items() if index is None}
+        for (source, index), page in selected.items():
+            if index is not None:
+                ranges[source].append({"range": index, field: page})
+    return singles["numbered_read"], singles["numbered_excerpt"], {
+        source: sorted(items, key=lambda item: item["range"]) for source, items in ranges.items()
+    }
+
+
+def numbered_evidence_metrics(rows):
+    """Count only numbered page fields, including selected ranges within each batch."""
+    fields = ("numbered_read", "numbered_excerpt")
+    counts = {
+        field: sum(field in row for row in rows)
+        + sum(field in item for row in rows for item in row.get("numbered_ranges", ()))
+        for field in fields
+    }
+    size = sum(
+        len(json_line({field: row[field]}).encode()) for row in rows
+        for field in (*fields, "numbered_ranges") if field in row
+    )
+    return counts["numbered_read"], counts["numbered_excerpt"], size

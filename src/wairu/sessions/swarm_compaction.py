@@ -6,7 +6,10 @@ import re
 
 from wairu.sessions.automatic_compaction import compaction_policy
 from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE
-from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
+from wairu.sessions.worktree_read_context import (
+    BATCHED_WORKTREE_HISTORY,
+    COALESCED_WORKTREE_HISTORY,
+)
 
 HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
@@ -76,6 +79,8 @@ def worker_compaction_policy(settings):
     if policy["auto"] == "literal" and settings.get("worktree_archive_overflow", True):
         policy["worktree_archive_overflow"] = True
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
+    if "worktree_continuation_page_bytes" in policy:
+        continuation = BATCHED_WORKTREE_HISTORY
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
@@ -98,8 +103,10 @@ def validate_worker_compaction_policy(policy):
     version = base.pop("history_evidence", HISTORICAL_EVIDENCE)
     if "worktree_continuation_evidence" in base:
         evidence = base.pop("worktree_continuation_evidence")
-        if (type(evidence) is not int or evidence not in (WORKTREE_CONTINUATION_EVIDENCE, COALESCED_WORKTREE_HISTORY)
-                or (evidence == COALESCED_WORKTREE_HISTORY and base.get("auto") != "literal")):
+        if (type(evidence) is not int
+                or evidence not in (WORKTREE_CONTINUATION_EVIDENCE, COALESCED_WORKTREE_HISTORY, BATCHED_WORKTREE_HISTORY)
+                or (evidence >= COALESCED_WORKTREE_HISTORY and base.get("auto") != "literal")
+                or (evidence == BATCHED_WORKTREE_HISTORY and not base.get("worktree_continuation_page_bytes"))):
             raise ValueError("Invalid recorded worktree continuation evidence policy")
     if "rolling_read_evidence" in base:
         read_version = base.pop("rolling_read_evidence")

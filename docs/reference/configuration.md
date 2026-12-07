@@ -211,7 +211,9 @@ For the built-in direct managed worktree follow-up policy, Wairu allows
 8,192 UTF-8 bytes of numbered source in the opening history handoff. When
 a saved check identifies a failing line, Wairu prioritizes exact saved
 rows near that line. Larger pages retain a revision-checked reread
-pointer. Set `worktree_continuation_page_bytes` in an explicit literal
+pointer. Both single reads and batches contribute to that allowance.
+Batch evidence keeps its original range position and any continuation
+cursor. Set `worktree_continuation_page_bytes` in an explicit literal
 `[wairu.swarm_compaction]` policy to choose a different allowance.
 An explicit policy with the setting omitted or set to `0` retains the
 full-page behavior. `wairu swarm timeline` shows the full-page and

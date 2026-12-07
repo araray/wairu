@@ -164,7 +164,7 @@ def _review_state(db, turn, *, admission=None):
 
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
-                     worktree_read_excerpts=None, bounded_worktree_evidence=False,
+                     worktree_read_excerpts=None, worktree_read_ranges=None, bounded_worktree_evidence=False,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
                      required_check=None, alias_repeated_user_text=False, omit_tool_roles=False,
                      archived_notes=(), exact_tool_feedback=frozenset(), required_read_excerpts=None):
@@ -217,6 +217,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
     if remaining < 0:
         raise HandoffSizeExceeded()
     included_read = False
+    included_ranges = False
     for message in sources:
         content = message.content
         quote = {"source": message.id, "role": message.role}
@@ -224,6 +225,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         if alias_user_text and message.role == "user":
             original = user_text_sources.setdefault(content, message.id)
         read_page = None
+        range_evidence = {}
         if native_calls:
             calls = message.tool_calls or message.metadata.get("tool_calls")
             if message.role == "assistant":
@@ -238,10 +240,19 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                             calls_in_group = {call["id"]: call["name"] for call in quote["calls"]}
             elif message.role == "tool" and (call_id := message.tool_call_id or message.metadata.get("tool_call_id")):
                 quote["result_for"] = call_id
-                if calls_in_group.pop(call_id, None) == "read_file_lines" and (
+                native_name = calls_in_group.pop(call_id, None)
+                if native_name == "read_file_lines" and (
                     bounded_worktree_evidence or len(content) > head_chars + tail_chars
                 ):
                     read_page = line_page_handoff(content)
+                if native_name == "read_file_ranges" and worktree_read_ranges is not None:
+                    from wairu.sessions.worktree_read_context import batch_read_cursors
+
+                    retained = worktree_read_ranges.get(message.id, ())
+                    if retained:
+                        range_evidence["numbered_ranges"] = retained
+                    if cursors := batch_read_cursors(content, retained):
+                        range_evidence["read_ranges_again"] = cursors
             else:
                 calls_in_group = {}
         if original != message.id and len(content.encode()) > len(original.encode()) + len("same_text_as") - len("text"):
@@ -255,6 +266,10 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             quote["numbered_excerpt"] = worktree_read_excerpts[message.id]
         elif required_read_excerpts and message.id in required_read_excerpts:
             quote["required_read_excerpts"] = required_read_excerpts[message.id]
+        elif range_evidence and ("numbered_ranges" in range_evidence
+                                 or len(json_line(range_evidence).encode()) < len(content.encode())):
+            quote.update(range_evidence)
+            included_ranges = True
         elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
             quote.update(read_page)
             included_read = True
@@ -290,6 +305,16 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         if remaining < 1 + len(notice.encode()):
             raise HandoffSizeExceeded()
         lines.insert(2 + worker_evidence, notice)
+        remaining -= 1 + len(notice.encode())
+    if included_ranges:
+        notice = (
+            "numbered_ranges quotes selected results of read_file_ranges by their one-based position. "
+            "read_ranges_again lists other saved read_file_lines arguments and continuation cursors. "
+            "Use current tool grants and verify the expected revision before relying on these observations."
+        )
+        if remaining < 1 + len(notice.encode()):
+            raise HandoffSizeExceeded()
+        lines.insert(2 + worker_evidence + included_read, notice)
     return "\n".join(lines), excerpts
 
 
@@ -815,7 +840,7 @@ async def _model_proposal(
 
 async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
                             compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False,
-                            worktree_read_excerpts=None, bounded_worktree_evidence=False,
+                            worktree_read_excerpts=None, worktree_read_ranges=None, bounded_worktree_evidence=False,
                             required_read_excerpts=None, archive_worker_history=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
@@ -832,7 +857,8 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
         literal, excerpts = await asyncio.to_thread(
             _bounded_literal_extract, covered, budget, worker_evidence=worker_evidence,
             worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history,
-            worktree_read_excerpts=worktree_read_excerpts, bounded_worktree_evidence=bounded_worktree_evidence,
+            worktree_read_excerpts=worktree_read_excerpts, worktree_read_ranges=worktree_read_ranges,
+            bounded_worktree_evidence=bounded_worktree_evidence,
             required_read_excerpts=required_read_excerpts, **excerpt_limits,
         )
     except HandoffSizeExceeded:
@@ -844,10 +870,12 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
             _archive_extract, covered, budget, worker_evidence=worker_evidence,
             worktree_read_pages={source: page for source, page in (worktree_read_pages or {}).items()
                                  if source not in (required_read_excerpts or {})},
-            worktree_read_excerpts=worktree_read_excerpts, bounded_worktree_evidence=bounded_worktree_evidence,
+            worktree_read_excerpts=worktree_read_excerpts, worktree_read_ranges=worktree_read_ranges,
+            bounded_worktree_evidence=bounded_worktree_evidence,
             alias_repeated_user_text=coalesce_worktree_history,
             required_read_excerpts=required_read_excerpts,
-            exact_tool_feedback=frozenset(required_read_excerpts or ()) | frozenset(worktree_read_excerpts or ()),
+            exact_tool_feedback=(frozenset(required_read_excerpts or ()) | frozenset(worktree_read_excerpts or ())
+                                 | frozenset(worktree_read_ranges or ())),
             archive_notice=WORKTREE_ARCHIVE_NOTICE,
             **excerpt_limits,
         )

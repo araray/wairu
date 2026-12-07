@@ -30,7 +30,10 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
+from wairu.sessions.worktree_read_context import (
+    BATCHED_WORKTREE_HISTORY,
+    COALESCED_WORKTREE_HISTORY,
+)
 
 
 def compaction_policy(settings, *, admit_feedback_retry=False, interactive=False):
@@ -363,25 +366,31 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         if worker is None and history_receipt(session.messages) != receipts.opened["history"]:
             raise JournalConflict("The saved llmcore history changed during compaction")
         compact_worker_reads = worker is not None and receipts.iteration > 0 and "continuation_threshold_tokens" in policy
+        worktree_evidence = policy.get("worktree_continuation_evidence", 0)
         exact_pages = None
         focused_pages = None
+        batch_pages = None
         page_limit = None
-        if worker is not None and worker.checkout is not None and "worktree_continuation_evidence" in policy:
+        if worker is not None and worker.checkout is not None and worktree_evidence:
             from wairu.sessions.worktree_read_context import (
                 active_worktree_read_pages,
-                bounded_worktree_read_pages,
+                opening_worktree_read_evidence,
             )
 
-            exact_pages = await asyncio.to_thread(
-                active_worktree_read_pages, worker.checkout, session.messages, {message.id for message in covered},
-            )
             if receipts.iteration == 0 and worker.forked and "checkpoint" in worker.checkout.binding:
                 page_limit = policy.get("worktree_continuation_page_bytes")
-                if page_limit:
-                    ordered_pages = {message.id: exact_pages[message.id] for message in covered if message.id in exact_pages}
-                    exact_pages, focused_pages, _ = await asyncio.to_thread(
-                        bounded_worktree_read_pages, worker.checkout, ordered_pages, receipts.opened["prompt"], page_limit,
-                    )
+            if page_limit:
+                batched = worktree_evidence == BATCHED_WORKTREE_HISTORY
+                exact_pages, focused_pages, ranges = await asyncio.to_thread(
+                    opening_worktree_read_evidence, worker.checkout, session.messages, covered,
+                    receipts.opened["prompt"], page_limit, batches=batched,
+                )
+                if batched:
+                    batch_pages = ranges
+            else:
+                exact_pages = await asyncio.to_thread(
+                    active_worktree_read_pages, worker.checkout, session.messages, {message.id for message in covered},
+                )
         protected_reads = None
         if worker is not None and (excerpt_limit := policy.get("required_read_excerpt_bytes")):
             from wairu.sessions.swarm_reads import required_read_excerpts
@@ -390,11 +399,11 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         body, excerpts = await _literal_proposal(
             session, covered, review, coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
             compact_worker_reads=compact_worker_reads or exact_pages is not None, worktree_read_pages=exact_pages,
-            coalesce_worktree_history=(exact_pages is not None and
-                                      policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY),
+            coalesce_worktree_history=exact_pages is not None and worktree_evidence >= COALESCED_WORKTREE_HISTORY,
             required_read_excerpts=protected_reads,
             archive_worker_history=exact_pages is not None and policy.get("worktree_archive_overflow", False),
-            worktree_read_excerpts=focused_pages, bounded_worktree_evidence=bool(page_limit),
+            worktree_read_excerpts=focused_pages, worktree_read_ranges=batch_pages,
+            bounded_worktree_evidence=bool(page_limit),
         )
     except JournalConflict:
         raise
@@ -428,13 +437,10 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
     if exact_pages is not None:
         result["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
     if page_limit:
-        from wairu.sessions.handoff_summary import json_line
+        from wairu.sessions.worktree_read_context import numbered_evidence_metrics
 
-        result["numbered_read_excerpts"] = sum("numbered_excerpt" in row for row in excerpts)
-        result["read_evidence_bytes"] = sum(
-            len(json_line({key: row[key]}).encode()) for row in excerpts
-            for key in ("numbered_read", "numbered_excerpt") if key in row
-        )
+        pages, slices, size = numbered_evidence_metrics(excerpts)
+        result.update(exact_read_pages=pages, numbered_read_excerpts=slices, read_evidence_bytes=size)
     if protected_reads is not None:
         from wairu.sessions.swarm_evidence import required_excerpt_size
 

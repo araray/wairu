@@ -101,7 +101,7 @@ def worker_rolling_policy(opened, *, reactive=False):
     if reactive or watermarks:
         preserve = (policy.get("rolling_read_evidence") == WORKTREE_ROLLING_READ_EVIDENCE
                     and opened.get("worker", {}).get("worktree"))
-        coalesce = preserve and policy.get("worktree_continuation_evidence") == COALESCED_WORKTREE_HISTORY
+        coalesce = preserve and policy.get("worktree_continuation_evidence", 0) >= COALESCED_WORKTREE_HISTORY
         return {
             "keep_recent": policy["keep_recent"],
             **(watermarks if not reactive else {}),

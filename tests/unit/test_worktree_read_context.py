@@ -20,9 +20,12 @@ from wairu.sessions.swarm_compaction import (
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.worktree_read_context import (
+    BATCHED_WORKTREE_HISTORY,
     active_worktree_read_pages,
     bounded_worktree_read_pages,
     coalesce_worktree_read_pages,
+    numbered_evidence_metrics,
+    opening_worktree_read_evidence,
 )
 
 
@@ -138,6 +141,60 @@ def test_worktree_continuation_keeps_diagnostic_lines_inside_byte_budget(tmp_pat
     assert rows[1]["read_again"]["path"] == cli["path"] and "numbered_read" not in rows[1]
     assert rows[-1]["numbered_excerpt"] == excerpt
     assert bounded_worktree_read_pages(checkout, pages, prompt, 30) == ({}, {}, 0)
+
+
+def test_batched_read_handoff_keeps_result_position_revision_and_cursors(tmp_path):
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["src", "tests"]})
+
+    def page(path, offset, rows, *, revision="a", clipped=False):
+        path = str(tmp_path / path)
+        revision = "sha256:" + revision * 64
+        result = {
+            "path": path, "revision": revision, "offset": offset, "total_lines": 350, "truncated": clipped,
+            "lines": [f"{index}|{text}" for index, text in enumerate(rows, offset)],
+        }
+        if clipped:
+            result["next_read"] = {
+                "path": path, "expected_revision": revision, "offset": offset + len(rows),
+                "limit": 20, "column_offset": 0, "max_chars": 1024,
+            }
+        return result
+
+    def read(call, results):
+        return [Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "type": "function", "id": call, "function": {"name": "read_file_ranges", "arguments": "{}"},
+        }]), Message(role=Role.TOOL, content=json.dumps({"results": results}), tool_call_id=call)]
+
+    old = page("tests/test_cli.py", 220, ["old line"] * 60)
+    diagnostic = page("tests/test_cli.py", 220, ["diagnóstico" * 12] * 60, revision="b", clipped=True)
+    other = page("src/cli.py", 15, ["old argument " * 14] * 70, clipped=True)
+    unowned = page("unowned.py", 1, ["outside grant"])
+    earlier, latest = read("earlier", [old]), read("current", [other, diagnostic, {"error": "unavailable"}, unowned])
+    messages = [*earlier, *latest]
+    failure = {"state": "failed", "stderr": "tests/test_cli.py:255: Syntax error"}
+    prompt = "Use these observations to diagnose the failed check.\n" + json.dumps(failure)
+    budget = 1900
+    full, focus, batches = opening_worktree_read_evidence(checkout, messages, messages, prompt, budget, batches=True)
+    assert full == focus == {}
+    [retained] = batches[latest[-1].id]
+    assert retained["range"] == 2
+    assert earlier[-1].id not in batches
+    excerpt = retained["numbered_excerpt"]
+    assert excerpt["revision"] == diagnostic["revision"]
+    assert excerpt["read_again"]["offset"] == 220
+    assert excerpt["next_read"] == diagnostic["next_read"]
+    assert any(line == diagnostic["lines"][35] for line in excerpt["lines"])
+    assert opening_worktree_read_evidence(checkout, messages, messages, prompt, budget) == ({}, {}, {})
+
+    _, quotes = _literal_extract(messages, 12000, native_calls=True, line_evidence=True,
+                                  worktree_read_ranges=batches, bounded_worktree_evidence=True)
+    assert quotes[-1]["source"] == latest[-1].id and quotes[-1]["result_for"] == "current"
+    assert quotes[-1]["numbered_ranges"] == [retained]
+    assert quotes[-1]["read_ranges_again"][0]["next_read"] == other["next_read"]
+    assert [item["range"] for item in quotes[-1]["read_ranges_again"]] == [1, 4]
+    assert "old line" not in json.dumps(quotes[-1]) and "outside grant" not in json.dumps(quotes[-1])
+    pages, excerpts, size = numbered_evidence_metrics(quotes)
+    assert (pages, excerpts) == (0, 1) and 0 < size <= budget
 
 
 @pytest.mark.asyncio
@@ -389,6 +446,9 @@ def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_f
     policy = default_worker_compaction_policy(client, worktree_follow=True)
     assert validate_worker_compaction_policy(policy)["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
     assert policy["worktree_continuation_page_bytes"] == DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
+    assert policy["worktree_continuation_evidence"] == BATCHED_WORKTREE_HISTORY
+    previous = {**policy, "worktree_continuation_evidence": BATCHED_WORKTREE_HISTORY - 1}
+    assert validate_worker_compaction_policy(previous) == previous
     for allowance in (0, 4096):
         configured = worker_compaction_policy({"auto": "literal", "worktree_continuation_page_bytes": allowance})
         assert validate_worker_compaction_policy(configured).get("worktree_continuation_page_bytes", 0) == allowance
