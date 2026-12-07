@@ -25,6 +25,7 @@ from wairu.sessions.swarm_retry import (
     needs_fresh_reader,
     needs_replay_authority,
     retry_candidate,
+    settled_missing_edit,
     swarm_recovery_command,
 )
 
@@ -44,6 +45,12 @@ _BLOCKERS = {
 
 def _worker_action(roster, member):
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
+    if roster.get("submission") == "operator" and settled_missing_edit(member):
+        from wairu.sessions.swarm_follow_up import can_follow_review
+
+        if member.get("agent_id") and can_follow_review(member):
+            return {**row, "action": "follow", "worker_id": member["agent_id"],
+                    "reason": "The worker settled without the required edit. Give its saved conversation a new instruction."}
     if not retry_candidate(member):
         if member.get("continued_as"):
             reason = "The reviewer continued in another batch."
@@ -196,7 +203,13 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                 fresh = ordinals if action == "restart" else []
                 choices.append({"action": action, "members": ordinals, "retry_unknown": unknown,
                                 "command": command_for(ordinals, fresh, unknown)})
-        actionable = [worker for worker in workers if worker["action"] and not worker.get("pending_guarded_reply")]
+        for worker in workers:
+            if worker["action"] == "follow":
+                command = f"wairu swarm follow {shlex.quote(worker['worker_id'])} <instruction> --require-edit"
+                choices.append({"action": "follow", "members": [worker["ordinal"]], "retry_unknown": False,
+                                "command": command})
+        actionable = [worker for worker in workers if worker["action"] in {"resume", "restart"}
+                      and not worker.get("pending_guarded_reply")]
         fresh = [worker["ordinal"] for worker in actionable if worker["action"] == "restart"]
         if 0 < len(fresh) < len(actionable):
             ordinals = [worker["ordinal"] for worker in actionable]
@@ -233,6 +246,8 @@ def format_swarm_recovery(report: dict) -> str:
     for choice in report["choices"]:
         if choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
+        elif choice["action"] == "follow":
+            lines.append("Replace <instruction> with a quoted instruction for the saved worker.")
         elif pending_members.intersection(choice["members"]):
             lines.append("Authorize another provider request and possible charge." if choice["retry_unknown"]
                          else "Resume to check for the saved reply without authorizing another send.")

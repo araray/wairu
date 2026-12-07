@@ -14,6 +14,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_CAPACITY_REQUEST = "saved_capacity_request"
@@ -146,11 +147,17 @@ def needs_replay_authority(member):
     )
 
 
+def settled_missing_edit(member: dict) -> bool:
+    result = member.get("result") or {}
+    return member["state"] == "failed" and result.get("error") in MISSING_REQUIRED_EDIT
+
+
 def retry_candidate(member: dict) -> bool:
     return (
         member["state"] in {"queued", "failed", "started"}
         and not member.get("continued_as")
         and "stop_requested_at" not in member
+        and not settled_missing_edit(member)
     )
 
 
@@ -177,6 +184,8 @@ def select_retry_members(roster, members, retry_unknown):
         ):
             raise ValueError("Select each positive member ordinal at most once")
         requested = set(members)
+        if any(member["ordinal"] in requested and settled_missing_edit(member) for member in roster["members"]):
+            raise ValueError("A required edit settled without changes. Use swarm recovery to find its follow-up command.")
         ineligible = requested.difference(m["ordinal"] for m in selected)
         if ineligible:
             raise ValueError(

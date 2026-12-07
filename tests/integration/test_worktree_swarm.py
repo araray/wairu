@@ -335,6 +335,11 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             messages = body["messages"]
             if fixture.native_feedback(messages, "edit"):
                 return "Created the file. GOAL_COMPLETE"
+            if case == "stop" and "Add the agreed line now" in messages[-1]["content"]:
+                return "edit", "patch_file", {
+                    "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
+                    "expected_revision": "absent",
+                }
             if "Wairu has recorded no successful edit" in messages[-1]["content"]:
                 assert "assigned.txt" in messages[-1]["content"]
                 if case in ("repair", "false-completion", "restart"):
@@ -363,9 +368,18 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             assert not expired and code == 0, (out + err).decode(errors="replace")
             return json.loads(out)
 
-        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")
+        check_options = draft_options = ()
+        if case == "stop":
+            profile = tmp_path / "verify.toml"
+            argv = [sys.executable, "-B", "-c",
+                    "from pathlib import Path; assert Path('assigned.txt').read_text().splitlines() == ['worker output']"]
+            profile.write_text(f'version=1\n[[checks]]\nname="must-edit"\nargv={json.dumps(argv)}\ntimeout_seconds=30\n')
+            check_options = ("--require-verification", "--verifier-profile", str(profile))
+            draft_options = ("--draft-check", "1=must-edit")
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
+                             *check_options)
         launch = ("swarm", "run", "--task", "Create assigned.txt.", "--model", f"deepseek:{fixture.MODEL}",
-                  "--worktree", f"1={assignment['assignment']}", "--require-edit", "1")
+                  "--worktree", f"1={assignment['assignment']}", "--require-edit", "1", *draft_options)
         if case == "restart":
             code, expired, out, err = fixture.invoke(
                 host, ["--config", str(config), *launch], {**env, "CUT_REQUIRED_EDIT_RETRY": "1"}, origin, 90,
@@ -391,6 +405,27 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             else:
                 assert "required an edit" in result["error"]
                 assert result["worktree_checkpoint"] and result["transcript"]
+        if case == "stop":
+            batch = roster["batch_id"]
+            worker = roster["members"][0]["agent_id"]
+            before = roster["through_seq"]
+            recovery = command("swarm", "recovery", batch)
+            assert recovery["workers"][0]["action"] == "follow"
+            [choice] = recovery["choices"]
+            assert choice["command"] == f"wairu swarm follow {worker} <instruction> --require-edit"
+            code, expired, _, err = fixture.invoke(
+                host, ["--config", str(config), "swarm", "resume", batch, "--generation", "1",
+                       "--member", "1", "--retry-unknown"], env, origin, 90,
+            )
+            assert not expired and code == 2 and b"settled without changes" in err
+            assert len(script.requests) == 2 and command("swarm", "status", batch)["through_seq"] == before
+            follow_up = command("swarm", "follow", worker, "Add the agreed line now", "--require-edit")
+            [continued] = follow_up["members"]
+            assert continued["agent_id"] == worker and continued["result"]["ok"]
+            assert continued["result"]["worktree_writes"] == 1
+            assert continued["result"]["verified_draft"]["check"] == "must-edit"
+            assert (checkout / "assigned.txt").read_text() == "worker output\n"
+            assert command("swarm", "recovery", batch)["choices"] == []
 
 
 @pytest.mark.parametrize(("reason", "retry", "recover"), [
