@@ -1092,8 +1092,12 @@ class SubagentRunner:
                     result.read_evidence = evidence
                 if self._recorded_worker.finding_policy is not None and complete and evidence and evidence["verified"]:
                     result.finding_evidence = await asyncio.to_thread(receipts.finding_evidence, result.response_text)
+                capped = (receipts.tool_round_limit_reached is not None and not result.tool_stop
+                          and not result.output_truncated)
+                if capped and (escalation := worker_escalation(result.response_text)) is not None:
+                    capped = worker_escalated_at_tool_limit(escalation)
                 if (not result.darwin_host_handoff and receipts.allows_draft_repair() and iteration + 1 < iteration_limit
-                        and (complete or self._recorded_worker.engine is not None)):
+                        and (complete or capped or self._recorded_worker.engine is not None)):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),

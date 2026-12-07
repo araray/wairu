@@ -1473,12 +1473,13 @@ main()
             assert len(script.requests) == 7
 
 
-@pytest.mark.parametrize("surface", ["cli", "recheck-recovery", "recheck-failed", "recheck-continue", "avui"])
+@pytest.mark.parametrize("surface", ["cli", "recheck-recovery", "recheck-failed", "recheck-continue", "recheck-capped", "avui"])
 def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture
 
     recheck = surface.startswith("recheck-") or surface == "avui"
-    continue_repair = surface == "recheck-continue"
+    capped = surface == "recheck-capped"
+    continue_repair = surface in ("recheck-continue", "recheck-capped")
     broken_edit = surface == "recheck-failed" or continue_repair
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -1566,6 +1567,9 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                     assert self.draft["state"] == "failed" and self.draft["exit_code"] == 9
                     assert "[REDACTED]" in self.draft["stderr"] and self.draft["stdout_truncated"]
                     assert secret not in pair[-1][1]
+                    if capped:
+                        assert not body.get("tools")
+                        return "The draft still fails. I will make the next change in a later turn."
                 else:
                     assert self.draft["state"] == "passed" and self.draft["exit_code"] == 0
                 assert fixture.git(checkout, "rev-parse", "HEAD").strip() == head
@@ -1581,6 +1585,8 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
         if broken_edit:
             with config.open("a") as stream:
                 stream.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if continue_repair else 1}\n")
+                if capped:
+                    stream.write("max_tool_rounds_per_iteration=2\n")
         cli = Path(sys.executable).with_name("wairu")
 
         def run(*args, status=0):
@@ -1771,9 +1777,12 @@ main()
             events = [entry for entry in timeline["worker_events"] if "draft_check" in entry]
             if continue_repair:
                 failed, event = events
-                [planned] = [entry["draft_repair"] for entry in timeline["worker_events"] if "draft_repair" in entry]
+                [closed] = [entry for entry in timeline["worker_events"] if "draft_repair" in entry]
+                planned = closed["draft_repair"]
                 assert planned["run"] == failed["draft_check"]["run"] == script.first_failure["run"]
                 assert planned["edit_receipt"] == failed["sequence"] and event["iteration"] == 1
+                if capped:
+                    assert closed["tool_round_limit_reached"] == 2
             else:
                 [event] = events
             check = event["draft_check"]
