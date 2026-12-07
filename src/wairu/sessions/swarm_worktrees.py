@@ -90,12 +90,18 @@ def validate_required_edit_baselines(baselines, positions, bindings):
 
 def validate_required_edit_result(opened, ordinal, binding, result):
     baseline = required_edit_baseline(opened, ordinal, binding)
+    inherited_failure = None
     if result.get("error") in MISSING_REQUIRED_EDIT:
         if baseline is None:
             raise ValueError("An unchanged required edit needs an admitted writer baseline")
+        inherited_failure = result.get("failed_draft")
     elif baseline is None or (not result["ok"] and "worktree_checkpoint" not in result):
         return
-    worker_settlement(binding, result, edit_baseline=baseline, allow_incomplete=result.get("error") == TOOL_REJECTED)
+    settled = worker_settlement(binding, result, edit_baseline=baseline, draft_failure=inherited_failure,
+                                allow_incomplete=result.get("error") == TOOL_REJECTED)
+    if inherited_failure is not None and (settled != baseline or result.get("worktree_writes") != 0
+                                          or result.get("verified_draft")):
+        raise ValueError("The retained failed draft differs from the unchanged edit baseline")
 
 
 def requires_exact_continuation(result):

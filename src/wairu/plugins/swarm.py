@@ -3024,17 +3024,22 @@ class LocalSwarm:
                         result.ok = False
                         result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
+            inherited = (verifications or {}).get(str(ordinal), {}).get("draft_failure")
+            unchanged_failure = (inherited and result and result.worktree_writes == 0
+                                 and result.worktree_checkpoint == inherited["checkpoint"])
             if (draft_check and result and not result.ok and result.transcript and not result.recovery_state
                     and not result.incomplete_draft
-                    and not result.cancelled and not result.timed_out and result.error not in MISSING_REQUIRED_EDIT):
+                    and not result.cancelled and not result.timed_out
+                    and (result.error not in MISSING_REQUIRED_EDIT or unchanged_failure)):
                 from wairu.sessions.swarm_draft_checks import seal_failed_draft, verified_checkpoint
 
                 try:
-                    inherited = (verifications or {}).get(str(ordinal), {}).get("draft_failure")
                     result.failed_draft = await asyncio.to_thread(
                         seal_failed_draft, recorded_workers[position - 1], result.iterations, inherited=inherited,
                     )
-                    if result.failed_draft is None and result.worktree_writes:
+                    if result.failed_draft is not None:
+                        result.worktree_checkpoint = None
+                    elif result.worktree_writes:
                         checkpoint, verification = await asyncio.to_thread(
                             verified_checkpoint, checkout, receipt, ordinal, stream_origins[ordinal], draft_check,
                         )

@@ -993,7 +993,7 @@ main()
 
 
 @pytest.mark.parametrize("case", [
-    "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
+    "follow", "follow-required", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
     "incomplete", "required-edit", "no-auto-context",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
@@ -1017,8 +1017,9 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     parallel_target = case in {"target-advanced", "inherit-rebased"}
     check_base = inherit or parallel_target or case in {"base", "watch", "draft-blocked", "incomplete"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
-    limit = 1 if case == "follow" else 2
-    diagnostic_source = case in {"follow", "resume"}
+    follow_failure = case in {"follow", "follow-required"}
+    limit = 1 if follow_failure else 2
+    diagnostic_source = follow_failure or case == "resume"
     location = "source.txt:1: expected verified"
     count = tmp_path / "check-count.txt"
     reading, release_read = threading.Event(), threading.Event()
@@ -1153,19 +1154,21 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     return None
                 assert step == 4
                 return "Verified candidate. GOAL_COMPLETE"
-            if step == 3 or (case == "follow" and step == 4):
+            if step == 3 or (follow_failure and step == 4):
                 prompt = messages[-1]["content"]
                 assert ("Recorded failed draft check" if limit == 1 else "still fails on the latest edited draft") in prompt
                 evidence = json.loads(prompt.splitlines()[-1])
                 assert evidence["run"] == self.failed["run"] and evidence["diagnostics"]["exit_code"] == 9
                 if diagnostic_source:
                     assert evidence["diagnostics"]["source_excerpts"] == self.failed["source_excerpts"]
-                if case == "follow" and step == 3:
+                if case == "follow-required" and step == 3:
+                    return "The draft is ready. GOAL_COMPLETE"
+                if follow_failure and step == 3:
                     return "No file changes.\n\nNEEDS_ESCALATION: Pause this repair."
                 edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
                 return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete", "new_string": "verified",
                                                 "expected_revision": edit["revision"]}
-            assert step == (5 if case == "follow" else 4)
+            assert step == (5 if follow_failure else 4)
             repair = json.loads(fixture.native_feedback(messages, "repair")[-1][1])
             assert repair["draft_check"]["state"] == "passed"
             assert fixture.git(checkout, "rev-parse", "HEAD").strip() == base
@@ -1348,9 +1351,17 @@ main()
             assert selected == seal
             follow = ("swarm", "follow", member["agent_id"], "Fix the failed draft", "--verification", script.failed["run"])
             assert "--recheck" in run(*follow, status=2)
-            stalled = run(*follow, "--recheck")
+            required = ("--require-edit",) if case == "follow-required" else ()
+            stalled = run(*follow, "--recheck", *required)
             [stalled_member] = stalled["members"]
             assert stalled_member["state"] == "failed" and stalled_member["result"]["failed_draft"] == seal
+            if required:
+                result = stalled_member["result"]
+                assert "required an edit" in result["error"] and result["worktree_writes"] == 0
+                assert "worktree_checkpoint" not in result
+                [choice] = run("swarm", "recovery", stalled["batch_id"])["choices"]
+                assert choice["command"] == (f"wairu swarm follow {member['agent_id']} <instruction> --require-edit"
+                                              f" --verification {script.failed['run']} --recheck")
             roster = read_swarm(journal, str(origin), stalled["batch_id"], include_result_sequences=True)
             ref = worker_result_ref(stalled["batch_id"], 1, roster["members"][0])
             _, [(selected, _)] = writer_failure_choices(journal, str(origin), ref)
@@ -1359,7 +1370,7 @@ main()
             assert "settled worker's files" in run(*follow, "--recheck", status=2)
             assert len(script.requests) == 4
             (checkout / "source.txt").write_text("incomplete\n")
-            settled = run(*follow, "--recheck")
+            settled = run(*follow, "--recheck", *required)
             assert settled["members"][0]["agent_id"] == member["agent_id"]
         elif case == "incomplete":
             result = member["result"]
@@ -1408,7 +1419,7 @@ main()
         }))
         replay = run("swarm", "run", "--manifest", str(manifest), "--request-id", request[-1])
         assert replay["submission_reused"] and replay["batch_id"] == started["batch_id"]
-        assert len(script.requests) == (7 if case == "incomplete" else 6 if case == "follow" else 3 if check_base else 5)
+        assert len(script.requests) == (7 if case == "incomplete" else 6 if follow_failure else 3 if check_base else 5)
         assert count.read_text().splitlines() == ["checked"] * (3 if case == "incomplete" else 2)
         commit = ("swarm", "commit", settled["batch_id"], "1", "--json")
         run(*commit, "--apply", run(*commit)["sha256"])

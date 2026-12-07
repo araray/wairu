@@ -48,8 +48,10 @@ def _worker_action(roster, member):
     if roster.get("submission") == "operator" and settled_missing_edit(member):
         from wairu.sessions.swarm_follow_up import can_follow_review
 
-        if member.get("agent_id") and can_follow_review(member):
+        if member.get("agent_id") and can_follow_review(member, allow_failed_draft=True):
+            seal = (member.get("result") or {}).get("failed_draft")
             return {**row, "action": "follow", "worker_id": member["agent_id"],
+                    **({"verification_run": seal["failure"]["run"]} if seal else {}),
                     "reason": "The worker settled without the required edit. Give its saved conversation a new instruction."}
     if not retry_candidate(member):
         if member.get("continued_as"):
@@ -206,6 +208,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
         for worker in workers:
             if worker["action"] == "follow":
                 command = f"wairu swarm follow {shlex.quote(worker['worker_id'])} <instruction> --require-edit"
+                if run := worker.get("verification_run"):
+                    command += f" --verification {shlex.quote(run)} --recheck"
                 choices.append({"action": "follow", "members": [worker["ordinal"]], "retry_unknown": False,
                                 "command": command})
         actionable = [worker for worker in workers if worker["action"] in {"resume", "restart"}

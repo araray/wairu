@@ -9692,7 +9692,9 @@ If a writer stops with a sealed failed draft, use the draft run from
 saved diagnostic and keeps the same checkout. Its draft check must pass
 before Wairu can mark it complete and offer to commit it.
 If the follow-up stops before making an edit, its original failed run can
-be used again while the checked files and draft ref still match.
+be used again while the checked files and draft ref still match. For a
+settled required-edit failure, `wairu swarm recovery BATCH_ID` prints the
+follow-up command with the saved `--verification RUN_ID --recheck` flags.
 
 #### Repair several writers and start fresh reviewers together
 
