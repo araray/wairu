@@ -138,6 +138,29 @@ def _phase_session(turn, step):
     return uuid5(NAMESPACE_URL, f"wairu:darwin-phase:{turn}:{step}").hex
 
 
+def combine_range_calls(calls):
+    """Use the built-in numbered-range batch without changing the order of reads."""
+    from wairu.plugins.builtin.files import READ_FILE_RANGES, READ_FILE_RANGES_LIMIT
+
+    if not isinstance(calls, list) or len(calls) < 2:
+        return None
+    ranges, seen = [], set()
+    for call in calls:
+        if (
+            not isinstance(call, dict) or set(call) != {"id", "name", "arguments"}
+            or call["name"] != READ_FILE_RANGES
+            or not isinstance(call["id"], str) or not call["id"].strip() or call["id"] in seen
+            or not isinstance(arguments := call["arguments"], dict) or set(arguments) != {"ranges"}
+            or not isinstance(rows := arguments["ranges"], list) or not rows
+            or len(ranges) + len(rows) > READ_FILE_RANGES_LIMIT
+            or any(not isinstance(row, dict) for row in rows)
+        ):
+            return None
+        ranges.extend(rows)
+        seen.add(call["id"])
+    return {"id": calls[0]["id"], "name": READ_FILE_RANGES, "arguments": {"ranges": ranges}}
+
+
 def project_phase(receipts, kind, body, sequence=None):
     """Validate both the append candidate and the reconstructed journal row."""
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt
@@ -156,7 +179,7 @@ def project_phase(receipts, kind, body, sequence=None):
     if kind == "attempt.started":
         completion = body.get("completion", {})
         if (
-            receipts.inflight is not None or not all(
+            "darwin_read_group" in body or receipts.inflight is not None or not all(
                 receipts.call_key(step - 1, proposal["id"]) in receipts.results
                 for proposal in receipts.steps.get(step - 1, {}).get("calls", ())
             )
@@ -185,6 +208,12 @@ def project_phase(receipts, kind, body, sequence=None):
         return
     phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
     proposals = [phase_call(receipts, step, call) for call in phase.tool_calls]
+    if "darwin_read_group" in body:
+        combined = combine_range_calls(body["darwin_read_group"])
+        if combined is None or contract_digest({"calls": [combined]}) != contract_digest({
+            "calls": [call.model_dump(mode="json") for call in phase.tool_calls],
+        }):
+            raise ValueError("Darwin's grouped range reads differ from the admitted native feedback")
     if (
         receipts.inflight != step or not prior or identity != prior["darwin_input"] or "darwin_edit_evidence" in body
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
@@ -297,6 +326,11 @@ async def _complete_phase(dispatcher, receipts, request, attempt, *, recovering)
             if priced and prompt_count is not None and completion_count is not None else None
         ),
     }
+    if len(calls) > 1 and (combined := combine_range_calls(calls)):
+        if request.operation != "cognitive.think" or combined["name"] not in {tool.name for tool in request.tools}:
+            raise AdviceModelRefused("unadmitted_tool_call")
+        fields["darwin_read_group"] = calls
+        calls = [combined]
     return HostedToolModelReply(
         reply.assistant.content, prompt_count or 0, completion_count or 0,
         tuple(ToolCall.model_validate(call) for call in calls),

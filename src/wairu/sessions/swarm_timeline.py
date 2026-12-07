@@ -364,6 +364,10 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
     for sequence, body in phases.items():
         entries[sequence]["darwin_phase"] = body["darwin_input"]["operation"]
+        if group := body.get("darwin_read_group"):
+            entries[sequence]["darwin_read_group"] = {
+                "calls": len(group), "ranges": sum(len(call["arguments"]["ranges"]) for call in group),
+            }
         if evidence := body.get("darwin_edit_evidence"):
             entries[sequence]["darwin_edit_evidence"] = {
                 "content_sha256": evidence["content_sha256"],

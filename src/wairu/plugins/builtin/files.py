@@ -91,7 +91,7 @@ _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 _SEARCH_REPLY_BYTES = 64 * 1024
 _SEARCH_SECONDS = 30.0
 READ_FILE_RANGES = "read_file_ranges"
-_RANGE_COUNT_LIMIT = 4
+READ_FILE_RANGES_LIMIT = 4
 _RANGE_CHAR_LIMIT = 4096
 _SYMBOL_SUGGESTIONS = ContextVar("symbol_suggestions", default=True)
 _DEPENDENCY_DIRS = frozenset({
@@ -415,7 +415,7 @@ def file_range_parameters(*, anchored=True, symbol=False, symbol_description="")
         schema["properties"]["symbol"]["description"] = symbol_description
     return {"ranges": {
         "type": "array", "items": schema,
-        "minItems": 1, "maxItems": _RANGE_COUNT_LIMIT, "required": True,
+        "minItems": 1, "maxItems": READ_FILE_RANGES_LIMIT, "required": True,
     }}
 
 
@@ -883,7 +883,7 @@ class FilesPlugin(WairuPlugin):
     )
     async def read_file_ranges(self, ranges: list[dict[str, Any]]) -> dict[str, Any]:
         """Read independent bounded pages with the same grants as read_file_lines."""
-        if not isinstance(ranges, list) or not 1 <= len(ranges) <= _RANGE_COUNT_LIMIT:
+        if not isinstance(ranges, list) or not 1 <= len(ranges) <= READ_FILE_RANGES_LIMIT:
             return {"error": "Supply one to four source ranges.", "code": "invalid_args"}
         requests = []
         for index, item in enumerate(ranges, 1):
