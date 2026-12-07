@@ -12,7 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
@@ -585,10 +585,25 @@ def project_phase(receipts, kind, body, sequence=None):
 
     from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
 
-    step, identity = body["step"], body["darwin_input"]
+    step = body["step"]
+    prior = receipts.provider_attempt
+    if kind == "attempt.capacity_retry":
+        if (
+            set(body) != {"step", "attempt_sequence", "observed_sequence"}
+            or not prior or not prior.get("capacity_queue") or receipts.inflight is None
+            or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
+            or body["observed_sequence"] != (receipts.tail if sequence is None else sequence - 1)
+        ):
+            raise ValueError("Invalid queued Darwin recovery receipt")
+        if sequence is not None:
+            receipts.pending_provider_retry = {**body, "sequence": sequence, "source": "capacity_queue"}
+            receipts.inflight = None
+            receipts.blocked = None
+        return
+
+    identity = body["darwin_input"]
     binding = read_darwin_binding(receipts.worker.engine)
     repair_limit = binding["descriptor"].get("max_proposal_repairs", 0)
-    prior = receipts.provider_attempt
     if (
         not receipts.opened or receipts.closed or type(step) is not int or step != len(receipts.steps)
         or step >= binding["max_model_attempts"]
@@ -625,6 +640,19 @@ def project_phase(receipts, kind, body, sequence=None):
             or completion["runtime"] != contract_digest(receipts.worker.route.record())
         ):
             raise ValueError("Darwin cannot open a phase before the previous operation settles")
+        if "capacity_queue" in body or "darwin_dispatch_sha256" in body:
+            if (body.get("capacity_queue") is not True or completion["stream"] is not True
+                    or not isinstance(digest := body.get("darwin_dispatch_sha256"), str)
+                    or not re.fullmatch("[a-f0-9]{64}", digest)):
+                raise ValueError("Invalid Darwin queue tracking evidence")
+        retry = receipts.pending_provider_retry
+        if retry is not None:
+            frozen = {key: value for key, value in prior.items() if key not in {"sequence", "worker_generation", "owner_retry_sequence"}}
+            expected = {**frozen, "worker_generation": body["worker_generation"], "owner_retry_sequence": retry["sequence"]}
+            if body != expected:
+                raise ValueError("The recovered Darwin phase differs from its original dispatch")
+        elif "owner_retry_sequence" in body:
+            raise ValueError("Darwin phase retry lacks its original queue recovery receipt")
         if ("darwin_repair_of" in body) != (rejected is not None) or (
             rejected is not None and (
                 type(body["darwin_repair_of"]) is not int or body["darwin_repair_of"] != step
@@ -670,6 +698,7 @@ def project_phase(receipts, kind, body, sequence=None):
         if sequence is not None:
             receipts.inflight = step
             receipts.provider_attempt = {**body, "sequence": sequence}
+            receipts.pending_provider_retry = None
             if steering:
                 receipts._step_inputs[step] = input_binding
             receipts.blocked = None
@@ -815,6 +844,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             receipts.opened.get("response_token_reserve"),
         )
         if completion["stream"]:
+            if attempt.get("capacity_queue"):
+                schedule = schedule.for_request(receipts.id, attempt["sequence"])
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
@@ -1059,11 +1090,20 @@ async def run_darwin_worker(dispatcher, receipts):
         if receipts.inflight is not None:
             if receipts.inflight != step or attempt["darwin_input"] != identity:
                 raise AdviceModelRefused("replay_changed")
-            # The transport may adopt its original durable provider reply. It
-            # must not resend when the last dispatch cannot be reconciled.
-            recovering = True
-        else:
-            recovering = False
+            if await asyncio.to_thread(receipts.provider_no_send_source) == "capacity_queue":
+                def verify_queue(db):
+                    if receipts.provider_no_send_source(db) != "capacity_queue":
+                        raise JournalConflict("Darwin's original queue evidence changed")
+
+                await receipts.add(
+                    "attempt.capacity_retry", str(receipts.tail), step=step, attempt_sequence=attempt["sequence"],
+                    observed_sequence=receipts.tail, before_insert=verify_queue,
+                )
+        recovering = receipts.inflight is not None
+        if not recovering:
+            retry = receipts.pending_provider_retry
+            if retry and (retry["step"] != step or attempt["darwin_input"] != identity):
+                raise AdviceModelRefused("replay_changed")
             if dispatcher._worker_spend is not None:
                 try:
                     dispatcher._worker_spend.require_next_request()
@@ -1102,9 +1142,17 @@ async def run_darwin_worker(dispatcher, receipts):
                     if input_binding:
                         phase_input = prompt, "\n\n".join([system, *guidance]), inputs
                         admission["darwin_steered_prompt_sha256"] = contract_digest({"prompt": prompt})
+                if completion["stream"]:
+                    prompt, system, _ = phase_input
+                    admission.update(capacity_queue=True, darwin_dispatch_sha256=contract_digest({
+                        "prompt": prompt, "system": system,
+                    }))
+                if retry:
+                    admission["owner_retry_sequence"] = retry["sequence"]
                 try:
                     await receipts.add(
-                        "attempt.started", str(step), step=step, darwin_input=identity, completion=completion,
+                        "attempt.started", f"{step}-after-{retry['sequence']}" if retry else str(step),
+                        step=step, darwin_input=identity, completion=completion,
                         darwin_context=_phase_context(phase_input, request.tools),
                         **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
                         **({"darwin_edit_evidence": evidence} if evidence else {}),

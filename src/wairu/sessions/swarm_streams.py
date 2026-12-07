@@ -360,6 +360,9 @@ class RecordedWorkerTurn(CodingReceipts):
     def _apply(self, kind, body, sequence):
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
+        if kind == "attempt.capacity_retry" and self.worker.engine is not None:
+            project_phase(self, kind, body, sequence)
+            return
         if kind in {"attempt.started", "attempt.settled", "attempt.reconciled"}:
             if self.worker.engine is not None:
                 if kind == "attempt.reconciled":
@@ -624,7 +627,7 @@ class RecordedWorkerTurn(CodingReceipts):
             if phase := self.synthesis_phase(body["step"]):
                 body["worker_synthesis"] = phase
         if self.worker.engine is not None:
-            if kind in {"attempt.started", "attempt.settled"}:
+            if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry"}:
                 project_phase(self, kind, body)
             elif kind == "turn.closed":
                 validate_darwin_close(self, body)

@@ -558,7 +558,8 @@ def _saved_worker_boundary(db, worker):
         except (KeyError, TypeError, ValueError):
             return None
         if (
-            (turn.provider_retry_eligible and turn.provider_no_send_source(db) == "capacity_queue")
+            ((turn.provider_retry_eligible or (worker.engine and turn.inflight is not None))
+             and turn.provider_no_send_source(db) == "capacity_queue")
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
         ):
             return SAVED_CAPACITY_REQUEST
@@ -585,8 +586,7 @@ def _saved_worker_boundary(db, worker):
 def _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees):
     from wairu.sessions.tower_surveys import worker_context
 
-    candidates = [member for member in members if member["state"] == "started"
-                  and not member.get("dispatch_state") and member.get("engine") != "darwin"]
+    candidates = [member for member in members if member["state"] == "started" and not member.get("dispatch_state")]
     if not candidates:
         return
     with journal.transaction() as db:
@@ -594,11 +594,12 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
         for member in candidates:
             ordinal = member["ordinal"]
             binding = worktrees[ordinal - 1] if worktrees else None
+            engine = member_engine(opened, ordinal)
             worker = RecordedWorker(
                 journal, workspace, opened["session_id"], batch, ordinal,
                 member.get("generation", 1), member["stream_origin"], None, routes[ordinal - 1] if routes else None,
                 forked=bool(opened.get("fork")) or ordinal <= source_count,
-                compaction=compaction, steering=opened.get("steering") == 1,
+                compaction=None if engine else compaction, steering=opened.get("steering") == 1,
                 required_reads=tuple(member.get("required_reads", ())),
                 finding_policy=member_finding_policy(opened, ordinal),
                 native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
@@ -607,6 +608,7 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 tower_context=worker_context(opened.get("operator_submission", {}).get("tower"), ordinal),
                 draft_check=admitted_draft_check(opened, ordinal),
                 continued_draft_check=str(ordinal) in opened.get("continued_draft_checks", {}),
+                engine=engine,
             )
             if boundary := _saved_worker_boundary(db, worker):
                 member["dispatch_state"] = boundary
