@@ -42,7 +42,7 @@ def create(
 ) -> None:
     """Reserve and check out a private branch in an unused directory."""
     from wairu.config.resolver import resolve_config
-    from wairu.sessions.worktree_advice import worktree_review_limits
+    from wairu.sessions.worktree_advice import worktree_review_limits, worktree_review_pin_wait
 
     try:
         profile = read_profile(verifier_profile) if verifier_profile is not None else None
@@ -51,15 +51,20 @@ def create(
     config = resolve_config((ctx.obj or {}).get("config_path"))
     found, settings = config.lookup(("wairu", "worktree_review"))
     limits = None
-    if found or review_diff_bytes is not None or review_packet_bytes is not None:
-        try:
+    pin_wait = None
+    try:
+        if found and isinstance(settings, dict) and "pin_wait_seconds" in settings:
+            pin_wait = worktree_review_pin_wait(settings["pin_wait_seconds"])
+            settings = {key: value for key, value in settings.items() if key != "pin_wait_seconds"}
+            found = bool(settings)
+        if found or review_diff_bytes is not None or review_packet_bytes is not None:
             limits = worktree_review_limits(settings if found else None)
             if review_diff_bytes is not None:
                 limits["max_diff_bytes"] = review_diff_bytes
             if review_packet_bytes is not None:
                 limits["max_packet_bytes"] = review_packet_bytes
-        except ValueError as exc:
-            raise typer.BadParameter(str(exc)) from exc
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     if bool(reviewer_preset) != bool(review_budget) or (reviewer_preset and profile is None):
         raise typer.BadParameter("Pinned review requires --reviewer-preset, --review-budget and --verifier-profile")
     policy = None
@@ -70,7 +75,8 @@ def create(
             policy = asyncio.run(pin_worktree_review(reviewer_preset, review_budget, ctx.obj or {}))
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise typer.BadParameter(str(exc), param_hint="--reviewer-preset") from exc
-    _run("create", path, target, owns or [], require_verification, profile, policy, review_limits=limits)
+    _run("create", path, target, owns or [], require_verification, profile, policy,
+         review_limits=limits, review_pin_wait_seconds=pin_wait)
 
 
 @app.command()

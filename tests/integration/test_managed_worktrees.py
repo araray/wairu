@@ -1006,6 +1006,91 @@ def test_worktree_council_pins_configured_limits_and_delivers_the_full_patch(wor
     assert manager.council_packet(assignment["assignment"], assignment["base"], head, []) == packet
 
 
+def test_worktree_councils_prepare_independently_and_wait_to_pin(workspace, tmp_path, monkeypatch):
+    origin, journal = workspace
+    manager = Worktrees(journal, origin)
+    inputs = []
+    for name in ("left", "right"):
+        path = tmp_path / name
+        assignment = command("create", path, "--target", "main", "--owns", f"{name}.txt")
+        head = write_commit(path, f"{name}.txt", f"Review {name}\n")
+        inputs.append((assignment["assignment"], assignment["base"], head, []))
+
+    prepared = {item[0]: threading.Event() for item in inputs}
+    original = manager._council_evidence
+
+    def observe(manifest, *args):
+        packet = original(manifest, *args)
+        prepared[manifest["assignment"]].set()
+        return packet
+
+    monkeypatch.setattr(manager, "_council_evidence", observe)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with manager.coordinator.claim():
+            futures = [executor.submit(manager.council_packet, *item) for item in inputs]
+            assert all(event.wait(5) for event in prepared.values())
+            assert all(not future.done() for future in futures)
+        packets = [future.result(timeout=10) for future in futures]
+
+    for (assignment, base, head, _), packet in zip(inputs, packets, strict=True):
+        assert (packet["assignment"], packet["base"], packet["head"]) == (assignment, base, head)
+        assert git(origin, "rev-parse", f"refs/wairu/worktrees/{assignment}/advice/{packet['sha256']}") == head
+
+
+def test_worktree_council_rechecks_verification_after_building_the_packet(workspace, tmp_path, monkeypatch):
+    origin, journal = workspace
+    path = tmp_path / "candidate"
+    assignment = command("create", path, "--target", "main", "--require-verification")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "Candidate\n")
+    manager = Worktrees(journal, origin)
+    check = [sys.executable, "-B", "-c", "pass"]
+    first = manager.verify(aid, base, head, check, 10)
+    prepared = threading.Event()
+    release = threading.Event()
+    original = manager._council_evidence
+
+    def pause(*args):
+        packet = original(*args)
+        prepared.set()
+        assert release.wait(10)
+        return packet
+
+    monkeypatch.setattr(manager, "_council_evidence", pause)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(manager.council_packet, aid, base, head, [first["seq"]])
+        try:
+            assert prepared.wait(5)
+            latest = manager.verify(aid, base, head, check, 10)
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="Verification is stale"):
+            pending.result(timeout=10)
+    assert not git(origin, "for-each-ref", f"refs/wairu/worktrees/{aid}/advice")
+    assert manager.council_packet(aid, base, head, [latest["seq"]])["verifications"][0]["seq"] == latest["seq"]
+
+
+def test_worktree_council_honors_configured_fail_fast_pin_wait(workspace, tmp_path):
+    origin, journal = workspace
+    profile = tmp_path / "review.toml"
+    profile.write_text("[wairu.worktree_review]\npin_wait_seconds = 0\n")
+    path = tmp_path / "candidate"
+    created = CliRunner().invoke(app, [
+        "--config", str(profile), "worktree", "create", str(path), "--target", "main",
+    ])
+    assert created.exit_code == 0, created.output
+    assignment = json.loads(created.output)
+    assert assignment["review_pin_wait_seconds"] == 0
+    head = write_commit(path, "left.txt", "Candidate\n")
+    args = assignment["assignment"], assignment["base"], head, []
+    manager = Worktrees(journal, origin)
+    with manager.coordinator.claim():
+        preview = manager.council_packet(*args, pin=False)
+        with pytest.raises(CoordinatorBusy):
+            manager.council_packet(*args)
+    assert manager.council_packet(*args) == preview
+
+
 def test_worktree_council_enforces_pinned_packet_limit_before_creating_advice(workspace, tmp_path):
     origin, journal = workspace
     path = tmp_path / "small-packet"

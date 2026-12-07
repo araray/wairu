@@ -22,6 +22,13 @@ WORKTREE_REVIEW_QUESTION = (
     "and missing verification. Base your recommendation on the supplied patch and test evidence."
 )
 _DEFAULT_LIMITS = {"max_diff_bytes": 48 * 1024, "max_packet_bytes": 64 * 1024}
+DEFAULT_PIN_WAIT_SECONDS = 10.0
+
+
+def worktree_review_pin_wait(value: int | float) -> float:
+    if type(value) not in (int, float) or not 0 <= value <= (2**31 - 1) / 1000:
+        raise ValueError("Worktree review pin_wait_seconds must be a nonnegative SQLite timeout in seconds")
+    return float(value)
 
 
 def worktree_review_limits(settings: dict | None) -> dict[str, int]:

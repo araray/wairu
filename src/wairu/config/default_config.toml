@@ -437,6 +437,9 @@ post_edit_evidence_paths = 0  # Set a positive path limit to include recorded po
 # finalize_iterations = 5
 # finalize_excerpt_chars = 4000
 
+# [wairu.worktree_review]
+# pin_wait_seconds = 10.0  # Wait to pin Council evidence after another repository operation. Zero fails immediately.
+
 [wairu.council]
 # Diversity floors for ad hoc votes. A preset can set its own quorum.
 minimum_serving_routes = 2

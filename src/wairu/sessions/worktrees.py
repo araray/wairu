@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 import uuid
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -24,8 +24,15 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.worktree_advice import (
-    council_advice, focus_review_packet, pinned_council_id, review_packet, review_patch, with_recovered_draft,
+    DEFAULT_PIN_WAIT_SECONDS,
+    council_advice,
+    focus_review_packet,
+    pinned_council_id,
+    review_packet,
+    review_patch,
+    with_recovered_draft,
     worktree_review_limits,
+    worktree_review_pin_wait,
 )
 from wairu.sessions.worktree_retirement import (
     CANCELLED,
@@ -523,9 +530,12 @@ class Worktrees:
         *, tower_id: str | None = None,
         reservation: tuple[str, str] | None = None,
         review_limits: dict | None = None,
+        review_pin_wait_seconds: int | float | None = None,
     ) -> dict[str, Any]:
         if review_limits is not None:
             review_limits = worktree_review_limits(review_limits)
+        if review_pin_wait_seconds is not None:
+            review_pin_wait_seconds = worktree_review_pin_wait(review_pin_wait_seconds)
         version = 2 if require_verification else 1
         if verification_profile is not None:
             validate_profile(verification_profile)
@@ -554,6 +564,7 @@ class Worktrees:
                 **({"verification_profile": verification_profile} if verification_profile is not None else {}),
                 **({"reviewer_profile": reviewer_profile} if reviewer_profile is not None else {}),
                 **({"review_limits": review_limits} if review_limits is not None else {}),
+                **({"review_pin_wait_seconds": review_pin_wait_seconds} if review_pin_wait_seconds is not None else {}),
                 **({"tower_id": tower_id} if tower_id is not None else {}),
             )
 
@@ -568,7 +579,7 @@ class Worktrees:
         with self.coordinator.claim():
             source = self._events(source_id)[0]["body"]
             policy = {key: source[key] for key in ("require_verification", "verification_profile", "reviewer_profile",
-                                                   "review_limits") if key in source}
+                                                   "review_limits", "review_pin_wait_seconds") if key in source}
             if "verification_profile" not in policy or provenance["check"] not in {
                 check["name"] for check in policy["verification_profile"]["checks"]
             }:
@@ -1187,31 +1198,38 @@ class Worktrees:
                        focus: dict[str, list[str]] | None = None) -> dict:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Worktree review requires the exact base and head object IDs")
-        with self.coordinator.claim() if pin else nullcontext():
-            events = self._events(assignment)
-            manifest = events[0]["body"]
-            if len(events) == 1:
-                raise ValueError("The assignment has not finished provisioning")
-            self._check_revisions(manifest, base, head)
-            self._check_ancestry(manifest, base, head)
-            profile = manifest.get("reviewer_profile")
-            if focus and profile:
-                raise ValueError("The pinned reviewer profile requires the complete worktree patch")
-            runs = _check_verifiers(events, base, head, verifications,
-                                   required=bool(manifest.get("require_verification")), approving=bool(profile))
-            paths, touched = self._changed_paths(manifest, base, head)
-            packet = self._council_evidence(manifest, base, head, paths, touched, runs)
-            if focus:
-                packet = focus_review_packet(self.origin, packet, focus)
-            if expected is not None and packet["sha256"] != expected:
-                raise ValueError("The worktree patch or verifier receipts changed.")
-            if pin:
+        events = self._events(assignment)
+        manifest = events[0]["body"]
+        if len(events) == 1:
+            raise ValueError("The assignment has not finished provisioning")
+        self._check_revisions(manifest, base, head)
+        self._check_ancestry(manifest, base, head)
+        profile = manifest.get("reviewer_profile")
+        if focus and profile:
+            raise ValueError("The pinned reviewer profile requires the complete worktree patch")
+        verify_options = {"required": bool(manifest.get("require_verification")), "approving": bool(profile)}
+        runs = _check_verifiers(events, base, head, verifications, **verify_options)
+        paths, touched = self._changed_paths(manifest, base, head)
+        packet = self._council_evidence(manifest, base, head, paths, touched, runs)
+        if focus:
+            packet = focus_review_packet(self.origin, packet, focus)
+        if expected is not None and packet["sha256"] != expected:
+            raise ValueError("The worktree patch or verifier receipts changed.")
+        if pin:
+            wait = worktree_review_pin_wait(manifest.get("review_pin_wait_seconds", DEFAULT_PIN_WAIT_SECONDS))
+            with self.coordinator.claim(wait_seconds=wait):
+                # The diff uses immutable commits. Recheck mutable checkout and verifier
+                # state after waiting for another repository operation to finish.
+                self._check_revisions(manifest, base, head)
+                current = _check_verifiers(self._events(assignment), base, head, verifications, **verify_options)
+                if current != runs:
+                    raise ValueError("The worktree verifier receipts changed before the review was pinned")
                 ref = f"refs/wairu/worktrees/{assignment}/advice/{packet['sha256']}"
                 self._transaction(
                     f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
                     f"create {ref} {head}" if self._ref(ref) is None else f"verify {ref} {head}",
                 )
-            return packet
+        return packet
 
     def _council_evidence(self, manifest, base, head, paths, touched, runs):
         limits = manifest.get("review_limits")
