@@ -1797,7 +1797,7 @@ class LocalSwarm:
 
                     if guarded or compaction or not worker_checkpoint:
                         raise ValueError("Darwin workers require separate recorded phase history and direct model routes")
-                    binding = admit_darwin_binding(self.dispatcher._llmcore, self._worker_darwin_config)
+                    binding = admit_darwin_binding(self.dispatcher._llmcore, self._worker_darwin_config, self.runtime)
                     engines = [binding if name == "darwin" else None for name in _operator_submission.member_engines]
                 pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None

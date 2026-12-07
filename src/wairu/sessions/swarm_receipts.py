@@ -745,10 +745,11 @@ def read_swarm(
                 descriptor = engine["descriptor"]
                 member["engine"] = "darwin"
                 member["engine_policy"] = {
-                    **{key: value for key, value in engine.items() if key != "descriptor"},
+                    **{key: value for key, value in engine.items() if key not in {"descriptor", "post_edit_evidence"}},
                     "reflection_mode": descriptor.get("reflection_mode", "on_action"),
                     "require_final_answer": descriptor.get("require_final_answer", False),
                     "compact_context": descriptor.get("compact_context", False),
+                    "post_edit_evidence_paths": engine.get("post_edit_evidence", {}).get("max_paths", 0),
                 }
             else:
                 member["engine"] = "lite"

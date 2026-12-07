@@ -364,6 +364,12 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
     for sequence, body in phases.items():
         entries[sequence]["darwin_phase"] = body["darwin_input"]["operation"]
+        if evidence := body.get("darwin_edit_evidence"):
+            entries[sequence]["darwin_edit_evidence"] = {
+                "content_sha256": evidence["content_sha256"],
+                "files": len(evidence["files"]),
+                "read_backs": sum("read" in file for file in evidence["files"]),
+            }
         if body.get("darwin_provider_recovered") is True:
             entries[sequence]["original_attempt_sequence"] = body["attempt_sequence"]
             entries[sequence]["provider_reply_recovered"] = True

@@ -403,6 +403,7 @@ planning_mode = "first"
 reflection_mode = "on_failure"
 require_final_answer = true
 compact_context = true
+post_edit_evidence_paths = 0  # Set a positive path limit to include recorded post-edit evidence.
 
 [wairu.council]
 # Maximum voting requests in flight within a concurrent round.

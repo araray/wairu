@@ -110,6 +110,7 @@ class TestBundledComposition:
             "wairu/fly/retry_tools_approved",
             "wairu/turn/continuation_direct_answer",
             "wairu/subagents/worker_system",
+            "wairu/subagents/post_edit_evidence",
             "wairu/subagents/continuation",
             "wairu/subagents/continue_after_tool_limit",
             "wairu/subagents/peer_assignment",

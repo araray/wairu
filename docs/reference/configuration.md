@@ -98,6 +98,15 @@ observations and expected outcomes remain in context. Set it to `false`
 to retain the full prompt projection for a new run. `swarm status BATCH`
 shows the recorded settings for each Darwin writer under `engine_policy`.
 
+Set `post_edit_evidence_paths` to a positive limit to opt in to a
+briefing on that many recently edited checkout paths. The default is
+`0`. It cites each edit's saved byte revision and a subsequent
+read of that revision when available, with line coverage. Override
+`wairu/subagents/post_edit_evidence` in Grimoire to customize the
+instructions beside those receipts. The batch keeps the rendered
+instructions and each model attempt keeps the receipt digest.
+`swarm timeline` shows how many paths and read-backs the request carried.
+
 | Section | Controls |
 |---|---|
 | `[wairu]` | Default provider/model for Wairu, log level, data dir. |

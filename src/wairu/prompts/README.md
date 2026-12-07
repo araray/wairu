@@ -40,6 +40,7 @@ composed instance, so one overlay directory can override both surfaces.
 | `wairu/council/facilitate` | Questions a nonvoting facilitator can address to seats after a round seals |
 | `wairu/turn/continuation_direct_answer` | Direct-answer continuation (headless + REPL) |
 | `wairu/subagents/worker_system` | Research worker system prompt |
+| `wairu/subagents/post_edit_evidence` | Guidance alongside recorded Darwin worktree receipts |
 | `wairu/subagents/continuation` | Research worker continuation |
 | `wairu/subagents/continue_after_tool_limit` | Resume unfinished checks from the latest worker report |
 | `wairu/solvers/premature_complete` | Solver nudge: completion claimed too early |

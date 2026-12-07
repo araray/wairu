@@ -27,7 +27,8 @@ async def cut(self, kind, key, **options):
     boundary = os.environ["DARWIN_CUT_BOUNDARY"]
     patch_effect = kind == "tool.result" and options["result"]["tool_name"] == "patch_file"
     patch_reply = kind == "attempt.settled" and any(call["name"] == "patch_file" for call in options["calls"])
-    if self.worker.engine and (patch_effect if boundary == "effect" else patch_reply):
+    final_reply = kind == "attempt.settled" and options["text"].startswith("Final Answer:")
+    if self.worker.engine and {"effect": patch_effect, "model": patch_reply, "final": final_reply}[boundary]:
         assert options["result"]["success"] if patch_effect else options["worker_usage"]["completion_tokens"]
         while not any(event["kind"] == "member.result" and event["body"]["ordinal"] == 1
                       for event in self.journal.replay(self.workspace, "swarm", self.worker.batch)):
@@ -42,7 +43,7 @@ main()
 
 @pytest.mark.parametrize(
     ("boundary", "reflection"),
-    [("effect", "on_action"), ("model", "on_action"), ("effect", "on_failure")],
+    [("effect", "on_action"), ("model", "on_action"), ("effect", "on_failure"), ("final", "on_failure")],
 )
 def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary, reflection):
     from llmcore.api import LLMCore
@@ -61,6 +62,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     fixture.git(workspace, "add", ".")
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     skip_successful_reflection = reflection == "on_failure"
+    custom_guidance = skip_successful_reflection and boundary == "effect"
     patch_phase = 3 if skip_successful_reflection else 4
     verify_phase = 4 if skip_successful_reflection else 6
     final_phase = 5 if skip_successful_reflection else 8
@@ -90,6 +92,14 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert {"read_file_lines", "patch_file"} <= tools
             compact_catalog = "Admitted tooling:\nUse the native function schemas attached to this request."
             assert (compact_catalog in text) is skip_successful_reflection
+            has_write = skip_successful_reflection and self.phases > patch_phase
+            guidance = "Original writer evidence guidance" if custom_guidance else "Wairu recorded post-edit evidence"
+            assert (guidance in text) is has_write
+            assert "Updated writer evidence guidance" not in text
+            if has_write:
+                assert '"path":"assigned.txt"' in text
+                assert byte_revision(b"state=done\n") in text
+                assert ('"whole_file":true' in text) is (self.phases == final_phase)
             if self.phases in (2, verify_phase):
                 return f"read-{self.phases}", "read_file_lines", {"path": "assigned.txt"}
             if self.phases == patch_phase:
@@ -107,11 +117,25 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         config = Path(flags[1])
-        full_context = '\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\ncompact_context=false\n'
+        full_context = (
+            '\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\n'
+            'compact_context=false\npost_edit_evidence_paths=0\n'
+        )
+        evidence_context = '\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\n'
+        if custom_guidance:
+            overlay = tmp_path / "prompt-overlay"
+            spell = overlay / "spells" / "edit-evidence.spell.md"
+            spell.parent.mkdir(parents=True)
+            (overlay / "grimoire.yaml").write_text("name: writer-tests\nversion: 1.0.0\nspell_paths: [spells/]\n")
+            spell.write_text(
+                "---\nid: wairu/subagents/post_edit_evidence\nname: Writer test evidence\nversion: 1.0.0\n"
+                "---\n\n# SYSTEM\nOriginal writer evidence guidance\n"
+            )
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
-            if not skip_successful_reflection:
-                stream.write(full_context)
+            stream.write(evidence_context if skip_successful_reflection else full_context)
+            if custom_guidance:
+                stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
 
         def command(*args, cut=False):
@@ -126,17 +150,19 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         command("swarm", "run", "--task", "Inspect only the origin", "--task", "Update and verify assigned.txt",
                 "--worktree", f"2={assignment}", "--member-engine", "2=darwin", "--model", f"deepseek:{fixture.MODEL}",
                 cut=True)
-        assert (checkout / "assigned.txt").read_text() == ("state=done\n" if boundary == "effect" else "state=pending\n")
-        assert model.phases == patch_phase
+        assert (checkout / "assigned.txt").read_text() == ("state=pending\n" if boundary == "model" else "state=done\n")
+        assert model.phases == (final_phase if boundary == "final" else patch_phase)
         [batch] = command("swarm", "list")
         if skip_successful_reflection:
-            with config.open("a") as stream:
-                stream.write(full_context)
+            config.write_text(config.read_text().replace(evidence_context, full_context, 1))
+            if custom_guidance:
+                spell.write_text(spell.read_text().replace("Original writer", "Updated writer"))
         roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "2")
         reader, writer = roster["members"]
         assert reader["state"] == writer["state"] == "completed", writer
         assert reader["engine"] == "lite" and writer["engine"] == "darwin"
         assert writer["engine_policy"]["compact_context"] is skip_successful_reflection
+        assert writer["engine_policy"]["post_edit_evidence_paths"] == (8 if skip_successful_reflection else 0)
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
         assert (workspace / "assigned.txt").read_text() == "state=pending\n"
@@ -160,7 +186,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert len([event for event in phases if event["darwin_phase"] == "cognitive.reflect"]) == (
             0 if skip_successful_reflection else 3
         )
-        assert [event["original_attempt_sequence"] for event in resumed] == (
-            [phases[3]["sequence"]] if boundary == "model" else []
+        recovered_phase = {"model": [phases[3]["sequence"]], "final": [phases[-1]["sequence"]]}
+        assert [event["original_attempt_sequence"] for event in resumed] == recovered_phase.get(boundary, [])
+        assert [event["darwin_edit_evidence"]["read_backs"] for event in phases if "darwin_edit_evidence" in event] == (
+            [0, 1] if skip_successful_reflection else []
         )
         assert not model.failures
