@@ -33,6 +33,14 @@ def participant_alias(value):
     return name
 
 
+def validate_participant_question(member, question):
+    maximum = member["limits"]["question_chars"]
+    if not question or len(question) > maximum:
+        raise ValueError(f"Give the participant a question within {maximum} characters.")
+    if redact_known_secrets(question) != question:
+        raise ValueError("Remove credentials from the participant question.")
+
+
 @dataclass
 class ParticipantState:
     tail: int = 0
@@ -42,6 +50,8 @@ class ParticipantState:
     outcomes: dict = field(default_factory=dict)
     memory_admissions: dict = field(default_factory=dict)
     calls: Counter = field(default_factory=Counter)
+    discussions: dict = field(default_factory=dict)
+    stopped_discussions: set = field(default_factory=set)
 
     def active(self, alias, now):
         member = self.members.get(alias)
@@ -85,6 +95,10 @@ class ConversationParticipants:
                 state.outcomes[body["request_id"]] = body
             elif event["kind"] == "participant.memory_admitted":
                 state.memory_admissions[body["request_id"]] = body["lessons"]
+            elif event["kind"] == "participant.discussion_opened":
+                state.discussions[body["id"]] = body
+            elif event["kind"] == "participant.discussion_stopped":
+                state.stopped_discussions.add(body["id"])
         return state
 
     def snapshot(self) -> ParticipantState:
@@ -133,13 +147,9 @@ class ConversationParticipants:
             identity = member["membership_id"]
             self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity})
 
-    def start(self, member, question, *, reply_to=None, delivery_turn=None):
+    def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None):
         question = question.strip()
-        maximum = member["limits"]["question_chars"]
-        if not question or len(question) > maximum:
-            raise ValueError(f"Give the participant a question within {maximum} characters.")
-        if redact_known_secrets(question) != question:
-            raise ValueError("Remove credentials from the participant question.")
+        validate_participant_question(member, question)
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
             self._current(state, member)
@@ -151,6 +161,14 @@ class ConversationParticipants:
                 raise ValueError("This participant used its admitted request allowance.")
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
                     "actor": "owner", "question": question, "audience": member["audience"]}
+            if discussion is not None:
+                from wairu.sessions.participant_discussion import bind_discussion_call
+
+                if reply_to is not None or member["audience"] != "conversation":
+                    raise ValueError("Discussion slots require conversation-visible advice.")
+                call.update(bind_discussion_call(state, member, question, *discussion, self.clock(), delivery_turn))
+                if call["request_id"] in state.requests:
+                    raise ValueError("This discussion slot already has a recorded request.")
             if "memory_space" in member:
                 from wairu.sessions.participant_memory import recalled_lessons
 
@@ -174,6 +192,11 @@ class ConversationParticipants:
             return call
 
     def _brief(self, call, member=None):
+        if "discussion_id" in call:
+            return json.dumps({
+                "owner_question": call["question"], "speaker": call["alias"], "round": call["discussion_round"],
+                "previous_round": call["previous_round"],
+            }, ensure_ascii=False)
         if "reply_to" not in call and not call.get("memory_selection"):
             return call["question"]
         material = {"owner_question": call["question"]}
@@ -207,6 +230,13 @@ class ConversationParticipants:
         key = call["request_id"]
         if state.requests.get(key) != call or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
+        if "discussion_id" in call:
+            from wairu.sessions.participant_discussion import bind_discussion_call
+
+            fields = bind_discussion_call(state, member, call["question"], call["discussion_id"],
+                                          call["discussion_round"], self.clock(), call.get("delivery_turn"))
+            if any(call.get(key) != value for key, value in fields.items()):
+                raise ValueError("The participant discussion input changed before admission.")
         if turn := call.get("delivery_turn"):
             from wairu.sessions.participant_inbox import require_live_target
 
@@ -227,6 +257,10 @@ class ConversationParticipants:
             reply, clipped = None, False
             if state.active(member["alias"], self.clock()) != member:
                 status = "invitation_closed"
+            elif call.get("discussion_id") in state.stopped_discussions:
+                status = "discussion_stopped"
+            elif call.get("discussion_id") and self.clock() >= state.discussions[call["discussion_id"]]["deadline"]:
+                status = "discussion_expired"
             elif status == "returned" and call.get("memory_selection") and (
                 state.memory_admissions.get(key) != call["memory_selection"]
             ):
@@ -243,6 +277,7 @@ class ConversationParticipants:
                 "request_id": key, "actor": "persona", "membership_id": member["membership_id"],
                 "persona": member["persona"], "alias": member["alias"], "audience": call["audience"],
                 "status": status, "text": reply, "truncated": clipped,
+                **{key: call[key] for key in ("discussion_id", "discussion_round") if key in call},
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
@@ -263,11 +298,12 @@ class ConversationParticipants:
                 return {**message, "delivery_state": "queued"}
             return message
 
-    async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None):
+    async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None, discussion=None):
         require_guarded_chat(client)
         ledger = BudgetLedger(self.journal, self.workspace)
         await asyncio.to_thread(check_persona)
-        call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn)
+        call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn,
+                                       **({"discussion": discussion} if discussion is not None else {}))
 
         def admit(db):
             self.permit(db, member, call)
@@ -280,8 +316,13 @@ class ConversationParticipants:
             )
             limits = member["limits"]
             brief = await asyncio.to_thread(self._brief, call, member)
+            system = member["system"]
+            if discussion is not None:
+                from wairu.sessions.participant_discussion import DISCUSSION_INSTRUCTIONS
+
+                system += "\n\n" + DISCUSSION_INSTRUCTIONS
             record = await _ask(
-                client, Seat.from_record(member["seat"]), brief, member["system"],
+                client, Seat.from_record(member["seat"]), brief, system,
                 limits["timeout_seconds"], guard, output_limit=min(limits["output_tokens"], guard.output_limit),
                 generation_policy={key: limits[key] for key in (
                     "context_preflight", "count_reasoning_tokens", "reasoning_tokens",

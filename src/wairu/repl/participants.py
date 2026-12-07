@@ -18,6 +18,7 @@ from wairu.sessions.coordination_roles import (
 )
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import default_journal
+from wairu.sessions.participant_discussion import inspect_discussion, open_discussion, run_discussion, stop_discussion
 from wairu.sessions.participant_guidance import (
     live_participant_guidance,
     prepare_participant_guidance,
@@ -32,6 +33,8 @@ _HELP = (
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
     "/participants use REPLY_ID[,REPLY_ID...] QUESTION | use --live QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
+    "/participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION\n"
+    "/participants discussions | discussion ID | resume-discussion ID | stop-discussion ID\n"
     "/participants memory help"
 )
 _MEMORY_HELP = (
@@ -122,6 +125,8 @@ def _reply_text(result):
     if lessons := result.get("memory_admitted"):
         suffix += "\nRecalled lessons · " + ", ".join(f"{item['id']}@{item['revision']}" for item in lessons)
     relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
+    if "discussion_round" in result:
+        relation += f" · discussion round {result['discussion_round']}"
     return f"{label}\nReply {result['request_id']}{relation}\n{result['text']}{suffix}"
 
 
@@ -141,6 +146,9 @@ def live_participant_command(text):
     fields = text.split()
     if fields[0:2] == ["/participants", "deliver"] or (fields[0:2] == ["/participants", "ask"]
                                                         and fields[3:4] == ["--deliver"]):
+        return text.split(maxsplit=1)[1]
+    if (len(fields) >= 2 and fields[0] == "/participants"
+            and fields[1] in {"discuss", "discussion", "discussions", "resume-discussion", "stop-discussion"}):
         return text.split(maxsplit=1)[1]
     if text.startswith("@") and fields[1:2] == ["--deliver"]:
         return "ask " + text
@@ -214,6 +222,55 @@ async def _memory_command(session, participants, arguments):
     return f"Lesson {changed.id}@{changed.revision} · {changed.state} · operation {operation}"
 
 
+def _check_persona(catalog, member):
+    current = catalog.get_persona(member["persona"]["id"])
+    if catalog.origin != member["persona"]["origin"] or current.retired:
+        raise ValueError(f"The persona for @{member['alias']} is no longer available.")
+
+
+def _discussion_text(opening, report, *, include_replies=True):
+    roster = ", ".join(f"@{slot['alias']}" for slot in opening["roster"])
+    header = f"Discussion {opening['id']} · {roster}"
+    status = report["status"].replace("_", " ")
+    summary = f"{status} · {len(report['replies'])}/{report['expected']} settled replies · {opening['rounds']} rounds"
+    replies = [_reply_text(reply) for reply in report["replies"]] if include_replies else []
+    return "\n\n".join([header, *replies, summary]) if replies else f"{header}\n{summary}"
+
+
+async def _discussion_command(session, host, verb, rest):
+    if verb == "discuss":
+        delivered = rest.startswith("--deliver ")
+        fields = (rest.partition(" ")[2] if delivered else rest).split(maxsplit=2)
+        if len(fields) != 3 or not fields[1].isascii() or not fields[1].isdecimal():
+            raise ValueError("Use /participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION.")
+        aliases = [participant_alias(value) for value in fields[0].split(",")]
+        client = _client(session)
+        catalog = persona_catalog(_runtime(session))
+        target = await asyncio.to_thread(live_target, host.journal, host.workspace, host.conversation) if delivered else None
+        opening = await asyncio.to_thread(open_discussion, host, aliases, int(fields[1]), fields[2].strip(),
+                                          _limits(session), delivery_turn=target)
+        session._recorded_notice(f"Discussion {opening['id']} opened for {opening['rounds']} rounds.")
+    else:
+        state = await asyncio.to_thread(host.snapshot)
+        if verb == "discussions" and not rest:
+            limit = _limits(session)["history_entries"]
+            return "\n\n".join(
+                _discussion_text(row, inspect_discussion(host, state, row), include_replies=False)
+                for row in tuple(state.discussions.values())[-limit:]
+            ) or "No participant discussions recorded."
+        opening = state.discussions.get(rest.strip())
+        if opening is None:
+            raise ValueError("Choose a discussion from /participants discussions.")
+        if verb == "discussion":
+            return _discussion_text(opening, inspect_discussion(host, state, opening))
+        if verb == "stop-discussion":
+            return _discussion_text(opening, await asyncio.to_thread(stop_discussion, host, opening["id"]), include_replies=False)
+        client = _client(session)
+        catalog = persona_catalog(_runtime(session))
+    report = await run_discussion(host, client, opening, lambda member: _check_persona(catalog, member))
+    return _discussion_text(opening, report)
+
+
 async def participants_command(session, arguments):
     verb, rest = (arguments.split(maxsplit=1) + ["", ""])[:2]
     if verb in {"help", "--help"}:
@@ -222,6 +279,8 @@ async def participants_command(session, arguments):
         await participant_main_turn(session, rest)
         return None
     participants = _conversation(session)
+    if verb in {"discuss", "discussions", "discussion", "resume-discussion", "stop-discussion"}:
+        return await _discussion_command(session, participants, verb, rest)
     if verb == "memory":
         return await _memory_command(session, participants, rest)
     if verb == "invite":
@@ -292,13 +351,9 @@ async def participants_command(session, arguments):
         runtime = _runtime(session)
         catalog = persona_catalog(runtime)
 
-        def check_persona():
-            current = catalog.get_persona(member["persona"]["id"])
-            if catalog.origin != member["persona"]["origin"] or current.retired:
-                raise ValueError(f"The persona for @{alias} is no longer available.")
-
         return _reply_text(await participants.ask(
-            _client(session), member, question, check_persona=check_persona, reply_to=reply_to, delivery_turn=delivery_turn,
+            _client(session), member, question, check_persona=lambda: _check_persona(catalog, member),
+            reply_to=reply_to, delivery_turn=delivery_turn,
         ))
     raise ValueError(_HELP)
 

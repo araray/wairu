@@ -6,6 +6,7 @@ import pytest
 
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import SessionJournal, contract_digest
+from wairu.sessions.participant_discussion import discussion_status, open_discussion, run_discussion, stop_discussion
 from wairu.sessions.participant_guidance import (
     bind_participant_guidance,
     live_participant_guidance,
@@ -14,6 +15,63 @@ from wairu.sessions.participant_guidance import (
 from wairu.sessions.participant_inbox import bind_participant_input, queued_participant_input
 from wairu.sessions.participant_memory import create_participant_memory, owner_participant_memory
 from wairu.sessions.participants import ConversationParticipants
+
+
+def test_discussion_uses_the_same_bounded_prior_round_and_fences_a_stopped_speaker(tmp_path):
+    host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    limits = {"max_members": 2, "ttl_seconds": 60, "calls": 3, "question_chars": 100,
+              "response_chars": 1_000, "discussion_max_rounds": 2, "discussion_timeout_seconds": 30,
+              "guidance_max_bytes": 600}
+    members = [host.invite(alias, {"revision": 1}, Seat.from_spec(f"{alias}=fixture:model"), "budget", "Advice.", limits)
+               for alias in ("reader", "reviewer")]
+    question = "How should we verify the redesign?"
+    opening = open_discussion(host, ["reader", "reviewer"], 2, question, limits)
+    starter, verifier = members
+    original = host.start(starter, question, discussion=(opening["id"], 1))
+    with pytest.raises(ValueError, match="previous participant discussion round"):
+        host.start(verifier, question, discussion=(opening["id"], 2))
+    first = host.finish(starter, original, {"status": "returned", "response": 'référence\n"' * 80})
+    second_call = host.start(verifier, question, discussion=(opening["id"], 1))
+    second = host.finish(verifier, second_call, {"status": "returned", "response": "Verify the old reader."})
+    with pytest.raises(ValueError, match="already has a recorded request"):
+        host.start(starter, question, discussion=(opening["id"], 1))
+
+    next_calls = [host.start(member, question, discussion=(opening["id"], 2)) for member in members]
+    a, b = (json.loads(host._brief(call))["previous_round"] for call in next_calls)
+    assert a == b and len(json.dumps(a, ensure_ascii=False).encode()) <= limits["guidance_max_bytes"]
+    assert [row["sha256"] for row in a] == [contract_digest(first), contract_digest(second)]
+    assert a[0]["truncated"] and first["text"].startswith(a[0]["text"])
+    with host.journal.transaction(write=True) as db:
+        host.permit(db, starter, next_calls[0])
+    assert stop_discussion(host, opening["id"])["status"] == "stopped"
+    with host.journal.transaction(write=True) as db, pytest.raises(ValueError, match="current discussion slot"):
+        host.permit(db, verifier, next_calls[1])
+    for member, call in zip(members, next_calls, strict=True):
+        result = host.finish(member, call, {"status": "returned", "response": "Late recommendation."})
+        assert result["status"] == "discussion_stopped" and result["text"] is None
+    assert discussion_status(host.snapshot(), opening, host.clock())["status"] == "stopped"
+
+
+async def test_discussion_resume_preserves_an_unconfirmed_slot(tmp_path):
+    host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    limits = {"max_members": 2, "ttl_seconds": 60, "calls": 2, "question_chars": 100,
+              "response_chars": 500, "discussion_max_rounds": 2, "discussion_timeout_seconds": 30,
+              "guidance_max_bytes": 4096}
+    for alias in ("reader", "reviewer"):
+        host.invite(alias, {"revision": 1}, Seat.from_spec(f"{alias}=fixture:model"), "budget", "Advice.", limits)
+    with pytest.raises(ValueError, match="rounds"):
+        open_discussion(host, ["reader", "reviewer"], 3, "Where are the risks?", limits)
+    opening = open_discussion(host, ["reader", "reviewer"], 2, "Where are the risks?", limits)
+    state = host.snapshot()
+    call = host.start(state.members["reader"], opening["question"], discussion=(opening["id"], 1))
+    reopened = ConversationParticipants(host.journal, host.workspace, host.conversation)
+    assert (await run_discussion(reopened, None, opening, None))["status"] == "unsettled"
+    assert list(reopened.snapshot().requests) == [call["request_id"]]
+    host.finish(state.members["reader"], call, {"status": "failed"})
+    last = host.start(state.members["reviewer"], opening["question"], discussion=(opening["id"], 1))
+    host.finish(state.members["reviewer"], last, {"status": "failed"})
+    assert (await run_discussion(reopened, None, opening, None))["status"] == "no_replies"
+    assert len(reopened.snapshot().requests) == 2
 
 
 def test_participant_admission_and_reply_are_fenced_to_the_live_membership(tmp_path):

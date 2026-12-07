@@ -14,6 +14,105 @@ from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.participants import ConversationParticipants
+from wairu.sessions.spending import BudgetLedger
+
+
+def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(tmp_path):
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.coordination_roles import persona_catalog
+    from wairu.sessions.participants import ADVICE
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    replies = {"maintainer": "Keep older readers compatible.", "verifier": "Replay a persisted exchange receipt."}
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+            self.discussion = []
+
+        def answer(self, body):
+            query = body["messages"][-1]["content"]
+            if "Compare the second-round advice." in query:
+                assert all(f"Refined {alias}" in query for alias in replies)
+                assert {tool["function"]["name"] for tool in body["tools"]} == {"list_dir", "glob", "grep", "read_file_lines"}
+                return "Keep the old reader and verify one recovered exchange."
+            data = json.loads(query)
+            alias, number = data["speaker"], data["round"]
+            assert not body.get("tools") and data["owner_question"] == "What should GlassBox verify?"
+            self.discussion.append(data)
+            if number == 1:
+                assert data["previous_round"] == []
+                return replies[alias]
+            assert [row["text"] for row in data["previous_round"]] == list(replies.values())
+            return f"Refined {alias}: {replies[alias]}" + "\n\nA recorded receipt makes the comparison repeatable." * 12
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        cards = tmp_path / "cards" / "vllm"
+        cards.mkdir(parents=True)
+        (cards / "qwen4.json").write_text(json.dumps({
+            "provider": "vllm", "model_type": "chat", "model_id": "qwen4",
+            "context": {"max_input_tokens": 32768, "max_output_tokens": 4096},
+            "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+        }))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
+        roles = tmp_path / "roles"
+        roles.mkdir()
+        repo = GrimoireRepo.load(roles)
+        for alias in replies:
+            role = f"reviews/{alias}"
+            repo.write_spell(Spell(
+                id=role, name=alias, version="1.0.0",
+                attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+                raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content=f"You are the {alias}.")],
+            ))
+        catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(roles)}))
+        invites = []
+        for alias in replies:
+            persona = catalog.publish_persona(PersonaDraft.model_validate({
+                "display_name": alias.title(), "modes": [{"purpose": "conversation", "role_id": f"reviews/{alias}", "output": ADVICE}],
+            }), operation_id=alias)
+            invites.append(f"/participants invite {alias} persona:{persona.persona_id} --route vllm:qwen4 --budget {budget}\r".encode())
+        config = Path(flags[1])
+        profile = config.read_text().replace('default_provider="deepseek"', 'default_provider="vllm"').replace(
+            "[providers.deepseek]", '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=32768',
+        ).replace(f'default_model="{fixture.MODEL}"\nthinking="disabled"', 'default_model="qwen4"')
+        config.write_text(profile + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
+                          f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n")
+
+        def use_replies():
+            state = host.snapshot()
+            identifiers = [reply["request_id"] for reply in state.outcomes.values() if reply.get("discussion_round") == 2]
+            assert len(identifiers) == 2
+            return f"/participants use {','.join(identifiers)} Compare the second-round advice.\r".encode()
+
+        run_terminal_case(
+            [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--tui-backend", "avui",
+             "--engine", "lite", "--session", "owner", "--record-turns"], env,
+            [(b"Enter sends", invites[0]), (b"Invited @maintainer", invites[1]),
+             (b"Invited @verifier", b"/participants discuss @maintainer,@verifier 2 What should GlassBox verify?\r"),
+             (b"4/4 settled replies", use_replies),
+             (b"Keep the old reader and verify one recovered exchange.", b"/quit --after-turn\r")],
+            cwd=workspace, dimensions=(39, 132), line_input=False,
+        )
+        assert not model.failures and len(model.requests) == 5
+        assert [(c["round"], c["speaker"]) for c in model.discussion] == [
+            (1, "maintainer"), (1, "verifier"), (2, "maintainer"), (2, "verifier"),
+        ]
+        assert model.discussion[2]["previous_round"] == model.discussion[3]["previous_round"]
+        state = host.snapshot()
+        assert len(state.discussions) == 1 and len(state.outcomes) == 4
+        assert all(reply["actor"] == "persona" and reply["audience"] == "conversation" for reply in state.outcomes.values())
 
 
 def test_avui_main_assistant_uses_selected_persona_replies_without_effect_authority(tmp_path):

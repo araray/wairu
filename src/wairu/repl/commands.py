@@ -2494,7 +2494,8 @@ class REPLCommandHandler:
 
     @command(
         "participants",
-        options=("ask", "deliver", "history", "invite", "leave", "list", "memory", "personas", "use"),
+        options=("ask", "deliver", "discuss", "discussion", "discussions", "history", "invite", "leave", "list", "memory",
+                 "personas", "resume-discussion", "stop-discussion", "use"),
         help=("Invite and address read-only personas in this conversation.\n"
               "/participants personas    List conversation personas\n"
               "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
@@ -2503,6 +2504,9 @@ class REPLCommandHandler:
               "/participants use REPLY_ID[,REPLY_ID...] QUESTION    Use advice in a read-only assistant turn\n"
               "/participants use --live QUESTION    Accept advice during a read-only assistant turn\n"
               "/participants deliver REPLY_ID[,REPLY_ID...]    Send saved advice to the active live turn\n"
+              "/participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION    Discuss a bounded topic\n"
+              "/participants discussions | discussion ID    Inspect saved discussion progress\n"
+              "/participants resume-discussion ID | stop-discussion ID    Control a saved discussion\n"
               "/participants memory help    Manage private lessons across sessions\n"
               "/participants leave @NAME    Close an invitation"),
     )

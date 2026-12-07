@@ -6415,6 +6415,33 @@ persona reply that finishes after the review closes remains in
 `/participants history`. The receipt limit also bounds the number of
 additional model requests for advice arriving near the end of the review.
 
+#### Run a discussion between invited personas
+
+```text
+/participants discuss @maintainer,@verifier 2 What should the rollback fixture verify?
+/participants discussions
+/participants discussion DISCUSSION_ID
+/participants resume-discussion DISCUSSION_ID
+/participants stop-discussion DISCUSSION_ID
+```
+
+Give the ordered list of active, conversation-visible invitations, the round
+count, and your question. Each round uses each invitation's route and budget.
+The first round answers independently. In later rounds each speaker sees the
+same bounded set of attributed replies from the preceding round.
+
+AVUI runs the discussion alongside the main composer. Use the same commands
+to inspect or stop it. The saved discussion skips settled requests on resume.
+If an interrupted request has an uncertain outcome, Wairu shows it in the
+discussion and waits. Stopping fences future requests and publication of late
+replies. Configure `discussion_max_rounds`, `discussion_timeout_seconds`,
+and `guidance_max_bytes` in `[wairu.coordination.participants]`.
+
+Use `/participants use` to give selected reply IDs to the read-only main
+assistant. Add `--deliver` immediately after `discuss` to queue returned replies
+for an active `/participants use --live` review. The review uses its own inbox
+limits. Saved replies also appear in `/participants history`.
+
 #### Teach a persona across sessions
 
 Create a memory space for a published persona. Copy the space
