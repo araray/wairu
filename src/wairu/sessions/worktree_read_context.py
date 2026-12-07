@@ -13,6 +13,7 @@ from wairu.sessions.handoff_summary import json_line
 
 COALESCED_WORKTREE_HISTORY = 2
 BATCHED_WORKTREE_HISTORY = 3
+SHARED_BATCH_CURSOR_HISTORY = 4
 _PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
 _NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
 
@@ -64,6 +65,24 @@ def batch_read_cursors(content, retained):
         {"range": index, **{key: summary[key] for key in ("read_again", "next_read") if key in summary}}
         for index, _, summary in _batch_observations(_object(content)) if index not in selected
     ]
+
+
+def coalesce_batch_read_cursors(source, cursors, earlier):
+    """Reference identical emitted coordinates without equating the source observations."""
+    projected, new = [], {}
+    for cursor in cursors:
+        index = cursor["range"]
+        coordinates = {key: value for key, value in cursor.items() if key != "range"}
+        key = json.dumps(coordinates, sort_keys=True)
+        reference = earlier.get(key)
+        if reference is not None:
+            alias = {"range": index, "same_cursor_as": reference}
+            if len(json_line(alias).encode()) < len(json_line(cursor).encode()):
+                projected.append(alias)
+                continue
+        new.setdefault(key, {"source": source, "range": index})
+        projected.append(cursor)
+    return projected, new
 
 
 def _active_pages(checkout, messages, covered_ids, *, batches=False):

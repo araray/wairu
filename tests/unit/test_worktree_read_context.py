@@ -5,7 +5,12 @@ import pytest
 from llmcore.context.history_handoff import HistoryHandoff, history_handoff_digest
 from llmcore.models import ChatSession, Message, Role
 
-from wairu.sessions.coding_handoff import HandoffSizeExceeded, _literal_extract, _literal_proposal
+from wairu.sessions.coding_handoff import (
+    HandoffSizeExceeded,
+    _archive_extract,
+    _literal_extract,
+    _literal_proposal,
+)
 from wairu.sessions.headless_compaction import (
     _prepare_cut,
     valid_rolling_cut,
@@ -21,6 +26,7 @@ from wairu.sessions.swarm_compaction import (
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
+    SHARED_BATCH_CURSOR_HISTORY,
     active_worktree_read_pages,
     bounded_worktree_read_pages,
     coalesce_worktree_read_pages,
@@ -195,6 +201,42 @@ def test_batched_read_handoff_keeps_result_position_revision_and_cursors(tmp_pat
     assert "old line" not in json.dumps(quotes[-1]) and "outside grant" not in json.dumps(quotes[-1])
     pages, excerpts, size = numbered_evidence_metrics(quotes)
     assert (pages, excerpts) == (0, 1) and 0 < size <= budget
+
+
+def test_batch_references_preserve_revision_offsets_and_survive_archiving(tmp_path):
+    revision = "sha256:" + "a" * 64
+    path = str(tmp_path / "source.py")
+    page = {
+        "path": path, "revision": revision, "offset": 1, "total_lines": 30, "truncated": True,
+        "lines": ["1|" + "a" * 3000],
+        "next_read": {"path": path, "expected_revision": revision, "offset": 2, "limit": 5, "column_offset": 0},
+    }
+
+    def exchange(call, pages):
+        return [Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "type": "function", "id": call, "function": {"name": "read_file_ranges", "arguments": "{}"},
+        }]), Message(role=Role.TOOL, content=json.dumps({"results": pages}), tool_call_id=call)]
+
+    earlier = exchange("first-batch", [page])
+    different = {**page, "next_read": {**page["next_read"], "limit": 9}}
+    new_revision = "sha256:" + "b" * 64
+    changed = {**page, "revision": new_revision,
+               "next_read": {**page["next_read"], "expected_revision": new_revision}}
+    newer = exchange("last-batch", [{"error": "not found"}, page, different, changed])
+    settings = {"native_calls": True, "line_evidence": True, "worktree_read_ranges": {}}
+    plain, unaliased = _literal_extract([*earlier, *newer], 5000, **settings)
+    compact, aliased = _literal_extract([*earlier, *newer], 5000, coalesce_batch_cursors=True, **settings)
+    first = unaliased[1]["read_ranges_again"][0]
+    assert aliased[-1]["result_for"] == "last-batch"
+    assert aliased[-1]["read_ranges_again"] == [
+        {"range": 2, "same_cursor_as": {"source": earlier[-1].id, "range": 1}},
+        *unaliased[-1]["read_ranges_again"][1:],
+    ]
+    assert aliased[1]["read_ranges_again"] == [first] and len(compact.encode()) < len(plain.encode())
+
+    _, archive = _archive_extract([*earlier, *newer], len(plain.encode()) - 5, coalesce_batch_cursors=True, **settings)
+    assert [row["source"] for row in archive] == [message.id for message in newer]
+    assert archive[-1]["read_ranges_again"] == unaliased[-1]["read_ranges_again"]
 
 
 @pytest.mark.asyncio
@@ -446,9 +488,16 @@ def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_f
     policy = default_worker_compaction_policy(client, worktree_follow=True)
     assert validate_worker_compaction_policy(policy)["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
     assert policy["worktree_continuation_page_bytes"] == DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
-    assert policy["worktree_continuation_evidence"] == BATCHED_WORKTREE_HISTORY
-    previous = {**policy, "worktree_continuation_evidence": BATCHED_WORKTREE_HISTORY - 1}
-    assert validate_worker_compaction_policy(previous) == previous
+    assert policy["worktree_continuation_evidence"] == SHARED_BATCH_CURSOR_HISTORY
+    for version in (BATCHED_WORKTREE_HISTORY - 1, BATCHED_WORKTREE_HISTORY):
+        previous = {**policy, "worktree_continuation_evidence": version}
+        assert validate_worker_compaction_policy(previous) == previous
+    unshared = worker_compaction_policy({
+        "auto": "literal", "worktree_continuation_page_bytes": 4096, "worktree_coalesce_batch_cursors": False,
+    })
+    assert validate_worker_compaction_policy(unshared)["worktree_continuation_evidence"] == BATCHED_WORKTREE_HISTORY
+    with pytest.raises(ValueError, match="worktree_coalesce_batch_cursors"):
+        worker_compaction_policy({"auto": "literal", "worktree_coalesce_batch_cursors": "false"})
     for allowance in (0, 4096):
         configured = worker_compaction_policy({"auto": "literal", "worktree_continuation_page_bytes": allowance})
         assert validate_worker_compaction_policy(configured).get("worktree_continuation_page_bytes", 0) == allowance

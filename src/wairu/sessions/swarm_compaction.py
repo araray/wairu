@@ -9,6 +9,7 @@ from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_R
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
     COALESCED_WORKTREE_HISTORY,
+    SHARED_BATCH_CURSOR_HISTORY,
 )
 
 HISTORICAL_EVIDENCE = 1
@@ -72,6 +73,11 @@ def _base_policy(settings):
 
 def worker_compaction_policy(settings):
     policy = _base_policy(settings)
+    share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
+    if type(share_cursors) is not bool or (
+        "worktree_coalesce_batch_cursors" in settings and not (policy and policy.get("worktree_continuation_page_bytes"))
+    ):
+        raise ValueError("worktree_coalesce_batch_cursors requires a boolean and a positive worktree page allowance")
     if policy is None:
         return None
     if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):
@@ -80,7 +86,7 @@ def worker_compaction_policy(settings):
         policy["worktree_archive_overflow"] = True
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
     if "worktree_continuation_page_bytes" in policy:
-        continuation = BATCHED_WORKTREE_HISTORY
+        continuation = SHARED_BATCH_CURSOR_HISTORY if share_cursors else BATCHED_WORKTREE_HISTORY
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
@@ -104,9 +110,10 @@ def validate_worker_compaction_policy(policy):
     if "worktree_continuation_evidence" in base:
         evidence = base.pop("worktree_continuation_evidence")
         if (type(evidence) is not int
-                or evidence not in (WORKTREE_CONTINUATION_EVIDENCE, COALESCED_WORKTREE_HISTORY, BATCHED_WORKTREE_HISTORY)
+                or evidence not in (WORKTREE_CONTINUATION_EVIDENCE, COALESCED_WORKTREE_HISTORY,
+                                    BATCHED_WORKTREE_HISTORY, SHARED_BATCH_CURSOR_HISTORY)
                 or (evidence >= COALESCED_WORKTREE_HISTORY and base.get("auto") != "literal")
-                or (evidence == BATCHED_WORKTREE_HISTORY and not base.get("worktree_continuation_page_bytes"))):
+                or (evidence >= BATCHED_WORKTREE_HISTORY and not base.get("worktree_continuation_page_bytes"))):
             raise ValueError("Invalid recorded worktree continuation evidence policy")
     if "rolling_read_evidence" in base:
         read_version = base.pop("rolling_read_evidence")

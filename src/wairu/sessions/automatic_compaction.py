@@ -33,6 +33,7 @@ from wairu.sessions.journal import (
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
     COALESCED_WORKTREE_HISTORY,
+    SHARED_BATCH_CURSOR_HISTORY,
 )
 
 
@@ -380,7 +381,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             if receipts.iteration == 0 and worker.forked and "checkpoint" in worker.checkout.binding:
                 page_limit = policy.get("worktree_continuation_page_bytes")
             if page_limit:
-                batched = worktree_evidence == BATCHED_WORKTREE_HISTORY
+                batched = worktree_evidence >= BATCHED_WORKTREE_HISTORY
                 exact_pages, focused_pages, ranges = await asyncio.to_thread(
                     opening_worktree_read_evidence, worker.checkout, session.messages, covered,
                     receipts.opened["prompt"], page_limit, batches=batched,
@@ -403,6 +404,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             required_read_excerpts=protected_reads,
             archive_worker_history=exact_pages is not None and policy.get("worktree_archive_overflow", False),
             worktree_read_excerpts=focused_pages, worktree_read_ranges=batch_pages,
+            coalesce_batch_cursors=batch_pages is not None and worktree_evidence == SHARED_BATCH_CURSOR_HISTORY,
             bounded_worktree_evidence=bool(page_limit),
         )
     except JournalConflict:
@@ -441,6 +443,10 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
 
         pages, slices, size = numbered_evidence_metrics(excerpts)
         result.update(exact_read_pages=pages, numbered_read_excerpts=slices, read_evidence_bytes=size)
+        if worktree_evidence == SHARED_BATCH_CURSOR_HISTORY:
+            result["batch_cursor_aliases"] = sum(
+                "same_cursor_as" in cursor for row in excerpts for cursor in row.get("read_ranges_again", ())
+            )
     if protected_reads is not None:
         from wairu.sessions.swarm_evidence import required_excerpt_size
 

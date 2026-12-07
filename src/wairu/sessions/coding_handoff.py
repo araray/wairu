@@ -57,6 +57,9 @@ WORKTREE_ARCHIVE_NOTICE = (
     "Older native exchanges remain in the saved conversation. Reopen workspace evidence "
     "with the assigned read tools and verify the current file revision."
 )
+_BATCH_CURSOR_ALIAS_NOTICE = (
+    "same_cursor_as copies read and continuation arguments from the earlier source occurrence and range."
+)
 
 
 class HandoffSizeExceeded(ValueError):
@@ -164,7 +167,8 @@ def _review_state(db, turn, *, admission=None):
 
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
-                     worktree_read_excerpts=None, worktree_read_ranges=None, bounded_worktree_evidence=False,
+                     worktree_read_excerpts=None, worktree_read_ranges=None, coalesce_batch_cursors=False,
+                     bounded_worktree_evidence=False,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
                      required_check=None, alias_repeated_user_text=False, omit_tool_roles=False,
                      archived_notes=(), exact_tool_feedback=frozenset(), required_read_excerpts=None):
@@ -218,6 +222,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         raise HandoffSizeExceeded()
     included_read = False
     included_ranges = False
+    included_cursor_aliases = False
+    earlier_cursors = {}
     for message in sources:
         content = message.content
         quote = {"source": message.id, "role": message.role}
@@ -226,6 +232,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             original = user_text_sources.setdefault(content, message.id)
         read_page = None
         range_evidence = {}
+        new_cursors = {}
         if native_calls:
             calls = message.tool_calls or message.metadata.get("tool_calls")
             if message.role == "assistant":
@@ -246,12 +253,14 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                 ):
                     read_page = line_page_handoff(content)
                 if native_name == "read_file_ranges" and worktree_read_ranges is not None:
-                    from wairu.sessions.worktree_read_context import batch_read_cursors
+                    from wairu.sessions.worktree_read_context import batch_read_cursors, coalesce_batch_read_cursors
 
                     retained = worktree_read_ranges.get(message.id, ())
                     if retained:
                         range_evidence["numbered_ranges"] = retained
                     if cursors := batch_read_cursors(content, retained):
+                        if coalesce_batch_cursors:
+                            cursors, new_cursors = coalesce_batch_read_cursors(message.id, cursors, earlier_cursors)
                         range_evidence["read_ranges_again"] = cursors
             else:
                 calls_in_group = {}
@@ -270,6 +279,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                                  or len(json_line(range_evidence).encode()) < len(content.encode())):
             quote.update(range_evidence)
             included_ranges = True
+            earlier_cursors.update(new_cursors)
+            included_cursor_aliases |= any("same_cursor_as" in cursor for cursor in quote.get("read_ranges_again", ()))
         elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
             quote.update(read_page)
             included_read = True
@@ -312,6 +323,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             "read_ranges_again lists other saved read_file_lines arguments and continuation cursors. "
             "Use current tool grants and verify the expected revision before relying on these observations."
         )
+        if included_cursor_aliases:
+            notice += "\n" + _BATCH_CURSOR_ALIAS_NOTICE
         if remaining < 1 + len(notice.encode()):
             raise HandoffSizeExceeded()
         lines.insert(2 + worker_evidence + included_read, notice)
@@ -376,13 +389,15 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, arc
     # Keep quoted groups complete: a bound at least as large as the longest
     # message disables the head/tail excerpting in the literal rendering.
     bound = max((len(message.content) for message in sources), default=0)
-    # One full pass prices every formatted row and the fixed header exactly.
-    # The selection below only reuses those byte costs, so no candidate is
-    # serialized again per added group.
+    # Price cursor rows with independent coordinates. If a predecessor is
+    # archived, a later alias can expand to these full coordinates.
     slack = byte_limit + sum(len(message.content.encode()) for message in sources) + 512 * len(sources) + 4096
-    probe_text, excerpts = _literal_extract(sources, slack, head_chars=bound, tail_chars=bound, **options)
+    pricing_options = {**options, "coalesce_batch_cursors": False}
+    probe_text, excerpts = _literal_extract(sources, slack, head_chars=bound, tail_chars=bound, **pricing_options)
     row_bytes = {message.id: 1 + len(json_line(quote).encode()) for message, quote in zip(sources, excerpts)}
     header_bytes = len(probe_text.encode()) - sum(row_bytes.values())
+    if options.get("coalesce_batch_cursors"):
+        header_bytes += 1 + len(_BATCH_CURSOR_ALIAS_NOTICE.encode())
     saved_command_refs = options.get("saved_command_refs") or {}
 
     # Retained roster receipts whose native exchange no longer fits must still
@@ -840,7 +855,8 @@ async def _model_proposal(
 
 async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
                             compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False,
-                            worktree_read_excerpts=None, worktree_read_ranges=None, bounded_worktree_evidence=False,
+                            worktree_read_excerpts=None, worktree_read_ranges=None, coalesce_batch_cursors=False,
+                            bounded_worktree_evidence=False,
                             required_read_excerpts=None, archive_worker_history=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
@@ -858,6 +874,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
             _bounded_literal_extract, covered, budget, worker_evidence=worker_evidence,
             worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history,
             worktree_read_excerpts=worktree_read_excerpts, worktree_read_ranges=worktree_read_ranges,
+            coalesce_batch_cursors=coalesce_batch_cursors,
             bounded_worktree_evidence=bounded_worktree_evidence,
             required_read_excerpts=required_read_excerpts, **excerpt_limits,
         )
@@ -871,6 +888,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
             worktree_read_pages={source: page for source, page in (worktree_read_pages or {}).items()
                                  if source not in (required_read_excerpts or {})},
             worktree_read_excerpts=worktree_read_excerpts, worktree_read_ranges=worktree_read_ranges,
+            coalesce_batch_cursors=coalesce_batch_cursors,
             bounded_worktree_evidence=bounded_worktree_evidence,
             alias_repeated_user_text=coalesce_worktree_history,
             required_read_excerpts=required_read_excerpts,

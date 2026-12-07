@@ -997,6 +997,8 @@ def format_timeline_entry(entry):
         if "numbered_read_excerpts" in entry:
             lines.append(f"  Numbered excerpts · {entry['numbered_read_excerpts']} · "
                          f"{entry.get('read_evidence_bytes', 0):,} B total source evidence")
+        if "batch_cursor_aliases" in entry:
+            lines.append(f"  Reused batch reread pointers · {entry['batch_cursor_aliases']}")
         if "saved_text_read_count" in entry:
             lines.append(f"  Saved text reads · {entry['saved_text_read_count']}")
     if ranges := entry.get("source_ranges"):

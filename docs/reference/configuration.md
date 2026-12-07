@@ -218,6 +218,9 @@ cursor. Set `worktree_continuation_page_bytes` in an explicit literal
 An explicit policy with the setting omitted or set to `0` retains the
 full-page behavior. `wairu swarm timeline` shows the full-page and
 excerpt counts and the serialized numbered-source bytes in the cut.
+With a positive allowance, repeated batch reread arguments share one
+copy per handoff. Set `worktree_coalesce_batch_cursors = false` to render
+each copy inline. The timeline reports how many copies were reused.
 
 ## Environment variables
 
