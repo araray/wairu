@@ -866,12 +866,60 @@ def _resolve_line(passage, line):
     )
 
 
-def bind_citations(items, entries, *, offset_corrections=None, line_citations=False, duplicate_citations=None):
+def _alternate_quote_entry(item, entries):
+    quote, supplied = item["quote"], item["entry_id"]
+    original = entries[supplied]
+    if not isinstance(quote, str) or not quote.strip() or quote in original["text"]:
+        return None
+    matches = (key for key, row in entries.items() if quote in row["text"])
+    entry_id = next(matches, None)
+    if entry_id is None or next(matches, None) is not None:
+        return None
+    candidate = entries[entry_id]
+    if source_origin(candidate) != source_origin(original) or any(
+        candidate.get(key) != original.get(key) for key in ("source", "revision", "commit")
+    ):
+        return None
+    passage = _restore(candidate)
+    try:
+        excerpt = passage.locate_quote(quote)
+    except ValueError:
+        return None
+    if "offset" in item and item["offset"] != excerpt.start - passage.start:
+        return None
+    return entry_id, excerpt
+
+
+def _bind_quote(item, entries, passage, number, offsets, moved_entries):
+    entry_id, quote, offset = item["entry_id"], item["quote"], item.get("offset")
+    try:
+        return entry_id, passage.locate_quote(quote, offset=offset)
+    except ValueError as exc:
+        rejection = CitationRejection("unverified_quote", "Quote did not resolve in the admitted passage", number)
+        if offsets is not None and offset is not None:
+            try:
+                excerpt = passage.locate_quote(quote)
+            except ValueError:
+                pass
+            else:
+                offsets.append({"citation": number, "supplied_offset": offset,
+                                "resolved_offset": excerpt.start - passage.start})
+                return entry_id, excerpt
+        if moved_entries is not None and (alternate := _alternate_quote_entry(item, entries)) is not None:
+            corrected, excerpt = alternate
+            moved_entries.append({"citation": number, "supplied_entry_id": entry_id, "resolved_entry_id": corrected})
+            return corrected, excerpt
+        raise rejection from exc
+
+
+def bind_citations(items, entries, *, offset_corrections=None, entry_corrections=None,
+                   line_citations=False, duplicate_citations=None):
     """Validate the model's claim references against this seat's actual input."""
     if not isinstance(items, list) or len(items) > 12:
         raise CitationRejection("invalid_list", "A ballot accepts up to twelve citations")
     validated = []
-    corrections = []
+    offsets = [] if offset_corrections is not None else None
+    moves = [] if entry_corrections is not None else None
     fields = ({"field", "entry_id", "line"},) if line_citations else (
         {"field", "entry_id", "quote"}, {"field", "entry_id", "quote", "offset"},
     )
@@ -895,18 +943,7 @@ def bind_citations(items, entries, *, offset_corrections=None, line_citations=Fa
                 raise CitationRejection("invalid_line", str(exc), number) from exc
             start, end = passage.start + excerpt.start, passage.start + excerpt.end
         else:
-            try:
-                excerpt = passage.locate_quote(item["quote"], offset=offset)
-            except ValueError as exc:
-                rejection = CitationRejection("unverified_quote", "Quote did not resolve in the admitted passage", number)
-                if offset_corrections is None or offset is None:
-                    raise rejection from exc
-                try:
-                    excerpt = passage.locate_quote(item["quote"])
-                except ValueError as retry_exc:
-                    raise rejection from retry_exc
-                corrections.append({"citation": number, "supplied_offset": offset,
-                                    "resolved_offset": excerpt.start - passage.start})
+            entry_id, excerpt = _bind_quote(item, entries, passage, number, offsets, moves)
             start, end = excerpt.start, excerpt.end
         receipt = {
             "field": field,
@@ -922,7 +959,9 @@ def bind_citations(items, entries, *, offset_corrections=None, line_citations=Fa
             continue
         validated.append(receipt)
     if offset_corrections is not None:
-        offset_corrections.extend(corrections)
+        offset_corrections.extend(offsets)
+    if entry_corrections is not None:
+        entry_corrections.extend(moves)
     return validated
 
 
@@ -956,6 +995,23 @@ def verify_rationale_citations(record, packet):
                 raise ValueError("A counted council vote has a citation range outside its granted source")
     except (KeyError, TypeError) as exc:
         raise ValueError("A counted council vote has an invalid rationale citation receipt") from exc
+
+
+def verify_quote_citation_bindings(record, packet, *, correct_offsets=False, deduplicate=False):
+    """Reproduce the recorded quote bindings from the reply and the admitted grants."""
+    corrections = []
+    try:
+        reply = json.loads(record["response"])
+        entries = {key: packet["entries"][key] for key in packet["seats"][record["seat"]]}
+        claims = bind_citations(
+            reply.get("citations", []), entries, entry_corrections=corrections,
+            offset_corrections=[] if correct_offsets else None,
+            duplicate_citations=[] if deduplicate else None,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("A counted council vote cannot reproduce its quote citations") from exc
+    if claims != record.get("source_citations") or corrections != record.get("citation_entry_corrections", []):
+        raise ValueError("A counted council vote differs from its reproduced quote bindings")
 
 
 def compare_sources(

@@ -151,6 +151,25 @@ def format_citation_offset_corrections(record):
             for row in recorded_citation_offset_corrections(record)]
 
 
+def recorded_citation_entry_corrections(record):
+    corrections = record.get("citation_entry_corrections")
+    keys = ("supplied_entry_id", "resolved_entry_id")
+    if not isinstance(corrections, list) or len(corrections) > 12 or any(
+        not isinstance(row, dict) or row.keys() != {"citation", *keys}
+        or type(row["citation"]) is not int or not 1 <= row["citation"] <= 12
+        or any(not isinstance(row[key], str) or not re.fullmatch(r"[0-9a-f]{64}", row[key]) for key in keys)
+        or row[keys[0]] == row[keys[1]]
+        for row in corrections
+    ):
+        return []
+    return corrections
+
+
+def format_citation_entry_corrections(record):
+    return [f"Citation {row['citation']} matched a different granted passage in the same source revision"
+            for row in recorded_citation_entry_corrections(record)]
+
+
 def closed_council_row_in(db, workspace: str, council_id: str):
     return db.execute(
         """SELECT e.seq, e.kind, e.body FROM streams AS s JOIN events AS e ON e.stream=s.id AND e.seq=s.tail
@@ -590,6 +609,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
             vote["citation_rejection"] = rejection
         if corrections := recorded_citation_offset_corrections(row):
             vote["citation_offset_corrections"] = corrections
+        if corrections := recorded_citation_entry_corrections(row):
+            vote["citation_entry_corrections"] = corrections
         ordinals = row.get("duplicate_citation_ordinals")
         if isinstance(ordinals, list) and ordinals and all(type(item) is int and 2 <= item <= 12 for item in ordinals):
             vote["duplicate_citation_ordinals"] = ordinals
@@ -749,6 +770,7 @@ def format_council_memo(report: dict) -> str:
             if message := format_citation_rejection(vote):
                 lines.append(f"  - {message}")
             lines.extend(f"  - {message}" for message in format_citation_offset_corrections(vote))
+            lines.extend(f"  - {message}" for message in format_citation_entry_corrections(vote))
             if ordinals := vote.get("duplicate_citation_ordinals"):
                 lines.append("  - Repeated verified citations combined at entries " + ", ".join(map(str, ordinals)))
             if ballot := vote.get("ballot"):

@@ -1300,7 +1300,9 @@ class CouncilPicker:
                 guarded_stream=guarded_stream, order=order, knowledge=knowledge,
                 quorum=quorum, decision_method=method, bind_destinations=True if method else None,
                 require_citations=self.require_citations,
-                generation_policy=council_generation_policy(settings=self.section),
+                generation_policy=council_generation_policy(
+                    settings=self.section, require_citations=self.require_citations,
+                ),
                 max_parallel=parallel,
             )
             args.extend(("--expect-roster", report["sha256"]))

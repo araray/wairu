@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.sessions.council import _ballot_response_format, _fit_model_generation, _vote, council_generation_policy
-from wairu.sessions.council_memo import _voter, format_citation_rejection
-from wairu.sessions.council_sources import WORKSPACE_SCHEMA, scoped_material
+from wairu.sessions.council_memo import _voter, format_citation_entry_corrections, format_citation_rejection
+from wairu.sessions.council_sources import WORKSPACE_SCHEMA, scoped_material, verify_quote_citation_bindings
 
 
 def _vote_with_citations(text, claims, *, correct=True, line_citations=False, deduplicate_citations=False):
@@ -55,6 +55,74 @@ def test_correction_does_not_count_an_ambiguous_ungranted_or_malformed_citation(
     assert record["status"] == "invalid_ballot" and record["completion_issue"] == "invalid_citation"
     assert record["citation_rejection"] == {"reason": reason, "citation": 1}
     assert "source_citations" not in record and "citation_offset_corrections" not in record
+
+
+def _misbound_quote():
+    supplied, resolved = "a" * 64, "b" * 64
+    original = {"source": "review.txt", "revision": "fixture", "commit": "snapshot",
+                "start": 0, "end": 5, "text": "other"}
+    target = {**original, "start": 10, "end": 21, "text": "é evidence"}
+    claims = [{"field": "rationale", "entry_id": supplied, "quote": "evidence"}]
+    response = json.dumps({"choice": "Ship", "rationale": "Evidence", "strongest_objection": "Risk",
+                           "verification": "Check", "citations": claims})
+    return {supplied: original, resolved: target}, {"seat": "reader", "status": "returned", "response": response}
+
+
+def test_unique_exact_quote_repairs_only_the_passage_reference_and_reopens():
+    pytest.importorskip("semantiscan.indexing.passages")
+    entries, reply = _misbound_quote()
+    supplied, resolved = entries
+    assert _vote(reply, ["Ship"], entries, require_citations=True)["status"] == "invalid_ballot"
+
+    record = _vote(reply, ["Ship"], entries, require_citations=True, correct_citation_entries=True)
+    assert record["status"] == "voted" and record["ballot"]["choice"] == "Ship"
+    assert record["response"] == reply["response"]
+    assert record["citation_entry_corrections"] == [{
+        "citation": 1, "supplied_entry_id": supplied, "resolved_entry_id": resolved,
+    }]
+    assert record["source_citations"] == [{
+        "field": "rationale", "entry_id": resolved, "start": 13, "end": 21,
+        "quote_sha256": hashlib.sha256(b"evidence").hexdigest(),
+    }]
+    assert format_citation_entry_corrections(record) == [
+        "Citation 1 matched a different granted passage in the same source revision",
+    ]
+    private = _voter(record, {"Ship": 1}, {}, {}, {}, "Ship", shareable=False)
+    public = _voter(record, {"Ship": 1}, {}, {}, {}, "Ship", shareable=True)
+    assert private["citation_entry_corrections"] == record["citation_entry_corrections"]
+    assert "citation_entry_corrections" not in public and supplied not in json.dumps(public)
+    packet = {"entries": entries, "seats": {"reader": list(entries)}}
+    verify_quote_citation_bindings(record, packet)
+    changed = {**record, "citation_entry_corrections": []}
+    with pytest.raises(ValueError, match="reproduced quote bindings"):
+        verify_quote_citation_bindings(changed, packet)
+
+
+@pytest.mark.parametrize("case", ["ungranted", "different_source", "different_commit", "multiple_grants",
+                                  "repeated", "incorrect_offset", "nonliteral"])
+def test_entry_correction_requires_grant_identity_and_one_literal_occurrence(case):
+    pytest.importorskip("semantiscan.indexing.passages")
+    entries, reply = _misbound_quote()
+    _, resolved = entries
+    claim = json.loads(reply["response"])
+    if case == "ungranted":
+        del entries[resolved]
+    elif case == "different_source":
+        entries[resolved]["source"] = "unrelated.txt"
+    elif case == "different_commit":
+        entries[resolved]["commit"] = "another"
+    elif case == "multiple_grants":
+        entries["c" * 64] = dict(entries[resolved], start=35, end=46)
+    elif case == "repeated":
+        entries[resolved].update(text="evidence evidence", end=27)
+    elif case == "incorrect_offset":
+        claim["citations"][0]["offset"] = 0
+    elif case == "nonliteral":
+        claim["citations"][0]["quote"] = "different"
+    record = _vote({**reply, "response": json.dumps(claim)}, ["Ship"], entries,
+                   require_citations=True, correct_citation_entries=True, correct_citation_offsets=True)
+    assert record["status"] == "invalid_ballot"
+    assert "source_citations" not in record and "citation_entry_corrections" not in record
 
 
 def test_explicit_duplicate_match_and_canonical_duplicate_validation():
@@ -134,12 +202,15 @@ def test_required_quote_array_applies_to_new_structured_councils_and_survives_re
 
     original = council_generation_policy(structured_ballots=True, settings={})
     opened = council_generation_policy(structured_ballots=True, settings={}, require_citations=True)
-    assert opened == {**original, "require_quote_citation_array": True}
+    assert opened == {**original, "require_quote_citation_array": True, "correct_citation_entries": True}
     assert council_generation_policy(**opened) == opened
     assert council_generation_policy(**original) == original
     assert council_generation_policy(
         structured_ballots=True, settings={"require_quote_citation_array": False}, require_citations=True,
-    ) == original
+    ) == {**original, "correct_citation_entries": True}
+    assert council_generation_policy(
+        structured_ballots=True, settings={"correct_citation_entries": False}, require_citations=True,
+    ) == {**original, "require_quote_citation_array": True}
 
     ballot = {"choice": "Ship", "rationale": "Evidence", "strongest_objection": "Risk", "verification": "Check"}
     for policy in (original, opened):

@@ -10,6 +10,53 @@ from benchmarks import replacement
 from tests.integration.test_operator_swarm import DirectReviews
 
 
+def test_quote_recovery_seals_both_votes_with_the_same_two_provider_requests(tmp_path):
+    pytest.importorskip("semantiscan.indexing.passages")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    replacement.git(workspace, "init", "-q", "-b", "main")
+    quote = "Exact verifier evidence."
+    (workspace / "criterion.txt").write_text(f"Unrelated marker.\n\n{quote}\n")
+    replacement.git(workspace, "add", ".")
+    replacement.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "Record both passages")
+
+    class Cite(DirectReviews):
+        def answer(self, body):
+            request = json.loads(next(row["content"] for row in body["messages"] if row["role"] == "user"))
+            pages = request["source_passages"]
+            if body["model"] == replacement.MODEL:
+                page = next(row for row in pages if quote not in row["text"])
+            else:
+                page = next(row for row in pages if quote in row["text"])
+            return json.dumps({"choice": "A", "rationale": quote, "strongest_objection": "Risk",
+                               "verification": "Inspect the exact verifier result",
+                               "citations": [{"field": "rationale", "entry_id": page["entry_id"], "quote": quote}]})
+
+    with replacement.serve(script := Cite(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        entry = Path(sys.executable).with_name("wairu")
+
+        def cli(*args):
+            code, expired, output, error = replacement.invoke(entry, [*flags[:2], *args], env, workspace, 45)
+            assert not expired and code == 0, (output, error, script.failures)
+            return json.loads(output)
+
+        memo = cli("council", "run", "--record", "--question", "Review the result", "--option", "A", "--option", "B",
+                   "--seat", f"one=deepseek:{replacement.MODEL}", "--seat", "two=deepseek:deepseek-v4-pro",
+                   "--require-citations", "--cite", "one=criterion.txt:1-1",
+                   "--cite", "one=criterion.txt:3-3", "--cite", "two=criterion.txt:3-3")
+        assert memo["votes"] == {"A": 2, "B": 0}
+        assert memo["generation_policy"]["correct_citation_entries"]
+        seats = {seat["seat"]: seat for seat in memo["seats"]}
+        [correction] = seats["one"]["citation_entry_corrections"]
+        assert correction["resolved_entry_id"] == seats["one"]["source_citations"][0]["entry_id"]
+        assert "citation_entry_corrections" not in seats["two"]
+        reopened = cli("council", "show", memo["council_id"])
+        assert reopened["seats"] == memo["seats"]
+        assert len(script.requests) == 2 and not script.failures
+
+
 def test_committed_read_grants_keep_each_revisions_own_seats_and_receipts(tmp_path):
     pytest.importorskip("semantiscan.indexing.passages")
     workspace = tmp_path / "work"

@@ -33,7 +33,7 @@ from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_re
 from wairu.sessions.council_findings import has_checked_grants, validate_checked_grants
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, WORKSPACE_SOURCE_PROTOCOL, packet_at,
-    require_citation_sources, verify_rationale_citations,
+    require_citation_sources, verify_quote_citation_bindings, verify_rationale_citations,
 )
 from wairu.sessions.council_usage import council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
@@ -213,6 +213,7 @@ class CouncilReview:
                     "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight", "structured_ballots",
                     "line_citations", "constrain_line_citations", "reserve_output_context", "prior_ballot_field_bytes",
                     "include_prior_ballot_tally", "deduplicate_citations", "fit_model_output", "require_quote_citation_array",
+                    "correct_citation_entries",
                 } or generation != council_generation_policy(**generation)
                 or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
                 or (roster is not None and (roster.get("generation_policy") != generation
@@ -461,7 +462,8 @@ class CouncilReview:
         opened = self.opened
         roster = opened.get("roster_preview") or {}
         version = opened.get("citation_base_version")
-        line_citations = (opened.get("generation_policy") or {}).get("line_citations")
+        generation = opened.get("generation_policy") or {}
+        line_citations = generation.get("line_citations")
         instructions = RATIONALE_LINE_CITATION_INSTRUCTIONS if line_citations else RATIONALE_CITATION_INSTRUCTIONS
         if (
             type(version) is not int or not LIVE_VERSION <= version < CITATION_COUNCIL_VERSION
@@ -478,20 +480,31 @@ class CouncilReview:
         packet = packet_at(self.events, self.events[0]["seq"])
         voters = [seat["name"] for seat in opened["pinned_seats"]]
         require_citation_sources(packet, voters)
+
+        def verify_vote(record):
+            verify_rationale_citations(record, packet)
+            if generation.get("correct_citation_entries") and not record.get("carried_from"):
+                verify_quote_citation_bindings(
+                    record, packet, correct_offsets=opened.get("citation_offset_policy") == CITATION_OFFSET_POLICY,
+                    deduplicate=generation.get("deduplicate_citations", False),
+                )
+            elif "citation_entry_corrections" in record:
+                raise ValueError("A counted council vote has an unadmitted quote binding correction")
+
         for event in self.events[1:]:
             kind, body = event["kind"], event["body"]
             if kind == "owner.decided" and "applied_sources" in body:
                 packet = packet_at(self.events, event["seq"])
                 require_citation_sources(packet, voters)
             elif kind in ("seat.returned", "seat.carried") and body["record"]["status"] == "voted":
-                verify_rationale_citations(body["record"], packet)
+                verify_vote(body["record"])
             elif kind == "round.sealed":
                 decision = body["decision"]
                 if decision.get("citation_policy") != RATIONALE_CITATION_POLICY:
                     raise ValueError("Sealed council round differs from its admitted citation policy")
                 for record in decision["seats"]:
                     if record["status"] == "voted":
-                        verify_rationale_citations(record, packet)
+                        verify_vote(record)
 
     def _verify_consultation(self):
         opened = self.opened

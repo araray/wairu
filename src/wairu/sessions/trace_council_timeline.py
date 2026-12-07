@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from wairu.sessions.council_memo import (
     COMPLETION_ISSUES,
+    recorded_citation_entry_corrections,
     recorded_citation_offset_corrections,
     recorded_context_rejection,
 )
@@ -171,6 +172,8 @@ class CouncilTimeline:
                 entry["completion_issue"] = issue
             if corrections := recorded_citation_offset_corrections(record):
                 entry["citation_offsets_corrected"] = len(corrections)
+            if corrections := recorded_citation_entry_corrections(record):
+                entry["citation_entries_corrected"] = len(corrections)
         if phase == "carried":
             carried = record.get("carried_from") or {}
             prior = self._prior(carried.get("seal_seq"), "round.sealed")

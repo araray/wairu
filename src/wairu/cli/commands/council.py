@@ -45,7 +45,8 @@ from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_findings import checked_finding_grants, checked_quotation_rows, has_checked_grants
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
-    COMPLETION_ISSUES, context_rejection_lines, format_citation_offset_corrections, format_citation_rejection,
+    COMPLETION_ISSUES, context_rejection_lines, format_citation_entry_corrections,
+    format_citation_offset_corrections, format_citation_rejection,
     format_council_discussion, format_council_memo, read_council_memo, recorded_context_rejection,
 )
 from wairu.sessions.council_plan import council_plan
@@ -2532,6 +2533,7 @@ def _serving_route_lines(record: dict) -> list[str]:
     if message := format_citation_rejection(record):
         lines.append(f"  {message}")
     lines.extend(f"  {message}" for message in format_citation_offset_corrections(record))
+    lines.extend(f"  {message}" for message in format_citation_entry_corrections(record))
     return lines
 
 

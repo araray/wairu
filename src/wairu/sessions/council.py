@@ -345,7 +345,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
                               constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
-                              require_citations=False, require_quote_citation_array=None):
+                              require_citations=False, require_quote_citation_array=None, correct_citation_entries=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -377,10 +377,13 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     quote_array = require_quote_citation_array
     if quote_array is None:
         quote_array = require_citations and configured["require_quote_citation_array"]
+    correct_entries = correct_citation_entries
+    if correct_entries is None:
+        correct_entries = require_citations and configured["correct_citation_entries"]
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
     if any(type(value) is not bool for value in (
-        count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array,
+        count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array, correct_entries,
     )):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
@@ -391,6 +394,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
+            **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
             **({"include_prior_ballot_tally": True} if tally else {}),
@@ -1259,7 +1263,7 @@ def _completion_issue(record):
 
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
           require_citations=False, correct_citation_offsets=False, line_citations=False,
-          deduplicate_citations=False) -> dict:
+          deduplicate_citations=False, correct_citation_entries=False) -> dict:
     if record["status"] != "returned":
         return record
     try:
@@ -1273,10 +1277,12 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
         issue = _completion_issue(record) or {"completion_issue": "invalid_ballot_format"}
         return {**record, "status": "invalid_ballot", **issue}
     corrections = [] if correct_citation_offsets else None
+    entry_corrections = [] if correct_citation_entries else None
     duplicates = [] if deduplicate_citations else None
     try:
         citations = (
             bind_citations(ballot.pop("citations", []), entries, offset_corrections=corrections,
+                           entry_corrections=entry_corrections,
                            line_citations=line_citations, duplicate_citations=duplicates)
             if entries is not None else None
         )
@@ -1297,6 +1303,7 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
         **({"evidence_assessment": assessment} if assessment else {}),
         **({"source_citations": citations} if citations is not None else {}),
         **({"citation_offset_corrections": corrections} if corrections else {}),
+        **({"citation_entry_corrections": entry_corrections} if entry_corrections else {}),
         **({"duplicate_citation_ordinals": duplicates} if duplicates else {}),
     }
 
@@ -1498,6 +1505,7 @@ async def deliberate(
     deduplicate_citations: bool | None = None,
     fit_model_output: bool | None = None,
     require_quote_citation_array: bool | None = None,
+    correct_citation_entries: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
     consultation: dict | None = None,
@@ -1629,7 +1637,7 @@ async def deliberate(
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
         constrain_line_citations, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
-        deduplicate_citations, fit_model_output, require_quote_citation_array,
+        deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1643,6 +1651,7 @@ async def deliberate(
                                                    deduplicate_citations=deduplicate_citations,
                                                    require_citations=require_citations,
                                                    require_quote_citation_array=require_quote_citation_array,
+                                                   correct_citation_entries=correct_citation_entries,
                                                    fit_model_output=fit_model_output if fit_model_output is not None
                                                    else expected_roster is None)
                          if generation_requested or not expected_roster else None)
@@ -1912,7 +1921,8 @@ async def deliberate(
                         origins[record_key] = mapped
                 carried[row["seat"]] = {
                     **{k: v for k, v in row.items()
-                       if k not in {"source_basis_reads", "source_basis_searches", "source_basis_code", "provider_diagnostics"}},
+                       if k not in {"source_basis_reads", "source_basis_searches", "source_basis_code",
+                                    "provider_diagnostics", "citation_entry_corrections"}},
                     **origins,
                     "usage": None,
                     "carried_from": {"round": seal["round"], "seal_seq": intent["seal_seq"]},
@@ -2482,6 +2492,7 @@ async def deliberate(
                     correct_citation_offsets=citation_offset_policy == CITATION_OFFSET_POLICY,
                     line_citations=line_citations,
                     deduplicate_citations=(generation_policy or {}).get("deduplicate_citations", False),
+                    correct_citation_entries=(generation_policy or {}).get("correct_citation_entries", False),
                 )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {
