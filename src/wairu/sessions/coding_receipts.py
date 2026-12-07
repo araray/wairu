@@ -36,6 +36,7 @@ from wairu.sessions.headless_compaction import (
     ROLLING_COMPACTION_EVENTS,
     ROLLING_SKIP_EVENTS,
     WORKER_COMPACTION_EVENT,
+    prior_worker_prompt_tokens,
     valid_headless_compaction_policy,
     valid_rolling_cut,
     valid_rolling_skip,
@@ -3053,6 +3054,8 @@ class CodingReceipts(JournalWriter):
                 return "Invalid rolling context skip receipt"
             return None
         if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
+                or ("prior_provider_prompt_tokens" in body
+                    and body["prior_provider_prompt_tokens"] != prior_worker_prompt_tokens(self, prior, policy))
                 or (interactive and (not prior.get("history") or body["history"] != prior["history"]
                                      or body["task_id"] in body["source_ids"]))
                 or (saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))

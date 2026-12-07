@@ -993,6 +993,8 @@ def format_timeline_entry(entry):
             lines.append(f"  Outcome · {entry['outcome'].replace('_', ' ')}")
         if "summary_outcome" in entry:
             lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")
+        if count := entry.get("prior_provider_prompt_tokens"):
+            lines.append(f"  Prior request · {count:,} provider prompt tokens")
         for unit in ("tokens", "bytes"):
             for label in ("watermark", "before", "after"):
                 if (field := f"{label}_{unit}") in entry:

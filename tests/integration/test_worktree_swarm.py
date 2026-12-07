@@ -1927,8 +1927,8 @@ def test_mixed_swarm_routes_failed_checks_to_their_own_writers(tmp_path, monkeyp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
-@pytest.mark.parametrize("default_policy", [False, True], ids=["configured", "default"])
-def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, default_policy):
+@pytest.mark.parametrize("policy", ["configured", "default", "reported"])
+def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, monkeypatch, policy):
     from benchmarks import replacement as fixture
 
     from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
@@ -1939,7 +1939,7 @@ def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, def
     anchor = "    parámetro = 'old value'"
     source = "header\n" + "line of code\n" * 19 + anchor + "\n" + "another line\n" * 19
     (origin / "owned.txt").write_text(source)
-    repeats = 5500 if default_policy else 250
+    repeats = 5500 if policy == "default" else 250
     reference = "Long read-only reference " * repeats + "UNOWNED_MIDDLE" + " reference footer" * 250
     (origin / "reference.txt").write_text(reference + "\n")
     (origin / "marker.txt").write_text("A small current read\n")
@@ -1999,11 +1999,23 @@ RecordedWorkerTurn.add = stop_after_cut
 main()
 """
     script = Writer()
+    if policy == "reported":
+        fixture_completion = fixture.completion
+
+        def completion(body, answer):
+            mime, data = fixture_completion(body, answer)
+            if isinstance(answer, tuple) and answer[0] == "marker.txt":
+                payload = json.loads(data)
+                payload["usage"].update(prompt_tokens=25_000, total_tokens=25_005)
+                data = json.dumps(payload)
+            return mime, data
+
+        monkeypatch.setattr(fixture, "completion", completion)
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
         settings = f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
-        if not default_policy:
+        if policy == "configured":
             settings += '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_tokens=1300\n'
         config.write_text(config.read_text() + settings)
         cli = Path(sys.executable).with_name("wairu")
@@ -2026,8 +2038,11 @@ main()
         [cut] = [row for row in before if row["kind"] == WORKER_COMPACTION_EVENT and row["body"]["step"] == 3]
         assert cut["body"]["exact_read_pages"] == 1
         assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
-        if default_policy:
+        if policy == "default":
             assert cut["body"]["after_tokens"] < cut["body"]["watermark_tokens"] < cut["body"]["before_tokens"]
+        elif policy == "reported":
+            assert cut["body"]["before_tokens"] < cut["body"]["watermark_tokens"] == 24_000
+            assert cut["body"]["prior_provider_prompt_tokens"] == 25_000
         code, expired, output, error = fixture.invoke(
             cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
             env, origin, 45,
@@ -2041,7 +2056,7 @@ main()
                         if line.startswith("{") and '"numbered_read"' in line]
         assert refresh["retired_read_sources"] == [saved_page["source"]]
         assert refresh["exact_read_pages"] == 0
-        if default_policy:
+        if policy != "configured":
             assert refresh["before_tokens"] < refresh["watermark_tokens"]
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, anchor.replace("old", "new"))
         assert (origin / "owned.txt").read_text() == source
@@ -2050,7 +2065,10 @@ main()
         )
         assert code == 0 and not expired, error
         timeline = json.loads(output)["worker_events"]
-        assert next(row for row in timeline if row["sequence"] == cut["seq"])["exact_read_pages"] == 1
+        cut_entry = next(row for row in timeline if row["sequence"] == cut["seq"])
+        assert cut_entry["exact_read_pages"] == 1
+        if policy == "reported":
+            assert cut_entry["prior_provider_prompt_tokens"] == 25_000
         assert sum(row.get("retired_read_count", 0) for row in timeline) == 1
         assert anchor not in output.decode()
 

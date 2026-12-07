@@ -113,6 +113,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
                if not reactive and "required_read_excerpt_bytes" in policy else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
+            **({"on_reported_pressure": True} if not reactive and policy.get("rolling_on_reported_pressure") else {}),
             **({"response_token_reserve": opened["response_token_reserve"]}
                if not reactive and "response_token_reserve" in opened else {}),
             **({"minimum_keep_recent": policy["minimum_keep_recent"]}
@@ -123,6 +124,19 @@ def worker_rolling_policy(opened, *, reactive=False):
 
 def _rolling_watermarks(policy):
     return {unit: policy[key] for unit in _WATERMARK_UNITS if (key := f"threshold_{unit}") in policy}
+
+
+def prior_worker_prompt_tokens(receipts, previous_step, policy):
+    """Read the previous direct request's reported prompt usage, when admitted."""
+    from wairu.sessions.swarm_routes import MemberRoute
+
+    if policy.get("on_reported_pressure") and isinstance(receipts.worker.route, MemberRoute):
+        usage = previous_step.get("model_usage") or {}
+        if usage.get("source") == "provider-reported":
+            tokens = usage["fields"].get("prompt_tokens")
+            if type(tokens) is int and 0 < tokens < 2**53:
+                return tokens
+    return None
 
 
 def _rendered_prompt_limit(window, policy):
@@ -145,15 +159,17 @@ def describe_rolling_compaction(decision):
         parts.append(f"{rows:,} retained required rows")
     if retired := decision.get("retired_read_sources"):
         parts.append(f"{len(retired)} retired source quotes")
+    if reported := decision.get("prior_provider_prompt_tokens"):
+        parts.append(f"{reported:,} prior provider prompt tokens")
     return " · ".join(parts)
 
 
-def _reduces_pressure(before, after, watermarks, *, refresh=False):
+def _reduces_pressure(before, after, watermarks, *, refresh=False, reported=False):
     if refresh:
         return all(after[unit] <= max(before[unit], bound - 1) for unit, bound in watermarks.items())
     exceeded = False
     for unit, watermark in watermarks.items():
-        if before[unit] >= watermark:
+        if before[unit] >= watermark or (unit == "tokens" and reported):
             exceeded = True
             if after[unit] >= before[unit]:
                 return False
@@ -205,6 +221,15 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
             return False
         fields.add("tokenizer_window")
         watermarks["tokens"] = min(watermarks["tokens"], _rendered_prompt_limit(window, policy))
+    reported = "prior_provider_prompt_tokens" in body
+    if reported:
+        tokens, watermark = body["prior_provider_prompt_tokens"], watermarks.get("tokens")
+        if (not worker or not policy.get("on_reported_pressure") or "tokenizer_window" in body
+                or "retired_read_sources" in body
+                or watermark is None or type(tokens) is not int or not watermark <= tokens < 2**53
+                or type(body.get("before_tokens")) is not int or body["before_tokens"] >= watermark):
+            return False
+        fields.add("prior_provider_prompt_tokens")
     if policy.get("preserve_worktree_reads"):
         fields.add("exact_read_pages")
         if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
@@ -241,7 +266,7 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         all(type(value) is int and 0 < value < 2**53 for value in (*before.values(), *after.values()))
         and all(type(body[f"watermark_{unit}"]) is int and body[f"watermark_{unit}"] == bound
                 for unit, bound in watermarks.items())
-        and _reduces_pressure(before, after, watermarks, refresh=refresh)
+        and _reduces_pressure(before, after, watermarks, refresh=refresh, reported=reported)
         and isinstance(ids, list) and (len(old) < len(ids) or (refresh and old == ids))
         and body.get("exact_read_pages", 0) <= len(ids)
         and all(isinstance(ident, str) and ident for ident in ids) and len(set(ids)) == len(ids)
@@ -286,6 +311,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         diagnostic = interactive or (not worker and "threshold_bytes" in policy and not skipped)
         prepare = dict(
             worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
+            prior_prompt_tokens=prior_worker_prompt_tokens(receipts, receipts.steps[step - 1], policy) if worker else None,
         )
         native = _worker_tokenizer(client, receipts, options) if worker and policy.get("native_tokenizer") else None
         try:
@@ -390,7 +416,8 @@ def _replay_bytes(messages):
 
 
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
-                       checkout=None, diagnose_skip=False, receipts=None, reactive_step=None, native_tokenizer=None):
+                       checkout=None, diagnose_skip=False, receipts=None, reactive_step=None, native_tokenizer=None,
+                       prior_prompt_tokens=None):
     from llmcore.context.history_handoff import (
         MAX_HANDOFF_BYTES,
         history_handoff_digest,
@@ -505,11 +532,16 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         if emergency_cut is not None and before["tokens"] >= prompt_limit:
             covered, ids = emergency_cut
             eligible = True
-    if reactive_step is None and not retired_reads and not any(before[unit] >= bound for unit, bound in watermarks.items()):
+    reported = (not retired_reads and tokenizer_window is None and prior_prompt_tokens is not None and "tokens" in watermarks
+                and before["tokens"] < watermarks["tokens"] <= prior_prompt_tokens)
+    if reactive_step is None and not (retired_reads or reported) and not any(
+        before[unit] >= bound for unit, bound in watermarks.items()
+    ):
         return None
     observation = {**{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
                    **{f"before_{unit}": count for unit, count in before.items()},
-                   **({"tokenizer_window": tokenizer_window} if tokenizer_window is not None else {})}
+                   **({"tokenizer_window": tokenizer_window} if tokenizer_window is not None else {}),
+                   **({"prior_provider_prompt_tokens": prior_prompt_tokens} if reported else {})}
     if not eligible:
         return {"outcome": "no_eligible_cut", **observation} if diagnose_skip else None
     retain_assignment = bool(worker and not opening and start <= task_index < start + len(covered))
@@ -625,7 +657,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                 continue
             after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
             reduced = (after["tokens"] < before["tokens"] if reactive_step is not None else
-                       _reduces_pressure(before, after, watermarks, refresh=bool(retired_reads)))
+                       _reduces_pressure(before, after, watermarks, refresh=bool(retired_reads), reported=reported))
             if reduced:
                 decision = {**cut, "outcome": "compacted", **observation,
                             **{f"after_{unit}": count for unit, count in after.items()}}

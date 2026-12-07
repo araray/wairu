@@ -3490,7 +3490,15 @@ keep_recent = 4
 rolling_threshold_tokens = 12000
 ```
 
-The threshold counts local estimated message tokens by default. Set
+The threshold counts local estimated message tokens by default. Managed
+worktree writers also use the previous direct request's provider-reported
+prompt count to trigger a cut when the local estimate is still below the
+watermark. The cut must reduce the current local estimate, and the
+timeline shows the previous count separately. Set
+`rolling_on_reported_pressure = true` with a custom rolling token threshold
+to enable this behavior for other direct workers.
+
+Set
 `rolling_tokenizer = "provider"` with `rolling_threshold_tokens` to compare
 the original and compacted projections using the pinned provider's chat
 tokenizer where available. The comparison includes the tool schemas and

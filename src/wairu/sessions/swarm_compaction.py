@@ -51,6 +51,11 @@ def _base_policy(settings):
         if tokenizer == "provider" and "rolling_threshold_tokens" not in policy:
             raise ValueError("Provider rolling tokenization needs a Swarm rolling token threshold")
         policy["rolling_tokenizer"] = tokenizer
+    if "rolling_on_reported_pressure" in settings:
+        reported = settings["rolling_on_reported_pressure"]
+        if type(reported) is not bool or policy is None or "rolling_threshold_tokens" not in policy:
+            raise ValueError("rolling_on_reported_pressure needs a boolean and a Swarm rolling token threshold")
+        policy["rolling_on_reported_pressure"] = reported
     if "minimum_keep_recent" in settings:
         minimum = settings["minimum_keep_recent"]
         if (policy is None or policy.get("rolling_tokenizer") != "provider"
@@ -98,6 +103,7 @@ def default_worker_compaction_policy(client, *, worktree=False):
     settings = {"auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS}
     if worktree:
         settings["rolling_threshold_tokens"] = DEFAULT_WORKTREE_ROLLING_TOKENS
+        settings["rolling_on_reported_pressure"] = True
         settings["worktree_continuation_page_bytes"] = DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
     return worker_compaction_policy(settings)
 
