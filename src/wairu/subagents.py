@@ -60,7 +60,7 @@ from wairu.sessions.signals import (
 from wairu.sessions.signals import (
     strip_worker_control_tokens,
     worker_completion,
-    worker_escalated_at_tool_limit,
+    worker_can_continue_after_tool_limit,
     worker_escalation,
     worker_requested_file_edit_access,
 )
@@ -838,15 +838,15 @@ class SubagentRunner:
             complete = completion is not None
             escalation = worker_escalation(text)
             escalate = escalation is not None
-            reported_tool_limit = bool(escalation and worker_escalated_at_tool_limit(escalation))
+            can_continue_after_cutoff = escalation is not None and worker_can_continue_after_tool_limit(escalation)
             reported_missing_editor = bool(
-                escalation and has_worktree_editor and not reported_tool_limit
+                escalation and has_worktree_editor and not can_continue_after_cutoff
                 and worker_requested_file_edit_access(escalation)
             )
             continue_after_limit = (
                 escalation is not None and turn.tool_round_limit_reached is not None
                 and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY and turns < iteration_limit
-                and (not escalation or reported_tool_limit or reported_missing_editor)
+                and (can_continue_after_cutoff or reported_missing_editor)
             )
             if continue_after_limit:
                 escalate = False
@@ -1095,7 +1095,7 @@ class SubagentRunner:
                 capped = (receipts.tool_round_limit_reached is not None and not result.tool_stop
                           and not result.output_truncated)
                 if capped and (escalation := worker_escalation(result.response_text)) is not None:
-                    capped = worker_escalated_at_tool_limit(escalation)
+                    capped = worker_can_continue_after_tool_limit(escalation)
                 if (not result.darwin_host_handoff and receipts.allows_draft_repair() and iteration + 1 < iteration_limit
                         and (complete or capped or self._recorded_worker.engine is not None)):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)

@@ -43,7 +43,9 @@ _WORKER_ESCALATION_RE = re.compile(
 )
 _TOOL_LIMIT_ESCALATION_RE = re.compile(
     r"^(?:(?:the )?tool[- ]round limit (?:was |has been )?reached(?:[.!](?:\s|$)|\s*[-–—:]\s*| before\b|$)"
-    r"|none\s*[-–—:]\s*this is (?:a|the) tool[- ]round cutoff,\s*not a blocker\b)",
+    r"|(?:none|no blocker)(?:[.!]?$|\s*[-–—:]\s*(?:"
+    r"this is (?:a|the) tool[- ]round cutoff,\s*not a blocker\b|"
+    r"resolvable in (?:a|the) next iteration\b)))",
     re.IGNORECASE,
 )
 _FILE_EDIT_ACCESS_RE = re.compile(
@@ -88,9 +90,9 @@ def worker_completion(text: str | None) -> str | None:
     return visible[:match.start()].rstrip()
 
 
-def worker_escalated_at_tool_limit(reason: str) -> bool:
-    """Recognize a worker reporting the host's tool round limit as its blocker."""
-    return _TOOL_LIMIT_ESCALATION_RE.match(reason) is not None
+def worker_can_continue_after_tool_limit(reason: str) -> bool:
+    """Accept a cutoff report or an explicit denial of a blocker after a recorded cutoff."""
+    return not reason or _TOOL_LIMIT_ESCALATION_RE.match(reason) is not None
 
 
 def worker_requested_file_edit_access(reason: str) -> bool:

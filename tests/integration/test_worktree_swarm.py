@@ -465,8 +465,10 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
     ("Tool round limit reached — the assigned patch still needs to be applied.", True, False),
     ("None — this is a tool-round cutoff, not a blocker; the next iteration should proceed.", True, False),
     ("Cannot confirm the repair in this response. Need file edit access to add the regression.", True, True),
+    ("None of the required credentials is available.", False, False),
     ("An owner decision is required.", False, False),
-], ids=["tool-limit", "tool-limit-with-dash", "tool-cutoff-without-blocker", "recover-editor-claim", "owner-blocker"])
+], ids=["tool-limit", "tool-limit-with-dash", "tool-cutoff-without-blocker", "recover-editor-claim",
+        "missing-prerequisite", "owner-blocker"])
 def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, reason, retry, recover):
     from benchmarks import replacement as fixture
 
@@ -1502,13 +1504,15 @@ main()
             assert len(script.requests) == 7
 
 
-@pytest.mark.parametrize("surface", ["cli", "recheck-recovery", "recheck-failed", "recheck-continue", "recheck-capped", "avui"])
+@pytest.mark.parametrize("surface", [
+    "cli", "recheck-recovery", "recheck-failed", "recheck-continue", "recheck-capped", "recheck-capped-resolvable", "avui",
+])
 def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture
 
     recheck = surface.startswith("recheck-") or surface == "avui"
-    capped = surface == "recheck-capped"
-    continue_repair = surface in ("recheck-continue", "recheck-capped")
+    capped = surface.startswith("recheck-capped")
+    continue_repair = capped or surface == "recheck-continue"
     broken_edit = surface == "recheck-failed" or continue_repair
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -1598,6 +1602,11 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                     assert secret not in pair[-1][1]
                     if capped:
                         assert not body.get("tools")
+                        if surface == "recheck-capped-resolvable":
+                            return (
+                                "The draft still fails.\n\n"
+                                "NEEDS_ESCALATION: none — resolvable in a next iteration by reading the saved failure."
+                            )
                         return "The draft still fails. I will make the next change in a later turn."
                 else:
                     assert self.draft["state"] == "passed" and self.draft["exit_code"] == 0
