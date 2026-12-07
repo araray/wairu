@@ -180,6 +180,57 @@ def select_retry_members(roster, members, retry_unknown):
     return selected
 
 
+def worker_retry_timeout(resume, opening):
+    """Validate the one-attempt transport override recorded by an operator."""
+    if "retry_read_timeout" not in resume:
+        return None
+    pin = resume["retry_read_timeout"]
+    submission = opening.get("operator_submission") or {}
+    if (
+        not isinstance(pin, dict) or pin.keys() != {"member", "turn_id", "attempt_sequence", "seconds"}
+        or type(pin["member"]) is not int or not 1 <= pin["member"] <= len(opening["items"])
+        or resume.get("ordinals") != [pin["member"]] or resume.get("retry_unknown") is not True
+        or resume.get("restart") or resume.get("restart_members")
+        or not submission or submission.get("tower") or opening.get("parent_effect")
+        or opening.get("budget_id") or not opening.get("worker_checkpoint")
+        or type(pin["seconds"]) is not int or not 0 < pin["seconds"] <= 2**31 - 1
+        or type(pin["attempt_sequence"]) is not int or pin["attempt_sequence"] <= 1
+        or not isinstance(turn := pin["turn_id"], str) or len(turn) != 32 or UUID(turn).hex != turn
+    ):
+        raise ValueError("Invalid recorded Swarm read-timeout retry")
+    return pin
+
+
+def bind_worker_retry_timeout(journal, workspace, batch, member, seconds):
+    """Pin the exact unanswered request before admitting the resumed generation."""
+    from wairu.sessions.swarm_timeline import (
+        replay_worker_turn, swarm_batch_events, swarm_reader, swarm_worker_turns,
+    )
+
+    ordinal, origin = member["ordinal"], member.get("stream_origin", 1)
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        owner = swarm_reader(journal, db, workspace, batch)
+        _, opening, _, starts = swarm_batch_events(db, owner, ordinal)
+        turns = swarm_worker_turns(journal, db, owner, opening, starts, ordinal, {})
+        matching = [turn for turn in turns if turn[1] == origin]
+        if matching:
+            _, _, iteration, stream, _, worker = matching[-1]
+            turn = replay_worker_turn(worker, iteration, opening, member.get("generation", 1))
+            turn.load_in(db)
+            attempt = turn.recoverable_provider_attempt
+            pending = turn.pending_provider_retry
+            if (attempt and turn._supports_retry_timeout(seconds) and not (
+                    attempt["completion"].get("stream") or attempt["completion"].get("tool_stream"))
+                    and (turn.provider_retry_eligible or (pending and pending.get("source") is None
+                         and pending.get("http_read_timeout", seconds) == seconds))):
+                pin = {"member": ordinal, "turn_id": stream, "attempt_sequence": attempt["sequence"], "seconds": seconds}
+                return worker_retry_timeout({
+                    "retry_read_timeout": pin, "ordinals": [ordinal], "retry_unknown": True,
+                }, opening)
+    raise ValueError("No unanswered buffered worker request supports an HTTP read-timeout override")
+
+
 def _exists(db):
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_retry_requests'"

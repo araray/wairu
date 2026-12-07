@@ -1027,7 +1027,9 @@ class SubagentRunner:
                         result = await run_darwin_worker(dispatcher, receipts)
                     else:
                         await receipts.admit_pool()
-                        if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
+                        if receipts.pending_provider_retry:
+                            await receipts.attach_pending_retry_timeout()
+                        elif receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
                             await receipts.retry_unanswered()
                         result = await dispatcher.run_turn(
                             prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,

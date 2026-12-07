@@ -526,6 +526,10 @@ def resume_swarm(
     member: list[int] | None = typer.Option(None, "--member", help="Repeat to select unfinished members."),
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
+    retry_read_timeout: int | None = typer.Option(
+        None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
+        help="Set the HTTP read timeout for one selected buffered resend.",
+    ),
     restart: bool = typer.Option(False, "--restart", help="Start fresh sessions for explicitly selected buffered members."),
     restart_member: list[int] | None = typer.Option(None, "--restart-member", min=1, max=128,
                                                     help="Start a fresh session for this selected member only."),
@@ -551,6 +555,11 @@ def resume_swarm(
             raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
         if reviewed_at is not None and reviewed_at != roster["through_seq"]:
             raise ValueError("The reviewed roster has changed")
+        if retry_read_timeout is not None and (
+            not retry_unknown or len(member or ()) != 1 or failed or restart or restart_member
+            or opening["operator_submission"].get("tower")
+        ):
+            raise ValueError("--retry-read-timeout requires --retry-unknown and one explicitly selected operator worker")
         if failed:
             if member or restart or restart_member:
                 raise ValueError("Use --failed or select workers explicitly with --member")
@@ -593,7 +602,7 @@ def resume_swarm(
         async def recover(swarm, _destination):
             return await swarm.resume(batch, generation=generation, members=ordinals,
                                       retry_unknown=retry_unknown, restart=restart, restart_members=restart_member,
-                                      reviewed_at=roster["through_seq"])
+                                      reviewed_at=roster["through_seq"], retry_read_timeout=retry_read_timeout)
 
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, opening.get("budget_id"), recover,

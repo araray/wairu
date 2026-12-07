@@ -21,6 +21,102 @@ FOLLOW_ID = "941eebe7-fd61-4e74-93b5-c05a7a1a0637"
 ROLE = "wairu/subagents/roles/regression"
 
 
+@pytest.mark.parametrize("pending_retry", [False, True], ids=["new", "authorized"])
+def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_path, pending_retry):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("The fixture answer is 42.\n")
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert not body.get("stream")
+            feedback = [row for row in body["messages"] if row["role"] == "tool"]
+            if not feedback:
+                return "read", "read_file_lines", {"path": "answer.txt", "offset": 1, "limit": 1}
+            assert len(feedback) == 1 and "The fixture answer is 42." in feedback[0]["content"]
+
+            def answer_after_timeout():
+                time.sleep(1.6)
+                return "Verified that the fixture answer is 42. GOAL_COMPLETE"
+
+            return answer_after_timeout
+
+    script = Reviewer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        profile = config.read_text().replace('providers.deepseek', 'providers.vllm').replace(
+            'default_provider="deepseek"', 'default_provider="vllm"',
+        ).replace('thinking="disabled"', 'timeout=1\ntransport="httpx"\nfallback_context_length=32768')
+        config.write_text(profile)
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args, expected=0):
+            code, expired, out, err = fixture.invoke(cli, [*flags[:2], "swarm", *args], env, workspace, 40)
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return json.loads(out) if out else {}
+
+        initial = run("run", "--task", "Read answer.txt and report the answer.", "--model", f"vllm:{fixture.MODEL}")
+        batch = initial["batch_id"]
+        assert len(script.requests) == 2
+        assert initial["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
+        generation = "1"
+        if pending_retry:
+            cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def stop_after_authorization(self, kind, *args, **body):
+    await original(self, kind, *args, **body)
+    if kind == "attempt.owner_retry":
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_authorization
+main()
+"""
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", cut, *flags[:2], "swarm", "resume", batch,
+                                 "--generation", "1", "--member", "1", "--retry-unknown"], env, workspace, 40,
+            )
+            assert code == 74 and not expired and len(script.requests) == 2, (output, error)
+            generation = "2"
+        retry = ("resume", batch, "--generation", generation, "--member", "1", "--retry-read-timeout", "8")
+        run(*retry, expected=2)
+        assert run("status", batch)["generation"] == int(generation) and len(script.requests) == 2
+
+        completed = run(*retry, "--retry-unknown")
+        assert completed["state"] == "completed"
+        assert len(script.requests) == 3 and script.requests[1] == script.requests[2]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [pin] = [row["body"]["retry_read_timeout"] for row in journal.events(str(workspace), "swarm", batch)
+                 if row["kind"] == "batch.resumed" and "retry_read_timeout" in row["body"]]
+        assert pin["member"] == 1 and pin["seconds"] == 8
+        events = journal.events(str(workspace), "swarm-turn", pin["turn_id"])
+        [authorization] = [row for row in events if row["kind"] == "attempt.owner_retry"]
+        assert authorization["body"]["attempt_sequence"] == pin["attempt_sequence"]
+        if pending_retry:
+            [transport] = [row for row in events if row["kind"] == "attempt.retry_transport"]
+            assert transport["body"]["retry_sequence"] == authorization["seq"]
+            assert transport["body"]["http_read_timeout"] == 8
+        else:
+            assert authorization["body"]["http_read_timeout"] == 8
+        attempts = [row["body"] for row in events if row["kind"] == "attempt.started"]
+        assert [row.get("http_read_timeout") for row in attempts] == [None, None, 8]
+        assert attempts[-1]["replay_pin"] == attempts[-2]["replay_pin"]
+        assert len([row for row in events if row["kind"] == "tool.result"]) == 1
+        timeline = run("timeline", batch)
+        assert [row["http_read_timeout"] for row in timeline["worker_events"]
+                if row["kind"] == "attempt.started" and "http_read_timeout" in row] == [8]
+
+
 def test_operator_swarm_keeps_distinct_personas_and_the_old_roster_after_retirement(tmp_path):
     from benchmarks import replacement as fixture
     from grimoire import Grimoire

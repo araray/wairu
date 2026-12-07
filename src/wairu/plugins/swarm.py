@@ -2069,6 +2069,7 @@ class LocalSwarm:
         batch: str,
         *,
         retry_unknown: bool = False,
+        retry_read_timeout: int | None = None,
         members: list[int] | None = None,
         generation: int | None = None,
         reviewed_at: int | None = None,
@@ -2303,6 +2304,19 @@ class LocalSwarm:
                 native_stream = bool(checkpoint and checkpoint.get("transport") == OPERATOR_WORKER_STREAM)
                 if native_stream:
                     await asyncio.to_thread(self._require_streaming_workers, routes)
+                timeout_pin = None
+                if retry_read_timeout is not None:
+                    from wairu.sessions.swarm_retry import bind_worker_retry_timeout
+                    from wairu.sessions.tool_dispatch import supports_retry_read_timeout
+
+                    if (len(selected) != 1 or not retry_unknown or attached or fresh_members or retry_request
+                            or generation is None or not isinstance(route := routes[0] if routes else None, MemberRoute)
+                            or not supports_retry_read_timeout(self.dispatcher._llmcore, route.instance)):
+                        raise ValueError("The selected worker cannot retry with a different HTTP read timeout")
+                    timeout_pin = await asyncio.to_thread(
+                        bind_worker_retry_timeout, self.journal, receipt.workspace, receipt.id, selected[0],
+                        retry_read_timeout,
+                    )
                 await verify_worker_efforts(self.dispatcher._llmcore, routes)
                 from wairu.sessions.swarm_assignments import recorded_worker_prompt
 
@@ -2366,6 +2380,7 @@ class LocalSwarm:
                         {
                             "ordinals": ordinals,
                             "retry_unknown": retry_unknown,
+                            **({"retry_read_timeout": timeout_pin} if timeout_pin else {}),
                             "generation_deadline": deadline,
                             **({"member_timeout_seconds": manifest["member_timeout_seconds"]}
                                if "member_timeout_seconds" in manifest else {}),

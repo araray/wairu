@@ -410,6 +410,9 @@ def project_coding_timeline(rows, needed=()):
                 entry["original_attempt_sequence"] = source
                 if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
                     entry["retry_at_ms"] = body["retry_at_ms"]
+        if kind in ("attempt.started", "attempt.owner_retry", "attempt.retry_transport", "attempt.capacity_retry"):
+            if type(timeout := body.get("http_read_timeout")) is int and 0 < timeout <= 2**31 - 1:
+                entry["http_read_timeout"] = timeout
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
         if kind == "attempt.started":
@@ -967,6 +970,8 @@ def format_timeline_entry(entry):
             lines.append(f"  Hook outcome · journal #{hook['settled_sequence']}")
     if usage := entry.get("resource_usage"):
         lines.append(f"  {format_resource_usage(usage)}")
+    if timeout := entry.get("http_read_timeout"):
+        lines.append(f"  HTTP read timeout · {timeout} s")
     if "image_count" in entry and "offload_count" in entry:
         lines.append(f"  Image occurrences · {entry['image_count']} present · {entry['offload_count']} to offload")
     if measured := entry.get("context_rejection"):

@@ -19,6 +19,7 @@ from wairu.sessions.swarm_history_inputs import inspect_copied_inputs, inspect_h
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
+from wairu.sessions.swarm_retry import worker_retry_timeout
 from wairu.sessions.swarm_roles import manifest_roles
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_streams import (
@@ -88,6 +89,8 @@ def _batch_timeline(rows, size, batch):
                 raise ValueError("Invalid resumed swarm roster")
             entry.update(selected_members=ordinals, retry_unknown=body.get("retry_unknown") is True,
                          restart=body.get("restart") is True)
+            if timeout := worker_retry_timeout(body, rows[0]["body"]):
+                entry["retry_read_timeout"] = timeout
             if "restart_members" in body:
                 from wairu.sessions.swarm_retry import resumed_fresh_members
 
@@ -880,6 +883,9 @@ def format_swarm_batch_entry(entry, parent):
         lines.append("  Selected members · " + ", ".join(map(str, entry["selected_members"])))
         if entry["retry_unknown"]:
             lines.append("  Owner allowed retry of unknown outcomes")
+        if timeout := entry.get("retry_read_timeout"):
+            lines.append(f"  HTTP read timeout · {timeout['seconds']} s · member {timeout['member']} · "
+                         f"original attempt #{timeout['attempt_sequence']}")
         if entry["restart"]:
             lines.append("  Selected workers restart with a new stream origin")
         elif members := entry.get("restart_members"):

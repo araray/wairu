@@ -3880,6 +3880,20 @@ If the original request was admitted and its reply is missing, use
 `--retry-unknown` only to authorize another send at the original input. An
 earlier hold or charge remains in the ledger.
 
+For a standalone buffered worker on a supported direct route, you can
+give the saved request a longer HTTP read timeout. Inspect the current
+generation with `wairu swarm status` first.
+
+```sh
+wairu swarm resume BATCH_ID --generation 2 --member 1 \
+  --retry-unknown --retry-read-timeout 420
+```
+
+Wairu pins the timeout to the selected unanswered attempt. The request
+keeps its original model, provider configuration and tool feedback. The
+worker's other requests use the configured timeout. Inspect the saved
+override in `wairu swarm timeline BATCH_ID --member 1`.
+
 #### Use OpenRouter for a budgeted swarm
 
 Set `guarded_endpoint` on the selected provider instance. Use the same budget

@@ -860,6 +860,25 @@ class RecordedWorkerTurn(CodingReceipts):
             raise JournalConflict("The worker attempt has no matching opening receipt")
         return admission["retry_unknown"] and original["rowid"] < cutoff
 
+    def _supports_retry_timeout(self, value) -> bool:
+        return (
+            not (self.worker.engine or self.worker.native_stream or self.worker.guarded)
+            and type(value) is int and 0 < value <= 2**31 - 1
+        )
+
+    def _admitted_retry_timeout(self, db, attempt):
+        row = db.execute(
+            """SELECT json_extract(body,'$.retry_read_timeout.seconds') AS seconds
+               FROM events WHERE stream=? AND kind='batch.resumed'
+                 AND json_extract(body,'$.generation')<=?
+                 AND json_extract(body,'$.retry_read_timeout.member')=?
+                 AND json_extract(body,'$.retry_read_timeout.turn_id')=?
+                 AND json_extract(body,'$.retry_read_timeout.attempt_sequence')=?
+               ORDER BY seq DESC LIMIT 1""",
+            (self.worker.batch, self.worker.generation, self.worker.member, self.id, attempt["sequence"]),
+        ).fetchone()
+        return row["seconds"] if row else None
+
     async def retry_unanswered(self) -> None:
         attempt = self.provider_attempt
 
@@ -867,25 +886,50 @@ class RecordedWorkerTurn(CodingReceipts):
             with self.journal.transaction() as db:
                 db.execute("BEGIN")
                 if self._may_retry_unknown(db, attempt):
-                    return "attempt.owner_retry"
+                    return "attempt.owner_retry", self._admitted_retry_timeout(db, attempt)
                 if self.worker.guarded and not self._has_charge(db, attempt):
-                    return "attempt.undispatched_retry"
-            return None
+                    return "attempt.undispatched_retry", None
+            return None, None
 
-        kind = await asyncio.to_thread(retry_kind)
+        kind, timeout = await asyncio.to_thread(retry_kind)
         if kind is None:
             return
 
         def fence(db):
             if kind == "attempt.owner_retry" and not self._may_retry_unknown(db, attempt):
                 raise JournalConflict("The parent retry does not authorize this worker attempt")
+            if kind == "attempt.owner_retry" and timeout != self._admitted_retry_timeout(db, attempt):
+                raise JournalConflict("The admitted worker read timeout changed")
             if kind == "attempt.undispatched_retry" and self._has_charge(db, attempt):
                 raise JournalConflict("The original worker attempt already has a spending receipt")
 
         await self.add(
             kind, str(self.tail), step=attempt["step"], attempt_sequence=attempt["sequence"],
             replay_pin=attempt["replay_pin"], observed_sequence=self.tail, before_insert=fence,
+            **({"http_read_timeout": timeout} if timeout is not None else {}),
         )
+
+    async def attach_pending_retry_timeout(self) -> None:
+        attempt, pending = self.recoverable_provider_attempt, self.pending_provider_retry
+        if not attempt or not pending or pending.get("source") is not None or not self.worker.retry_unknown:
+            return
+
+        def lookup():
+            with self.journal.transaction() as db:
+                return self._admitted_retry_timeout(db, attempt)
+
+        if (timeout := await asyncio.to_thread(lookup)) is not None:
+            def fence(db):
+                if (not self._may_retry_unknown(db, attempt) or timeout != self._admitted_retry_timeout(db, attempt)):
+                    raise JournalConflict("The pending retry no longer owns its HTTP read timeout")
+
+            if "http_read_timeout" not in pending:
+                await self.add(
+                    "attempt.retry_transport", str(pending["sequence"]), retry_sequence=pending["sequence"],
+                    observed_sequence=self.tail, http_read_timeout=timeout, before_insert=fence,
+                )
+            elif pending["http_read_timeout"] != timeout:
+                raise JournalConflict("The pending retry already has a different read timeout")
 
     def check_spend(self, ledger, spend, *, db=None) -> None:
         from wairu.sessions.spending import coding_charge_options
