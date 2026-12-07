@@ -785,6 +785,12 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
             messages = body["messages"]
             step = len(self.requests) - 1
             if step == 0:
+                system = messages[0]["content"]
+                assert 'create an owned file with old_string=""' in system
+                assert 'expected_revision="absent"' in system
+                assert "the host runs it after each successful edit group" in system
+                assert "Do not search for or run the pinned verifier yourself." in system
+                assert "Use draft_check in the edit tool feedback" in system
                 task = messages[-1]["content"]
                 assert "Wairu runs the pinned draft check candidate" in task
                 if check_base:

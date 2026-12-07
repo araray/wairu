@@ -1272,7 +1272,14 @@ class LocalSwarm:
                      for ordinal, binding in enumerate(bindings, 1) if binding}
         for ordinal, checkout in checkouts.items():
             checkout.require_tool_scope(catalog, ordinal)
-        system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
+        system = subagent_system_prompt() + (
+            "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
+            " If patch_file is available, create an owned file with old_string=\"\", its contents in new_string,"
+            " and expected_revision=\"absent\"."
+            "\n\nIf the task names a pinned Wairu draft check, the host runs it after each successful edit group."
+            " Its configuration is supplied outside the worktree. Do not search for or run the pinned verifier yourself."
+            " Use draft_check in the edit tool feedback to see the result and repair any reported failure."
+        )
         return checkouts, worktree_scope, {
             "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
             **({"goal_worktree_handoff": goal_handoff} if goal_handoff else {}),
