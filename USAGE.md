@@ -3528,9 +3528,11 @@ to enable this behavior for other direct workers.
 Set
 `rolling_tokenizer = "provider"` with `rolling_threshold_tokens` to compare
 the original and compacted projections using the pinned provider's chat
-tokenizer where available. The comparison includes the tool schemas and
-uses the lower of the configured threshold and the reported context window.
-If either measurement is unavailable, Wairu uses local estimates for both.
+tokenizer where available. Eligible cuts request the serving count in
+vLLM's `rendered_chat_tokenizer = "auto"` mode. The comparison includes
+the tool schemas and uses the lower of the configured threshold and the
+reported context window after reserving output tokens. If either
+measurement is unavailable, Wairu uses local estimates for both.
 Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.

@@ -1,6 +1,7 @@
 """Compact settled history before a subsequent native tool request."""
 
 import asyncio
+import inspect
 import json
 import re
 from itertools import product
@@ -395,7 +396,17 @@ def _worker_tokenizer(client, receipts, options):
     if destination != route.destination_revision:
         raise UnsettledTurn("contract_changed", "The worker tokenizer destination changed")
     _, _, effort = split_worker_route(route.grant)
-    return partial(count, model=route.model, tools=options.get("tools"), reasoning_effort=effort)
+    parameters = inspect.signature(count).parameters
+    request = {"model": route.model, "tools": options.get("tools"), "reasoning_effort": effort}
+    if "near_limit" in parameters:
+        # An eligible cut under the explicitly selected provider policy calls
+        # for measuring even when the local estimate is below the watermark.
+        request["near_limit"] = True
+    if response_format := options.get("response_format"):
+        if "response_format" not in parameters:
+            return None
+        request["response_format"] = response_format
+    return partial(count, **request)
 
 
 def _replay_bytes(messages):
