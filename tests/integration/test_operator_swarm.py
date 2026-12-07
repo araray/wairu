@@ -2177,6 +2177,7 @@ main()
 
 @pytest.mark.parametrize("mode", [
     "auto", "tight_window", "safety_margin", "disabled", "failed_comparison", "timed_out", "worktree_default",
+    "worktree_claimed",
 ])
 def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
@@ -2189,7 +2190,8 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
     earlier = "earlier large evidence " * 650
     (workspace / "old.txt").write_text(earlier + "\n")
     (workspace / "current.txt").write_text("current evidence\n")
-    managed = mode == "worktree_default"
+    managed = mode in {"worktree_default", "worktree_claimed"}
+    claimed = mode == "worktree_claimed"
     if managed:
         fixture.git(workspace, "init", "-q", "-b", "main")
         fixture.git(workspace, "config", "user.name", "fixture")
@@ -2256,7 +2258,7 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 record = RecordedWorkerTurn.add
 async def stop(self, kind, *args, **body):
     await record(self, kind, *args, **body)
-    if kind == EVENT:
+    if kind == EVENT and (AT_STEP is None or body.get("step") == AT_STEP):
         os._exit(74)
 
 RecordedWorkerTurn.add = stop
@@ -2265,7 +2267,7 @@ main()
     with fixture.serve(scripted, tokenize=tokenize) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
-        adapter = json.dumps({"disabled": False, "worktree_default": True}.get(mode, "auto"))
+        adapter = json.dumps(True if managed else False if mode == "disabled" else "auto")
         output = "" if mode == "safety_margin" else 'max_output_tokens=1024\n'
         context = ('\n[context_management]\nreserved_response_tokens=1024\nsafety_margin_tokens=512\n'
                    if mode == "safety_margin" else "")
@@ -2291,7 +2293,10 @@ main()
             assert code == 0 and not expired, (out, err)
             worktree = ["--worktree", f"1={json.loads(out)['assignment']}"]
         stop_at = WORKER_TOKENIZER_FALLBACK_EVENT if mode == "timed_out" else WORKER_COMPACTION_EVENT if expect_cut else None
-        launcher = [sys.executable, "-B", "-c", f"EVENT = {stop_at!r}\n{stop_after_cut}"] if stop_at else [entry]
+        if claimed:
+            stop_at = "attempt.started"
+        stop_step = 2 if claimed else None
+        launcher = [sys.executable, "-B", "-c", f"EVENT = {stop_at!r}\nAT_STEP = {stop_step!r}\n{stop_after_cut}"] if stop_at else [entry]
         args = [*common, "run", "--task", "Inspect both evidence files.", "--model", f"vllm:{fixture.MODEL}", *worktree]
         code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *args], env, workspace, 45)
         assert not expired and code == (74 if stop_at else 0), (out, err, scripted.failures)
@@ -2345,6 +2350,14 @@ main()
             opening = next(row["body"] for row in events() if row["kind"] == "turn.opened")
             assert opening["compaction"]["rolling_tokenizer"] == "provider"
             assert opening["compaction"]["rolling_threshold_tokens"] > cut["body"]["tokenizer_window"]
+            code, expired, out, err = fixture.invoke(entry, [*common, "recovery", batch["id"]], env, workspace, 45)
+            assert code == 0 and not expired, err.decode()
+            [member] = json.loads(out)["workers"]
+            assert member["retry_unknown"] is claimed
+            if not claimed:
+                assert "saved its compacted context" in member["reason"]
+            else:
+                assert events()[-1]["kind"] == "attempt.started"
         if mode == "safety_margin":
             opening = next(row["body"] for row in events() if row["kind"] == "turn.opened")
             assert opening["compaction"]["context_reserves"] == {
@@ -2355,7 +2368,7 @@ main()
                 "reserved_response_tokens=1024", "reserved_response_tokens=20000",
             ).replace("safety_margin_tokens=512", "safety_margin_tokens=32000"))
         resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
-        if managed:
+        if claimed:
             resume += ["--retry-unknown"]
         code, expired, out, err = fixture.invoke(entry, resume, env, workspace, 45)
         assert code == 0 and not expired and not scripted.failures, (err.decode(), scripted.failures)

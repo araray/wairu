@@ -15,6 +15,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
+    SAVED_WORKER_COMPACTION,
     WORKER_ACCOUNTING_PENDING,
     WORKER_FEEDBACK_PENDING,
     WORKER_REPLY_PENDING,
@@ -87,6 +88,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_DRAFT_CHECK:
         action = "resume"
         reason = "The model reply is settled. Resume the isolated draft check and deliver its feedback."
+    elif member.get("dispatch_state") == SAVED_WORKER_COMPACTION:
+        action = "resume"
+        reason = "The worker saved its compacted context before opening the next model request."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."

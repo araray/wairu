@@ -26,6 +26,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
+    SAVED_WORKER_COMPACTION,
     batch_retries,
     coordinator_available,
     needs_fresh_reader,
@@ -47,6 +48,7 @@ _SAVED_BOUNDARIES = {
     SAVED_READ_CHECK: "required reads pending",
     SAVED_FINDING_CHECK: "required findings pending",
     SAVED_DRAFT_CHECK: "draft check pending",
+    SAVED_WORKER_COMPACTION: "compacted context saved",
 }
 SWARM_BATCH_PAGE_SIZE = 24
 
