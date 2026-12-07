@@ -134,11 +134,12 @@ def _valid_follow_history(history):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
     return (
-        isinstance(history, dict) and history.keys() == {"source_digest", "text", "quoted_messages", "max_bytes"}
+        isinstance(history, dict) and history.keys() - {"guidance"} == {"source_digest", "text", "quoted_messages", "max_bytes"}
         and isinstance(history["source_digest"], str) and re.fullmatch("[a-f0-9]{64}", history["source_digest"])
         and type(history["max_bytes"]) is int and 0 < history["max_bytes"] <= MAX_HANDOFF_BYTES
         and isinstance(history["text"], str) and 0 < len(history["text"].encode()) <= history["max_bytes"]
         and type(history["quoted_messages"]) is int and history["quoted_messages"] > 0
+        and ("guidance" not in history or _valid_guidance(history["guidance"]))
     )
 
 
@@ -318,6 +319,8 @@ def _phase_input(request, evidence, revisions, binding, redirected, budget):
             + binding["tool_budget_guidance"]["text"]
         )
     system = "\n\n".join(message.content for message in messages if message.role == "system")
+    if guidance := binding.get("follow_history", {}).get("guidance"):
+        system = "\n\n".join((system, guidance["text"]))
     if evidence:
         guidance = binding["post_edit_evidence"]["guidance"]["text"]
         system = "\n\n".join((system, render_edit_evidence(guidance, evidence["files"])))
@@ -975,12 +978,15 @@ async def run_darwin_worker(dispatcher, receipts):
     if descriptor["native_calls_per_reply"] > 1:
         replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
 
-    question = receipts.opened["prompt"]
+    question, context = receipts.opened["prompt"], receipts.opened["system_prompt"]
     if history := binding.get("follow_history"):
-        question += "\n\nVerified public history from the previous assignment:\n" + history["text"]
+        if "guidance" in history:
+            context += "\n\nHistorical evidence from the previous assignment:\n" + history["text"]
+        else:
+            question += "\n\nVerified public history from the previous assignment:\n" + history["text"]
     result = await dispatcher._llmcore.run_hosted_tool_engine(
         "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
-        context=receipts.opened["system_prompt"], provider=route.instance or route.provider, model=route.model,
+        context=context, provider=route.instance or route.provider, model=route.model,
         tools=tools, request_model=dispatch, request_tool=effect, replay=replay, **policy,
     )
     if verifier_failure is not None:

@@ -89,7 +89,12 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             text = "\n".join(row["content"] or "" for row in messages)
             tools = {tool["function"]["name"] for tool in wire.get("tools", ())}
             if "Extend the verified file with a marker" in text:
-                assert "Verified public history from the previous assignment" in text
+                history = text.index("Historical evidence from the previous assignment")
+                context = text.index("Admitted context:" if tools else "CONTEXT:")
+                assert text.index("Extend the verified file with a marker") < context < history
+                assert text.index("Update and verify assigned.txt") > history
+                assert any("The current assignment and newer operator instructions govern this run" in row["content"]
+                           for row in messages if row["role"] == "system")
                 assert "Update and verify assigned.txt" in text and instruction in text and "state=done" in text
                 self.follow_phases += 1
                 if show_budget and tools:

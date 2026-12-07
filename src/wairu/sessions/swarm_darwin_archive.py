@@ -13,15 +13,17 @@ from wairu.sessions.swarm_history import publish_worker_transcript
 
 _SCHEMA = "wairu.swarm.darwin-transcript.v1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_FOLLOW_HISTORY_SPELL = "wairu/subagents/follow_history"
 
 
 def darwin_transcript_id(source_session: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"{_SCHEMA}:{source_session}"))
 
 
-async def darwin_follow_history(client, source, max_bytes):
+async def darwin_follow_history(client, source, max_bytes, runtime=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
+    from wairu.integrations.grimoire_runtime import bundled_runtime
     from wairu.sessions.coding_handoff import (
         HandoffSizeExceeded,
         _archive_extract,
@@ -43,7 +45,11 @@ async def darwin_follow_history(client, source, max_bytes):
             )
     except HandoffSizeExceeded as exc:
         raise ValueError("The recorded instructions exceed wairu.swarm_darwin.follow_history_bytes") from exc
-    return {"source_digest": source["digest"], "text": text, "quoted_messages": len(excerpts), "max_bytes": max_bytes}
+    guidance = (runtime or bundled_runtime()).capture_spell(_FOLLOW_HISTORY_SPELL, system=True)
+    return {
+        "source_digest": source["digest"], "text": text, "quoted_messages": len(excerpts),
+        "max_bytes": max_bytes, "guidance": guidance,
+    }
 
 
 def _public_rows(worker, iterations, prefix=()):

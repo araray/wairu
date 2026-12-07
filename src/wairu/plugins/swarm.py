@@ -1848,6 +1848,7 @@ class LocalSwarm:
                                 **prior_engine,
                                 "follow_history": await darwin_follow_history(
                                     client, source["history"], self._worker_darwin_config.get("follow_history_bytes", 16_384),
+                                    self.runtime,
                                 ),
                             }
                         position = str(ordinal)
