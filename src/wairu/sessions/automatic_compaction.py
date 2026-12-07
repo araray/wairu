@@ -146,7 +146,7 @@ def _media_tokens(messages):
 
 async def _measure(
     client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments,
-    target=None, windows=None, byte_watermark=None,
+    target=None, windows=None, byte_watermark=None, context_reserves=None, response_token_reserve=None,
 ):
     from llmcore.context.budgeting import build_context_budget, estimate_tool_schema_tokens
     from llmcore.context.history_handoff import resolve_history_handoff
@@ -157,10 +157,12 @@ async def _measure(
         windows = _route_windows(client, provider, model, target=target)
     if not windows:
         return None
-    config = client.get_runtime_config("context_management")
+    config = context_reserves if context_reserves is not None else client.get_runtime_config("context_management")
     budget = build_context_budget(
         context_window_tokens=min(route["window"] for route in windows),
-        reserved_output_tokens=config.get("reserved_response_tokens", 500),
+        reserved_output_tokens=(
+            config.get("reserved_response_tokens", 500) if response_token_reserve is None else response_token_reserve
+        ),
         safety_margin_tokens=config.get("safety_margin_tokens", 0),
         tool_schema_tokens=estimate_tool_schema_tokens(tools, counter=EstimateCounter()),
     )
@@ -477,6 +479,7 @@ async def record_context_pressure(
 ):
     """Seal a decision before dispatch. A published cut survives a crash before the turn binds it."""
     from llmcore.exceptions import LLMCoreError
+    from wairu.sessions.swarm_compaction import worker_context_reserves
 
     policy = receipts.opened["compaction"]
     source = receipts.opened["llmcore_session_id"]
@@ -519,6 +522,10 @@ async def record_context_pressure(
                 route_options["target"] = MemberRoute(**route).target
             elif worker and worker.route:
                 route_options["target"] = worker.route.target
+            if worker and (reserves := worker_context_reserves(receipts.opened)):
+                route_options.update(
+                    context_reserves=reserves, response_token_reserve=receipts.opened.get("response_token_reserve"),
+                )
             measure = await _measure(
                 client, session, before_handoff, provider=provider, model=model, tools=tools,
                 prompt=prompt, guidance=guidance, attachments=attachments,

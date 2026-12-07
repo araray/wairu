@@ -2025,7 +2025,7 @@ main()
             assert sample == {"value": max(wire) if wire else None, "measured": len(wire), "possible": side["host_requests"]}
 
 
-@pytest.mark.parametrize("mode", ["auto", "tight_window", "disabled", "failed_comparison"])
+@pytest.mark.parametrize("mode", ["auto", "tight_window", "safety_margin", "disabled", "failed_comparison"])
 def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
 
@@ -2040,7 +2040,9 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
     scripted = DirectReviews(False)
     tokenizer_requests = []
     tokenizer_counts = []
-    expect_cut = mode in {"auto", "tight_window"}
+    tight = mode in {"tight_window", "safety_margin"}
+    expect_cut = mode == "auto" or tight
+    prompt_limit = 8192 - 1024 - (512 if mode == "safety_margin" else 0)
 
     def answer(body):
         messages = body["messages"]
@@ -2054,12 +2056,12 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
                 assert json.loads(old_feedback[-1][1])["lines"] == ["1|" + earlier]
             return "Verified the two evidence files. GOAL_COMPLETE"
         if feedback := fixture.native_feedback(messages, "old-read"):
-            if mode == "tight_window":
+            if tight:
                 assert feedback[-1][1].endswith("\n" + earlier.rstrip())
             else:
                 assert json.loads(feedback[-1][1])["lines"] == ["1|" + earlier]
             return "current-read", "read_file_lines", {"path": "current.txt", "limit": 1}
-        if mode == "tight_window":
+        if tight:
             return "old-read", "read_file", {"path": "old.txt"}
         return "old-read", "read_file_lines", {"path": "old.txt", "limit": 1}
 
@@ -2073,13 +2075,13 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
         if not full and mode == "failed_comparison":
             return fixture.HttpFailure(503, {"message": "fixture tokenizer unavailable"})
         count = 8000 if full else 2500
-        if not full and mode == "tight_window":
+        if not full and tight:
             handoff, = [row["content"] for row in messages
                         if (row.get("content") or "").startswith("Handoff from settled conversation history")]
             [old_result] = [row for line in handoff.splitlines() if line.startswith("{")
                             and (row := json.loads(line)).get("result_for") == "old-read"]
             excerpt = len(old_result.get("head", "")) + len(old_result.get("tail", ""))
-            count = 7500 if excerpt > 24 else 7300 if excerpt else 7168
+            count = 7500 if excerpt > 24 else 7300 if excerpt else prompt_limit
         tokenizer_counts.append(count)
         return {"count": count, "max_model_len": 8192}
 
@@ -2103,6 +2105,9 @@ main()
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
         adapter = json.dumps("auto" if mode != "disabled" else False)
+        output = "" if mode == "safety_margin" else 'max_output_tokens=1024\n'
+        context = ('\n[context_management]\nreserved_response_tokens=1024\nsafety_margin_tokens=512\n'
+                   if mode == "safety_margin" else "")
         profile.write_text(profile.read_text().replace(
             "providers.deepseek", "providers.vllm",
         ).replace(
@@ -2110,9 +2115,8 @@ main()
         ).replace(
             'thinking="disabled"',
             f'transport="httpx"\nfallback_context_length=32768\nrendered_chat_tokenizer={adapter}',
-        ) + 'max_output_tokens=1024\n'
-            '[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
-            'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n')
+        ) + output + '[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
+            'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n' + context)
         common = [*flags[:2], "swarm"]
         entry = Path(sys.executable).with_name("wairu")
         launcher = [sys.executable, "-B", "-c", stop_after_cut] if expect_cut else [entry]
@@ -2135,15 +2139,24 @@ main()
 
         assert len(scripted.requests) == 2
         probes_at_cut = len(tokenizer_requests)
-        expected_count = 7168 if mode == "tight_window" else 2500
-        if mode == "tight_window":
-            assert tokenizer_counts == [8000, 7500, 7300, 7168]
+        expected_count = prompt_limit if tight else 2500
+        if tight:
+            assert tokenizer_counts == [8000, 7500, 7300, prompt_limit]
         else:
             assert probes_at_cut == 2
         [cut] = [row for row in events() if row["kind"] == WORKER_COMPACTION_EVENT]
         assert cut["body"]["tokenizer_window"] == 8192
-        assert cut["body"]["watermark_tokens"] == 8192 - 1024
+        assert cut["body"]["watermark_tokens"] == prompt_limit
         assert cut["body"]["before_tokens"] == 8000 and cut["body"]["after_tokens"] == expected_count
+        if mode == "safety_margin":
+            opening = next(row["body"] for row in events() if row["kind"] == "turn.opened")
+            assert opening["compaction"]["context_reserves"] == {
+                "reserved_response_tokens": 1024, "safety_margin_tokens": 512,
+            }
+            assert "response_token_reserve" not in opening
+            profile.write_text(profile.read_text().replace(
+                "reserved_response_tokens=1024", "reserved_response_tokens=20000",
+            ).replace("safety_margin_tokens=512", "safety_margin_tokens=32000"))
         resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
         code, expired, out, err = fixture.invoke(entry, resume, env, workspace, 45)
         assert code == 0 and not expired and not scripted.failures, (err, scripted.failures)

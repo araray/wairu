@@ -94,9 +94,11 @@ def valid_headless_compaction_policy(policy):
 
 
 def worker_rolling_policy(opened, *, reactive=False):
+    from wairu.sessions.swarm_compaction import worker_context_reserves
     from wairu.sessions.worktree_read_context import COALESCED_WORKTREE_HISTORY
 
     policy = opened.get("compaction") or {}
+    reserves = worker_context_reserves(opened) or {}
     watermarks = {f"threshold_{unit}": policy[key] for unit in _WATERMARK_UNITS
                   if (key := f"rolling_threshold_{unit}") in policy}
     if reactive or watermarks:
@@ -115,8 +117,9 @@ def worker_rolling_policy(opened, *, reactive=False):
                if not reactive and "required_read_excerpt_bytes" in policy else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
             **({"on_reported_pressure": True} if not reactive and policy.get("rolling_on_reported_pressure") else {}),
-            **({"response_token_reserve": opened["response_token_reserve"]}
-               if not reactive and "response_token_reserve" in opened else {}),
+            **({"response_token_reserve": opened.get("response_token_reserve", reserves.get("reserved_response_tokens", 0))}
+               if not reactive and (reserves or "response_token_reserve" in opened) else {}),
+            **({"safety_margin_tokens": reserves["safety_margin_tokens"]} if not reactive and reserves else {}),
             **({"minimum_keep_recent": policy["minimum_keep_recent"]}
                if not reactive and "minimum_keep_recent" in policy else {}),
         }
@@ -141,7 +144,7 @@ def prior_worker_prompt_tokens(receipts, previous_step, policy):
 
 
 def _rendered_prompt_limit(window, policy):
-    return max(1, window - policy.get("response_token_reserve", 0))
+    return max(1, window - policy.get("response_token_reserve", 0) - policy.get("safety_margin_tokens", 0))
 
 
 def describe_rolling_compaction(decision):

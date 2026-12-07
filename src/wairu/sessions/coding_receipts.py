@@ -365,11 +365,13 @@ def history_receipt(messages, *, exclude_tokens=False) -> dict:
 
 def request_fingerprint(request, runtime, options):
     active = options.get("active_history_handoff")
+    reserves = options.get("context_reserves")
     return contract_digest({
         "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
         "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
                    for m in options.get("extra_messages") or ()],
         **({"require_inline_images": True} if options.get("require_inline_images") else {}),
+        **({"context_reserves": reserves.to_record()} if reserves is not None else {}),
         **({"active_history_handoff": [active.version, active.source_message_ids, active.source_digest, active.text]}
            if active is not None else {}),
     })

@@ -112,6 +112,12 @@ def validate_worker_compaction_policy(policy):
     if not isinstance(policy, dict):
         raise ValueError("Invalid recorded swarm compaction policy")
     base = dict(policy)
+    if "context_reserves" in base:
+        reserves = base.pop("context_reserves")
+        if (base.get("rolling_tokenizer") != "provider" or not isinstance(reserves, dict)
+                or reserves.keys() != {"reserved_response_tokens", "safety_margin_tokens"}
+                or any(type(value) is not int or not 0 <= value < 2**53 for value in reserves.values())):
+            raise ValueError("Invalid recorded worker context reserves")
     version = base.pop("history_evidence", HISTORICAL_EVIDENCE)
     if "worktree_continuation_evidence" in base:
         evidence = base.pop("worktree_continuation_evidence")
@@ -139,6 +145,10 @@ def admit_worker_compaction(client, receipt, policy):
 
     if not supports_handoff(client):
         raise ValueError("Swarm compaction requires native llmcore history preparation")
+    if policy.get("rolling_tokenizer") == "provider" and "context_reserves" not in policy:
+        defaults = getattr(client, "default_context_reserves", None)
+        if defaults is not None:
+            policy = {**policy, "context_reserves": defaults.to_record()}
     admission = {"policy": policy}
     if policy["auto"] == "model":
         try:
@@ -150,6 +160,13 @@ def admit_worker_compaction(client, receipt, policy):
             raise ValueError("The swarm summary route cannot pin its native destination")
         admission["summary"] = {"target": route.spec(), "cap": cap, "destination": destination.revision}
     return validate_worker_compaction(admission)
+
+
+def worker_context_reserves(opened):
+    """Read the reserves admitted for an unguarded worker's context preparation."""
+    if {"budget_id", "pool_name"} & opened.keys():
+        return None
+    return (opened.get("compaction") or {}).get("context_reserves")
 
 
 def validate_worker_compaction(admission):
