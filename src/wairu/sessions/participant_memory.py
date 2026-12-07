@@ -42,6 +42,25 @@ def recalled_lessons(db, workspace: str, member: dict, question: str):
     )
 
 
+def persona_recall_preview(memory, query, *, limit, max_bytes, detail_limit):
+    if not hasattr(memory, "preview"):
+        raise ValueError("Install a Semantiscan build with persona recall previews.")
+    return memory.preview(query, limit=limit, max_bytes=max_bytes, detail_limit=detail_limit)
+
+
+def preview_lesson_metadata(memory, query, policy, *, details):
+    limit, max_bytes = policy["top_k"], policy["max_bytes"]
+    report = persona_recall_preview(memory, query, limit=limit, max_bytes=max_bytes, detail_limit=details)
+    return {
+        "selected": [{"id": row.id, "revision": row.revision} for row in report.selected],
+        "text_bytes": report.text_bytes,
+        "limits": {"top_k": limit, "max_bytes": max_bytes, "omission_details": details},
+        "omitted": report.omitted,
+        "omission_examples": [{"id": row.id, "revision": row.revision, "reason": row.reason}
+                              for row in report.omission_examples],
+    }
+
+
 def preview_participant_memory(db, participants, alias, question, *, detail_limit):
     from wairu.sessions.participants import participant_alias, validate_participant_question
 
@@ -54,11 +73,9 @@ def preview_participant_memory(db, participants, alias, question, *, detail_limi
     question = question.strip()
     validate_participant_question(member, question)
     memory = member_memory(db, participants.workspace, member)
-    if not hasattr(memory, "preview"):
-        raise ValueError("Install a Semantiscan build with persona recall previews.")
     limits = member["limits"]
-    return member, memory.preview(
-        question, limit=limits["memory_top_k"], max_bytes=limits["memory_max_bytes"], detail_limit=detail_limit,
+    return member, persona_recall_preview(
+        memory, question, limit=limits["memory_top_k"], max_bytes=limits["memory_max_bytes"], detail_limit=detail_limit,
     )
 
 

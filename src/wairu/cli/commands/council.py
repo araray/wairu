@@ -953,6 +953,33 @@ def presets(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _preview_memory(profile, preset, question, details):
+    from wairu.config.resolver import resolve_config
+    from wairu.sessions.council_memory import preview_council_memory
+
+    settings = resolve_config(profile, scope="runtime").values.get("wairu", {})
+    section = council_presets_for_profile(profile, settings.get("council", {}))
+    selected = resolve_preset(section, preset)
+    runtime = build_grimoire_runtime(settings.get("grimoire", {}))
+    return preview_council_memory(default_journal(), str(Path.cwd().resolve()), selected, runtime, question,
+                                  details=details)
+
+
+@app.command("preview-memory")
+def preview_memory(
+    ctx: typer.Context,
+    preset: str = typer.Argument(..., help="Private consultation preset NAME or NAME@SHA256."),
+    question: str = typer.Argument(..., help="The question to ask the Council."),
+    details: int = typer.Option(0, "--details", min=0, help="Maximum omitted lesson IDs to show per seat."),
+) -> None:
+    """Preview private lesson selection locally for each trained Council seat."""
+    try:
+        report = _preview_memory((ctx.obj or {}).get("config_path"), preset, question, details)
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 def _role_info(runtime, role_id, *, personas=False):
     if personas:
         if role_id is not None:
@@ -2794,7 +2821,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, rank, timeline, usage or watch")
+        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, preview-memory, list, show, diff, compare, rank, timeline, usage or watch")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -2909,6 +2936,7 @@ async def council_command(
             "Use --line-citations to cite numbered rows of the passages admitted to each seat. "
             "Use /council tool on PRESET --budget ID to let the assistant consult that Council in this conversation. "
             "Use /council tool to see remaining calls or /council tool off to disable it. "
+            "Use /council preview-memory PRESET 'QUESTION' to inspect private lesson selection locally. "
             "Use /council show ID to get the active round and its pause command. "
             "Use --require-citations with a source passage for every voting seat. "
             "Use /council watch ID for a live activity snapshot. "
@@ -2959,6 +2987,9 @@ async def council_command(
         return format_timeline(await council_timeline_snapshot(shlex.join(tokens[1:])))
     verb, context = _council_context(tokens)
     with context:
+        if verb == "preview-memory":
+            report = await asyncio.to_thread(_preview_memory, session.config_path, **context.params)
+            return json.dumps(report, ensure_ascii=False, indent=2)
         if verb == "watch":
             from wairu.sessions.council_watch import watch_council
 

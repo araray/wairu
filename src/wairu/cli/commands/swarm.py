@@ -640,6 +640,47 @@ def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _preview_memory(profile, preset, task, worker, details):
+    from wairu.config.resolver import resolve_config
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.swarm_memory import preview_swarm_memory
+    from wairu.sessions.swarm_presets import resolve_swarm_preset
+
+    settings = resolve_config(profile, scope="runtime").values.get("wairu", {})
+    runtime = build_grimoire_runtime(settings.get("grimoire", {}))
+    selected = resolve_swarm_preset(settings.get("swarm", {}), runtime, preset)
+    return preview_swarm_memory(default_journal(), str(Path.cwd().resolve()), selected, runtime, task,
+                                worker=worker, details=details)
+
+
+@app.command("preview-memory")
+def preview_memory(
+    ctx: typer.Context,
+    preset: str = typer.Argument(..., help="Worker preset NAME or NAME@SHA256."),
+    task: str = typer.Argument(..., help="The expanded assignment to send to the worker."),
+    worker: str | None = typer.Option(None, "--worker", help="Named worker, or use the preset default."),
+    details: int = typer.Option(0, "--details", min=0, help="Maximum omitted lesson IDs to show."),
+) -> None:
+    """Preview private lesson selection locally for a trained Swarm worker."""
+    try:
+        report = _preview_memory((ctx.obj or {}).get("config_path"), preset, task, worker, details)
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def swarm_memory_command(profile, arguments):
+    from typer.main import get_command
+
+    cmd = get_command(app).commands["preview-memory"]
+    try:
+        context = cmd.make_context("/swarm preview-memory", shlex.split(arguments), help_option_names=[])
+    except Exception as exc:
+        raise ValueError(str(exc)) from exc
+    with context:
+        return json.dumps(_preview_memory(profile, **context.params), ensure_ascii=False, indent=2)
+
+
 @app.command("roles")
 def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> None:
     """List worker roles and personas or inspect their exact instructions."""

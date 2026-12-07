@@ -234,6 +234,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 taught = owner_participant_memory(db, str(project), space).change(
                     "teach", operation="teach", text=f"Use {affected} to validate the storage format.",
                 )
+                unrelated = owner_participant_memory(db, str(project), space).change(
+                    "teach", operation="unrelated", text="Water the basil.",
+                )
             with config.open("a") as profile:
                 profile.write(
                     '\n[wairu.council.presets.release.roles]\n'
@@ -250,6 +253,19 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             code, expired, output, error = fixture.invoke(program, args, cut_env or env, project, 120)
             assert code == expected and not expired and not model.failures, (output, error, model.failures)
             return output + error if expected else json.loads(output)
+
+        if memory:
+            balance = ledger.status(budget, attempts=True)
+            args = ["preview-memory", "release", "  Choose a storage format.  ", "--details", "1"]
+            preview = invoke(cli, [*flags[:2], "council", *args])
+            assert list(preview["seats"]) == ["analyst"]
+            recall = preview["seats"]["analyst"]
+            assert recall["selected"] == [{"id": taught.id, "revision": taught.revision}]
+            assert recall["omitted"] == {"no_match": 1}
+            assert recall["omission_examples"] == [{"id": unrelated.id, "revision": 1, "reason": "no_match"}]
+            assert affected not in json.dumps(preview) and space not in json.dumps(preview)
+            assert model.requests == [] and ledger.status(budget, attempts=True) == balance
+            assert journal.streams(str(project), "council") == []
 
         invoke(sys.executable, ["-B", "-c", CUT, *common, "--print", "Consult the release Council.",
                                 "--council-preset", "release", "--council-budget", budget],

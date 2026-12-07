@@ -1025,6 +1025,7 @@ class WairuAvui:
         elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"],
                                      ["/council", "compare"], ["/council", "rank"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
+                                     ["/council", "preview-memory"],
                                      ["/council", "memo"], ["/council", "discuss"], ["/council", "usage"], ["/council", "workgroups"],
                                      ["/council", "index-search-revoke"], ["/council", "pause"]):
             if self.inspection is not None and not self.inspection.done():
@@ -1071,7 +1072,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._operator_swarm("launch", args))
         elif token == "swarm" and command.lower().split()[1:2] in (
             ["assignment"], ["commit"], ["compare"], ["continue"], ["diff"], ["find"], ["launch"], ["follow"], ["pause"],
-            ["list"], ["recovery"], ["retry"], ["status"], ["result"],
+            ["list"], ["preview-memory"], ["recovery"], ["retry"], ["status"], ["result"],
         ):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")

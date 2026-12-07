@@ -73,7 +73,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
-    from replacement_swarm import FINAL, ITEMS, PROMPT, Peer, SwarmScript, exchange
+    from replacement_swarm import BETA, FINAL, ITEMS, PROMPT, TEMPLATE, Peer, SwarmScript, exchange
 
     private = guarded == "owner-memory"
     if private:
@@ -169,7 +169,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 memory = create_participant_memory(
                     db, str(workspace), {"id": persona.persona_id, "origin": catalog.origin},
                 )
-                owner_participant_memory(db, str(workspace), memory).change(
+                lesson = owner_participant_memory(db, str(workspace), memory).change(
                     "teach", operation="teach", text=f"Review audit item findings using reference {marker}.",
                 )
             memory_config = (
@@ -199,12 +199,24 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
         [preset] = cli("swarm", "presets", "audit")
         assert preset["workers"][0]["role"].partition("@")[0] == selector_role.partition("@")[0]
         selector = f"audit@{preset['sha256']}"
+        if private:
+            task = TEMPLATE.replace("{{item}}", BETA)
+            preview = cli("swarm", "preview-memory", selector, task)
+            assert preview["worker"] == "regression" and preview["preset_sha256"] == preset["sha256"]
+            selected = preview["memory"]["selected"]
+            assert selected == [{"id": lesson.id, "revision": lesson.revision}]
+            assert marker not in json.dumps(preview) and memory not in json.dumps(preview)
+            assert script.requests == [] and cli("swarm", "list") == []
         options = ""
         if guarded:
             budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "768")["budget_id"]
             options = f" --budget {budget}"
         with tty("initial", *terminal, "--record-turns", "--session", "owner") as peer:
             peer.terminal(b"Enter sends")
+            if private:
+                peer.send(f'/swarm preview-memory audit "{task}" --worker regression\r'.encode())
+                peer.terminal(lesson.id.encode())
+                assert script.requests == []
             peer.send(f"/swarm pick{options}\r".encode())
             peer.terminal(b"Choose foreground swarm workers")
             peer.send(b"\x1b[B")
@@ -260,7 +272,8 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             private_members = roster["members"][1:]
             assert all(row["results_audience"] == "owner" and "transcript" not in row["result"] for row in private_members)
             assert all(marker in row["result"]["summary"] for row in private_members)
-            assert [[pin["revision"] for pin in row["memory_selection"]] for row in private_members] == [[1], [1]]
+            assert [[{"id": pin["id"], "revision": pin["revision"]} for pin in row["memory_selection"]]
+                    for row in private_members] == [selected, selected]
             stored = journal.events(str(workspace), "coding", turn["id"])
             assert marker not in json.dumps(stored)
         with tty("attached", "swarm", "attach", batch["id"]) as peer:

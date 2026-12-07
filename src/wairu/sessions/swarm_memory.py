@@ -5,7 +5,11 @@ import re
 from pathlib import Path
 
 from wairu.config import load_default_config
-from wairu.sessions.participant_memory import bound_participant_memory, lesson_prompt_rows
+from wairu.sessions.participant_memory import (
+    bound_participant_memory,
+    lesson_prompt_rows,
+    preview_lesson_metadata,
+)
 
 _SPACE = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -35,6 +39,26 @@ def check_worker_memory_profiles(journal, workspace, profiles, runtime):
             if policy := profile.get("memory"):
                 persona = bind_worker(runtime, profile["role"]).persona
                 bound_participant_memory(db, workspace, {"id": persona.id, "origin": persona.origin}, policy["space"])
+
+
+def preview_swarm_memory(journal, workspace, preset, runtime, task, *, worker=None, details):
+    from wairu.sessions.swarm_presets import worker_profiles
+    from wairu.sessions.swarm_roles import bind_worker
+
+    if not task.strip():
+        raise ValueError("Supply the expanded worker assignment.")
+    name = preset["default"] if worker is None else worker
+    profile = worker_profiles(preset).get(name)
+    if profile is None:
+        raise ValueError(f"Unknown worker profile {name!r}.")
+    if not (policy := profile.get("memory")):
+        raise ValueError(f"Worker profile {name!r} has no private memory.")
+    persona = bind_worker(runtime, profile["role"]).persona
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        memory = bound_participant_memory(db, workspace, {"id": persona.id, "origin": persona.origin}, policy["space"])
+        report = preview_lesson_metadata(memory, task, policy, details=details)
+    return {"preset": preset["name"], "preset_sha256": preset["sha256"], "worker": name, "memory": report}
 
 
 def require_separate_worker_storage(journal, workspace, client):

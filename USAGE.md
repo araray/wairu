@@ -6605,6 +6605,11 @@ max_bytes = 4096
 analyst = "SPACE_ID"
 ```
 
+Run `wairu council preview-memory release 'Which checks gate the release?'`
+from the workspace, or use `/council preview-memory` with the same arguments.
+The report shows each trained seat's selected lesson revisions, text bytes,
+and omission counts. Add `--details N` to see up to N omitted revisions per seat.
+
 Enable it in a recorded Lite session with
 `/council tool on release --budget ID --consultation`. Headless sessions use
 `--council-preset release --council-budget ID` with
@@ -6630,6 +6635,13 @@ space = "SPACE_ID"
 top_k = 3
 max_bytes = 4096
 ```
+
+Run `wairu swarm preview-memory release 'Review the release gate in api.md.' --worker trained`,
+or use `/swarm preview-memory` with the same arguments. Supply the full
+assignment after expanding any prompt template. Omit `--worker` to use the
+preset's default. Add `--details N` to include up to N omitted revisions.
+Both previews read the current local lesson revisions without contacting
+the model or reserving a budget. Actual dispatch checks the selected revisions.
 
 Use `/swarm on --preset release --budget ID` in a recorded Lite session.
 Ask the agent to assign fresh reviews to the `trained` profile. The model

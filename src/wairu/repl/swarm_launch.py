@@ -44,6 +44,10 @@ from wairu.sessions.swarm_submissions import (
 
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
+    if action == "preview-memory":
+        from wairu.cli.commands.swarm import swarm_memory_command
+
+        return await asyncio.to_thread(swarm_memory_command, session.config_path, arguments)
     if action in {"pause", "continue"}:
         from wairu.sessions.swarm_control import format_dispatch_hold, set_dispatch_hold
 

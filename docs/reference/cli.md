@@ -110,6 +110,8 @@ Flags that imply recording: `--require-check`, `--swarm`,
 | `budget` | Workspace USD budgets shared by turns, swarms and councils. | `create --usd N`, `extend`, `show ID [--attempts] [--by-workload] [--by-route]`, `list`, `quote`, `reconcile` |
 
 Launch a checked writer with `swarm run --worktree 1=ASSIGNMENT --draft-check 1=CHECK`.
+Use `council preview-memory PRESET 'QUESTION'` or `swarm preview-memory PRESET 'ASSIGNMENT' --worker NAME`
+to inspect private lesson selection locally. Both accept `--details N` for omitted revisions.
 Use `swarm follow AGENT_ID "instruction"` to keep the original worktree and
 named check. Wairu reruns the check after successful edit rounds. A follow-up
 that leaves the checkout unchanged reuses its checkpoint without rerunning

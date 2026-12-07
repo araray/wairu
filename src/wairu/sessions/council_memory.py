@@ -6,7 +6,11 @@ from dataclasses import dataclass
 
 from wairu.config import load_default_config
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.participant_memory import bound_participant_memory, lesson_prompt_rows
+from wairu.sessions.participant_memory import (
+    bound_participant_memory,
+    lesson_prompt_rows,
+    preview_lesson_metadata,
+)
 
 
 def council_memory_policy(settings, roles):
@@ -27,14 +31,32 @@ def council_memory_policy(settings, roles):
     return {"spaces": dict(spaces), "top_k": top_k, "max_bytes": max_bytes}
 
 
-def check_council_memory_spaces(journal, workspace, policy, roles):
+def check_council_memory_spaces(journal, workspace, policy, roles, *, question=None, details=0):
+    seats = {}
     with journal.transaction() as db:
         db.execute("BEGIN")
         for name, space in policy["spaces"].items():
             persona = roles.get(name, {}).get("persona")
             if not persona:
                 raise ValueError("Council memory requires the pinned persona for each memory seat.")
-            bound_participant_memory(db, workspace, persona, space)
+            memory = bound_participant_memory(db, workspace, persona, space)
+            if question is not None:
+                seats[name] = preview_lesson_metadata(memory, question, policy, details=details)
+    return seats
+
+
+def preview_council_memory(journal, workspace, preset, runtime, question, *, details):
+    from wairu.sessions.council_roles import voter_roles
+
+    question = question.strip()
+    if not question:
+        raise ValueError("Supply the private consultation question.")
+    if not preset.seat_memory:
+        raise ValueError("The selected Council preset has no private seat memory.")
+    # Scope depends on the pinned persona, independent of the ballot's base instructions.
+    roles = voter_roles(runtime, preset.roles, "")
+    seats = check_council_memory_spaces(journal, workspace, preset.seat_memory, roles, question=question, details=details)
+    return {"preset": preset.name, "preset_sha256": preset.snapshot()["sha256"], "seats": seats}
 
 
 @dataclass(frozen=True)

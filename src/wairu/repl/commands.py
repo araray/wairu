@@ -2116,7 +2116,7 @@ class REPLCommandHandler:
     @command(
         "council",
         options=("ask", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
-                 "list", "memo", "pause", "plan", "poll", "polls", "presets", "rank",
+                 "list", "memo", "pause", "plan", "poll", "polls", "presets", "preview-memory", "rank",
                  "reads", "requests", "resume", "review", "roles", "roles --personas", "run", "show", "sources", "timeline",
                  "tool", "tool off", "tool on", "tool status", "usage", "watch",
                  "workgroup", "workgroups"),
@@ -2136,6 +2136,7 @@ class REPLCommandHandler:
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"
               "/council rank ID    Review and rank independent first-round ballots\n"
               "/council tool on PRESET --budget ID    Let the Lite assistant consult a named Council\n"
+              "/council preview-memory PRESET 'QUESTION'    Inspect a trained seat's private lesson selection\n"
               "/council tool [status|off]    Read or revoke the current admission\n"
               "/council watch ID    Read current seat and provider activity"),
     )
@@ -2562,6 +2563,7 @@ class REPLCommandHandler:
             "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
             "/swarm presets [NAME] | roles [ID]\n"
+            "/swarm preview-memory PRESET 'ASSIGNMENT' [--worker NAME]    Inspect private lesson selection\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
             "/swarm withdraw GENERATION MEMBER SEQUENCE    Withdraw a queued instruction\n"
@@ -2586,7 +2588,7 @@ class REPLCommandHandler:
         ),
         options=(
             "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
-            "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "recover", "recovery", "result", "resume", "retry", "roles",
+            "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "preview-memory", "recover", "recovery", "result", "resume", "retry", "roles",
             "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
         ),
     )
@@ -2621,7 +2623,7 @@ class REPLCommandHandler:
         if fields and (
             fields[0].lower() in {
                 "assignment", "brief", "commit", "compare", "continue", "diff", "find",
-                "launch", "list", "follow", "pause", "recovery", "retry", "result",
+                "launch", "list", "follow", "pause", "preview-memory", "recovery", "retry", "result",
             }
             or (len(fields) == 2 and fields[0].lower() == "status")
         ):
