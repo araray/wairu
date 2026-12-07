@@ -12,7 +12,7 @@ import pytest
 
 from benchmarks import replacement as fixture
 from wairu.plugins.text_edits import byte_revision
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_darwin import _supports_reserved_edit_scope
 
 _CUT_WORKER = """
@@ -460,8 +460,11 @@ original_add = RecordedWorkerTurn.add
 
 def append(self, **options):
     result = original_append(self, **options)
-    if (os.environ["DARWIN_DRAFT_CUT"] == "check" and options["kind"] == "draft_check.settled"
+    boundary = os.environ["DARWIN_DRAFT_CUT"]
+    if (boundary == "check" and options["kind"] == "draft_check.settled"
             and len(Path(os.environ["DARWIN_DRAFT_COUNT"]).read_text().splitlines()) == 2):
+        os.kill(os.getpid(), signal.SIGKILL)
+    if boundary == "recover-passed" and options["kind"] == "worktree.reserved" and "recovered_draft" in options["body"]:
         os.kill(os.getpid(), signal.SIGKILL)
     return result
 
@@ -521,6 +524,24 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             phase = len(self.requests)
             assert "Recorded base check." in text and "Expected the text verified." in text
+            if "Repair the recovered source" in text:
+                assert '"recovered_from"' in text and '"state": "failed"' in text
+                if phase == 4:
+                    assert not wire.get("tools")
+                    return "Plan:\n1. Read the source and repair it.\nReasoning:\nReuse the saved diagnostic."
+                if phase == 5:
+                    return "read-recovered", "read_file_lines", {"path": "source.txt"}
+                if phase == 6:
+                    return "repair-recovered", "patch_file", {
+                        "path": "source.txt", "old_string": "incomplete", "new_string": "verified",
+                        "expected_revision": byte_revision(b"incomplete\n"),
+                    }
+                assert phase == 7
+                [history] = [json.loads(line) for line in text.splitlines() if line.startswith('{"recent_iterations"')]
+                edit = next(iteration["tool_result"] for iteration in reversed(history["recent_iterations"])
+                            if iteration["action"]["name"] == "patch_file")
+                assert json.loads(edit["content"])["draft_check"]["state"] == "passed"
+                return "Final Answer: The repaired draft passed. GOAL_COMPLETE"
             if phase == 1:
                 assert not wire.get("tools")
                 return "Plan:\n1. Read, patch, and check.\nReasoning:\nPrivate draft plan."
@@ -616,7 +637,42 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             assert diagnostics["state"] == state
             assert command("swarm", "recover-draft", batch["id"], "1") == report
             assert (origin / "source.txt").read_text() == "original\n"
+            destination = tmp_path / "recovered"
+            recover_args = ("swarm", "recover-draft", batch["id"], "1", "--worktree", str(destination))
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            source_lease = JournalWriter(journal, str(origin), "", "swarm", batch["id"])
+            with source_lease.claim():
+                code, expired, _, stderr = fixture.invoke(entry, [*flags[:2], *recover_args], env, origin, 90)
+                assert not expired and code == 2 and b"Another coordinator owns this stream" in stderr
+            assert not destination.exists()
+            if state == "passed":
+                command(*recover_args, cut=True)
+                assert not destination.exists()
+            recovered = command(*recover_args)["worktree"]
+            new_id = recovered["assignment"]
+            assert new_id != assignment and recovered["base"] == recovered["head"] == head
+            assert recovered["owned_paths"] == ["source.txt"] and recovered["draft_check"] == "candidate"
+            assert recovered["target"] == "refs/heads/main" and recovered["review_base"] == recovered["target_head"]
+            assert not recovered["dirty"] and (destination / "source.txt").read_text().strip() == candidate
+            assert command(*recover_args)["worktree"] == recovered
+            assert (checkout / "source.txt").read_text() == "later local change\n"
             assert (counter.read_text(), len(writer.requests)) == before
+            if state == "failed":
+                rerun = command("swarm", "run", "--task", "Repair the recovered source", "--model", f"deepseek:{fixture.MODEL}",
+                                "--worktree", f"1={new_id}", "--member-engine", "1=darwin", "--require-edit", "1")
+                [member] = rerun["members"]
+                assert member["result"]["verified_draft"]["state"] == "passed" and member["result"]["worktree_writes"] == 1
+                assert member["draft_check"]["check_base"] is True
+                assert counter.read_text() == before[0] + "verified\n" and len(writer.requests) == before[1] + 4
+                assert (destination / "source.txt").read_text() == "verified\n"
+                timeline = command("swarm", "timeline", rerun["batch_id"])
+                [check] = [event["recovered_base_check"] for event in timeline["worker_events"]
+                           if "recovered_base_check" in event]
+                assert check["batch_id"] == batch["id"] and check["edit_receipt"] == report["edit_receipt"]
+                assert check["draft_commit"] == head and check["state"] == "failed"
+            else:
+                committed = command("worktree", "verify-profile", new_id, "--base", recovered["review_base"], "--head", head)
+                assert committed["state"] == "passed" and len(writer.requests) == before[1]
             return
         if limited:
             config.write_text(config.read_text().replace("repeated_read_excerpt_chars=5",

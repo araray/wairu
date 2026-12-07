@@ -1685,16 +1685,18 @@ class LocalSwarm:
                 fresh_draft_checks = (board_draft_bindings(worktree_manifest.get("member_worktrees", ()), self.board_draft_checks)
                                       if spec_board else {})
                 continued_draft_checks = {}
-                if _operator_submission and _operator_submission.member_draft_checks:
+                if _operator_submission and checkout_mounts:
                     from wairu.sessions.worktree_verifiers import pin_profile_draft_check
 
-                    for ordinal, check in enumerate(_operator_submission.member_draft_checks, len(sources) + 1):
-                        if check is not None:
-                            checkout = checkout_mounts[ordinal]
-                            fresh_draft_checks[str(ordinal)] = await asyncio.to_thread(
-                                pin_profile_draft_check, checkout.worktrees, checkout.binding, check,
-                                check_base=_operator_submission.check_base,
-                            )
+                    selections = dict(enumerate(_operator_submission.member_draft_checks or (), len(sources) + 1))
+                    for ordinal, checkout in checkout_mounts.items():
+                        check = selections.get(ordinal)
+                        if ordinal <= len(sources) or (check is None and str(ordinal) in fresh_draft_checks):
+                            continue
+                        pin = await asyncio.to_thread(pin_profile_draft_check, checkout.worktrees, checkout.binding,
+                                                     check, check_base=_operator_submission.check_base)
+                        if pin is not None:
+                            fresh_draft_checks[str(ordinal)] = pin
                 if _operator_submission and writers:
                     from wairu.sessions.worktree_verifiers import continue_profile_draft_pin
 

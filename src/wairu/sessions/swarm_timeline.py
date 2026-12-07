@@ -318,6 +318,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         valid_draft_repair_pin,
     )
     from wairu.sessions.turn_usage import valid_model_usage
+    from wairu.sessions.worktree_verifiers import _verifier_events
 
     turn = worker_turn.id
     worker = worker_turn.worker
@@ -485,6 +486,13 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         if base := base_check_at(db, owner.workspace, turn, fresh, timing=True):
             entries[1]["base_check_timing"] = base.pop("timing")
             entries[1]["base_check"] = base
+        else:
+            binding = member_worktrees(manifest)[worker.member - 1]
+            assignment = _verifier_events(db, journal=worker.journal, binding=binding, pin=fresh)[0]["body"]
+            if recovered := assignment.get("recovered_draft"):
+                entries[1]["recovered_base_check"] = {key: recovered[key] for key in (
+                    "batch_id", "member", "generation", "turn_id", "edit_receipt", "run", "check", "state", "draft_commit",
+                )}
     return entries, receipts, tail
 
 
@@ -992,6 +1000,12 @@ def format_swarm_worker_entry(entry):
         if duration is not None:
             details += f" · {duration / 1000:.2f} s"
         details += f"\n  Checked base {check['draft_commit']}"
+    if check := entry.get("recovered_base_check"):
+        details += ("\n" if details else "") + (
+            f"  Reused base check {check['check']} · {check['state']} · {check['draft_commit']}\n"
+            f"  Original worker {check['batch_id']}/{check['member']} generation {check['generation']}"
+            f" · {check['turn_id']} receipt {check['edit_receipt']}"
+        )
     if check := entry.get("draft_check"):
         duration = entry.get("draft_check_timing", {}).get("duration_ms")
         details += ("\n" if details else "") + f"  Draft check {check['check']} · {check['state']}"

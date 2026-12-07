@@ -3656,6 +3656,18 @@ verifier result. Omit `--output` to leave out the saved diagnostic text.
 Inspection uses the retained Git object and journal, so later changes in the
 worker's checkout do not affect the preview.
 
+Add `--worktree NEW_DIRECTORY` to provision a clean assignment at that exact
+draft. The original batch must be idle and the selected writer must have no
+unresolved effect or later recorded edit. The new assignment keeps its file
+scope, verifier profile and target. Repeating the same request at that path
+returns the same assignment.
+
+Pass the returned `worktree.assignment` to `wairu swarm run --worktree
+1=ASSIGNMENT_ID`. The fresh writer gets the saved verifier result in its
+opening context. The verifier runs after new edits. For an already passing
+draft, use `worktree.review_base` when reviewing or verifying the recovered
+commit against its original target.
+
 For richer provider and prepared-input traces, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
 to include native exchange metadata. Use `--trace-worker-http-bodies MINUTES`

@@ -160,7 +160,21 @@ def base_check_prompt(turn, prompt, *, historical):
         return prompt
     worker = turn.worker
     try:
-        if historical:
+        checkout = worker.checkout
+        manifest = checkout.worktrees._events(checkout.binding["assignment"])[0]["body"]
+        if recovered := manifest.get("recovered_draft"):
+            from wairu.sessions.swarm_draft_recovery import recovered_draft_feedback_in
+
+            if not historical:
+                manager = checkout.worktrees
+                with manager.coordinator.claim(wait_seconds=10):
+                    manager.check_worker_checkout(checkout.binding)
+                    _check_committed_content(Path(checkout.binding["path"]), recovered["draft_commit"])
+            with worker.journal.transaction() as db:
+                db.execute("BEGIN")
+                require_draft_verifier(db, worker.journal, checkout.binding, worker.draft_check)
+                feedback = recovered_draft_feedback_in(db, worker.journal, recovered)
+        elif historical:
             with worker.journal.transaction() as db:
                 check = base_check_at(db, worker.workspace, turn.id, worker.draft_check, output=True)
             if check is None:
@@ -187,15 +201,15 @@ def latest_draft_for_turn(turn):
     return saved[0] if saved is not None else None
 
 
-def latest_draft_for_turn_in(db, turn):
+def latest_draft_for_turn_in(db, turn, *, run=None):
     """Read the newest edited draft and its admission in the caller's snapshot."""
     worker = turn.worker
     row = db.execute("""SELECT e.kind, e.digest, e.body FROM streams s
         JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='draft_check.admitted'
         WHERE s.workspace=? AND s.parent=? AND s.category=?
-          AND json_extract(e.body,'$.step') >= 0
+          AND json_extract(e.body,'$.step') >= 0 AND (? IS NULL OR s.id=?)
         ORDER BY json_extract(e.body,'$.step') DESC LIMIT 1""",
-        (worker.workspace, turn.id, _CATEGORY)).fetchone()
+        (worker.workspace, turn.id, _CATEGORY, run, run)).fetchone()
     if row is None:
         return None
     admitted = _event_body(row, label="draft check admission")

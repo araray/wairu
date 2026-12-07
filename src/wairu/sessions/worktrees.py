@@ -70,6 +70,23 @@ _PATH_DIFF = (
 _VERIFIER_PREVIEW_LIMIT = 16_384
 
 
+def _valid_recovered_draft(provenance):
+    identifiers = {"batch_id", "assignment", "turn_id", "run"}
+    positions = {"member", "generation", "stream_origin", "edit_receipt"}
+    commits = {"review_base", "draft_commit"}
+    return (isinstance(provenance, dict)
+            and provenance.keys() == identifiers | positions | commits | {"workspace", "evidence_sha256", "state", "check"}
+            and isinstance(workspace := provenance["workspace"], str) and "\0" not in workspace and Path(workspace).is_absolute()
+            and all(isinstance(value := provenance[key], str) and _ASSIGNMENT_ID.fullmatch(value)
+                    for key in identifiers)
+            and all(type(provenance[key]) is int and provenance[key] > 0 for key in positions)
+            and provenance["stream_origin"] <= provenance["generation"]
+            and all(isinstance(value := provenance[key], str) and _OID.fullmatch(value) for key in commits)
+            and isinstance(digest := provenance["evidence_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            and provenance["state"] in ("passed", "failed")
+            and isinstance(provenance["check"], str) and bool(provenance["check"]))
+
+
 def _git(
     cwd: Path,
     *args: str,
@@ -337,6 +354,12 @@ class Worktrees:
             raise ValueError("Unsupported worktree assignment policy")
         if version >= 3:
             validate_profile(manifest["verification_profile"])
+        if "recovered_draft" in manifest:
+            recovered = manifest["recovered_draft"]
+            if (version < 3 or not _valid_recovered_draft(recovered) or recovered["draft_commit"] != manifest["base"]
+                    or recovered["assignment"] == assignment
+                    or recovered["check"] not in {item["name"] for item in manifest["verification_profile"]["checks"]}):
+                raise ValueError("Invalid recovered worktree draft provenance")
         if version >= 4:
             policy = manifest["reviewer_profile"]
             if policy.get("version") != version - 3 or policy.get("sha256") != contract_digest({
@@ -456,14 +479,41 @@ class Worktrees:
         if state == "missing" and allocated in (None, base):
             self._check_destination(path)
             if allocated is None:
-                self._transaction(f"create {branch} {base}", f"create {allocation} {base}")
+                commands = [f"create {branch} {base}", f"create {allocation} {base}"]
+                if recovered := manifest.get("recovered_draft"):
+                    ref = f"refs/wairu/worktrees/{recovered['assignment']}/draft-checks/{recovered['run']}"
+                    if self._ref(ref) != base:
+                        raise ValueError("The source draft ref changed before provisioning")
+                    commands.append(f"verify {ref} {base}")
+                self._transaction(*commands)
             elif self._ref(branch) != base:
                 raise ValueError("The reserved assignment branch changed")
             _git(self.origin, "worktree", "add", "--", str(path), branch.removeprefix("refs/heads/"))
             state, head, dirty = self._live_tree(manifest)
         if self._ref(allocation) != base or state != "ready" or head != base or dirty:
             raise ValueError("The reserved worktree does not match its clean checkout at the pinned base")
+        if "recovered_draft" in manifest:
+            _check_committed_content(path, base)
         self._append(manifest, 1, "ready", "worktree.ready", {})
+
+    def _reserve(self, assignment, path, target, base, owned, version, **policy):
+        baseline = _tree_status(self.origin)
+        manifest = {
+            **policy, "version": version, "assignment": assignment, "origin": str(self.origin),
+            "path": str(path), "target": target, "branch": _ASSIGNMENT_BRANCHES + assignment,
+            "base": base, "owned_paths": owned,
+            "origin_head": _exact_oid(_git(self.origin, "rev-parse", "--verify", "HEAD").stdout),
+            "origin_dirty": bool(baseline), "origin_status_sha256": hashlib.sha256(baseline).hexdigest(),
+        }
+        self._append(manifest, 0, "reserve", "worktree.reserved", manifest)
+        self._provision_reserved(manifest)
+        return self.show(assignment)
+
+    def _provision_reserved(self, manifest):
+        try:
+            self._provision(manifest)
+        except ValueError as exc:
+            raise ValueError(f"Worktree assignment {manifest['assignment']} was reserved. {exc}") from exc
 
     def create(
         self, path: Path, target: str | None, owned_paths: list[str], require_verification: bool = False,
@@ -498,31 +548,51 @@ class Worktrees:
             if reservation is not None and base != reservation[1]:
                 raise ValueError("The local target advanced before provisioning the planned assignment")
             assignment = reservation[0] if reservation else uuid.uuid4().hex
-            baseline = _tree_status(self.origin)
-            manifest = {
-                "version": version,
+            return self._reserve(assignment, path, target, base, owned, version,
                 **({"require_verification": True} if require_verification else {}),
                 **({"verification_profile": verification_profile} if verification_profile is not None else {}),
                 **({"reviewer_profile": reviewer_profile} if reviewer_profile is not None else {}),
                 **({"review_limits": review_limits} if review_limits is not None else {}),
                 **({"tower_id": tower_id} if tower_id is not None else {}),
-                "assignment": assignment,
-                "origin": str(self.origin),
-                "path": str(path),
-                "target": target,
-                "branch": _ASSIGNMENT_BRANCHES + assignment,
-                "base": base,
-                "owned_paths": owned,
-                "origin_head": _exact_oid(_git(self.origin, "rev-parse", "--verify", "HEAD").stdout),
-                "origin_dirty": bool(baseline),
-                "origin_status_sha256": hashlib.sha256(baseline).hexdigest(),
-            }
-            self._append(manifest, 0, "reserve", "worktree.reserved", manifest)
-            try:
-                self._provision(manifest)
-            except ValueError as exc:
-                raise ValueError(f"Worktree assignment {assignment} was reserved. {exc}") from exc
-            return self.show(assignment)
+            )
+
+    def recover_draft(self, path: Path, provenance: dict) -> dict:
+        """Provision a clean assignment from a verified, retained draft commit."""
+        if not _valid_recovered_draft(provenance) or path.is_symlink():
+            raise ValueError("Choose an unused worktree directory and a valid checked draft")
+        path = path.resolve()
+        source_id = provenance["assignment"]
+        assignment = uuid.uuid5(uuid.NAMESPACE_URL,
+                                f"wairu:recovered-worktree:{self.common}:{source_id}:{provenance['run']}:{path}").hex
+        with self.coordinator.claim():
+            source = self._events(source_id)[0]["body"]
+            policy = {key: source[key] for key in ("require_verification", "verification_profile", "reviewer_profile",
+                                                   "review_limits") if key in source}
+            if "verification_profile" not in policy or provenance["check"] not in {
+                check["name"] for check in policy["verification_profile"]["checks"]
+            }:
+                raise ValueError("The source verifier is not in the original assignment's pinned profile")
+            base = provenance["draft_commit"]
+            review_base = source.get("recovered_draft", {}).get("review_base", source["base"])
+            if provenance["review_base"] != review_base:
+                raise ValueError("The recovery review base differs from the original assignment")
+            with self.journal.transaction() as db:
+                exists = db.execute("SELECT 1 FROM streams WHERE id=?", (assignment,)).fetchone()
+            if exists:
+                events = self._events(assignment)
+                prior = events[0]["body"]
+                if prior.get("recovered_draft") != provenance or prior["path"] != str(path):
+                    raise ValueError("The existing recovered assignment differs from the requested draft")
+                if len(events) == 1:
+                    self._provision_reserved(prior)
+                return self.show(assignment)
+            self._check_destination(path)
+            target, target_head = self.target_branch(source["target"])
+            self._check_ancestry(source, review_base, target_head)
+            self._check_ancestry(source, source["base"], base)
+            self._changed_paths(source, review_base, base)
+            return self._reserve(assignment, path, target, base, source["owned_paths"], source["version"],
+                                 **policy, recovered_draft=provenance)
 
     def retry(self, assignment: str) -> dict[str, Any]:
         with self.coordinator.claim():
@@ -807,7 +877,8 @@ class Worktrees:
             raise ValueError("Target advanced. Rebase in the assignment and review against the new base")
 
     def _check_ancestry(self, manifest, base, head):
-        for ancestor, descendant in ((manifest["base"], base), (base, head)):
+        review_base = manifest.get("recovered_draft", {}).get("review_base", manifest["base"])
+        for ancestor, descendant in ((review_base, base), (base, head)):
             if _git(self.origin, "merge-base", "--is-ancestor", ancestor, descendant, allowed=(0, 1)).returncode:
                 raise ValueError("The assignment must descend from the current target and original base")
 

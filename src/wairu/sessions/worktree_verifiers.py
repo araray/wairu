@@ -287,10 +287,19 @@ def _profile_check(manifest, name):
 
 def pin_profile_draft_check(manager, binding, check, *, check_base=False):
     with manager.coordinator.claim(wait_seconds=10):
-        manager.check_worker_checkout(binding)
         manifest = manager._events(binding["assignment"])[0]["body"]
+        recovery = manifest.get("recovered_draft")
+        if check is None and recovery is None:
+            return None
+        manager.check_worker_checkout(binding)
         base = binding["base"]
-        if manager._ref(manifest["target"]) != base:
+        if recovery is not None:
+            if check is not None and check != recovery["check"]:
+                raise ValueError("A recovered writer must use the original draft check")
+            check, check_base = recovery["check"], True
+            _, target_head = manager.target_branch(manifest["target"])
+            manager._check_ancestry(manifest, recovery["review_base"], target_head)
+        elif manager._ref(manifest["target"]) != base:
             raise ValueError("A new checked writer requires an assignment at the current target commit")
         digest, _ = _profile_check(manifest, check)
     return {"assignment": binding["assignment"], "base": base, "head": base, "check": check,
@@ -337,4 +346,8 @@ def require_draft_verifier(db, journal, binding, pin):
         pin["assignment"], pin["base"], pin["base"], pin["head"], pin["profile_sha256"],
     ):
         raise ValueError("The worktree or pinned verifier check changed before launch")
+    if (recovery := manifest.get("recovered_draft")) and "checkpoint" not in binding and (
+        pin.get("check_base") is not True or (pin["check"], pin["base"]) != (recovery["check"], recovery["draft_commit"])
+    ):
+        raise ValueError("A recovered writer requires the original saved draft check")
     return check
