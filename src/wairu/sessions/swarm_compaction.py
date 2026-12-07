@@ -12,6 +12,7 @@ HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
 DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
+DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
 _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 
@@ -29,14 +30,16 @@ def _base_policy(settings):
         raise ValueError("rolling_reopen_text_reads requires a boolean and an enabled Swarm rolling threshold")
     if reopen:
         policy["rolling_reopen_text_reads"] = True
-    if "required_read_excerpt_bytes" in settings:
+    for setting, minimum in (("required_read_excerpt_bytes", 1), ("worktree_continuation_page_bytes", 0)):
+        if setting not in settings:
+            continue
         from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
-        limit = settings["required_read_excerpt_bytes"]
-        if (policy is None or policy["auto"] != "literal" or type(limit) is not int
-                or not 0 < limit <= MAX_HANDOFF_BYTES):
-            raise ValueError("required_read_excerpt_bytes needs literal Swarm compaction and a positive handoff byte limit")
-        policy["required_read_excerpt_bytes"] = limit
+        limit = settings[setting]
+        if policy is None or policy["auto"] != "literal" or type(limit) is not int or not minimum <= limit <= MAX_HANDOFF_BYTES:
+            raise ValueError(f"Invalid {setting} byte allowance for literal Swarm compaction")
+        if limit:
+            policy[setting] = limit
     if "rolling_tokenizer" in settings:
         tokenizer = settings["rolling_tokenizer"]
         if tokenizer not in ("local", "provider") or policy is None or not _ROLLING_WATERMARKS & policy.keys():
@@ -84,6 +87,7 @@ def default_worker_compaction_policy(client, *, worktree_follow=False):
     settings = {"auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS}
     if worktree_follow:
         settings["rolling_threshold_tokens"] = DEFAULT_WORKTREE_ROLLING_TOKENS
+        settings["worktree_continuation_page_bytes"] = DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
     return worker_compaction_policy(settings)
 
 

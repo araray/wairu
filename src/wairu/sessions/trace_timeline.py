@@ -994,6 +994,9 @@ def format_timeline_entry(entry):
                     lines.append(f"  {label.capitalize()} · {entry[field]} estimated {unit}")
         if "exact_read_pages" in entry:
             lines.append(f"  Exact numbered pages · {entry['exact_read_pages']}")
+        if "numbered_read_excerpts" in entry:
+            lines.append(f"  Numbered excerpts · {entry['numbered_read_excerpts']} · "
+                         f"{entry.get('read_evidence_bytes', 0):,} B total source evidence")
         if "saved_text_read_count" in entry:
             lines.append(f"  Saved text reads · {entry['saved_text_read_count']}")
     if ranges := entry.get("source_ranges"):

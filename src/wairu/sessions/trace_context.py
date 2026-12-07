@@ -85,6 +85,7 @@ def context_pressure_fields(body):
         **{key: value for key in ("outcome", "summary_outcome")
            if isinstance(value := body.get(key), str) and value in _PRESSURE_OUTCOMES},
         **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens", "exact_read_pages",
+                                  "numbered_read_excerpts", "read_evidence_bytes",
                                   "before_bytes", "after_bytes", "watermark_bytes", "tokenizer_window", "required_read_rows")
            if _count(value := body.get(key))},
         **({"saved_text_read_count": len(reads)} if isinstance(reads := body.get("saved_text_reads"), list) else {}),

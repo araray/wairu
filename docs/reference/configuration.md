@@ -194,6 +194,7 @@ instructions and each model attempt keeps the receipt digest.
 | `[wairu.interactive]` | Terminal: full-screen client, backend, theme, recording, trace capture. |
 | `[wairu.protocol]` | Lite tool loop: rounds, output limits, streaming, checks and checkpoints, questions, feedback offload. |
 | `[wairu.compaction]` | Headless history compaction watermarks (`headless_threshold_tokens`, `headless_threshold_bytes`, `keep_recent`). |
+| `[wairu.swarm_compaction]` | Swarm history watermarks and the opening numbered source allowance for managed worktree continuations. |
 | `[wairu.context]` | Prompt bounding for the Lite loop. |
 | `[wairu.autonomous]`, `[wairu.darwin]`, `[wairu.solver]` | Fly and engine behavior, Darwin headless limits. |
 | `[wairu.council]`, `[wairu.coordination]` | Council generation policy; limits for the in-chat Council tool. |
@@ -205,6 +206,16 @@ instructions and each model attempt keeps the receipt digest.
 | `[wairu.mcp.servers.NAME]`, `[wairu.mcp.serve]` | MCP client servers and server exposure. |
 | `[wairu.daemon]`, `[wairu.transcript]` | Daemon paths, transcript export. |
 | `[llmcore.*]` | Passed to llmcore: providers, storage, embeddings, agents. |
+
+For the built-in direct managed worktree follow-up policy, Wairu allows
+8,192 UTF-8 bytes of numbered source in the opening history handoff. When
+a saved check identifies a failing line, Wairu prioritizes exact saved
+rows near that line. Larger pages retain a revision-checked reread
+pointer. Set `worktree_continuation_page_bytes` in an explicit literal
+`[wairu.swarm_compaction]` policy to choose a different allowance.
+An explicit policy with the setting omitted or set to `0` retains the
+full-page behavior. `wairu swarm timeline` shows the full-page and
+excerpt counts and the serialized numbered-source bytes in the cut.
 
 ## Environment variables
 

@@ -164,6 +164,7 @@ def _review_state(db, turn, *, admission=None):
 
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
+                     worktree_read_excerpts=None, bounded_worktree_evidence=False,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
                      required_check=None, alias_repeated_user_text=False, omit_tool_roles=False,
                      archived_notes=(), exact_tool_feedback=frozenset(), required_read_excerpts=None):
@@ -175,6 +176,9 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         lines.append(WORKER_EVIDENCE)
     if worktree_read_pages:
         lines.append(WORKTREE_PAGE_NOTICE)
+    if worktree_read_excerpts:
+        lines.append("numbered_excerpt gives exact saved rows near the verifier location. "
+                     "Its read_again fields reopen the original range at the saved revision.")
     if required_read_excerpts:
         lines.append("required_read_excerpts quotes confirmed source rows from the operator's required ranges. "
                      "The revision, columns and read_receipt identify the original observation.")
@@ -234,7 +238,9 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                             calls_in_group = {call["id"]: call["name"] for call in quote["calls"]}
             elif message.role == "tool" and (call_id := message.tool_call_id or message.metadata.get("tool_call_id")):
                 quote["result_for"] = call_id
-                if calls_in_group.pop(call_id, None) == "read_file_lines" and len(content) > head_chars + tail_chars:
+                if calls_in_group.pop(call_id, None) == "read_file_lines" and (
+                    bounded_worktree_evidence or len(content) > head_chars + tail_chars
+                ):
                     read_page = line_page_handoff(content)
             else:
                 calls_in_group = {}
@@ -245,6 +251,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             quote["read_again"] = (read_page or line_page_handoff(content))["read_again"]
         elif worktree_read_pages and message.id in worktree_read_pages:
             quote["numbered_read"] = worktree_read_pages[message.id]
+        elif worktree_read_excerpts and message.id in worktree_read_excerpts:
+            quote["numbered_excerpt"] = worktree_read_excerpts[message.id]
         elif required_read_excerpts and message.id in required_read_excerpts:
             quote["required_read_excerpts"] = required_read_excerpts[message.id]
         elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
@@ -807,6 +815,7 @@ async def _model_proposal(
 
 async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
                             compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False,
+                            worktree_read_excerpts=None, bounded_worktree_evidence=False,
                             required_read_excerpts=None, archive_worker_history=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
@@ -823,6 +832,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
         literal, excerpts = await asyncio.to_thread(
             _bounded_literal_extract, covered, budget, worker_evidence=worker_evidence,
             worktree_read_pages=worktree_read_pages, coalesce_worktree_history=coalesce_worktree_history,
+            worktree_read_excerpts=worktree_read_excerpts, bounded_worktree_evidence=bounded_worktree_evidence,
             required_read_excerpts=required_read_excerpts, **excerpt_limits,
         )
     except HandoffSizeExceeded:
@@ -834,8 +844,10 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
             _archive_extract, covered, budget, worker_evidence=worker_evidence,
             worktree_read_pages={source: page for source, page in (worktree_read_pages or {}).items()
                                  if source not in (required_read_excerpts or {})},
+            worktree_read_excerpts=worktree_read_excerpts, bounded_worktree_evidence=bounded_worktree_evidence,
             alias_repeated_user_text=coalesce_worktree_history,
-            required_read_excerpts=required_read_excerpts, exact_tool_feedback=frozenset(required_read_excerpts or ()),
+            required_read_excerpts=required_read_excerpts,
+            exact_tool_feedback=frozenset(required_read_excerpts or ()) | frozenset(worktree_read_excerpts or ()),
             archive_notice=WORKTREE_ARCHIVE_NOTICE,
             **excerpt_limits,
         )

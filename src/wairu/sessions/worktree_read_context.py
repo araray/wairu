@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from wairu.plugins.line_reader import line_page_handoff
 from wairu.plugins.patch_files import PATCH_FILES
+from wairu.sessions.handoff_summary import json_line
 
 COALESCED_WORKTREE_HISTORY = 2
+_PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
+_NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
 
 
 def _native_results(messages):
@@ -94,3 +98,85 @@ def coalesce_worktree_read_pages(pages):
         if broader_page["lines"][relative:relative + len(rows)] == rows:
             covered_by[source] = broader_source
     return {source: page for source, page in pages.items() if source not in covered_by}, covered_by
+
+
+def _diagnostic_locations(prompt):
+    # The original verifier can run in a disposable checkout. Its path can
+    # prioritize already saved rows, but never grants a file read.
+    marker, _, footer = prompt.rpartition("\n")
+    if not marker.endswith(("Wairu reruns the selected check after edits.",
+                            "Use these observations to diagnose the failed check.")):
+        return []
+    evidence = _object(footer)
+    diagnostics = evidence.get("diagnostics", evidence)
+    if not isinstance(diagnostics, dict) or diagnostics.get("state") != "failed":
+        return []
+    text = "\n".join(str(diagnostics.get(key, "")) for key in ("stderr", "stdout"))
+    return [(path.strip(), int(line))
+            for pattern in (_PYTHON_LOCATION, _NUMBERED_LOCATION) for path, line in pattern.findall(text)]
+
+
+def _focus_line(checkout, page, diagnostics):
+    relative = Path(page["path"]).relative_to(checkout.root).as_posix()
+    first, rows = page["offset"], page["lines"]
+    return next((
+        line for path, line in diagnostics if first <= line < first + len(rows)
+        and (path == relative or path.endswith("/" + relative))
+    ), None)
+
+
+def _quote_bytes(field, payload):
+    return len(json_line({field: payload}).encode())
+
+
+def _focused_excerpt(page, focus, limit):
+    coordinates = line_page_handoff(json.dumps(page))["read_again"]
+    rows = page["lines"]
+    center = focus - page["offset"]
+    retained = None
+    low, high = 1, len(rows)
+    while low <= high:
+        size = (low + high) // 2
+        first = min(max(0, center - (size - 1) // 2), len(rows) - size)
+        excerpt = {
+            "path": page["path"], "revision": page["revision"], "offset": page["offset"] + first,
+            "column_offset": page.get("column_offset", 0) if first == 0 else 0,
+            "lines": rows[first:first + size], "read_again": coordinates,
+        }
+        if _quote_bytes("numbered_excerpt", excerpt) <= limit:
+            retained = excerpt
+            low = size + 1
+        else:
+            high = size - 1
+    return retained
+
+
+def bounded_worktree_read_pages(checkout, pages, prompt, limit):
+    """Fit complete reads and diagnostic-centered slices under one UTF-8 allowance."""
+    diagnostics = _diagnostic_locations(prompt)
+    ranked = []
+    seen_focus = set()
+    for source, page in reversed(tuple(pages.items())):
+        focus = _focus_line(checkout, page, diagnostics)
+        location = page["path"], page["revision"], focus
+        if focus is not None:
+            if location in seen_focus:
+                continue
+            seen_focus.add(location)
+        ranked.append((source, page, focus))
+    ranked.sort(key=lambda item: item[2] is None)
+    full, excerpts = {}, {}
+    remaining = limit
+    focus_count = sum(focus is not None for _, _, focus in ranked)
+    for source, page, focus in ranked:
+        allowance = remaining // focus_count if focus is not None else remaining
+        if focus is not None:
+            focus_count -= 1
+        size = _quote_bytes("numbered_read", page)
+        if size <= allowance:
+            full[source] = page
+            remaining -= size
+        elif focus is not None and (excerpt := _focused_excerpt(page, focus, allowance)):
+            excerpts[source] = excerpt
+            remaining -= _quote_bytes("numbered_excerpt", excerpt)
+    return full, excerpts, limit - remaining
