@@ -57,14 +57,17 @@ main()
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
                                                ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory"),
-                                               ("effect.started", "sourced"), ("seat.returned", "sourced")])
+                                               ("effect.started", "sourced"), ("seat.returned", "sourced"),
+                                               ("seat.returned", "sourced-tight")])
 def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch, boundary, mode):
     memory = mode == "owner-memory"
     memory_withdrawn = boundary == "memory.withdraw"
     cut_at_seat_return = boundary in {"seat.returned", "memory.withdraw"}
     explore = mode != "decision"
-    sourced = mode == "sourced"
+    tight = mode == "sourced-tight"
+    sourced = mode == "sourced" or tight
     partial_sources = sourced and cut_at_seat_return
+    legacy = sourced and not cut_at_seat_return
     if memory:
         pytest.importorskip("semantiscan.memory.persona")
     deliverables = ["Failure mode", "Verification"]
@@ -95,6 +98,14 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     assert {f["seat"] for f in findings} == {"analyst", "reviewer"}
                     assert all(f["brief_quote"] == "storage format" for f in findings)
                     if sourced:
+                        assert ("finding_coverage" in report) is not legacy
+                        if tight:
+                            assert len(findings) == 2 and all(f["deliverable"] == "Verification" for f in findings)
+                            assert report["finding_coverage"] == {
+                                "verified_citations_returned": 2, "verified_citations_omitted": 0,
+                                "cited_ranges_returned": 2, "cited_ranges_omitted": 0,
+                                "uncited_findings_returned": 0, "uncited_findings_omitted": 1,
+                            }
                         assert {f["source_citation"]["file_line"] for f in findings} == {1, 2}
                         scope = report["source_coverage"]
                         assert scope["basis"] == "selected_git_ranges" and scope["final_round"] == 2
@@ -157,7 +168,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 return json.dumps({"findings": {name: {"finding": statement,
                                                        "uncertainty": "Disk guarantees vary.", "objection": "More dependencies.",
                                                        "verification": "Test recovery.", "brief_quote": "storage format",
-                                                       **citation}
+                                                       **({"source_citation": None}
+                                                          if tight and name == "Failure mode" else citation)}
                                                 for name in deliverables}})
             return json.dumps({"choice": "SQLite", "rationale": "Stable transactional writes.",
                                "strongest_objection": "More dependencies.", "verification": "Test recovery."})
@@ -191,6 +203,10 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
         }))
         sources = 'council_tool_citations=["analyst=recovery.txt:1-1","reviewer=recovery.txt:2-2"]\n' if sourced else ""
+        if tight:
+            sources += "council_tool_max_findings=2\n"
+        if legacy:
+            sources += 'council_tool_source_projection="source-coverage-v1"\n'
         with config.open("a") as profile:
             profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                           '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
@@ -285,6 +301,14 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             source.write_text("Moved HEAD and replaced both source lines.\n")
             fixture.git(project, "commit", "-qam", "replace recovery invariants")
             assert turn.opened["private_council_scope"]["launch"]["source_packet"]["commit"] == commit
+        if tight:
+            assert turn.opened["private_council_scope"]["source_projection"] == "source-coverage-v2"
+            config.write_text(config.read_text().replace(
+                "council_tool_max_findings=2\n", 'council_tool_max_findings=1\ncouncil_tool_source_projection="source-coverage-v1"\n',
+            ))
+        if legacy:
+            assert turn.opened["private_council_scope"]["source_projection"] == "source-coverage-v1"
+            config.write_text(config.read_text().replace('source-coverage-v1', 'source-coverage-v2'))
         if memory:
             with journal.transaction(write=True) as db:
                 owner_participant_memory(db, str(project), space).change(
@@ -311,10 +335,18 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             ]
             exported = invoke(cli, [*flags[:2], "council", "memo", child, "--format", "json"])
             assert exported["source"]["id"] == child
-            assert [len(row["role_findings"]) for row in exported["rounds"]] == [2 if memory_withdrawn else 4, 2 if partial_sources else 4]
+            assert [len(row["role_findings"]) for row in exported["rounds"]] == [
+                2 if memory_withdrawn or tight else 4, 2 if partial_sources else 4,
+            ]
             if sourced:
-                assert all(finding["source_citation"]["commit"] == commit
-                           for row in exported["rounds"] for finding in row["role_findings"])
+                if tight:
+                    assert any(finding["source_citation"] is None for row in exported["rounds"]
+                               for finding in row["role_findings"])
+                else:
+                    assert all(finding.get("source_citation") is not None for row in exported["rounds"]
+                               for finding in row["role_findings"])
+                assert all(citation["commit"] == commit for row in exported["rounds"] for finding in row["role_findings"]
+                           if (citation := finding["source_citation"]) is not None)
             if memory:
                 assert (affected in json.dumps(exported["rounds"][0])) is not memory_withdrawn
                 assert revised in json.dumps(exported["rounds"][1])

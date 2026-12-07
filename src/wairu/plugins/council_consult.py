@@ -15,7 +15,7 @@ from uuid import uuid4
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.council_consultation import (
     CONSULTATION_SCHEMA,
-    SOURCE_COVERAGE_PROJECTION,
+    SOURCE_COVERAGE_PROJECTIONS,
     bounded_findings,
     consultation_contract,
     consultation_round,
@@ -69,7 +69,7 @@ class CouncilConsultAdmission:
                                                or not _DIGEST.fullmatch(self.source_sha256)):
             raise ValueError("Committed sources need a valid private consultation grant.")
         if self.source_projection is not None and (
-            self.source_projection != SOURCE_COVERAGE_PROJECTION or self.source_sha256 is None
+            self.source_projection not in SOURCE_COVERAGE_PROJECTIONS or self.source_sha256 is None
         ):
             raise ValueError("Invalid private Council source projection.")
         for value, minimum in (
@@ -342,7 +342,9 @@ def _consultation_result(report: dict, options: tuple[str, ...], admission: Coun
         projection = {"council_id": council_id, "mode": admission.mode, "status": status,
                       "deliverables": list(options)}
         if admission.source_projection:
-            return projection | consultation_source_coverage(seats, report["rounds"], contract, source_packet)
+            return projection | consultation_source_coverage(
+                seats, report["rounds"], contract, source_packet, projection=admission.source_projection,
+            )
         return {**projection, "role_findings": bounded_findings(seats, contract, source_packet=source_packet),
                 "seat_outcomes": [{"seat": redact_known_secrets(row["seat"]), "status": row["status"]} for row in seats]}
     recommendation = report.get("recommendation")

@@ -5776,6 +5776,12 @@ different outcomes. When the final round has no verified citation for
 a seat and deliverable, Wairu can include that seat's most recent cited
 finding, labeled with its original round. The existing
 `council_tool_max_findings` limit applies to the combined result.
+New grants fill that allowance with verified citations to distinct
+ranges first, then other cited findings, then uncited findings. The
+parent result counts citations, ranges and uncited findings that fit or
+were omitted. Set `council_tool_source_projection = "source-coverage-v1"`
+to select seat order first for a new grant. A resumed turn uses the
+projection and limit saved with its original grant.
 
 `wairu council memo ID` exports the private findings by round. The existing
 admission limits control deliverable count, field size and how many findings

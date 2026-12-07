@@ -4,6 +4,7 @@ import pytest
 
 from wairu.sessions.council import Seat, _seat_generation
 from wairu.sessions.council_consultation import (
+    SOURCE_COVERAGE_V1,
     bounded_findings,
     consultation_contract,
     consultation_source_coverage,
@@ -83,8 +84,40 @@ def test_consultation_preserves_earlier_citations_without_overstating_final_deli
         ("Analyst", "unconfirmed", 1), ("Verifier", "returned", 2), ("Observer", "no_grant", None),
     ]
     assert result["source_coverage"]["ranges"][1] == {"range_id": 2, "path": "recover.txt", "start": 6, "end": 11}
+    reverse = [final[1], final[0], final[2]]
+    constrained = consultation_source_coverage(reverse, [rounds[0], {"seats": reverse}], contract | {"max_findings": 1}, packet)
+    [selected] = constrained["role_findings"]
+    assert (selected["seat"], selected["round"], selected["evidence_status"]) == ("Analyst", 1, "verified_citation")
+    assert constrained["finding_coverage"] == {
+        "verified_citations_returned": 1, "verified_citations_omitted": 0,
+        "cited_ranges_returned": 1, "cited_ranges_omitted": 0,
+        "uncited_findings_returned": 0, "uncited_findings_omitted": 1,
+    }
+    legacy = consultation_source_coverage(
+        reverse, [rounds[0], {"seats": reverse}], contract | {"max_findings": 1}, packet,
+        projection=SOURCE_COVERAGE_V1,
+    )
+    [selected] = legacy["role_findings"]
+    assert (selected["seat"], selected["round"], selected["evidence_status"]) == ("Verifier", 2, "uncited")
+    assert "finding_coverage" not in legacy
     assert not consultation_source_coverage(final, rounds, contract | {"max_findings": 0}, packet)["role_findings"]
     assert not consultation_source_coverage([], rounds[:1], contract, packet)["role_findings"]
+
+    second_finding = parse_findings(
+        {"findings": {"Check": {**value, "source_citation": {"entry_id": second_id, "line": 1}}}},
+        contract, question, {second_id: second},
+    )
+    shared_packet = {**packet, "seats": {**packet["seats"], "Auditor": [first_id]}}
+    candidates = [
+        {"seat": "Analyst", "status": "consulted", "findings": cited},
+        {"seat": "Auditor", "status": "consulted", "findings": cited},
+        {"seat": "Verifier", "status": "consulted", "findings": second_finding},
+    ]
+    diverse = consultation_source_coverage(candidates, [{"seats": candidates}], contract, shared_packet)
+    assert [(row["seat"], row["source_citation"]["range_id"]) for row in diverse["role_findings"]] == [
+        ("Analyst", 1), ("Verifier", 2),
+    ]
+    assert diverse["finding_coverage"]["verified_citations_omitted"] == 1
 
 
 @pytest.mark.parametrize(("workspace_limit", "answer", "thinking"), [(None, 1500, 800), (1700, 1500, 200),

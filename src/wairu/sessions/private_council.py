@@ -14,7 +14,11 @@ from wairu.plugins.council_consult import (
     _consultation_result,
     _parse_arguments,
 )
-from wairu.sessions.council_consultation import SOURCE_COVERAGE_PROJECTION, require_consultation_packet
+from wairu.sessions.council_consultation import (
+    SOURCE_COVERAGE_PROJECTION,
+    SOURCE_COVERAGE_PROJECTIONS,
+    require_consultation_packet,
+)
 from wairu.sessions.journal import contract_digest
 
 
@@ -26,6 +30,9 @@ def private_council_limits(config, preset):
     from wairu.config import load_default_config
 
     limits = {**load_default_config()["wairu"]["coordination"], **config}
+    projection = limits.setdefault("council_tool_source_projection", SOURCE_COVERAGE_PROJECTION)
+    if projection not in SOURCE_COVERAGE_PROJECTIONS:
+        raise ValueError("Invalid private Council source projection")
     for key in ("council_tool_calls", "council_tool_ttl_seconds", "council_tool_requests_per_call", "council_tool_seat_seconds"):
         if type(limits[key]) is not int or limits[key] < 1:
             raise ValueError("Private Council limits must be positive integers.")
@@ -84,7 +91,7 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         mode=limits["council_tool_mode"],
         owner_memory=bool(preset.get("seat_memory")),
         source_sha256=source_packet["sha256"] if source_packet else None,
-        source_projection=SOURCE_COVERAGE_PROJECTION if source_packet and not preset.get("seat_memory") else None,
+        source_projection=limits["council_tool_source_projection"] if source_packet and not preset.get("seat_memory") else None,
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     if source_packet is not None:

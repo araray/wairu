@@ -1,13 +1,15 @@
 """Typed findings for a Council that is gathering advice."""
 
 import re
-from itertools import islice, zip_longest
+from itertools import chain, islice, zip_longest
 
 from wairu.sessions.session_redaction import redact_known_secrets
 
 CONSULTATION_SPELL = "wairu/council/explore"
 CONSULTATION_SCHEMA = "wairu.council.consultation.v1"
-SOURCE_COVERAGE_PROJECTION = "source-coverage-v1"
+SOURCE_COVERAGE_V1 = "source-coverage-v1"
+SOURCE_COVERAGE_PROJECTION = "source-coverage-v2"
+SOURCE_COVERAGE_PROJECTIONS = (SOURCE_COVERAGE_V1, SOURCE_COVERAGE_PROJECTION)
 EXPLANATIONS = ("finding", "uncertainty", "objection", "verification")
 SOURCE_FINDING_INSTRUCTIONS = (
     "For this consultation add a sixth field, source_citation, to every finding. If a listed source in "
@@ -157,14 +159,20 @@ def consultation_round(question: str, contract: dict, seats: list[dict]) -> dict
             "seats": seats, "status": status}
 
 
-def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, source_packet=None) -> list[dict]:
-    """Project findings with seat attribution, giving each seat a slot before the next item."""
+def _interleave_findings(seats):
     grouped = [[{"seat": row["seat"], **finding} for finding in row["findings"]]
                for row in seats if row["status"] == "consulted"]
-    selected = islice((finding for group in zip_longest(*grouped) for finding in group if finding is not None),
-                      contract["max_findings"])
-    findings = [{key: redact_known_secrets(value) if isinstance(value, str) else value
-                 for key, value in finding.items()} for finding in selected] if redact else list(selected)
+    return (finding for group in zip_longest(*grouped) for finding in group if finding is not None)
+
+
+def _redact_finding(finding):
+    return {key: redact_known_secrets(value) if isinstance(value, str) else value for key, value in finding.items()}
+
+
+def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, source_packet=None) -> list[dict]:
+    """Project findings with seat attribution, giving each seat a slot before the next item."""
+    selected = islice(_interleave_findings(seats), contract["max_findings"])
+    findings = [_redact_finding(finding) for finding in selected] if redact else list(selected)
     if source_packet:
         for finding in findings:
             if citation := finding.get("source_citation"):
@@ -176,7 +184,33 @@ def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, 
     return findings
 
 
-def consultation_source_coverage(seats, rounds, contract, packet):
+def _evidence_first_findings(seats, limit):
+    first_by_range = {}
+    repeated_ranges = []
+    hypotheses = []
+    for finding in _interleave_findings(seats):
+        if citation := finding.get("source_citation"):
+            entry = citation["entry_id"]
+            if entry in first_by_range:
+                repeated_ranges.append(finding)
+            else:
+                first_by_range[entry] = finding
+        else:
+            hypotheses.append(finding)
+    selected = list(islice(chain(first_by_range.values(), repeated_ranges, hypotheses), limit))
+    citations_returned = min(len(first_by_range) + len(repeated_ranges), len(selected))
+    hypotheses_returned = len(selected) - citations_returned
+    return [_redact_finding(finding) for finding in selected], {
+        "verified_citations_returned": citations_returned,
+        "verified_citations_omitted": len(first_by_range) + len(repeated_ranges) - citations_returned,
+        "cited_ranges_returned": min(len(first_by_range), citations_returned),
+        "cited_ranges_omitted": max(0, len(first_by_range) - citations_returned),
+        "uncited_findings_returned": hypotheses_returned,
+        "uncited_findings_omitted": len(hypotheses) - hypotheses_returned,
+    }
+
+
+def consultation_source_coverage(seats, rounds, contract, packet, *, projection=SOURCE_COVERAGE_PROJECTION):
     """Project a bounded memo with attribution and the limits of the inspected evidence."""
     final_round = len(rounds) if seats else None
     final_by_seat = {row["seat"]: row for row in seats}
@@ -210,8 +244,15 @@ def consultation_source_coverage(seats, rounds, contract, packet):
         if current or prior:
             presentation.append({"seat": seat, "status": "consulted", "findings": [*current, *prior]})
 
-    findings = bounded_findings(presentation, contract)
-    findings.sort(key=lambda finding: finding.get("source_citation") is None)
+    if projection == SOURCE_COVERAGE_V1:
+        findings = bounded_findings(presentation, contract)
+        findings.sort(key=lambda finding: finding.get("source_citation") is None)
+        selection = {}
+    elif projection == SOURCE_COVERAGE_PROJECTION:
+        findings, coverage = _evidence_first_findings(presentation, contract["max_findings"])
+        selection = {"finding_coverage": coverage}
+    else:
+        raise ValueError("Unknown private Council source projection")
     for finding in findings:
         citation = finding.get("source_citation")
         finding["evidence_status"] = "verified_citation" if citation else "uncited"
@@ -225,6 +266,7 @@ def consultation_source_coverage(seats, rounds, contract, packet):
     return {
         "role_findings": findings,
         "seat_outcomes": outcomes,
+        **selection,
         "source_coverage": {
             "basis": "selected_git_ranges",
             "commit": packet["commit"],
