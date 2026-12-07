@@ -7,7 +7,8 @@ import logging
 import random
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from sqlite3 import Connection, OperationalError
 from threading import Lock
@@ -40,6 +41,16 @@ RECOVERY_SECONDS = 180
 SHRINK_INTERVAL = 2
 POLL_SECONDS = 0.15
 logger = logging.getLogger(__name__)
+_wait_observer: ContextVar[Callable[[str, str, str], None] | None] = ContextVar("route_wait_observer", default=None)
+
+
+@contextmanager
+def observe_schedule_wait(observer: Callable[[str, str, str], None] | None):
+    token = _wait_observer.set(observer)
+    try:
+        yield
+    finally:
+        _wait_observer.reset(token)
 
 
 class ScheduleDeadline(ValueError):
@@ -598,6 +609,8 @@ class MemberSchedule:
         token = uuid.uuid4().hex
         state, hint = "failed", None
         share_cooldown = True
+        observer = _wait_observer.get()
+        waiting = False
         self.ended_before_admission = False
         try:
             while True:
@@ -607,7 +620,13 @@ class MemberSchedule:
                         "Route cannot admit another call before the swarm deadline"
                     )
                 if delay == 0:
+                    if waiting:
+                        waiting = False
+                        observer(provider, model, "admitted")
                     break
+                if observer is not None and not waiting:
+                    observer(provider, model, "queued")
+                    waiting = True
                 await asyncio.sleep(delay)
                 if delay <= POLL_SECONDS:
                     while await asyncio.to_thread(self.scheduler.waits_in_generation, token, self, provider, model):
@@ -632,6 +651,8 @@ class MemberSchedule:
                 share_cooldown = getattr(provider_error, "rate_limit_scope", None) != "route"
             raise
         finally:
+            if waiting:
+                observer(provider, model, "ended")
             try:
                 self.ended_before_admission = await _write(
                     self.scheduler.journal, self.scheduler.finish, token, state, hint,

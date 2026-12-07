@@ -409,11 +409,18 @@ async def test_native_recorded_schedule_opens_the_adapter_only_after_consumption
     assert actions == ["admit", "sdk open", "sdk close", "release"]
 
 
-def test_headless_reports_reasoning_progress_and_payload_age_without_text(tmp_path):
+@pytest.mark.parametrize("capacity", ["route", "account"])
+def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, capacity):
+    from llmcore.api import LLMCore
     from llmcore.routing.context_manifest import AttemptContextPolicy
 
-    if not hasattr(AttemptContextPolicy, "stream_activity_observer"):
-        pytest.skip("requires native stream activity")
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    if not hasattr(AttemptContextPolicy, "stream_activity_observer") or not getattr(
+        LLMCore, "supports_scheduled_recorded_streams", False,
+    ):
+        pytest.skip("requires scheduled native stream activity")
     release = threading.Event()
     private = "Retain no reasoning text from this fixture."
 
@@ -441,13 +448,39 @@ def test_headless_reports_reasoning_progress_and_payload_age_without_text(tmp_pa
         return [row for line in capture.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")
                 if (row := json.loads(line))["type"] == "model.progress"]
 
-    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", settings="stream_tools=true\n", respond=respond) as harness:
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    scheduler = RouteScheduler(journal, workspace)
+    holder = JournalWriter(journal, workspace, "peer", "swarm")
+    with (
+        guarded_coding(tmp_path, "deepseek", "deepseek-chat", settings="stream_tools=true\n", respond=respond) as harness,
+        holder.claim(),
+    ):
+        if capacity == "account":
+            scheduler.set_capacity("team", 1, ["deepseek", "peer-alias"], account=True)
+            holder_route = "peer-alias", "peer-model"
+        else:
+            scheduler.set_route_limit("deepseek", "deepseek-chat", 1)
+            holder_route = "deepseek", "deepseek-chat"
+        scheduler.start_generation(holder.id, 1)
+        ticket = scheduler.bind(holder.id, 1, 1, time.time() + 30)
+        assert scheduler.poll("occupied", ticket, *holder_route) == 0
         with capture.open("wb") as output, subprocess.Popen(
             [*harness.exe, "--engine", "lite", "--record-turn", "--max-tool-rounds", "0",
              "--output-format", "jsonl", "-p", "Return an answer."],
             cwd=tmp_path, env=harness.env, stdout=output, stderr=subprocess.PIPE,
         ) as process:
             try:
+                deadline = time.monotonic() + 15
+                while len(queued := [row for row in progress_rows() if row.get("activity") == "waiting_for_route"]) < 2:
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+                earlier, waiting = queued[:2]
+                assert waiting["route_wait"]["state"] == "queued"
+                assert (waiting["route_wait"]["instance"], waiting["route_wait"]["model"]) == ("deepseek", "deepseek-chat")
+                assert waiting["route_wait"]["wait_ms"] > earlier["route_wait"]["wait_ms"]
+                assert "status_code" not in waiting and "since_payload_ms" not in waiting and harness.calls == []
+                scheduler.finish("occupied", "completed")
                 deadline = time.monotonic() + 15
                 while len(reasoning := [row for row in progress_rows() if row.get("activity") == "reasoning"]) < 2:
                     assert process.poll() is None and time.monotonic() < deadline
@@ -457,6 +490,9 @@ def test_headless_reports_reasoning_progress_and_payload_age_without_text(tmp_pa
                 assert first["status_code"] == later["status_code"] == 200
                 assert first["stream_activity"]["reasoning_chunks"] == later["stream_activity"]["reasoning_chunks"] == 1
                 assert "first_visible_ms" not in later and later["since_payload_ms"] > first["since_payload_ms"]
+                assert first["route_wait"] == later["route_wait"]
+                assert first["route_wait"]["state"] == "admitted"
+                assert first["route_wait"]["wait_ms"] >= waiting["route_wait"]["wait_ms"]
                 release.set()
                 assert process.wait(timeout=15) == 0, process.stderr.read()
             finally:

@@ -31,6 +31,7 @@ from wairu.sessions.recorded_http import (
     valid_wire_transfers,
     wire_transfers,
 )
+from wairu.sessions.swarm_scheduling import observe_schedule_wait
 from wairu.sessions.trace_context import (
     _SOURCE_LABELS,
     context_packing_fields,
@@ -515,7 +516,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     token = _active.set(observation)
     failure = None
     try:
-        yield observation
+        with observe_schedule_wait(getattr(activity, "route_wait", None)):
+            yield observation
     except Exception as exc:
         try:
             failure = provider_failure_metadata(exc)

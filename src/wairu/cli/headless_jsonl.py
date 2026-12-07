@@ -115,6 +115,8 @@ class _ModelProgress:
         self.fields = {}
         self.first_visible_ms = None
         self.last_payload_ns = None
+        self.route_wait_fields = None
+        self.route_wait_started_ns = None
         self.sampled = False
         self.timer = asyncio.get_running_loop().call_later(1, self._tick)
 
@@ -134,6 +136,15 @@ class _ModelProgress:
     def first_visible(self, elapsed_ns):
         self.first_visible_ms = elapsed_ns // 1_000_000
 
+    def route_wait(self, instance, model, state):
+        now = time.monotonic_ns()
+        if state == "queued":
+            self.route_wait_started_ns = now
+        self.route_wait_fields = {
+            "state": state, "instance": instance, "model": model,
+            "wait_ms": (now - self.route_wait_started_ns) // 1_000_000,
+        }
+
     def _sample(self, state):
         now = time.monotonic_ns()
         fields = dict(self.fields)
@@ -141,8 +152,15 @@ class _ModelProgress:
             fields["first_visible_ms"] = self.first_visible_ms
         if self.last_payload_ns is not None:
             fields["since_payload_ms"] = (now - self.last_payload_ns) // 1_000_000
+        activity = live_model_activity(fields, visible_text=self.first_visible_ms is not None)
+        if self.route_wait_fields is not None:
+            fields["route_wait"] = self.route_wait_fields
+            if self.route_wait_fields["state"] == "queued":
+                activity = "waiting_for_route"
+                fields["route_wait"] = {**self.route_wait_fields,
+                                        "wait_ms": (now - self.route_wait_started_ns) // 1_000_000}
         self.emit(state=state, elapsed_ms=(now - self.started_ns) // 1_000_000,
-                  activity=live_model_activity(fields, visible_text=self.first_visible_ms is not None), **fields)
+                  activity=activity, **fields)
 
     def _tick(self):
         self.sampled = True
