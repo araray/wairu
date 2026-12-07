@@ -1079,7 +1079,9 @@ class REPLSession:
                     if participant_guidance is not None:
                         reply_ids = ("--live" if "live" in participant_guidance else
                                      ",".join(row["request_id"] for row in participant_guidance["replies"]))
-                        source_flag = "--with-sources " if "sources" in participant_guidance else ""
+                        with_sources = ("sources" in participant_guidance or
+                                        participant_guidance.get("live", {}).get("with_sources"))
+                        source_flag = "--with-sources " if with_sources else ""
                         message = f"/participants use {source_flag}{reply_ids} {message}"
                     if self.can_edit_terminal_draft:
                         self._next_prompt_draft = message
@@ -2205,6 +2207,8 @@ class REPLSession:
                 label = f"Participant advice from {names}" if names else "Live participant advice enabled"
                 if "sources" in participant_guidance:
                     label += " · committed sources attached"
+                elif participant_guidance.get("live", {}).get("with_sources"):
+                    label += " · committed sources enabled"
                 self._recorded_notice(f"{label} · read-only workspace review")
             tracked, self._tracked_context = self._tracked_context, None
             if tracked is not None and not tracked.matches(

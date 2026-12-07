@@ -6413,14 +6413,20 @@ turn is active.
 
 ```text
 /participants use --live Check whether we can roll this migration back.
+/participants use --live --with-sources Check the rollback advice against the committed migration.
 /participants deliver REPLY_ID
 @auditor --deliver What compatibility check should the assistant run?
+/participants discuss --deliver @maintainer,@verifier 1 --cite tests/test_recovery.py:80-110 -- What should the assistant check?
 ```
 
 Wairu includes queued replies at the next model request boundary. A fresh
 persona reply that finishes after the review closes remains in
 `/participants history`. The receipt limit also bounds the number of
 additional model requests for advice arriving near the end of the review.
+Open the live review with `--with-sources` to receive the original
+committed excerpts when a delivered reply cites them. Multiple replies
+can share one packet, and the excerpts count against the review's byte
+allowance. Turn status shows the exact commit and reply links.
 
 #### Run a discussion between invited personas
 

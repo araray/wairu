@@ -3,7 +3,11 @@
 import json
 
 from wairu.sessions.journal import JournalConflict
-from wairu.sessions.participant_guidance import render_participant_guidance, validate_reply_inputs
+from wairu.sessions.participant_guidance import (
+    render_participant_guidance,
+    select_participant_replies,
+    validate_reply_ids,
+)
 from wairu.sessions.turn_cancellation import require_no_cancel
 
 
@@ -51,21 +55,21 @@ def live_target(journal, workspace, conversation):
         return turn
 
 
-def enqueue_participant_input(db, workspace, conversation, turn, replies):
-    limits = require_live_target(db, workspace, conversation, turn)
-    validate_reply_inputs(replies)
+def enqueue_participant_input(db, host, turn, identifiers):
+    limits = require_live_target(db, host.workspace, host.conversation, turn)
+    validate_reply_ids(identifiers, limits["max_replies"])
     existing = _inbox(db, turn)
-    previous = {row["request_id"]: row for row in existing}
-    fresh = []
-    for reply in replies:
-        if reply["request_id"] not in previous:
-            fresh.append(reply)
-        elif previous[reply["request_id"]] != reply:
-            raise ValueError("A queued participant reply has different recorded content.")
-    combined = [*existing, *fresh]
-    if (len(combined) > limits["max_replies"] or
-            len(render_participant_guidance({"replies": combined}).encode()) > limits["max_bytes"]):
+    existing_ids = [row["request_id"] for row in existing]
+    combined = list(dict.fromkeys(existing_ids + identifiers))
+    if len(combined) > limits["max_replies"]:
         raise ValueError("The live turn reached its participant reply allowance.")
+    selection = select_participant_replies(host._read(db), combined, with_sources=limits.get("with_sources", False))
+    replies = selection["replies"]
+    if replies[:len(existing)] != existing:
+        raise ValueError("A queued participant reply has different recorded content.")
+    if len(render_participant_guidance(selection).encode()) > limits["max_bytes"]:
+        raise ValueError("The live turn reached its participant reply allowance.")
+    fresh = replies[len(existing):]
     db.executemany("INSERT INTO coding_participant_inbox VALUES (?,?,?,?,NULL)", [
         (turn, row["request_id"], number, json.dumps(row, ensure_ascii=False))
         for number, row in enumerate(fresh, len(existing) + 1)
@@ -85,11 +89,36 @@ def queued_participant_input(receipts):
         return _inbox(db, receipts.id, pending=True)
 
 
-def bind_participant_input(db, receipts, selected):
-    if selected != _inbox(db, receipts.id, pending=True):
+def _pending_attempt_input(db, receipts, step):
+    replies = _inbox(db, receipts.id, pending=True)
+    batch = {"participant_input": replies}
+    prior = receipts.participant_sources_before(step)
+    new = [row for row in replies if
+           (digest := row.get("source_evidence_sha256")) and digest not in prior]
+    if new:
+        from wairu.sessions.participants import ConversationParticipants
+
+        host = ConversationParticipants(receipts.journal, receipts.workspace, receipts.parent)
+        selection = select_participant_replies(
+            host._read(db), [row["request_id"] for row in new], with_sources=True,
+        )
+        if selection["replies"] != new:
+            raise ValueError("A queued participant reply or its recorded source evidence changed.")
+        batch["participant_sources"] = selection["sources"]
+    return batch
+
+
+def pending_participant_attempt(receipts, step):
+    with receipts.journal.transaction() as db:
+        db.execute("BEGIN")
+        return _pending_attempt_input(db, receipts, step)
+
+
+def bind_participant_input(db, receipts, step, selected):
+    if selected != _pending_attempt_input(db, receipts, step):
         raise ParticipantInputAdvanced("Participant advice arrived before dispatch")
     db.executemany("UPDATE coding_participant_inbox SET attempt=? WHERE turn=? AND reply=? AND attempt IS NULL",
-                   [(receipts.tail + 1, receipts.id, row["request_id"]) for row in selected])
+                   [(receipts.tail + 1, receipts.id, row["request_id"]) for row in selected["participant_input"]])
 
 
 def require_participant_input_drained(db, receipts):

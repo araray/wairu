@@ -20,7 +20,7 @@ _GUIDANCE = (
 )
 
 
-def _selection(state, identifiers, *, with_sources=False):
+def select_participant_replies(state, identifiers, *, with_sources=False):
     replies = []
     sources = {}
     for identifier in identifiers:
@@ -35,8 +35,6 @@ def _selection(state, identifiers, *, with_sources=False):
             sources[digest] = evidence
             selected["source_evidence_sha256"] = digest
         replies.append(selected)
-    if with_sources and not sources:
-        raise ValueError("Choose at least one participant reply with recorded source evidence.")
     return {"version": 1, "replies": replies, **({"sources": sources} if sources else {})}
 
 
@@ -44,17 +42,24 @@ def participant_reply_input(reply):
     return {key: reply[key] for key in sorted(_FIELDS)} | {"sha256": contract_digest(reply)}
 
 
-def live_participant_guidance(*, max_replies, max_bytes):
+def live_participant_guidance(*, max_replies, max_bytes, with_sources=False):
     return {"version": 1, "replies": [], "live": {
         "max_replies": max_replies, "max_bytes": min(max_bytes, MAX_GUIDANCE_BYTES),
+        **({"with_sources": True} if with_sources else {}),
     }}
 
 
-def prepare_participant_guidance(host, identifiers, *, max_replies, max_bytes, with_sources=False):
+def validate_reply_ids(identifiers, max_replies):
     if (not 0 < len(identifiers) <= max_replies or len(identifiers) != len(set(identifiers))
             or any(not _ID.fullmatch(identifier) for identifier in identifiers)):
         raise ValueError(f"Select up to {max_replies} distinct participant reply IDs from /participants history.")
-    selection = _selection(host.snapshot(), identifiers, with_sources=with_sources)
+
+
+def prepare_participant_guidance(host, identifiers, *, max_replies, max_bytes, with_sources=False):
+    validate_reply_ids(identifiers, max_replies)
+    selection = select_participant_replies(host.snapshot(), identifiers, with_sources=with_sources)
+    if with_sources and "sources" not in selection:
+        raise ValueError("Choose at least one participant reply with recorded source evidence.")
     max_bytes = min(max_bytes, MAX_GUIDANCE_BYTES)
     if len(render_participant_guidance(selection).encode()) > max_bytes:
         raise ValueError(f"The selected participant advice exceeds the configured {max_bytes}-byte allowance.")
@@ -68,12 +73,18 @@ def validate_participant_guidance(selection):
         raise ValueError("Invalid recorded participant guidance.")
     if "live" in selection:
         limits = selection["live"]
-        if (not isinstance(limits, dict) or limits.keys() != {"max_replies", "max_bytes"}
-                or any(type(value) is not int or value < 1 for value in limits.values())
+        if (not isinstance(limits, dict) or limits.keys() - {"with_sources"} != {"max_replies", "max_bytes"}
+                or any(type(limits[key]) is not int or limits[key] < 1 for key in ("max_replies", "max_bytes"))
+                or ("with_sources" in limits and limits["with_sources"] is not True)
                 or limits["max_bytes"] > MAX_GUIDANCE_BYTES or selection["replies"] or "sources" in selection):
             raise ValueError("Invalid recorded live participant limits.")
-    sources = selection.get("sources")
-    if "sources" in selection and (
+    if "sources" in selection:
+        validate_source_packets(selection["sources"])
+    validate_reply_inputs(selection["replies"], sources=selection.get("sources"))
+
+
+def validate_source_packets(sources):
+    if (
         not isinstance(sources, dict) or not sources or any(
             not isinstance(packet, dict) or packet.keys() != {"commit", "passages"}
             or not isinstance(packet["commit"], str) or not isinstance(packet["passages"], list)
@@ -86,7 +97,6 @@ def validate_participant_guidance(selection):
         )
     ):
         raise ValueError("Invalid recorded participant source evidence.")
-    validate_reply_inputs(selection["replies"], sources=sources)
 
 
 def validate_reply_inputs(replies, *, sources=None):
@@ -117,7 +127,9 @@ def bind_participant_guidance(db, journal, workspace, conversation, selection):
     from wairu.sessions.participants import ConversationParticipants
 
     state = ConversationParticipants(journal, workspace, conversation)._read(db)
-    saved = _selection(state, [reply["request_id"] for reply in selection["replies"]], with_sources="sources" in selection)
+    saved = select_participant_replies(
+        state, [reply["request_id"] for reply in selection["replies"]], with_sources="sources" in selection,
+    )
     if {key: value for key, value in selection.items() if key != "live"} != saved:
         raise ValueError("The selected participant replies or source evidence changed. Select them again.")
     if "live" in selection:

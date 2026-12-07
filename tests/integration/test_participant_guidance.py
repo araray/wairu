@@ -240,13 +240,17 @@ def test_avui_main_assistant_uses_selected_persona_replies_without_effect_author
         assert not (workspace / "advice-effect").exists()
 
 
-@pytest.mark.parametrize("restart", [False, True])
-def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatch, restart):
+@pytest.mark.parametrize("restart, with_sources", [(False, False), (True, False), (True, True)])
+def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatch, restart, with_sources):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     entered = threading.Event()
     release = threading.Event()
+    entered_followup = threading.Event()
+    release_followup = threading.Event()
     advice = "Compare the previous reader against the migrated schema."
+    further_advice = "Verify the historical digest after rebuilding."
+    excerpt = "The first migration preserved exchange identifiers."
 
     class Model:
         def __init__(self):
@@ -257,13 +261,25 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
         def answer(self, body):
             query = body["messages"][-1]["content"]
             if len(self.requests) == 1:
-                assert advice not in query
+                assert advice not in query and excerpt not in query
                 entered.set()
                 assert release.wait(timeout=15)
                 return "Initial review without the pending advice."
-            assert len(self.requests) == 2
-            assert query.count(advice) == 1 and '"actor": "persona"' in query
-            assert "newly delivered participant advice" in query
+            if len(self.requests) == 2:
+                assert query.count(advice) == 1 and '"actor": "persona"' in query
+                assert "newly delivered participant advice" in query
+                if with_sources:
+                    assert query.count(excerpt) == 1 and "Uncommitted replacement" not in query
+                    assert further_advice not in query
+                    assert {tool["function"]["name"] for tool in body["tools"]} == {
+                        "list_dir", "glob", "grep", "read_file_lines",
+                    }
+                    entered_followup.set()
+                    assert release_followup.wait(timeout=15)
+                    return "Reviewed the first source-backed reply."
+            else:
+                assert with_sources and len(self.requests) == 3
+                assert query.count(excerpt) == query.count(advice) == query.count(further_advice) == 1
             return "Revised review with the saved advice."
 
     model = Model()
@@ -272,9 +288,33 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         host = ConversationParticipants(journal, str(workspace), "owner")
         seat = Seat.from_spec(f"role=deepseek:{fixture.MODEL}")
-        limits = {"max_members": 1, "ttl_seconds": 60, "calls": 3, "question_chars": 100, "response_chars": 500}
+        limits = {"max_members": 2, "ttl_seconds": 120, "calls": 3, "question_chars": 100, "response_chars": 500}
         member = host.invite("verifier", {"name": "Verifier", "revision": 1}, seat, "fixture", "Advice.", limits)
-        call = host.start(member, "What should we verify?")
+        question = "What should we verify?"
+        if with_sources:
+            from wairu.sessions.participant_discussion import freeze_discussion_evidence, open_discussion
+
+            source = workspace / "migration.txt"
+            source.write_text(excerpt + "\n")
+            fixture.git(workspace, "init", "-qb", "main")
+            fixture.git(workspace, "config", "user.name", "Fixture")
+            fixture.git(workspace, "config", "user.email", "fixture@example.invalid")
+            fixture.git(workspace, "add", source.name)
+            fixture.git(workspace, "commit", "-qm", "pin original migration")
+            with monkeypatch.context() as located:
+                located.chdir(workspace)
+                packet = freeze_discussion_evidence(["migration.txt:1-1"], "HEAD")
+            reader = host.invite("reader", {"name": "Reader", "revision": 1}, seat, "fixture", "Advice.", limits)
+            opening = open_discussion(
+                host, ["verifier", "reader"], 1, question,
+                limits | {"discussion_max_rounds": 1, "discussion_timeout_seconds": 120, "guidance_max_bytes": 8000},
+                source_evidence=packet,
+            )
+            call = host.start(member, question, discussion=(opening["id"], 1))
+            later_call = host.start(reader, question, discussion=(opening["id"], 1))
+            later = host.finish(reader, later_call, {"status": "returned", "response": further_advice})
+        else:
+            call = host.start(member, question)
         reply = host.finish(member, call, {"status": "returned", "response": advice})
         command = f"/participants deliver {reply['request_id']}\r".encode()
 
@@ -283,6 +323,8 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
             return b""
 
         start = b"/participants use --live Recommend a go/no-go criterion.\r"
+        if with_sources:
+            start = b"/participants use --live --with-sources Recommend a go/no-go criterion.\r"
         final = [(b"Revised review with the saved advice.", b"/quit --after-turn\r")]
         cli = str(Path(sys.executable).with_name("wairu"))
         run = [*flags[:2], "run", "--tui-backend", "avui", "--engine", "lite"]
@@ -300,12 +342,14 @@ from wairu.sessions.journal import JournalWriter
 record = JournalWriter.record
 async def interrupt(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
-    if kind == 'attempt.settled' and body['step'] == 0:
+    if (kind, body.get('step')) == CUT_BOUNDARY:
         os.kill(os.getpid(), signal.SIGKILL)
     return sequence
 JournalWriter.record = interrupt
 main()
 """
+                boundary = ("attempt.started", 1) if with_sources else ("attempt.settled", 0)
+                cut = f"CUT_BOUNDARY = {boundary!r}\n" + cut
                 with Peer([sys.executable, "-B", "-c", cut, *origin], env | {"TERM": "xterm-256color"},
                           workspace, 30, tmp_path / "cut.log") as peer:
                     peer.terminal(b"Enter sends")
@@ -317,6 +361,27 @@ main()
                     assert peer.process.wait(timeout=10) == -signal.SIGKILL
                 [interrupted] = journal.streams(str(workspace), "coding")
                 assert len(model.requests) == 1
+                if with_sources:
+                    source.write_text("Uncommitted replacement\n")
+                    pending = CodingReceipts(journal, str(workspace), stream=interrupted["id"], parent="owner")
+                    pending.load()
+                    assert pending.provider_retry_eligible
+
+                    def authorize_retry():
+                        pending.load()
+                        return f"/retry-provider {pending.tail} --resume\r".encode()
+
+                    def return_followup_answer():
+                        release_followup.set()
+                        return b""
+
+                    final = [
+                        (b"Use /recovery pick", b"/recovery\r"),
+                        (b"authorizes one resend", authorize_retry),
+                        (entered_followup.is_set, f"/participants deliver {later['request_id']}\r".encode()),
+                        (b"Queued 1 participant replies.", return_followup_answer),
+                        *final,
+                    ]
                 run_terminal_case([cli, *run, "--resume-turn", interrupted["id"]], env, final,
                                   cwd=workspace, dimensions=(32, 132), line_input=False)
             else:
@@ -328,7 +393,8 @@ main()
                 )
         finally:
             release.set()
-        assert not model.failures and len(model.requests) == 2
+            release_followup.set()
+        assert not model.failures and len(model.requests) == (3 if with_sources else 2)
         [stream] = journal.streams(str(workspace), "coding")
         turn = CodingReceipts(journal, str(workspace), stream=stream["id"], parent="owner")
         turn.load()
@@ -336,3 +402,14 @@ main()
         assert turn.participant_steps[0] == []
         assert [item["sha256"] for item in turn.participant_steps[1]] == [contract_digest(reply)]
         assert not turn.effects and not turn.approvals
+        if with_sources:
+            digest = contract_digest(packet)
+            assert turn.participant_source_steps == {1: {digest: packet}}
+            assert turn.status()["participant_sources"] == [
+                {"sha256": digest, "commit": packet["commit"], "addresses": ["migration.txt:1-1"]},
+            ]
+            assert [row["reply_sources"] for row in turn.status()["participant_deliveries"]] == [
+                {reply["request_id"]: digest}, {later["request_id"]: digest},
+            ]
+        else:
+            assert not turn.participant_source_steps

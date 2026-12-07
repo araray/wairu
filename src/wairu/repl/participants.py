@@ -37,7 +37,7 @@ _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
-    "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION | use --live QUESTION\n"
+    "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION | use --live [--with-sources] QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
     "/participants discuss [--deliver] @NAME,@NAME ROUNDS [--cite PATH:FIRST-LAST] [--source-ref REF] QUESTION\n"
     "/participants discussions | discussion ID | resume-discussion ID | stop-discussion ID\n"
@@ -141,11 +141,16 @@ async def participant_main_turn(session, arguments):
     with_sources = fields[:1] == ["--with-sources"]
     if with_sources and len(fields) == 2:
         fields = fields[1].split(maxsplit=1)
-    if len(fields) != 2 or fields[1].startswith(("/", "!")) or (with_sources and fields[0] == "--live"):
-        raise ValueError("Use /participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION.")
+    if len(fields) == 2 and fields[0] == "--live" and not with_sources:
+        option = fields[1].split(maxsplit=1)
+        if option[0] == "--with-sources":
+            with_sources = True
+            fields[1] = option[1] if len(option) == 2 else ""
+    if len(fields) != 2 or not fields[1] or fields[1].startswith(("/", "!")):
+        raise ValueError("Use /participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION or use --live [--with-sources] QUESTION.")
     limits = _limits(session)
     allowance = {"max_replies": limits["guidance_max_replies"], "max_bytes": limits["guidance_max_bytes"]}
-    guidance = (live_participant_guidance(**allowance) if fields[0] == "--live" else await asyncio.to_thread(
+    guidance = (live_participant_guidance(with_sources=with_sources, **allowance) if fields[0] == "--live" else await asyncio.to_thread(
         prepare_participant_guidance, _conversation(session), fields[0].split(","), with_sources=with_sources, **allowance,
     ))
     return await session._chat(fields[1], participant_guidance=guidance)
@@ -343,17 +348,11 @@ async def participants_command(session, arguments):
         await asyncio.to_thread(participants.leave, alias)
         return f"@{alias} left this conversation."
     if verb == "deliver":
-        limits = _limits(session)
-
         def deliver():
             journal, workspace, conversation = participants.journal, participants.workspace, participants.conversation
             target = live_target(journal, workspace, conversation)
-            selection = prepare_participant_guidance(
-                participants, rest.split(","), max_replies=limits["guidance_max_replies"],
-                max_bytes=limits["guidance_max_bytes"],
-            )
             with journal.transaction(write=True) as db:
-                return enqueue_participant_input(db, workspace, conversation, target, selection["replies"])
+                return enqueue_participant_input(db, participants, target, rest.split(","))
 
         count = await asyncio.to_thread(deliver)
         return f"Queued {count} participant replies." if count else "Those replies are already queued or delivered."

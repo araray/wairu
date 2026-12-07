@@ -4559,17 +4559,26 @@ class ToolDispatcher:
                     if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
                         redraft_step, redraft_instruction = _round + 1, redraft
                         continue
+                next_step = _round + 1
                 steer_next = bool(steering_enabled and (
-                    _round + 1 in receipts.steering_steps or await asyncio.to_thread(queued_steering, receipts)
+                    receipts.steering_steps[next_step] if next_step in receipts.steering_steps
+                    else await asyncio.to_thread(queued_steering, receipts)
                 ))
                 advice_next = bool(live_advice and (
-                    _round + 1 in receipts.participant_steps or await participant_pending()
+                    receipts.participant_steps[next_step] if next_step in receipts.participant_steps
+                    else await participant_pending()
                 ))
                 if _round + 1 < round_limit and (steer_next or advice_next):
                     if rejected_round:
                         raise UnsettledTurn("steering_boundary", "The preceding native tool group was rejected")
-                    request_text = (CONTINUE_STEERED_TURN if steer_next else
-                                    "Continue the owner's task with the newly delivered participant advice.")
+                    if live_advice and live_advice.get("with_sources"):
+                        # Either inbox can receive more input before this continuation binds both.
+                        request_text = (
+                            "Continue the owner's task using any newly delivered participant advice and operator steering."
+                        )
+                    else:
+                        request_text = (CONTINUE_STEERED_TURN if steer_next else
+                                        "Continue the owner's task with the newly delivered participant advice.")
                     request_options = {}
                     if _round + 1 >= ordinary_round_limit:
                         llmcore_tools = None
@@ -4921,7 +4930,7 @@ class ToolDispatcher:
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
         from wairu.sessions.headless_compaction import rolling_compaction_options, worker_rolling_policy
-        from wairu.sessions.participant_inbox import ParticipantInputAdvanced, bind_participant_input, queued_participant_input
+        from wairu.sessions.participant_inbox import ParticipantInputAdvanced, bind_participant_input, pending_participant_attempt
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -5092,7 +5101,7 @@ class ToolDispatcher:
                         raise UnsettledTurn("context_instructions_overflow", "Swarm memory exceeds the request guidance limit.")
                     prepared_options = {**prepared_options, "request_guidance": combined}
             worker_options = prepared_options if worker_turn and reactive else None
-            participant_input = None
+            participant_inputs = {}
             if selection := receipts.opened.get("participant_guidance"):
                 from wairu.sessions.participant_guidance import render_participant_guidance
 
@@ -5100,17 +5109,23 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "Participant advice requires llmcore request-local guidance")
                 if "live" in selection:
                     if step in receipts.participant_steps:
-                        participant_input = receipts.participant_steps[step]
+                        participant_inputs["participant_input"] = receipts.participant_steps[step]
+                        if packets := receipts.participant_source_steps.get(step):
+                            participant_inputs["participant_sources"] = packets
                     else:
-                        participant_input = await asyncio.to_thread(queued_participant_input, receipts)
+                        participant_inputs = await asyncio.to_thread(pending_participant_attempt, receipts, step)
 
-                        def bind(db, selected=participant_input, earlier=bind):
+                        def bind(db, selected=participant_inputs, earlier=bind):
                             if earlier is not None:
                                 earlier(db)
-                            bind_participant_input(db, receipts, selected)
+                            bind_participant_input(db, receipts, step, selected)
 
                     prior = [item for number, rows in receipts.participant_steps.items() if number < step for item in rows]
-                    selection = {**selection, "replies": [*prior, *participant_input]}
+                    sources = receipts.participant_sources_before(step) | participant_inputs.get("participant_sources", {})
+                    selection = {
+                        "replies": [*prior, *participant_inputs["participant_input"]],
+                        "sources": sources,
+                    }
                 if selection["replies"]:
                     participant_text = render_participant_guidance(selection)
                     if prior_guidance := prepared_options.get("request_guidance"):
@@ -5183,7 +5198,10 @@ class ToolDispatcher:
                 prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**source["session"])}
             if initial is not None:
                 self._system_message_sent = not initial["send_system"]
-            replay_pin = self._provider_replay_pin(receipts, step, attempt_text, runtime_digest, prepared_options, initial)
+            replay_pin = self._provider_replay_pin(
+                receipts, step, attempt_text, runtime_digest, prepared_options, initial,
+                has_live_advice=bool(participant_inputs.get("participant_input")),
+            )
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
             read_timeout = (owner_retry or {}).get("http_read_timeout")
@@ -5277,7 +5295,7 @@ class ToolDispatcher:
                     **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
                     **({"http_read_timeout": read_timeout} if read_timeout is not None else {}),
                     **({"steering": steering} if steering is not None else {}),
-                    **({"participant_input": participant_input} if participant_input is not None else {}),
+                    **participant_inputs,
                     **({"review_notices": reviews} if reviews is not None else {}),
                     **receipts.question_markers,
                     **({"before_insert": bind} if bind is not None else {}),
@@ -5808,10 +5826,10 @@ class ToolDispatcher:
             return {"session": session, "store": store, "send_system": receipts.opened["send_system"]}
         return {"session": session, "store": store, "send_system": not self._system_message_sent}
 
-    def _provider_replay_pin(self, receipts, step, request, runtime, options, initial):
+    def _provider_replay_pin(self, receipts, step, request, runtime, options, initial, *, has_live_advice=False):
         previous = receipts.steps.get(step - 1)
         continuation = bool(previous and not previous["calls"] and (
-            receipts.steering_enabled or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
+            receipts.steering_enabled or has_live_advice or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
             or step == receipts.check_reminder_step
             or step == receipts.before_completion
             or step - 1 in receipts.checkpoints

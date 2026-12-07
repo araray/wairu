@@ -600,6 +600,7 @@ class CodingReceipts(JournalWriter):
         self.check_finish: dict[str, int] | None = None
         self.opened: dict[str, Any] = {}
         self.participant_steps: dict[int, list[dict]] = {}
+        self.participant_source_steps: dict[int, dict] = {}
         self.headless_prompt: dict[str, Any] | None = None
         self.headless_prompt_sequence: int | None = None
         self.program_admission: dict[str, Any] | None = None
@@ -1447,20 +1448,39 @@ class CodingReceipts(JournalWriter):
             elif "steering" in body:
                 raise ValueError("Steering is unavailable for this turn profile")
             if limits := self.opened.get("participant_guidance", {}).get("live"):
-                from wairu.sessions.participant_guidance import render_participant_guidance, validate_reply_inputs
+                from wairu.sessions.participant_guidance import (
+                    render_participant_guidance,
+                    validate_reply_inputs,
+                    validate_source_packets,
+                )
 
                 current = body.get("participant_input")
-                validate_reply_inputs(current)
-                if step in self.participant_steps and current != self.participant_steps[step]:
+                if not isinstance(current, list):
+                    raise ValueError("Invalid recorded participant reply selection")
+                new_sources = body.get("participant_sources", {})
+                if "participant_sources" in body:
+                    if not limits.get("with_sources"):
+                        raise ValueError("Committed sources are unavailable for this live turn")
+                    validate_source_packets(new_sources)
+                if step in self.participant_steps and (
+                    current != self.participant_steps[step] or new_sources != self.participant_source_steps.get(step, {})
+                ):
                     raise ValueError("A replay changed its recorded participant input")
-                messages = [item for number, rows in self.participant_steps.items() if number != step for item in rows]
+                sources = self.participant_sources_before(step)
+                if sources.keys() & new_sources.keys():
+                    raise ValueError("A committed source packet was already admitted")
+                sources.update(new_sources)
+                messages = [item for number, rows in self.participant_steps.items() if number < step for item in rows]
                 messages.extend(current)
-                validate_reply_inputs(messages)
+                validate_reply_inputs(messages, sources=sources)
                 if (len(messages) > limits["max_replies"] or
-                        messages and len(render_participant_guidance({"replies": messages}).encode()) > limits["max_bytes"]):
+                        messages and len(render_participant_guidance({"replies": messages, "sources": sources}).encode())
+                        > limits["max_bytes"]):
                     raise ValueError("Recorded participant input exceeds the admitted limit")
                 self.participant_steps[step] = current
-            elif "participant_input" in body:
+                if new_sources:
+                    self.participant_source_steps[step] = new_sources
+            elif "participant_input" in body or "participant_sources" in body:
                 raise ValueError("Live participant input is unavailable for this turn")
             if self.pool_name and self.pool is None:
                 raise ValueError("The guarded pool must be admitted before dispatch")
@@ -4048,7 +4068,8 @@ class CodingReceipts(JournalWriter):
                          or self.inflight - 1 in self.checkpoints
                          or previous.get("tool_rejection", {}).get("repair"))
                         and previous.get("history")) or bool(
-                self.steering_enabled and self.steering_steps.get(self.inflight)
+                ((self.steering_enabled and self.steering_steps.get(self.inflight))
+                 or self.participant_steps.get(self.inflight))
                 and previous.get("history") and not previous.get("tool_round_rejected")
             )
         return bool(previous and previous["calls"] and all(
@@ -4352,7 +4373,13 @@ class CodingReceipts(JournalWriter):
         )
         return {**public_output_record(record), **output_match_fields(match, record["retained_bytes"])}, start, data
 
+    def participant_sources_before(self, step=None):
+        return {digest: packet for number, packets in self.participant_source_steps.items()
+                if step is None or number < step for digest, packet in packets.items()}
+
     def status(self) -> dict[str, Any]:
+        participant_guidance = self.opened.get("participant_guidance", {})
+        participant_sources = participant_guidance.get("sources") or self.participant_sources_before()
         recall = self.opened.get("memory_recall")
         recall_status = None
         if self.opened.get("headless_prompt_version") in HEADLESS_RECALL_PROMPT_VERSIONS:
@@ -4450,8 +4477,8 @@ class CodingReceipts(JournalWriter):
             ]} if "participant_guidance" in self.opened else {}),
             **({"participant_sources": [
                 {"sha256": digest, "commit": packet["commit"], "addresses": [row["address"] for row in packet["passages"]]}
-                for digest, packet in sources.items()
-            ]} if (sources := self.opened.get("participant_guidance", {}).get("sources")) else {}),
+                for digest, packet in participant_sources.items()
+            ]} if participant_sources else {}),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
                 "bindings": self.program_profile["bindings"] if self.program_profile else [],
@@ -4537,7 +4564,11 @@ class CodingReceipts(JournalWriter):
                 ]} if self.steering_enabled else {}),
                 **({"participant_deliveries": [
                     {"step": step, "state": "delivered" if step in self.steps else "admitted",
-                     "replies": [item["request_id"] for item in messages]}
+                     "replies": [item["request_id"] for item in messages],
+                     **({"reply_sources": sources} if (sources := {
+                         item["request_id"]: item["source_evidence_sha256"]
+                         for item in messages if "source_evidence_sha256" in item
+                     }) else {})}
                     for step, messages in self.participant_steps.items() if messages
                 ]} if self.opened.get("participant_guidance", {}).get("live") else {}),
                 **({"questions": [

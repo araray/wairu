@@ -299,11 +299,10 @@ class ConversationParticipants:
                 message["memory_admitted"] = state.memory_admissions.get(key, [])
             self._append(db, state, f"reply/{key}", "participant.replied", message)
             if status == "returned" and (turn := call.get("delivery_turn")):
-                from wairu.sessions.participant_guidance import participant_reply_input
                 from wairu.sessions.participant_inbox import enqueue_participant_input
 
                 try:
-                    enqueue_participant_input(db, self.workspace, self.conversation, turn, [participant_reply_input(message)])
+                    enqueue_participant_input(db, self, turn, [message["request_id"]])
                 except (ValueError, JournalConflict) as exc:
                     return {**message, "delivery_state": "saved", "delivery_detail": str(exc)}
                 return {**message, "delivery_state": "queued"}

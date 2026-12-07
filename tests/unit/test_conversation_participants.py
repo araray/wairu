@@ -278,7 +278,7 @@ def test_live_reply_and_delivery_commit_together_and_keep_late_advice(tmp_path):
     first = host.start(member, "Check the migration.", delivery_turn="guided")
     record = {"status": "returned", "response": "Verify the previous reader."}
     assert host.finish(member, first, record)["delivery_state"] == "queued"
-    receipts = SimpleNamespace(journal=journal, id="guided", tail=1)
+    receipts = SimpleNamespace(journal=journal, id="guided", tail=1, participant_sources_before=lambda step: {})
     [published] = queued_participant_input(receipts)
     assert published["request_id"] == first["request_id"]
     assert published["sha256"] == contract_digest(host.snapshot().outcomes[first["request_id"]])
@@ -286,7 +286,7 @@ def test_live_reply_and_delivery_commit_together_and_keep_late_advice(tmp_path):
     with journal.transaction(write=True) as db:
         with pytest.raises(sqlite3.IntegrityError, match="compatible turn owner"):
             journal.append_in_transaction(db, **fields, expected_tail=1, command="close", kind="turn.closed", body={})
-        bind_participant_input(db, receipts, [published])
+        bind_participant_input(db, receipts, 0, {"participant_input": [published]})
         journal.append_in_transaction(db, **fields, expected_tail=1, command="attempt", kind="attempt.started",
                                       body={"participant_input": [published]})
         journal.append_in_transaction(db, **fields, expected_tail=2, command="close", kind="turn.closed", body={})
