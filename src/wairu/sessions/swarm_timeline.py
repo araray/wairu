@@ -949,6 +949,8 @@ def format_swarm_worker_entry(entry):
     text = format_timeline_entry(entry)
     heading, sep, details = text.partition("\n")
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
+    if generation := entry.get("retry_generation"):
+        details += ("\n" if details else "") + f"  Resend authorized in generation {generation}"
     if phase := entry.get("darwin_phase"):
         heading += f" · Darwin {phase.removeprefix('cognitive.')}"
     if rejection := entry.get("darwin_proposal_rejection"):

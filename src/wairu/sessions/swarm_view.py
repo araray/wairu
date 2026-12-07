@@ -20,6 +20,7 @@ from wairu.sessions.swarm_evidence import read_evidence_summary
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_CAPACITY_REQUEST,
+    SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
@@ -41,6 +42,7 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _RESULT_PAGE_CHARS = 1800
 _SAVED_BOUNDARIES = {
     SAVED_CAPACITY_REQUEST: "saved request never dispatched",
+    SAVED_PROVIDER_RETRY: "approved retry pending",
     SAVED_TOOL_REQUEST: "saved tool request", SAVED_SYNTHESIS: "final answer pending",
     SAVED_READ_CHECK: "required reads pending",
     SAVED_FINDING_CHECK: "required findings pending",

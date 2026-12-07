@@ -423,6 +423,8 @@ def project_coding_timeline(rows, needed=()):
                 entry["original_attempt_sequence"] = source
                 if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
                     entry["retry_at_ms"] = body["retry_at_ms"]
+                if kind == "attempt.owner_retry" and type(generation := body.get("retry_generation")) is int and generation > 1:
+                    entry["retry_generation"] = generation
         if kind in ("attempt.started", "attempt.owner_retry", "attempt.retry_transport", "attempt.capacity_retry"):
             if type(timeout := body.get("http_read_timeout")) is int and 0 < timeout <= 2**31 - 1:
                 entry["http_read_timeout"] = timeout

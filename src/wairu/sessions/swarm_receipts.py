@@ -42,6 +42,7 @@ from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
     SAVED_CAPACITY_REQUEST,
+    SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
@@ -563,6 +564,8 @@ def _saved_worker_boundary(db, worker):
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
         ):
             return SAVED_CAPACITY_REQUEST
+        if worker.engine and (turn.pending_provider_retry or {}).get("retry_generation"):
+            return SAVED_PROVIDER_RETRY
         if worker.checkout:
             return None
         if (turn.closed or turn.inflight is not None or turn.pending_provider_retry

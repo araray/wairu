@@ -9,6 +9,7 @@ from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_CAPACITY_REQUEST,
+    SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
@@ -62,6 +63,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
         reason = "The saved request never got a route slot. Resume can queue the same input."
+    elif member.get("dispatch_state") == SAVED_PROVIDER_RETRY:
+        action = "resume"
+        reason = "The prior phase retry was approved and has not started. Resume can use the saved approval."
     elif (member.get("result") or {}).get("recovery_state") == "provider_outcome_unknown":
         action = "resume"
         reason = ("The provider reply is unconfirmed. Resume to look for the saved reply. "

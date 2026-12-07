@@ -39,7 +39,7 @@ async def cut(self, kind, key, **options):
             Path("edit-settled").touch()
             while not Path("allow-next-phase").exists():
                 await asyncio.sleep(.025)
-        if self.worker.engine and boundary == "recovery" and kind == "attempt.capacity_retry":
+        if self.worker.engine and boundary == "recovery" and kind in {"attempt.capacity_retry", "attempt.owner_retry"}:
             os.kill(os.getpid(), signal.SIGKILL)
         return result
     if self.worker.engine and {"effect": patch_effect, "model": patch_reply, "final": final_reply,
@@ -59,7 +59,7 @@ main()
 @pytest.mark.parametrize(
     ("boundary", "reflection"),
     [("effect", "on_action"), ("model", "on_action"), ("effect", "on_failure"), ("final", "on_failure"),
-     ("steered-model", "on_failure"), ("queued", "on_failure")],
+     ("steered-model", "on_failure"), ("queued", "on_failure"), ("sent", "on_failure")],
 )
 def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary, reflection):
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
@@ -81,6 +81,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     skip_successful_reflection = reflection == "on_failure"
     custom_guidance = skip_successful_reflection and boundary == "effect"
     steer = boundary == "steered-model"
+    sent = boundary == "sent"
+    interrupted_verification = boundary in {"queued", "sent"}
     scoped = boundary == "final" and _supports_reserved_edit_scope()
     show_budget = steer and hasattr(HostedToolModelRequest, "budget")
     instruction = "Owner adjustment for the next phase. Verify the assigned file after the edit."
@@ -97,6 +99,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             self.follow_phases = 0
             self.waiting = threading.Event()
             self.proceed = threading.Event()
+            self.interrupted_request = None
 
         def answer(self, wire):
             messages = wire["messages"]
@@ -130,6 +133,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 return "Lite review settled. GOAL_COMPLETE"
             assert "Update and verify assigned.txt" in text
             self.phases += 1
+            phase = self.phases - (sent and self.phases > verify_phase)
             if steer:
                 assert text.count(instruction) == (1 if self.phases == patch_phase else 0)
             if show_budget and tools:
@@ -148,16 +152,26 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert {"read_file_lines", "patch_file"} <= tools
             compact_catalog = "Admitted tooling:\nUse the native function schemas attached to this request."
             assert (compact_catalog in text) is skip_successful_reflection
-            has_write = skip_successful_reflection and self.phases > patch_phase
+            has_write = skip_successful_reflection and phase > patch_phase
             guidance = "Original writer evidence guidance" if custom_guidance else "Wairu recorded post-edit evidence"
             assert (guidance in text) is has_write
             assert "Updated writer evidence guidance" not in text
             if has_write:
                 assert '"path":"assigned.txt"' in text
                 assert byte_revision(b"state=done\n") in text
-                assert ('"whole_file":true' in text) is (self.phases == final_phase)
-            if self.phases in (2, verify_phase):
-                answer = f"read-{self.phases}", "read_file_lines", {"path": "assigned.txt"}
+                assert ('"whole_file":true' in text) is (phase == final_phase)
+            if phase in (2, verify_phase):
+                answer = f"read-{phase}", "read_file_lines", {"path": "assigned.txt"}
+                if sent and phase == verify_phase:
+                    if self.interrupted_request is None:
+                        self.interrupted_request = wire
+
+                        def hold_interrupted_reply():
+                            self.waiting.set()
+                            assert self.proceed.wait(40)
+
+                        return hold_interrupted_reply
+                    assert wire == self.interrupted_request
                 if steer and self.phases == 2:
                     def wait_for_owner():
                         self.waiting.set()
@@ -171,7 +185,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     "path": "assigned.txt", "old_string": "state=pending", "new_string": "state=done",
                     "expected_revision": byte_revision(b"state=pending\n"),
                 }
-            assert self.phases == final_phase and "state=done" in text
+            assert phase == final_phase and "state=done" in text
             return "Final Answer: Verified the managed patch. GOAL_COMPLETE"
 
     model = Model()
@@ -205,13 +219,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
 
-        def command(*args, cut=False, cut_boundary=boundary):
+        def command(*args, cut=False, cut_boundary=boundary, expected=0):
             code, expired, stdout, stderr = fixture.invoke(
                 wrapper if cut else entry, ["--config", str(config), *args],
                 {**env, "DARWIN_CUT_BOUNDARY": cut_boundary}, workspace, 75,
             )
-            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
-            return None if cut else json.loads(stdout)
+            assert not expired and code == (-signal.SIGKILL if cut else expected), (stdout + stderr).decode(errors="replace")
+            return None if cut else json.loads(stdout) if stdout else stderr.decode(errors="replace")
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")["assignment"]
         launch = ("swarm", "run", "--task", "Inspect only the origin", "--task", "Update and verify assigned.txt",
@@ -249,6 +263,18 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                         child.kill()
                     child.communicate(timeout=10)
                 scheduler.finish("held-slot", "completed")
+        elif sent:
+            child = subprocess.Popen(
+                [str(entry), "--config", str(config), *launch], cwd=workspace, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                assert model.waiting.wait(40)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=10)
+                model.proceed.set()
         elif steer:
             from wairu.sessions.swarm_inbox import read_message, submit_message
             from wairu.sessions.swarm_receipts import read_swarm
@@ -270,18 +296,28 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert (checkout / "assigned.txt").read_text() == (
             "state=pending\n" if boundary in ("model", "steered-model") else "state=done\n"
         )
-        assert model.phases == (final_phase if boundary == "final" else patch_phase)
+        stopped_at = final_phase if boundary == "final" else patch_phase + sent
+        assert model.phases == stopped_at
         [batch] = command("swarm", "list")
         if skip_successful_reflection:
             config.write_text(config.read_text().replace(evidence_context, full_context, 1))
             if custom_guidance:
                 spell.write_text(spell.read_text().replace("Original writer", "Updated writer"))
         generation = 2
-        if boundary == "queued":
+        if interrupted_verification:
             _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
-            assert not writer_action["retry_unknown"] and "never got a route slot" in writer_action["reason"]
-            command("swarm", "resume", batch["id"], "--generation", "1", "--member", "2", cut=True, cut_boundary="recovery")
-            assert model.phases == patch_phase
+            assert writer_action["retry_unknown"] is sent
+            retry = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "2")
+            if sent:
+                assert "Ineligible swarm members" in command(*retry, expected=2)
+                retry += ("--retry-unknown",)
+            else:
+                assert "never got a route slot" in writer_action["reason"]
+            command(*retry, cut=True, cut_boundary="recovery")
+            assert model.phases == stopped_at
+            if sent:
+                _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
+                assert not writer_action["retry_unknown"] and "saved approval" in writer_action["reason"]
             roster = command("swarm", "resume", batch["id"], "--generation", "2", "--member", "2")
             generation = 3
         else:
@@ -295,7 +331,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert writer["engine_policy"]["max_calls_per_reply"] == (4 if skip_successful_reflection else 1)
         assert roster["worker_compaction"] == "literal"
         assert reader.get("generation", 1) == 1 and writer["generation"] == generation
-        assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
+        assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase + sent
         transcript = writer["result"]["transcript"]
         assert transcript["messages"] == (9 if steer else 8) and transcript["session_id"] == writer["result"]["session_id"]
         assert writer["result"]["worktree_checkpoint"]["head"] == fixture.git(workspace, "rev-parse", "HEAD").strip()
@@ -318,7 +354,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         phases = [event for event in timeline["worker_events"]
                   if event.get("darwin_phase") and event["kind"] == "attempt.started"]
         resumed = [event for event in timeline["worker_events"] if event.get("provider_reply_recovered")]
-        assert len(phases) == final_phase + (boundary == "queued") and [event["darwin_phase"] for event in phases[:2]] == [
+        assert len(phases) == final_phase + interrupted_verification and [event["darwin_phase"] for event in phases[:2]] == [
             "cognitive.plan", "cognitive.think",
         ]
         assert [event["darwin_budget"] for event in phases if "darwin_budget" in event] == (
@@ -345,17 +381,20 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert steered["step"] == patch_phase - 1
             assert steered["guarded_input"]["sequence"] == queued["sequence"]
             assert phases[patch_phase - 1]["inbox_delivery"]["entries"][0]["state"] == "delivered"
-        evidence_reads = [0, 0, 1] if boundary == "queued" else ([0, 1] if skip_successful_reflection else [])
+        evidence_reads = [0, 0, 1] if interrupted_verification else ([0, 1] if skip_successful_reflection else [])
         assert [event["darwin_edit_evidence"]["read_backs"] for event in phases if "darwin_edit_evidence" in event] == evidence_reads
-        if boundary == "queued":
-            [retry] = [event for event in timeline["worker_events"] if event["kind"] == "attempt.capacity_retry"]
+        if interrupted_verification:
+            kind = "attempt.owner_retry" if sent else "attempt.capacity_retry"
+            [retry] = [event for event in timeline["worker_events"] if event["kind"] == kind]
             original, replacement = phases[verify_phase - 1:verify_phase + 1]
             assert original["sequence"] == retry["original_attempt_sequence"]
             assert replacement["retry_sequence"] == retry["sequence"]
             assert replacement["darwin_context"] == original["darwin_context"]
+            if sent:
+                assert retry["retry_generation"] == 2
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
             [retired] = [row for row in usage["attempts"] if row["start_sequence"] == original["sequence"]]
-            assert retired["state"] == "not_sent" and retired["usage"] is None
+            assert retired["state"] == ("unconfirmed" if sent else "not_sent") and retired["usage"] is None
         preview = command("swarm", "commit", batch["id"], "2", "--json")
         assert preview["state"] == "ready" and preview["sha256"]
         assert not model.failures

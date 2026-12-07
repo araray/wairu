@@ -360,7 +360,7 @@ class RecordedWorkerTurn(CodingReceipts):
     def _apply(self, kind, body, sequence):
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
-        if kind == "attempt.capacity_retry" and self.worker.engine is not None:
+        if kind in {"attempt.capacity_retry", "attempt.owner_retry"} and self.worker.engine is not None:
             project_phase(self, kind, body, sequence)
             return
         if kind in {"attempt.started", "attempt.settled", "attempt.reconciled"}:
@@ -627,7 +627,7 @@ class RecordedWorkerTurn(CodingReceipts):
             if phase := self.synthesis_phase(body["step"]):
                 body["worker_synthesis"] = phase
         if self.worker.engine is not None:
-            if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry"}:
+            if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry", "attempt.owner_retry"}:
                 project_phase(self, kind, body)
             elif kind == "turn.closed":
                 validate_darwin_close(self, body)
@@ -919,6 +919,40 @@ class RecordedWorkerTurn(CodingReceipts):
             (self.worker.batch, self.worker.generation, self.worker.member, self.id, attempt["sequence"]),
         ).fetchone()
         return row["seconds"] if row else None
+
+    async def retry_darwin_phase(self) -> None:
+        attempt = self.provider_attempt
+        if not attempt or not attempt.get("darwin_dispatch_sha256"):
+            return
+
+        def authority(db):
+            if self.provider_no_send_source(db) == "capacity_queue":
+                return "attempt.capacity_retry"
+            worker = self.worker
+            if attempt["worker_generation"] < worker.generation and self._may_retry_unknown(db, attempt):
+                admission = _scope(db, worker.workspace, worker.parent, worker.batch, require_steering=False)
+                if (admission["generation"] == worker.generation and admission.get("retry_unknown") is True
+                        and worker.member in admission.get("ordinals", ())):
+                    return "attempt.owner_retry"
+            return None
+
+        def observe():
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                return authority(db)
+
+        if (kind := await asyncio.to_thread(observe)) is None:
+            return
+
+        def fence(db):
+            if authority(db) != kind:
+                raise JournalConflict("The Darwin phase retry no longer has its original authority")
+
+        await self.add(
+            kind, str(self.tail), step=attempt["step"], attempt_sequence=attempt["sequence"],
+            observed_sequence=self.tail, before_insert=fence,
+            **({"retry_generation": self.worker.generation} if kind == "attempt.owner_retry" else {}),
+        )
 
     async def retry_unanswered(self) -> None:
         attempt = self.provider_attempt

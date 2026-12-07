@@ -3948,6 +3948,11 @@ reuse its settled tool results. The timeline links the fresh request to
 the saved no-dispatch receipt. Old tickets without the exact link and
 requests that got a slot still use the explicit retry path.
 
+For a recorded Darwin phase with pinned input, `--retry-unknown`
+authorizes one resend if the original reply cannot be recovered. An
+approval saved before a crash can be used on the next ordinary resume.
+The timeline shows the authorizing generation and the original request.
+
 For a standalone buffered worker on a supported direct route, you can
 give the saved request a longer HTTP read timeout. Inspect the current
 generation with `wairu swarm status` first.
