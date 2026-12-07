@@ -20,6 +20,7 @@ from wairu.sessions.headless_compaction import (
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_usage import recorded_shell_usage
+from wairu.sessions.recorded_provider import live_model_activity, provider_activity_fields
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
 from wairu.sessions.test_output import observed_test_output
@@ -113,20 +114,35 @@ class _ModelProgress:
         self.started_ns = started_ns
         self.fields = {}
         self.first_visible_ms = None
+        self.last_payload_ns = None
         self.sampled = False
         self.timer = asyncio.get_running_loop().call_later(1, self._tick)
 
     def observe(self, summary):
-        from wairu.sessions.recorded_provider import provider_activity_fields
-
-        self.fields = provider_activity_fields(summary)
+        fields = provider_activity_fields(summary)
+        prior = self.fields.get("stream_activity", {})
+        if fields.get("observed_routes") != self.fields.get("observed_routes"):
+            prior = {}
+            self.last_payload_ns = None
+        current = fields.get("stream_activity", {})
+        if any(current.get(key, 0) > prior.get(key, 0) for key in (
+            "reasoning_chunks", "tool_call_chunks", "text_chunks", "usage_chunks",
+        )):
+            self.last_payload_ns = time.monotonic_ns()
+        self.fields = fields
 
     def first_visible(self, elapsed_ns):
         self.first_visible_ms = elapsed_ns // 1_000_000
 
     def _sample(self, state):
-        self.emit(state=state, elapsed_ms=(time.monotonic_ns() - self.started_ns) // 1_000_000,
-                  **self.fields, **({"first_visible_ms": self.first_visible_ms} if self.first_visible_ms is not None else {}))
+        now = time.monotonic_ns()
+        fields = dict(self.fields)
+        if self.first_visible_ms is not None:
+            fields["first_visible_ms"] = self.first_visible_ms
+        if self.last_payload_ns is not None:
+            fields["since_payload_ms"] = (now - self.last_payload_ns) // 1_000_000
+        self.emit(state=state, elapsed_ms=(now - self.started_ns) // 1_000_000,
+                  activity=live_model_activity(fields, visible_text=self.first_visible_ms is not None), **fields)
 
     def _tick(self):
         self.sampled = True

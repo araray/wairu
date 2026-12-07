@@ -73,6 +73,7 @@ from wairu.sessions.recorded_provider import (
     format_prepared_context,
     format_provider_phase,
     format_stream_activity,
+    live_model_activity,
     provider_activity_fields,
 )
 from wairu.sessions.session_redaction import redact_known_secrets
@@ -170,13 +171,11 @@ class _ModelRequest:
         self.finished = True
 
     def label(self):
-        receiving = self.fields.get("provider_phase") in ("stream_opened", "stream_consumed")
-        payload = self.fields.get("stream_activity", {}).get("latest_payload")
-        if receiving or self.first_visible_ms is not None:
-            label = {"reasoning": "Receiving reasoning", "text": "Receiving text",
-                     "tool_call": "Receiving tool fragments"}.get(payload, "Receiving response")
-        else:
-            label = "Waiting for model"
+        activity = live_model_activity(self.fields, visible_text=self.first_visible_ms is not None)
+        label = {
+            "reasoning": "Receiving reasoning", "text": "Receiving text", "tool_call": "Receiving tool fragments",
+            "usage": "Receiving usage", "awaiting_payload": "Waiting for model output", "waiting": "Waiting for model",
+        }[activity]
         parts = [label]
         if "status_code" in self.fields:
             parts.append(f"HTTP {self.fields['status_code']}")

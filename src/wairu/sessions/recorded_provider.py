@@ -1237,6 +1237,19 @@ def format_stream_activity(activity):
     )]
 
 
+def live_model_activity(fields, *, visible_text=False):
+    """Describe the latest observed output separately from the request lifecycle."""
+    payload = (fields.get("stream_activity") or {}).get("latest_payload")
+    if payload in ("reasoning", "tool_call", "text", "usage"):
+        return payload
+    if visible_text:
+        return "text"
+    status = fields.get("status_code", 0)
+    if fields.get("provider_phase") in ("stream_opened", "stream_consumed") or 200 <= status < 300:
+        return "awaiting_payload"
+    return "waiting"
+
+
 def _format_route_stream_activity(route):
     activity = route.get("stream_activity")
     if activity:

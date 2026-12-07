@@ -409,6 +409,68 @@ async def test_native_recorded_schedule_opens_the_adapter_only_after_consumption
     assert actions == ["admit", "sdk open", "sdk close", "release"]
 
 
+def test_headless_reports_reasoning_progress_and_payload_age_without_text(tmp_path):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    if not hasattr(AttemptContextPolicy, "stream_activity_observer"):
+        pytest.skip("requires native stream activity")
+    release = threading.Event()
+    private = "Retain no reasoning text from this fixture."
+
+    def respond(request, wire):
+        assert wire["stream"] is True
+        header = {"id": "progress", "object": "chat.completion.chunk", "created": 1, "model": wire["model"]}
+
+        def frame(delta, finish=None):
+            return f"data: {json.dumps({**header, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})}\n\n".encode()
+
+        reason = frame({"role": "assistant", "reasoning_content": private})
+        tail = frame({"content": "Answer arrived."}, "stop") + b"data: [DONE]\n\n"
+        request.send_response(200)
+        request.send_header("Content-Type", "text/event-stream")
+        request.send_header("Content-Length", str(len(reason) + len(tail)))
+        request.end_headers()
+        request.wfile.write(reason)
+        request.wfile.flush()
+        assert release.wait(20)
+        request.wfile.write(tail)
+
+    capture = tmp_path / "progress.jsonl"
+
+    def progress_rows():
+        return [row for line in capture.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")
+                if (row := json.loads(line))["type"] == "model.progress"]
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", settings="stream_tools=true\n", respond=respond) as harness:
+        with capture.open("wb") as output, subprocess.Popen(
+            [*harness.exe, "--engine", "lite", "--record-turn", "--max-tool-rounds", "0",
+             "--output-format", "jsonl", "-p", "Return an answer."],
+            cwd=tmp_path, env=harness.env, stdout=output, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 15
+                while len(reasoning := [row for row in progress_rows() if row.get("activity") == "reasoning"]) < 2:
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+                first, later = reasoning[-2:]
+                assert first["state"] == later["state"] == "waiting"
+                assert first["status_code"] == later["status_code"] == 200
+                assert first["stream_activity"]["reasoning_chunks"] == later["stream_activity"]["reasoning_chunks"] == 1
+                assert "first_visible_ms" not in later and later["since_payload_ms"] > first["since_payload_ms"]
+                release.set()
+                assert process.wait(timeout=15) == 0, process.stderr.read()
+            finally:
+                release.set()
+                if process.poll() is None:
+                    process.kill()
+
+    assert len(harness.calls) == 1
+    settled = progress_rows()[-1]
+    assert settled["state"] == "wait_ended" and settled["activity"] == "text"
+    assert settled["since_payload_ms"] < later["since_payload_ms"]
+    assert private not in capture.read_text()
+
+
 @pytest.mark.parametrize("capacity", ["account", "route"])
 def test_recorded_avui_stream_and_headless_turns_share_one_slot(tmp_path, monkeypatch, capacity):
     pytest.importorskip("avui")
