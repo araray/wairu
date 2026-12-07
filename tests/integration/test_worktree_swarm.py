@@ -312,10 +312,12 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
         assert (origin / "existing.txt").read_text() == "base\n"
 
 
-@pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "disabled", "escalate"])
+@pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "select-check", "read-ceiling",
+                                  "disabled", "escalate"])
 def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
     from benchmarks import replacement as fixture
 
+    stops = case in ("stop", "select-check")
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "base.txt").write_text("base\n")
@@ -335,20 +337,24 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             messages = body["messages"]
             if fixture.native_feedback(messages, "edit"):
                 return "Created the file. GOAL_COMPLETE"
-            if case == "stop" and "Add the agreed line now" in messages[-1]["content"]:
+            if stops and "Add the agreed line now" in messages[-1]["content"]:
                 return "edit", "patch_file", {
                     "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
                     "expected_revision": "absent",
                 }
             if "Wairu has recorded no successful edit" in messages[-1]["content"]:
                 assert "assigned.txt" in messages[-1]["content"]
-                if case in ("repair", "false-completion", "restart"):
+                if case in ("repair", "false-completion", "restart", "read-ceiling"):
                     return "edit", "patch_file", {
                         "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
                         "expected_revision": "absent",
                     }
-                assert case == "stop"
+                assert stops
                 return "I'll make the edit in the next turn."
+            if case == "read-ceiling":
+                if body.get("tools"):
+                    return f"read-{len(self.requests)}", "read_file_lines", {"path": "base.txt"}
+                return "I inspected the source. I'll make the edit in the next turn."
             if case == "escalate":
                 return "NEEDS_ESCALATION: The owner must resolve conflicting requirements."
             if case in ("disabled", "false-completion"):
@@ -362,6 +368,8 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
         with config.open("a") as stream:
             stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
             stream.write(f'\n[wairu.subagents]\nrequired_edit_retry_turns={int(case != "disabled")}\n')
+            if case == "read-ceiling":
+                stream.write("max_tool_rounds_per_iteration=1\n")
 
         def command(*args):
             code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, 90)
@@ -369,11 +377,16 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             return json.loads(out)
 
         check_options = draft_options = ()
-        if case == "stop":
+        if stops:
             profile = tmp_path / "verify.toml"
             argv = [sys.executable, "-B", "-c",
                     "from pathlib import Path; assert Path('assigned.txt').read_text().splitlines() == ['worker output']"]
             profile.write_text(f'version=1\n[[checks]]\nname="must-edit"\nargv={json.dumps(argv)}\ntimeout_seconds=30\n')
+            if case == "select-check":
+                alternate = [sys.executable, "-B", "-c",
+                             "from pathlib import Path; assert Path('assigned.txt').is_file() and Path('base.txt').is_file()"]
+                with profile.open("a") as stream:
+                    stream.write(f'[[checks]]\nname="inspect-base"\nargv={json.dumps(alternate)}\ntimeout_seconds=30\n')
             check_options = ("--require-verification", "--verifier-profile", str(profile))
             draft_options = ("--draft-check", "1=must-edit")
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
@@ -392,8 +405,10 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
         else:
             roster = command(*launch)
         result = roster["members"][0]["result"]
-        repaired = case in ("repair", "false-completion", "restart")
-        assert len(script.requests) == (3 if repaired else 2 if case == "stop" else 1)
+        repaired = case in ("repair", "false-completion", "restart", "read-ceiling")
+        expected_requests = {"read-ceiling": 6, "repair": 3, "false-completion": 3, "restart": 3,
+                             "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1}
+        assert len(script.requests) == expected_requests[case]
         assert result["worktree_writes"] == int(repaired)
         assert not (origin / "assigned.txt").exists()
         if repaired:
@@ -405,7 +420,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             else:
                 assert "required an edit" in result["error"]
                 assert result["worktree_checkpoint"] and result["transcript"]
-        if case == "stop":
+        if stops:
             batch = roster["batch_id"]
             worker = roster["members"][0]["agent_id"]
             before = roster["through_seq"]
@@ -419,21 +434,39 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             )
             assert not expired and code == 2 and b"settled without changes" in err
             assert len(script.requests) == 2 and command("swarm", "status", batch)["through_seq"] == before
-            follow_up = command("swarm", "follow", worker, "Add the agreed line now", "--require-edit")
+            follow = ("swarm", "follow", worker, "Add the agreed line now", "--require-edit")
+            selected = "must-edit"
+            if case == "select-check":
+                code, expired, _, err = fixture.invoke(
+                    host, ["--config", str(config), *follow, "--draft-check", "unregistered"], env, origin, 90,
+                )
+                assert not expired and code == 2 and b"no check named unregistered" in err, err.decode()
+                assert len(script.requests) == 2
+                selected = "inspect-base"
+                follow += ("--draft-check", selected, "--request-id", uuid.uuid4().hex)
+            follow_up = command(*follow)
             [continued] = follow_up["members"]
             assert continued["agent_id"] == worker and continued["result"]["ok"]
             assert continued["result"]["worktree_writes"] == 1
-            assert continued["result"]["verified_draft"]["check"] == "must-edit"
+            assert continued["result"]["verified_draft"]["check"] == selected
             assert (checkout / "assigned.txt").read_text() == "worker output\n"
             assert command("swarm", "recovery", batch)["choices"] == []
+            if case == "select-check":
+                requests = len(script.requests)
+                code, expired, _, err = fixture.invoke(
+                    host, ["--config", str(config), *follow[:-3], "must-edit", *follow[-2:]], env, origin, 90,
+                )
+                assert not expired and code == 2 and b"different --draft-check" in err, err.decode()
+                assert len(script.requests) == requests
 
 
 @pytest.mark.parametrize(("reason", "retry", "recover"), [
     ("Tool round limit reached before edit could be applied.", True, False),
     ("Tool round limit reached — the assigned patch still needs to be applied.", True, False),
+    ("None — this is a tool-round cutoff, not a blocker; the next iteration should proceed.", True, False),
     ("Cannot confirm the repair in this response. Need file edit access to add the regression.", True, True),
     ("An owner decision is required.", False, False),
-], ids=["tool-limit", "tool-limit-with-dash", "recover-editor-claim", "owner-blocker"])
+], ids=["tool-limit", "tool-limit-with-dash", "tool-cutoff-without-blocker", "recover-editor-claim", "owner-blocker"])
 def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path, reason, retry, recover):
     from benchmarks import replacement as fixture
 

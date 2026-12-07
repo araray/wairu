@@ -9670,6 +9670,14 @@ send that saved failure back. The writer can settle as completed when the
 latest draft check passes for its current files. After committing, run
 `worktree verify-profile` for the exact commit you intend to review.
 
+To select a different named check from a settled writer's original
+worktree profile, use
+`wairu swarm follow WORKER "INSTRUCTION" --draft-check NAME` or the
+matching `/swarm follow` command. Wairu records the selection before
+dispatch and runs it after edits. A manifest for one continued writer
+can specify `"resume_draft_check": "NAME"`. Use `--verification` for
+follow-ups based on a specific failed check receipt.
+
 In AVUI, open `/swarm watch BATCH`, select the writer, and press `o` for its
 result. Press `F` for **Failed checks**. Choose a check, preview the output,
 and write the repair instruction. Press `F4` in the preview to toggle the

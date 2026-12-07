@@ -110,11 +110,12 @@ class ScopedFollowUp:
             raise ValueError("This conversation no longer grants the original reviewer scope")
 
 
-def follow_arguments(worker, instruction, *, require_edit=False, engine=None, member_timeout=None):
+def follow_arguments(worker, instruction, *, require_edit=False, engine=None, member_timeout=None, draft_check=None):
     return validate_submission({
         "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
         **({"require_edit": True} if require_edit else {}),
         **({"resume_engines": {worker: engine}} if engine is not None else {}),
+        **({"resume_draft_check": draft_check} if draft_check is not None else {}),
     }, member_timeout=member_timeout)
 
 
@@ -130,6 +131,9 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
     """Bind saved reviewer heads for a follow-up or a mixed roster."""
     if recheck and verification is None:
         raise ValueError("--recheck requires --verification RUN_ID")
+    draft_check = args.get("resume_draft_check")
+    if draft_check is not None and verification is not None:
+        raise ValueError("Choose --draft-check or --verification for a follow-up")
     selections = args.get("resume_verifications", {})
     if verification is not None and selections:
         raise ValueError("Choose verifier feedback in the manifest or with --verification")
@@ -139,6 +143,8 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
             marker = replay["operator_submission"]
             if marker.get("require_edit", False) != args.get("require_edit", False):
                 raise ValueError("This request ID has a different --require-edit value")
+            if marker.get("resume_draft_check") != draft_check:
+                raise ValueError("This request ID has a different --draft-check value")
             pins = marker.get("source_pins", [])
             _require_source(pins[0] if len(pins) == 1 else None, expected)
             _require_pins(pins, expected_pins)
@@ -174,6 +180,8 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
             raise ValueError("A Darwin follow-up needs a saved Darwin worktree result")
     if args.get("require_edit") and not reviewers[0][2].get("worktree"):
         raise ValueError("--require-edit needs a saved writable worker")
+    if draft_check is not None and not reviewers[0][2]["result"].get("worktree_checkpoint"):
+        raise ValueError("--draft-check needs a settled writable checkpoint")
     pins = [row[3] for row in reviewers]
     _require_source(pins[0] if len(pins) == 1 else None, expected)
     _require_pins(pins, expected_pins)

@@ -36,7 +36,7 @@ from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees, vali
 from wairu.sessions.worktree_verifiers import valid_check_name, valid_failure_pin, valid_profile_draft_pin
 
 _FIELDS = {
-    "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
+    "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications", "resume_draft_check",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
     "member_engines", "resume_engines",
@@ -313,6 +313,11 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("require_edit needs one continued writable assignment")
         if not args["require_edit"]:
             args.pop("require_edit")
+    if "resume_draft_check" in args and (
+        not valid_check_name(args["resume_draft_check"]) or items or len(instructions) != 1
+        or args.get("resume_verifications")
+    ):
+        raise ValueError("Select a named draft check for one saved writer without separate verifier feedback")
     if "member_required_edits" in args:
         if instructions:
             raise ValueError("Required edit positions need fresh assignments. Use swarm follow --require-edit for a follow-up.")
@@ -386,6 +391,7 @@ class OperatorSubmission:
     review_commits: dict | None = None
     legacy_review_sha256: str | None = None
     member_draft_checks: list[str | None] | None = None
+    resume_draft_check: str | None = None
     check_base: bool = False
     spec_board: dict | None = None
     require_edit: bool = False
@@ -449,6 +455,7 @@ class OperatorSubmission:
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
                    member_verifications=member_verifications, review_commits=review_commits,
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
+                   resume_draft_check=args.get("resume_draft_check"),
                    check_base=args.get("check_base") is True, spec_board=spec_board,
                    require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"),
                    resume_engines=args.get("resume_engines"),
@@ -477,6 +484,7 @@ class OperatorSubmission:
                 **({"recheck": True} if self.recheck else {}),
                 **({"draft_failure": self.draft_failure} if self.draft_failure is not None else {}),
                 **({"member_verifications": self.member_verifications} if self.member_verifications is not None else {}),
+                **({"resume_draft_check": self.resume_draft_check} if self.resume_draft_check is not None else {}),
                 **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
 
 
@@ -567,7 +575,7 @@ def operator_admission(body, workspace):
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
-                          "required_edit_retry_turns"}:
+                          "required_edit_retry_turns", "required_edit_read_limit_turns"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
@@ -580,7 +588,7 @@ def operator_admission(body, workspace):
 
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
-                          "required_edit_retry_turns"}:
+                          "required_edit_retry_turns", "required_edit_read_limit_turns"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -588,7 +596,8 @@ def operator_admission(body, workspace):
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
             or marker.keys() - {"source_pins", "key_destination", "requires_reads", "requires_findings", "verification",
                                 "recheck", "draft_failure",
-                                "member_verifications", "spec_board", "require_edit", "member_required_edits"} !=
+                                "member_verifications", "spec_board", "require_edit", "member_required_edits",
+                                "resume_draft_check"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
@@ -630,6 +639,11 @@ def operator_admission(body, workspace):
         if (type(retries) is not int or not 0 < retries < body["policy"]["iterations"]
                 or not (marker.get("require_edit") or marker.get("member_required_edits"))):
             raise ValueError("Invalid saved required-edit continuation allowance")
+    if "required_edit_read_limit_turns" in body:
+        limit = body["required_edit_read_limit_turns"]
+        if (type(limit) is not int or not 0 < limit < body["policy"]["iterations"]
+                or "required_edit_retry_turns" not in body):
+            raise ValueError("Invalid saved required-edit read ceiling")
     if "require_edit" in marker:
         bindings = member_worktrees(body)
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1
@@ -682,6 +696,12 @@ def operator_admission(body, workspace):
                            continued[position]["checkpoint"]["head"],
                        ) for position, pin in checks.items())):
             raise ValueError("Invalid pinned profile check for a continued writer")
+    if "resume_draft_check" in marker:
+        selection = marker["resume_draft_check"]
+        pin = body.get("continued_draft_checks", {}).get("1", {})
+        if (not valid_check_name(selection) or marker["version"] != 4 or len(body["items"]) != 1
+                or len(continuation_records(body)) != 1 or pin.get("check") != selection):
+            raise ValueError("The saved writer's draft check differs from the operator selection")
     if marker["version"] == 3:
         if not valid_reader_grants(workspace, marker["readers"]) or body.get("policy", {}).get("readers") != marker["readers"]:
             raise ValueError("The background swarm exceeds its admitted reader scope")

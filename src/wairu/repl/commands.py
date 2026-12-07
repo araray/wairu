@@ -2549,7 +2549,7 @@ class REPLCommandHandler:
             "The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow [--before CURSOR]    Browse saved reviewers\n'
             '/swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
-            '[--verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID]\n'
+            '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
             "/swarm status [BATCH]\n"
             "/swarm list [--before BATCH]    List saved batches in this workspace\n"

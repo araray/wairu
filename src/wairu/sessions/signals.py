@@ -42,7 +42,8 @@ _WORKER_ESCALATION_RE = re.compile(
     re.IGNORECASE,
 )
 _TOOL_LIMIT_ESCALATION_RE = re.compile(
-    r"^(?:the )?tool[- ]round limit (?:was |has been )?reached(?:[.!](?:\s|$)|\s*[-–—:]\s*| before\b|$)",
+    r"^(?:(?:the )?tool[- ]round limit (?:was |has been )?reached(?:[.!](?:\s|$)|\s*[-–—:]\s*| before\b|$)"
+    r"|none\s*[-–—:]\s*this is (?:a|the) tool[- ]round cutoff,\s*not a blocker\b)",
     re.IGNORECASE,
 )
 _FILE_EDIT_ACCESS_RE = re.compile(

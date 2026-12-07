@@ -102,6 +102,7 @@ class SwarmReceipts(JournalWriter):
         claim = None
         worktrees = []
         verifications = {}
+        selected_check = None
         if kind == "batch.opened":
             if "member_timeout_seconds" in body:
                 check_member_timeout(body["member_timeout_seconds"])
@@ -128,7 +129,9 @@ class SwarmReceipts(JournalWriter):
                 raise ValueError("Invalid guarded worker steering admission")
             if body.get("worker_transport") and body.get("steering") and "guarded_inputs" not in body:
                 raise ValueError("Guarded worker steering requires an input binding")
-            verifications = bound_verifications(operator_admission(body, self.workspace) or {})
+            operator = operator_admission(body, self.workspace) or {}
+            verifications = bound_verifications(operator)
+            selected_check = operator.get("resume_draft_check")
             _buffered_checkpoint(body)
             _worker_compaction(body)
             _nested_binding(body)
@@ -199,6 +202,9 @@ class SwarmReceipts(JournalWriter):
                 for position, pin in body.get("continued_draft_checks", {}).items():
                     i = int(position) - 1
                     binding = worktrees[i]
+                    require_draft_verifier(db, self.journal, binding, pin)
+                    if selected_check is not None:
+                        continue
                     batch, ordinal = member_ref(body["continuations"][i]["source_id"])
                     prior = db.execute(
                         """SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
@@ -208,7 +214,6 @@ class SwarmReceipts(JournalWriter):
                     source = admitted_draft_check(json.loads(prior["body"]), ordinal) if prior else None
                     if continue_profile_draft_pin(source, binding) != pin:
                         raise ValueError("The continued draft check differs from the source writer's check")
-                    require_draft_verifier(db, self.journal, binding, pin)
 
                 for position, check in verifications.items():
                     i = int(position) - 1

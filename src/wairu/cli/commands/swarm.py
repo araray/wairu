@@ -262,6 +262,7 @@ def _submit_operator(
         args.pop("expected_destinations", None)
         args.pop("stream", None)
         args.pop("resume_verifications", None)
+        args.pop("resume_draft_check", None)
         args.pop("review_commits", None)
         args.pop("member_draft_checks", None)
         args.pop("member_engines", None)
@@ -500,6 +501,9 @@ def follow_worker(
     recheck: bool = typer.Option(
         False, "--recheck", help="Run the selected check after edit rounds in a detached draft checkout under your account.",
     ),
+    draft_check: str | None = typer.Option(
+        None, "--draft-check", metavar="NAME", help="Run this check from the original worktree profile after edits.",
+    ),
     require_edit: bool = typer.Option(False, "--require-edit", help="Require a recorded edit and a changed writer checkout."),
     engine: str | None = typer.Option(None, "--engine", help="Choose lite or retain the original darwin worker."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
@@ -511,7 +515,8 @@ def follow_worker(
     """Give a saved operator worker a new assignment under its original grant."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine, member_timeout=member_timeout)
+        args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine, member_timeout=member_timeout,
+                                draft_check=draft_check)
         budget, submission = bind_operator_follow(
             journal, workspace, args, request_id, verification=verification, recheck=recheck,
         )

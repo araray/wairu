@@ -334,6 +334,16 @@ def continue_profile_draft_pin(pin, binding):
     }
 
 
+def select_continued_draft_check(manager, binding, check):
+    """Pin an operator-selected check from the original assignment's profile."""
+    with manager.coordinator.claim(wait_seconds=10):
+        manager.check_worker_checkout(binding)
+        manifest = manager._events(binding["assignment"])[0]["body"]
+        digest, _ = _profile_check(manifest, check)
+    return {"assignment": binding["assignment"], "base": binding["base"], "head": binding["checkpoint"]["head"],
+            "check": check, "profile_sha256": digest}
+
+
 def require_draft_verifier(db, journal, binding, pin):
     """Resolve a command from the enrolled profile or the exact failed check receipt."""
     if not valid_profile_draft_pin(pin):

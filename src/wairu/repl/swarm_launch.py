@@ -210,7 +210,7 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
     from wairu.sessions.swarm_member_limits import parse_member_timeout
 
     usage = ('Use /swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
-             '[--verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID].')
+             '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID].')
     fields = shlex.split(arguments)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     if not fields or fields[0] == "--before":
@@ -226,7 +226,7 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
     arguments = iter(fields[2:])
     for option in arguments:
         if option in options or option not in {
-            "--verification", "--request-id", "--recheck", "--require-edit", "--engine", "--member-timeout",
+            "--verification", "--draft-check", "--request-id", "--recheck", "--require-edit", "--engine", "--member-timeout",
         }:
             raise ValueError(usage)
         value = True if option in {"--recheck", "--require-edit"} else next(arguments, None)
@@ -238,6 +238,7 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
                                              credential_session=credential_session,
                                              verification=options.get("--verification"),
+                                             draft_check=options.get("--draft-check"),
                                              recheck=options.get("--recheck", False),
                                              require_edit=options.get("--require-edit", False),
                                              engine=options.get("--engine"),

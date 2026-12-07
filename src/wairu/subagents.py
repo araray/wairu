@@ -717,6 +717,8 @@ class SubagentRunner:
         )
         edit_retries = 0
         edit_recorded = False
+        read_limit = self._recorded_worker.required_edit_read_limit_turns if edit_retry_limit else 0
+        read_limit_hits = 0
 
         while True:
             if breaker is not None:
@@ -883,9 +885,13 @@ class SubagentRunner:
                 if self._recorded_worker.engine is not None:
                     message = f"{self._initial_message(description)}\n\n{message}"
                 continue
+            if read_limit and not edit_recorded and turn.tool_round_limit_reached is not None:
+                read_limit_hits += 1
+            read_limit_exhausted = bool(read_limit and read_limit_hits >= read_limit)
             stalled_edit = (
                 edit_retry_limit > 0 and not edit_recorded and not escalate
-                and (complete or not any(entry.get("success") is True for entry in turn.tools_executed) or edit_retries > 0)
+                and (complete or read_limit_exhausted or edit_retries > 0
+                     or not any(entry.get("success") is True for entry in turn.tools_executed))
             )
             if stalled_edit and edit_retries < edit_retry_limit and turns < iteration_limit:
                 edit_retries += 1

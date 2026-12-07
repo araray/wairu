@@ -1652,6 +1652,9 @@ class LocalSwarm:
                 edit_retries = (
                     min(self.plugin.required_edit_retry_turns, policy["iterations"] - 1) if required_edits else 0
                 )
+                read_limit_turns = self.plugin.required_edit_read_limit_turns if edit_retries else 0
+                if read_limit_turns >= policy["iterations"]:
+                    read_limit_turns = 0
                 if operator_marker.get("require_edit") is True:
                     prompts[0] += ("\n\nThe owner requires a real change to an owned file in this follow-up. "
                                    "Check the current file and use a native edit tool before reporting delivery.")
@@ -1715,15 +1718,21 @@ class LocalSwarm:
                         if pin is not None:
                             fresh_draft_checks[str(ordinal)] = pin
                 if _operator_submission and writers:
-                    from wairu.sessions.worktree_verifiers import continue_profile_draft_pin
+                    from wairu.sessions.worktree_verifiers import continue_profile_draft_pin, select_continued_draft_check
 
                     for ordinal, (_, _, previous, _) in writers.items():
                         position = str(ordinal)
                         if position in verifications:
                             continue
+                        checkout = checkout_mounts[ordinal]
+                        if name := _operator_submission.resume_draft_check:
+                            continued_draft_checks[position] = await asyncio.to_thread(
+                                select_continued_draft_check, checkout.worktrees, checkout.binding, name,
+                            )
+                            continue
                         _, prior_ordinal = member_ref(sources[ordinal - 1]["source_id"])
                         prior_pin = admitted_draft_check(previous, prior_ordinal)
-                        pin = continue_profile_draft_pin(prior_pin, checkout_mounts[ordinal].binding)
+                        pin = continue_profile_draft_pin(prior_pin, checkout.binding)
                         if pin:
                             continued_draft_checks[position] = pin
                 if verifications:
@@ -2016,6 +2025,7 @@ class LocalSwarm:
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
                         **({"required_edit_retry_turns": edit_retries} if edit_retries else {}),
+                        **({"required_edit_read_limit_turns": read_limit_turns} if read_limit_turns else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),
                         **({"member_control": 1} if controls else {}),
@@ -2083,6 +2093,7 @@ class LocalSwarm:
                     continued_draft_checks=continued_draft_checks,
                     required_edits=required_edits,
                     required_edit_retry_turns=edit_retries,
+                    required_edit_read_limit_turns=read_limit_turns,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2528,6 +2539,7 @@ class LocalSwarm:
                     continued_draft_checks=manifest.get("continued_draft_checks"),
                     required_edits=required_edit_members(manifest),
                     required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0),
+                    required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2865,6 +2877,7 @@ class LocalSwarm:
         continued_draft_checks: dict | None = None,
         required_edits: tuple[int, ...] = (),
         required_edit_retry_turns: int = 0,
+        required_edit_read_limit_turns: int = 0,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -3113,6 +3126,7 @@ class LocalSwarm:
                     continued_draft_check=ordinal in continued_checks,
                     engine=member_engines[ordinal - 1] if member_engines else None,
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
+                    required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

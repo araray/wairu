@@ -120,6 +120,7 @@ class RecordedWorker:
     owner_memory: dict | None = None
     engine: dict | None = None
     required_edit_retry_turns: int = 0
+    required_edit_read_limit_turns: int = 0
 
     @property
     def review_depth(self) -> int:
@@ -208,9 +209,12 @@ class RecordedWorker:
         manifest = json.loads(opened["body"])
         if self.engine != member_engine(manifest, self.member):
             raise ValueError("The worker's engine differs from admission")
-        retries = manifest.get("required_edit_retry_turns", 0) if self.member in required_edit_members(manifest) else 0
-        if self.required_edit_retry_turns != retries:
-            raise ValueError("The worker's required edit continuation allowance differs from admission")
+        if self.member in required_edit_members(manifest):
+            edit_policy = (manifest.get("required_edit_retry_turns", 0), manifest.get("required_edit_read_limit_turns", 0))
+        else:
+            edit_policy = (0, 0)
+        if (self.required_edit_retry_turns, self.required_edit_read_limit_turns) != edit_policy:
+            raise ValueError("The worker's required edit continuation policy differs from admission")
         if self.owner_memory is not None or "member_memory" in manifest:
             from wairu.sessions.swarm_memory import member_memory
 
