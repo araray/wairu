@@ -1496,7 +1496,7 @@ async def deliberate(
 ) -> dict:
     from wairu.sessions.council_consultation import (
         bounded_findings, consultation_round, findings_response_format,
-        require_consultation_packet, valid_consultation,
+        require_consultation_packet, retain_verified_findings, scoped_prior_findings, valid_consultation,
     )
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -1714,16 +1714,28 @@ async def deliberate(
     )
     material = {"question": question, **({"consultation": consultation} if consultation else {"options": options})}
     previous_consultation_records = []
+    previous_consultation_round = 0
+    retained_consultation_findings = {}
+    retain_consultation_citations = bool(consultation and consultation.get("retain_verified_findings"))
 
-    def share_prior(records):
+    def share_prior(records, number):
+        nonlocal previous_consultation_round
         if consultation:
             shareable = [record for record in records if record["seat"] not in seat_memories]
             if source_packet:
                 previous_consultation_records[:] = shareable
+                previous_consultation_round = number
+                if retain_consultation_citations:
+                    retain_verified_findings(retained_consultation_findings, shareable, number)
             else:
                 material["previous_findings"] = bounded_findings(shareable, consultation, redact=False)
         else:
             material["previous_round"] = ballot_projection(records)
+
+    if previous and retain_consultation_citations:
+        for event in previous.seals:
+            seal = event["body"]
+            share_prior(seal["decision"]["seats"], seal["round"])
 
     if evidence is not None:
         material["review_evidence"] = evidence
@@ -1903,7 +1915,8 @@ async def deliberate(
                     verify_rationale_citations(carried[row["seat"]], source_packet)
         else:
             previous_records = decision["seats"]
-            share_prior(previous_records)
+            if not retain_consultation_citations:
+                share_prior(previous_records, seal["round"])
             material["previous_round_context"] = {
                 "question": decision["question"],
                 "brief_revision": decision["brief_revision"],
@@ -1913,7 +1926,8 @@ async def deliberate(
             seal = previous.seals[-1]["body"]
             first_round, revision = seal["round"] + 1, seal["decision"]["brief_revision"]
             previous_records = seal["decision"]["seats"]
-            share_prior(previous_records)
+            if not retain_consultation_citations:
+                share_prior(previous_records, seal["round"])
             material["previous_round_context"] = {"question": seal["decision"]["question"], "brief_revision": revision}
         if active := previous.active_boundary():
             first_round, revision = active["round"], active["brief_revision"]
@@ -1945,7 +1959,7 @@ async def deliberate(
                     previous_starts[row["seat"]] = start
                 if latest and event["kind"] == "seat.returned":
                     return_sequences[row["seat"]] = event["seq"]
-            elif (latest or choose_order or blind_swarm is not None) and event["kind"] == "seat.started":
+            elif (latest or choose_order or blind_swarm is not None or retain_consultation_citations) and event["kind"] == "seat.started":
                 previous_starts[event["body"]["seat"]] = event["body"]
             elif event["kind"] == "facilitator.returned":
                 prior_agenda = event["body"]
@@ -2509,10 +2523,16 @@ async def deliberate(
                 allowed = source_packet["seats"][seat.name]
                 scoped = scoped_material(scoped, source_packet, allowed, line_citations=line_citations or bool(consultation))
                 if consultation and previous_consultation_records:
-                    permitted = set(allowed)
-                    visible = [row for row in previous_consultation_records
-                               if permitted.issuperset(source_packet["seats"][row["seat"]])]
-                    scoped["previous_findings"] = bounded_findings(visible, consultation, redact=False)
+                    if retain_consultation_citations:
+                        scoped["previous_findings"] = scoped_prior_findings(
+                            previous_consultation_records, retained_consultation_findings, previous_consultation_round,
+                            consultation, source_packet["seats"], allowed,
+                        )
+                    else:
+                        permitted = set(allowed)
+                        visible = [row for row in previous_consultation_records
+                                   if permitted.issuperset(source_packet["seats"][row["seat"]])]
+                        scoped["previous_findings"] = bounded_findings(visible, consultation, redact=False)
                 if blind_origins:
                     links = finding_source_links(blind_origins, source_packet, (seat.name,), allowed)
                     if links:
@@ -2785,7 +2805,7 @@ async def deliberate(
             prior_agenda_sequence = None
         history.append(decision)
         previous_records = records
-        share_prior(previous_records)
+        share_prior(previous_records, number)
     report = dict(history[-1])
     if roles:
         report.update(voter_roles=roles, ballot_instructions=system)

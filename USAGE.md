@@ -5783,6 +5783,13 @@ were omitted. Set `council_tool_source_projection = "source-coverage-v1"`
 to select seat order first for a new grant. A resumed turn uses the
 projection and limit saved with its original grant.
 
+Later rounds can also receive the latest verified finding for each seat
+and deliverable from an earlier sealed round. A seat sees only findings
+whose author's source grants it can read. Each carried finding keeps its
+original round. Set `council_tool_retain_verified_findings = false` under
+`[wairu.coordination]` to use only the immediately preceding round for a
+new grant.
+
 `wairu council memo ID` exports the private findings by round. The existing
 admission limits control deliverable count, field size and how many findings
 reach the parent. `structured_ballots = true` under `[wairu.council]` requests

@@ -44,6 +44,8 @@ async def record_event(self, command, kind, body, **kwargs):
             )
     if kind == 'seat.returned' and boundary in ('seat.returned', 'memory.withdraw'):
         os.kill(os.getpid(), signal.SIGKILL)
+    if kind == boundary == 'round.sealed' and body['round'] == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
     if kind == boundary == 'approval.decided' and body.get('approved') is True:
         os.kill(os.getpid(), signal.SIGKILL)
     return sequence
@@ -58,20 +60,24 @@ main()
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
                                                ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory"),
                                                ("effect.started", "sourced"), ("seat.returned", "sourced"),
-                                               ("seat.returned", "sourced-tight")])
+                                               ("seat.returned", "sourced-tight"),
+                                               ("round.sealed", "sourced-history"),
+                                               ("round.sealed", "sourced-history-previous")])
 def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch, boundary, mode):
     memory = mode == "owner-memory"
     memory_withdrawn = boundary == "memory.withdraw"
     cut_at_seat_return = boundary in {"seat.returned", "memory.withdraw"}
     explore = mode != "decision"
     tight = mode == "sourced-tight"
-    sourced = mode == "sourced" or tight
+    history = mode in {"sourced-history", "sourced-history-previous"}
+    preserve = mode == "sourced-history"
+    sourced = mode == "sourced" or tight or history
     partial_sources = sourced and cut_at_seat_return
-    legacy = sourced and not cut_at_seat_return
+    legacy = sourced and boundary == "effect.started"
     if memory:
         pytest.importorskip("semantiscan.memory.persona")
     deliverables = ["Failure mode", "Verification"]
-    rounds = 2 if explore else 1
+    rounds = 3 if history else 2 if explore else 1
     answer = "Both recorded roles discussed recovery." if explore else "Both recorded seats preferred SQLite."
     affected = "ORCHID-QUEUE"
     revised = "COBALT-QUEUE"
@@ -108,7 +114,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                             }
                         assert {f["source_citation"]["file_line"] for f in findings} == {1, 2}
                         scope = report["source_coverage"]
-                        assert scope["basis"] == "selected_git_ranges" and scope["final_round"] == 2
+                        assert scope["basis"] == "selected_git_ranges" and scope["final_round"] == rounds
                         assert scope["commit"] == commit and len(scope["ranges"]) == 2
                         outcomes = {row["seat"]: row for row in report["seat_outcomes"]}
                         ranges = {row["range_id"]: row for row in scope["ranges"]}
@@ -116,9 +122,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                             [range_id] = outcomes[name]["granted_ranges"]
                             assert ranges[range_id] == {"range_id": range_id, "path": "recovery.txt", **source_range(index)}
                             assert {f["source_citation"]["range_id"] for f in findings if f["seat"] == name} == {range_id}
-                            assert outcomes[name]["last_source_return_round"] == 2
+                            assert outcomes[name]["last_source_return_round"] == rounds
                             assert {f["round"] for f in findings if f["seat"] == name} == (
-                                {1} if partial_sources and name == "analyst" else {2}
+                                {1} if partial_sources and name == "analyst" else {rounds}
                             )
                         assert outcomes["analyst"]["status"] == ("invalid_findings" if partial_sources else "consulted")
                         assert outcomes["analyst"]["final_source_delivery"] == "returned"
@@ -159,9 +165,16 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     assert entry["lines"] == [{"line": 1, "text": source_texts[index]}]
                     assert "Moved HEAD" not in content and source_texts[1 - index] not in content
                     previous = brief.get("previous_findings", [])
-                    assert {row["seat"] for row in previous} == ({alias} if self.ballots > 2 else set())
+                    missing_previous = history and not preserve and self.ballots == 5
+                    assert {row["seat"] for row in previous} == ({alias} if self.ballots > 2 and not missing_previous else set())
+                    if history:
+                        if preserve and self.ballots > 2:
+                            assert {row["round"] for row in previous} == {2 if self.ballots == 6 else 1}
+                            assert all(row["source_citation"]["entry_id"] == entry["entry_id"] for row in previous)
+                        else:
+                            assert all("round" not in row for row in previous)
                     statement = source_texts[index]
-                    line = 2 if partial_sources and self.ballots == 3 else 1
+                    line = 2 if (partial_sources or history) and self.ballots == 3 else 1
                     citation = {"source_citation": {"entry_id": entry["entry_id"], "line": line}}
                 elif self.ballots > 2:
                     assert all(term in content for term in ('"previous_findings"', '"analyst"', '"reviewer"'))
@@ -207,6 +220,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             sources += "council_tool_max_findings=2\n"
         if legacy:
             sources += 'council_tool_source_projection="source-coverage-v1"\n'
+        if history and not preserve:
+            sources += "council_tool_retain_verified_findings=false\n"
         with config.open("a") as profile:
             profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                           '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
@@ -296,7 +311,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         assert bool(turn.effects) is (boundary != "approval.decided")
         approval_at = turn.approval_sequences[turn.call_key(0, call["id"])]
         prior = ledger.status(budget, attempts=True)["attempts"]
-        assert len(prior) == model.ballots == (1 if boundary == "seat.returned" else 0)
+        expected_prior = 4 if history else 1 if boundary == "seat.returned" else 0
+        assert len(prior) == model.ballots == expected_prior
         if sourced:
             source.write_text("Moved HEAD and replaced both source lines.\n")
             fixture.git(project, "commit", "-qam", "replace recovery invariants")
@@ -309,6 +325,16 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         if legacy:
             assert turn.opened["private_council_scope"]["source_projection"] == "source-coverage-v1"
             config.write_text(config.read_text().replace('source-coverage-v1', 'source-coverage-v2'))
+        if history:
+            assert turn.opened["private_council_scope"].get("retain_verified_findings", False) is preserve
+            content = config.read_text()
+            if preserve:
+                content = content.replace('[wairu.coordination]\n',
+                                          '[wairu.coordination]\ncouncil_tool_retain_verified_findings=false\n')
+            else:
+                content = content.replace("council_tool_retain_verified_findings=false",
+                                          "council_tool_retain_verified_findings=true")
+            config.write_text(content)
         if memory:
             with journal.transaction(write=True) as db:
                 owner_participant_memory(db, str(project), space).change(
@@ -330,14 +356,16 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         report = invoke(cli, resumed)
         assert report["council_id"] == child
         if explore:
-            assert [row["status"] for row in report["rounds"]] == [
+            statuses = ["consulted", "partial", "consulted"] if history else [
                 "partial" if memory_withdrawn else "consulted", "partial" if partial_sources else "consulted",
             ]
+            assert [row["status"] for row in report["rounds"]] == statuses
             exported = invoke(cli, [*flags[:2], "council", "memo", child, "--format", "json"])
             assert exported["source"]["id"] == child
-            assert [len(row["role_findings"]) for row in exported["rounds"]] == [
+            counts = [4, 2, 4] if history else [
                 2 if memory_withdrawn or tight else 4, 2 if partial_sources else 4,
             ]
+            assert [len(row["role_findings"]) for row in exported["rounds"]] == counts
             if sourced:
                 if tight:
                     assert any(finding["source_citation"] is None for row in exported["rounds"]
@@ -371,7 +399,12 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             first_return["body"]["record"]["source_delivery"]["entries"] = []
             with pytest.raises(ValueError, match="source delivery differs from its request"):
                 CouncilReview(child, changed)
-        if not cut_at_seat_return:
+        if history:
+            resumed_starts = [event for event in events
+                              if event["kind"] == "seat.started" and "private_resumed_from" in event["body"]]
+            assert {event["body"]["round"] for event in resumed_starts} == {3}
+            assert len(resumed_starts) == 2
+        elif not cut_at_seat_return:
             assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
         else:
             resumed_starts = [event for event in events

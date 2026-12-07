@@ -9,6 +9,8 @@ from wairu.sessions.council_consultation import (
     consultation_contract,
     consultation_source_coverage,
     parse_findings,
+    retain_verified_findings,
+    scoped_prior_findings,
     validate_findings,
 )
 from wairu.sessions.council_sources import _file_entry, passage_type
@@ -118,6 +120,36 @@ def test_consultation_preserves_earlier_citations_without_overstating_final_deli
         ("Analyst", 1), ("Verifier", 2),
     ]
     assert diverse["finding_coverage"]["verified_citations_omitted"] == 1
+
+
+def test_retained_consultation_findings_follow_source_scope_and_owner_audience():
+    contract = consultation_contract(["Check"], 128, 2, "a" * 64, retain_verified_findings=True)
+    alpha = {**finding("Check"), "source_citation": {"entry_id": "alpha"}}
+    beta = {**finding("Check"), "source_citation": {"entry_id": "beta"}}
+    revised = {**beta, "finding": "Use the updated verification step."}
+    owner_only = {**alpha, "finding": "Private lesson."}
+    grants = {"analyst": ["alpha"], "reviewer": ["beta"], "trained": ["alpha"]}
+    initial = [
+        {"seat": "analyst", "status": "consulted", "findings": [alpha]},
+        {"seat": "reviewer", "status": "consulted", "findings": [beta]},
+        {"seat": "trained", "status": "consulted", "findings": [owner_only], "findings_audience": "owner"},
+    ]
+    retained = {}
+    retain_verified_findings(retained, initial, 1)
+    current = [
+        {"seat": "analyst", "status": "invalid_findings"},
+        {"seat": "reviewer", "status": "consulted", "findings": [revised]},
+        initial[2],
+    ]
+    retain_verified_findings(retained, current, 2)
+    assert set(retained) == {("analyst", "Check"), ("reviewer", "Check")}
+    [recall] = scoped_prior_findings(current, retained, 2, contract, grants, ["alpha"])
+    assert recall == {**alpha, "seat": "analyst", "round": 1}
+    assert not scoped_prior_findings(current, retained, 2, contract, grants, [])
+    assert scoped_prior_findings(current, retained, 2, contract, grants, ["alpha", "beta"]) == [
+        {**alpha, "seat": "analyst", "round": 1},
+        {**revised, "seat": "reviewer", "round": 2},
+    ]
 
 
 @pytest.mark.parametrize(("workspace_limit", "answer", "thinking"), [(None, 1500, 800), (1700, 1500, 200),

@@ -117,7 +117,10 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                                        consultation=consultation), "private_source_packet": packet}
 
     preview_contract = (consultation_contract(("review scope",), limits["council_tool_finding_chars"],
-                                              limits["council_tool_max_findings"], packet["sha256"] if packet else None)
+                                              limits["council_tool_max_findings"], packet["sha256"] if packet else None,
+                                              retain_verified_findings=bool(
+                                                  packet and limits["council_tool_retain_verified_findings"],
+                                              ))
                         if limits["council_tool_mode"] == "consultation" else None)
     preview = await consult_options(
         **run_options("Inspect the private Council admission.", ("proceed", "reconsider"), preview_contract), preview_only=True,

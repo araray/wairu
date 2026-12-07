@@ -50,18 +50,25 @@ def require_consultation_packet(packet, digest, seats=None):
             raise ValueError("Invalid line range in the private Council source packet")
 
 
-def consultation_contract(labels, field_chars: int, max_findings: int, source_sha256=None) -> dict:
+def consultation_contract(labels, field_chars: int, max_findings: int, source_sha256=None, *,
+                          retain_verified_findings: bool = False) -> dict:
     return {"deliverables": list(labels), "field_chars": field_chars, "max_findings": max_findings,
-            **({"source_sha256": source_sha256} if source_sha256 else {})}
+            **({"source_sha256": source_sha256} if source_sha256 else {}),
+            **({"retain_verified_findings": True} if retain_verified_findings else {})}
 
 
 def valid_consultation(contract: object) -> bool:
-    if (not isinstance(contract, dict) or contract.keys() - {"source_sha256"} != {"deliverables", "field_chars", "max_findings"}
+    if (not isinstance(contract, dict)
+            or contract.keys() - {"source_sha256", "retain_verified_findings"} != {"deliverables", "field_chars", "max_findings"}
             or type(contract["field_chars"]) is not int or contract["field_chars"] < 1
             or type(contract["max_findings"]) is not int or contract["max_findings"] < 0):
         return False
     if "source_sha256" in contract and (not isinstance(contract["source_sha256"], str)
                                        or not re.fullmatch(r"[0-9a-f]{64}", contract["source_sha256"])):
+        return False
+    if "retain_verified_findings" in contract and (
+        contract["retain_verified_findings"] is not True or "source_sha256" not in contract
+    ):
         return False
     labels = contract["deliverables"]
     return (isinstance(labels, list) and bool(labels) and all(isinstance(label, str) and label.strip() for label in labels)
@@ -184,7 +191,7 @@ def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, 
     return findings
 
 
-def _evidence_first_findings(seats, limit):
+def _evidence_first_findings(seats, limit, *, redact=True):
     first_by_range = {}
     repeated_ranges = []
     hypotheses = []
@@ -200,7 +207,7 @@ def _evidence_first_findings(seats, limit):
     selected = list(islice(chain(first_by_range.values(), repeated_ranges, hypotheses), limit))
     citations_returned = min(len(first_by_range) + len(repeated_ranges), len(selected))
     hypotheses_returned = len(selected) - citations_returned
-    return [_redact_finding(finding) for finding in selected], {
+    return ([_redact_finding(finding) for finding in selected] if redact else selected), {
         "verified_citations_returned": citations_returned,
         "verified_citations_omitted": len(first_by_range) + len(repeated_ranges) - citations_returned,
         "cited_ranges_returned": min(len(first_by_range), citations_returned),
@@ -208,6 +215,34 @@ def _evidence_first_findings(seats, limit):
         "uncited_findings_returned": hypotheses_returned,
         "uncited_findings_omitted": len(hypotheses) - hypotheses_returned,
     }
+
+
+def retain_verified_findings(retained, records, number):
+    """Update bounded per-seat and per-deliverable recall from a sealed round."""
+    for row in records:
+        if row["status"] != "consulted" or row.get("findings_audience") == "owner":
+            continue
+        for finding in row["findings"]:
+            if finding.get("source_citation"):
+                retained[row["seat"], finding["deliverable"]] = {**finding, "round": number}
+
+
+def scoped_prior_findings(records, retained, number, contract, grants, allowed):
+    """Select prior findings after applying the recipient's complete source scope."""
+    permitted = set(allowed)
+    candidates = []
+    for row in records:
+        author = row["seat"]
+        if row.get("findings_audience") == "owner" or not permitted.issuperset(grants[author]):
+            continue
+        current = [{**finding, "round": number} for finding in row["findings"]] if row["status"] == "consulted" else []
+        cited = {finding["deliverable"] for finding in current if finding.get("source_citation")}
+        earlier = [retained[author, label] for label in contract["deliverables"]
+                   if label not in cited and (author, label) in retained]
+        if current or earlier:
+            candidates.append({"seat": author, "status": "consulted", "findings": [*current, *earlier]})
+    selected, _ = _evidence_first_findings(candidates, contract["max_findings"], redact=False)
+    return selected
 
 
 def consultation_source_coverage(seats, rounds, contract, packet, *, projection=SOURCE_COVERAGE_PROJECTION):
