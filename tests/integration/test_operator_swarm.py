@@ -2175,7 +2175,9 @@ main()
             assert sample == {"value": max(wire) if wire else None, "measured": len(wire), "possible": side["host_requests"]}
 
 
-@pytest.mark.parametrize("mode", ["auto", "tight_window", "safety_margin", "disabled", "failed_comparison", "timed_out"])
+@pytest.mark.parametrize("mode", [
+    "auto", "tight_window", "safety_margin", "disabled", "failed_comparison", "timed_out", "worktree_default",
+])
 def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
 
@@ -2187,12 +2189,19 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
     earlier = "earlier large evidence " * 650
     (workspace / "old.txt").write_text(earlier + "\n")
     (workspace / "current.txt").write_text("current evidence\n")
+    managed = mode == "worktree_default"
+    if managed:
+        fixture.git(workspace, "init", "-q", "-b", "main")
+        fixture.git(workspace, "config", "user.name", "fixture")
+        fixture.git(workspace, "config", "user.email", "fixture@example.invalid")
+        fixture.git(workspace, "add", ".")
+        fixture.git(workspace, "commit", "-qm", "base")
     scripted = DirectReviews(False)
     tokenizer_requests = []
     tokenizer_counts = []
     release_tokenizer = threading.Event()
     tight = mode in {"tight_window", "safety_margin"}
-    expect_cut = mode == "auto" or tight
+    expect_cut = mode == "auto" or tight or managed
     prompt_limit = 8192 - 1024 - (512 if mode == "safety_margin" else 0)
 
     def answer(body):
@@ -2256,11 +2265,13 @@ main()
     with fixture.serve(scripted, tokenize=tokenize) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
-        adapter = json.dumps("auto" if mode != "disabled" else False)
+        adapter = json.dumps({"disabled": False, "worktree_default": True}.get(mode, "auto"))
         output = "" if mode == "safety_margin" else 'max_output_tokens=1024\n'
         context = ('\n[context_management]\nreserved_response_tokens=1024\nsafety_margin_tokens=512\n'
                    if mode == "safety_margin" else "")
         timeout = 'rolling_tokenizer_timeout_ms=1500\n' if mode == "timed_out" else ""
+        compaction = ('[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
+                      'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n')
         profile.write_text(profile.read_text().replace(
             "providers.deepseek", "providers.vllm",
         ).replace(
@@ -2268,13 +2279,20 @@ main()
         ).replace(
             'thinking="disabled"',
             f'transport="httpx"\nfallback_context_length=32768\nrendered_chat_tokenizer={adapter}',
-        ) + output + '[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
-            'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n' + timeout + context)
+        ) + output + ('' if managed else compaction) + timeout + context)
         common = [*flags[:2], "swarm"]
         entry = Path(sys.executable).with_name("wairu")
+        worktree = []
+        if managed:
+            code, expired, out, err = fixture.invoke(
+                entry, [*flags[:2], "worktree", "create", str(tmp_path / "writer"),
+                        "--target", "main", "--owns", "old.txt"], env, workspace, 45,
+            )
+            assert code == 0 and not expired, (out, err)
+            worktree = ["--worktree", f"1={json.loads(out)['assignment']}"]
         stop_at = WORKER_TOKENIZER_FALLBACK_EVENT if mode == "timed_out" else WORKER_COMPACTION_EVENT if expect_cut else None
         launcher = [sys.executable, "-B", "-c", f"EVENT = {stop_at!r}\n{stop_after_cut}"] if stop_at else [entry]
-        args = [*common, "run", "--task", "Inspect both evidence files.", "--model", f"vllm:{fixture.MODEL}"]
+        args = [*common, "run", "--task", "Inspect both evidence files.", "--model", f"vllm:{fixture.MODEL}", *worktree]
         code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *args], env, workspace, 45)
         assert not expired and code == (74 if stop_at else 0), (out, err, scripted.failures)
         saved = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -2323,6 +2341,10 @@ main()
         assert cut["body"]["tokenizer_window"] == 8192
         assert cut["body"]["watermark_tokens"] == prompt_limit
         assert cut["body"]["before_tokens"] == 8000 and cut["body"]["after_tokens"] == expected_count
+        if managed:
+            opening = next(row["body"] for row in events() if row["kind"] == "turn.opened")
+            assert opening["compaction"]["rolling_tokenizer"] == "provider"
+            assert opening["compaction"]["rolling_threshold_tokens"] > cut["body"]["tokenizer_window"]
         if mode == "safety_margin":
             opening = next(row["body"] for row in events() if row["kind"] == "turn.opened")
             assert opening["compaction"]["context_reserves"] == {
@@ -2333,8 +2355,10 @@ main()
                 "reserved_response_tokens=1024", "reserved_response_tokens=20000",
             ).replace("safety_margin_tokens=512", "safety_margin_tokens=32000"))
         resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
+        if managed:
+            resume += ["--retry-unknown"]
         code, expired, out, err = fixture.invoke(entry, resume, env, workspace, 45)
-        assert code == 0 and not expired and not scripted.failures, (err, scripted.failures)
+        assert code == 0 and not expired and not scripted.failures, (err.decode(), scripted.failures)
         assert json.loads(out)["state"] == "completed"
         assert len(scripted.requests) == 3 and len(tokenizer_requests) == probes_at_cut
         final_request = scripted.requests[-1]["body"]

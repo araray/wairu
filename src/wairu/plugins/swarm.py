@@ -1801,6 +1801,7 @@ class LocalSwarm:
 
                     compaction_policy = default_worker_compaction_policy(
                         self.dispatcher._llmcore, worktree=operator_worktree,
+                        routes=tuple(route for route, engine in zip(routes, engine_names) if engine != "darwin"),
                     )
                 if nested_parent:
                     compaction = _delegating_worker.compaction if _delegating_worker.nested_compaction else None

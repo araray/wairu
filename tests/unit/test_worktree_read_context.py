@@ -519,6 +519,25 @@ def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_w
         assert validate_worker_compaction_policy(configured).get("worktree_continuation_page_bytes", 0) == allowance
 
 
+def test_default_worktree_tokenizer_requires_every_route_to_opt_in(monkeypatch):
+    from wairu.sessions.swarm_routes import MemberRoute
+
+    monkeypatch.setattr("wairu.sessions.coding_handoff.supports_handoff", lambda client: True)
+    provider = SimpleNamespace(count_rendered_chat_tokens=lambda messages: None)
+    client = SimpleNamespace(config={"providers": {
+        "local-vllm": {"rendered_chat_tokenizer": True},
+        "auto-vllm": {"rendered_chat_tokenizer": "auto"},
+    }}, get_provider=lambda instance: provider)
+    route = MemberRoute("local-vllm/qwen", "local-vllm", "local-vllm", "a" * 64)
+    auto = MemberRoute("auto-vllm/qwen", "auto-vllm", "auto-vllm", "b" * 64)
+    unpinned = MemberRoute(route.grant, route.provider, route.instance)
+    effort = MemberRoute(f"{route.grant}?effort=high", route.provider, route.instance, route.destination_revision)
+    assert default_worker_compaction_policy(client, worktree=True, routes=(route,))["rolling_tokenizer"] == "provider"
+    for routes in ((), (auto,), (route, auto), (route, None), (unpinned,), (effort,)):
+        assert "rolling_tokenizer" not in default_worker_compaction_policy(client, worktree=True, routes=routes)
+    assert "rolling_tokenizer" not in default_worker_compaction_policy(client, routes=(route,))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tightest_input_tokens", [9100, 32768, 32850])
 async def test_worker_refreshes_an_inherited_handoff_that_fills_the_provider_window(tightest_input_tokens):

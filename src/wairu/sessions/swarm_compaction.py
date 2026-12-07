@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 
 from wairu.sessions.automatic_compaction import compaction_policy
 from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE
@@ -104,7 +105,7 @@ def worker_compaction_policy(settings):
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
-def default_worker_compaction_policy(client, *, worktree=False):
+def default_worker_compaction_policy(client, *, worktree=False, routes=()):
     from wairu.sessions.coding_handoff import supports_handoff
 
     if not supports_handoff(client):
@@ -114,7 +115,23 @@ def default_worker_compaction_policy(client, *, worktree=False):
         settings["rolling_threshold_tokens"] = DEFAULT_WORKTREE_ROLLING_TOKENS
         settings["rolling_on_reported_pressure"] = True
         settings["worktree_continuation_page_bytes"] = DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
+        if routes and all(_uses_opted_in_tokenizer(client, route) for route in routes):
+            settings["rolling_tokenizer"] = "provider"
     return worker_compaction_policy(settings)
+
+
+def _uses_opted_in_tokenizer(client, route):
+    from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
+
+    if not isinstance(route, MemberRoute) or not route.instance or not route.destination_revision:
+        return False
+    _, _, effort = split_worker_route(route.grant)
+    if effort is not None:
+        return False
+    providers = (getattr(client, "config", None) or {}).get("providers", {})
+    settings = providers.get(route.instance) if isinstance(providers, Mapping) else None
+    return (isinstance(settings, Mapping) and settings.get("rendered_chat_tokenizer") is True
+            and callable(getattr(client.get_provider(route.instance), "count_rendered_chat_tokens", None)))
 
 
 def validate_worker_compaction_policy(policy):

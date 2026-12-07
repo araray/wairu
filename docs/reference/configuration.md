@@ -232,6 +232,13 @@ With a positive allowance, repeated batch reread arguments share one
 copy per handoff. Set `worktree_coalesce_batch_cursors = false` to render
 each copy inline. The timeline reports how many copies were reused.
 
+When every Lite worker in a managed worktree batch has a pinned direct
+route that supports tokenization and sets `rendered_chat_tokenizer = true`
+in its provider profile, the default rolling policy measures the rendered
+request against each route's serving window. Route effort overrides and
+pooled routes use local estimates by default. An explicit
+`[wairu.swarm_compaction]` policy selects the tokenizer instead.
+
 ## Environment variables
 
 | Variable | Effect |
