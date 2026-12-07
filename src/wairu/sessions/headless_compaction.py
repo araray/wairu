@@ -340,7 +340,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         native = None
         if (worker and policy.get("native_tokenizer")
                 and (receipts.worker_tokenizer_fallback or {}).get("step") != step):
-            native = _worker_tokenizer(client, receipts, options)
+            native = worker_history_tokenizer(client, receipts, options)
         cut_args = (session, policy, current, task, request, options)
         if native is not None:
             timeout_ms = policy.get("tokenizer_timeout_ms")
@@ -415,7 +415,7 @@ def _assignment_guidance(guidance, task):
     return f"{guidance}\n\n{assignment}" if guidance else assignment
 
 
-def _worker_tokenizer(client, receipts, options):
+def worker_history_tokenizer(client, receipts, options):
     from functools import partial
 
     from llmcore.exceptions import ConfigError
@@ -451,6 +451,18 @@ def _worker_tokenizer(client, receipts, options):
     return partial(count, **request)
 
 
+async def count_worker_projection(tokenizer, messages):
+    from llmcore.exceptions import LLMCoreError
+
+    try:
+        count = await tokenizer(messages)
+    except LLMCoreError as exc:
+        raise NativeRollingMeasurementUnavailable("provider_error") from exc
+    if count is None or not 0 < count.input_tokens < 2**53 or not 0 < count.context_window < 2**53:
+        raise NativeRollingMeasurementUnavailable("unavailable")
+    return count
+
+
 def _replay_bytes(messages):
     """Size the projected message array and known native replay fields locally."""
     size = 2 + max(0, len(messages) - 1)  # Array brackets and commas.
@@ -476,7 +488,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         history_handoff_digest,
         resolve_history_handoff,
     )
-    from llmcore.exceptions import ContextError, LLMCoreError
+    from llmcore.exceptions import ContextError
     from llmcore.models import Message, Role
     from llmcore.tokens import LocalMessageCounter
 
@@ -563,12 +575,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         query = f"{request_guidance}\n\n{request}" if request_guidance else request
         inputs = [*history, *feedback, Message(role=Role.USER, content=query)]
         if native_tokenizer is not None:
-            try:
-                native = await native_tokenizer(inputs)
-            except LLMCoreError as exc:
-                raise NativeRollingMeasurementUnavailable("provider_error") from exc
-            if native is None or not 0 < native.input_tokens < 2**53 or not 0 < native.context_window < 2**53:
-                raise NativeRollingMeasurementUnavailable("unavailable")
+            native = await count_worker_projection(native_tokenizer, inputs)
             if tokenizer_window is not None and tokenizer_window != native.context_window:
                 raise NativeRollingMeasurementUnavailable("inconsistent_window")
             tokenizer_window = native.context_window

@@ -2271,7 +2271,7 @@ main()
         assert anchor not in output.decode()
 
 
-@pytest.mark.parametrize("mode", ["literal", "model"])
+@pytest.mark.parametrize("mode", ["literal", "model", "provider"])
 def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
 
@@ -2289,6 +2289,8 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     task = "Repair the assignment after examining its references."
     partial = "The references are verified. Apply the pending change to the owned file."
+    tokenizer_counts = []
+    literal = mode in ("literal", "provider")
 
     class Writer:
         def __init__(self):
@@ -2327,10 +2329,15 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
                 assert not body.get("tools")
                 return partial
             if step == 7:
-                assert messages[-2]["content"] == partial and task in messages[-1]["content"]
+                assert messages[-2]["content"] == partial
+                if mode == "provider":
+                    assert messages[-1]["content"].startswith("Continue working toward the task.")
+                else:
+                    assert task in messages[-1]["content"]
                 [handoff] = [row["content"] for row in messages if "handoff from settled conversation history"
                              in (row.get("content") or "").lower()]
                 assert handoff.startswith("Automatic handoff" if mode == "model" else "Handoff from settled")
+                assert task in handoff
                 [quote] = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"source":')
                            and "numbered_read" in json.loads(line)]
                 assert quote["result_for"] == "read-0"
@@ -2338,14 +2345,14 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
                 assert page["lines"] == [f"{i}|{line}" for i, line in enumerate(source.splitlines(), 1)]
                 return "patch", "patch_file", {"path": "owned.txt", "old_string": anchor, "new_string": "updated",
                                               "expected_revision": page["revision"]}
-            if mode == "literal" and step == 9:
+            if literal and step == 9:
                 pair = fixture.native_feedback(messages, "verify-patch")
                 assert "17|updated" in json.loads(pair[-1][1])["lines"]
                 return "Applied and verified the assigned revision. GOAL_COMPLETE"
             assert step == 8
             pair = fixture.native_feedback(messages, "patch")
             assert json.loads(pair[-1][1])["replaced"] == 1
-            if mode == "literal":
+            if literal:
                 return "verify-patch", "read_file_lines", {"path": "owned.txt"}
             return "Applied the assigned revision. GOAL_COMPLETE"
 
@@ -2363,13 +2370,35 @@ async def stop_after_pressure(self, kind, *args, **kwargs):
 RecordedWorkerTurn.add = stop_after_pressure
 main()
 """
+    def tokenize(body):
+        messages = body["messages"]
+        assert messages[-1]["content"].startswith("Continue working toward the task.")
+        assert any(task in (row["content"] or "") for row in messages)
+        assert any(tool["function"]["name"] == "patch_file" for tool in body["tools"])
+        projected = any((row["content"] or "").startswith("Handoff from settled conversation history")
+                        for row in messages)
+        count = 4_800 if projected else 34_464
+        tokenizer_counts.append(count)
+        return {"count": count, "max_model_len": 32_768}
+
     script = Writer()
-    with fixture.serve(script) as endpoint:
+    with fixture.serve(script, tokenize=tokenize if mode == "provider" else None) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
         cli = Path(sys.executable).with_name("wairu")
+        auto = "literal" if literal else "model"
         settings = (f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
-                    f'\n[wairu.swarm_compaction]\nauto="{mode}"\nkeep_recent=1\ncontinuation_threshold_tokens=1500\n')
+                    f'\n[wairu.swarm_compaction]\nauto="{auto}"\nkeep_recent=1\n')
+        provider = "deepseek"
+        if mode == "provider":
+            provider = "vllm"
+            config.write_text(config.read_text().replace("providers.deepseek", "providers.vllm")
+                              .replace('default_provider="deepseek"', 'default_provider="vllm"')
+                              .replace('thinking="disabled"',
+                                       'transport="httpx"\nfallback_context_length=32768\nrendered_chat_tokenizer=true'))
+            settings += 'opening_tokenizer="provider"\n'
+        else:
+            settings += "continuation_threshold_tokens=1500\n"
         if mode == "model":
             code, expired, output, error = fixture.invoke(
                 cli, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "320"], env, origin, 45,
@@ -2386,7 +2415,7 @@ main()
         assignment = json.loads(output)["assignment"]
         code, expired, output, error = fixture.invoke(
             sys.executable, ["-B", "-c", cutoff, *flags[:2], "swarm", "run", "--task", task,
-                             "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}"],
+                             "--model", f"{provider}:{fixture.MODEL}", "--worktree", f"1={assignment}"],
             env, origin, 45,
         )
         assert code == 74 and not expired and script.worker_calls == 7, (error.decode(), output.decode(), script.failures)
@@ -2398,14 +2427,24 @@ main()
                             if row["kind"] == "context.pressure" and row["body"]["outcome"] == "compacted"]
         assert cut["body"]["exact_read_pages"] == 1
         assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
+        if mode == "provider":
+            assert tokenizer_counts == [34_464, 4_800]
+            assert cut["body"]["method"] == "provider"
+            assert cut["body"]["tokenizer_window"] == 32_768
+            assert cut["body"]["before_tokens"] == 34_464 and cut["body"]["after_tokens"] == 4_800
+            assert cut["body"]["budget"]["tool_schema_tokens"] == 0
+            assert cut["body"]["budget"]["prompt_tokens_available"] < 32_768
+            config.write_text(config.read_text().replace('opening_tokenizer="provider"', 'opening_tokenizer="local"'))
         code, expired, output, error = fixture.invoke(
             cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
             env, origin, 45,
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
         recovered = json.loads(output)
-        assert recovered["state"] == "completed" and script.worker_calls == (10 if mode == "literal" else 9)
+        assert recovered["state"] == "completed" and script.worker_calls == (10 if literal else 9)
         assert script.summary_calls == (1 if mode == "model" else 0)
+        if mode == "provider":
+            assert tokenizer_counts == [34_464, 4_800]
         rows = list(journal.replay(str(origin), "swarm-turn", turn_id))
         assert next(row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started") == cut["seq"]
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, "updated")

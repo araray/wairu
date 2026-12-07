@@ -81,9 +81,14 @@ def estimate_fields(details):
 
 def context_pressure_fields(body):
     """Expose compaction measurements without the saved handoff."""
+    from wairu.sessions.headless_compaction import WORKER_TOKENIZER_FALLBACK_REASONS
+
     return {
         **{key: value for key in ("outcome", "summary_outcome")
            if isinstance(value := body.get(key), str) and value in _PRESSURE_OUTCOMES},
+        **({"method": body["method"]} if body.get("method") in ("local", "provider") else {}),
+        **({"tokenizer_fallback": fallback} if isinstance(fallback := body.get("tokenizer_fallback"), str)
+           and fallback in WORKER_TOKENIZER_FALLBACK_REASONS else {}),
         **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens", "exact_read_pages",
                                   "numbered_read_excerpts", "read_evidence_bytes", "batch_cursor_aliases",
                                   "before_bytes", "after_bytes", "watermark_bytes", "tokenizer_window", "required_read_rows",

@@ -46,19 +46,24 @@ def _base_policy(settings):
             raise ValueError(f"Invalid {setting} byte allowance for literal Swarm compaction")
         if limit:
             policy[setting] = limit
-    if "rolling_tokenizer" in settings:
-        tokenizer = settings["rolling_tokenizer"]
-        if tokenizer not in ("local", "provider") or policy is None or not _ROLLING_WATERMARKS & policy.keys():
-            raise ValueError("rolling_tokenizer needs a Swarm rolling threshold and must be 'local' or 'provider'")
-        if tokenizer == "provider" and "rolling_threshold_tokens" not in policy:
-            raise ValueError("Provider rolling tokenization needs a Swarm rolling token threshold")
-        policy["rolling_tokenizer"] = tokenizer
-    if "rolling_tokenizer_timeout_ms" in settings:
-        timeout = settings["rolling_tokenizer_timeout_ms"]
-        if (policy is None or policy.get("rolling_tokenizer") != "provider"
-                or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
-            raise ValueError("rolling_tokenizer_timeout_ms needs a provider tokenizer and a positive millisecond limit")
-        policy["rolling_tokenizer_timeout_ms"] = timeout
+    for stage in ("opening", "rolling"):
+        key = f"{stage}_tokenizer"
+        if key in settings:
+            tokenizer = settings[key]
+            if tokenizer not in ("local", "provider") or policy is None:
+                raise ValueError(f"{key} needs automatic Swarm compaction and must be 'local' or 'provider'")
+            if stage == "rolling" and not _ROLLING_WATERMARKS & policy.keys():
+                raise ValueError("rolling_tokenizer needs a Swarm rolling threshold")
+            if stage == "rolling" and tokenizer == "provider" and "rolling_threshold_tokens" not in policy:
+                raise ValueError("Provider rolling tokenization needs a Swarm rolling token threshold")
+            policy[key] = tokenizer
+        timeout_key = f"{key}_timeout_ms"
+        if timeout_key in settings:
+            timeout = settings[timeout_key]
+            if (policy is None or policy.get(key) != "provider"
+                    or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
+                raise ValueError(f"{timeout_key} needs a provider tokenizer and a positive millisecond limit")
+            policy[timeout_key] = timeout
     if "rolling_on_reported_pressure" in settings:
         reported = settings["rolling_on_reported_pressure"]
         if type(reported) is not bool or policy is None or "rolling_threshold_tokens" not in policy:
@@ -85,6 +90,8 @@ def _base_policy(settings):
 
 
 def worker_compaction_policy(settings):
+    if settings.get("rolling_tokenizer") == "provider" and "opening_tokenizer" not in settings:
+        settings = {**settings, "opening_tokenizer": "provider"}
     policy = _base_policy(settings)
     share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
     if type(share_cursors) is not bool or (
@@ -95,6 +102,8 @@ def worker_compaction_policy(settings):
         return None
     if policy.get("rolling_tokenizer") == "provider":
         policy.setdefault("rolling_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
+    if policy.get("opening_tokenizer") == "provider":
+        policy.setdefault("opening_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
     if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
     if policy["auto"] == "literal" and settings.get("worktree_archive_overflow", True):
@@ -140,7 +149,7 @@ def validate_worker_compaction_policy(policy):
     base = dict(policy)
     if "context_reserves" in base:
         reserves = base.pop("context_reserves")
-        if (base.get("rolling_tokenizer") != "provider" or not isinstance(reserves, dict)
+        if (not _uses_provider_measurement(base) or not isinstance(reserves, dict)
                 or reserves.keys() != {"reserved_response_tokens", "safety_margin_tokens"}
                 or any(type(value) is not int or not 0 <= value < 2**53 for value in reserves.values())):
             raise ValueError("Invalid recorded worker context reserves")
@@ -163,6 +172,10 @@ def validate_worker_compaction_policy(policy):
     return policy
 
 
+def _uses_provider_measurement(policy):
+    return "provider" in (policy.get("opening_tokenizer"), policy.get("rolling_tokenizer"))
+
+
 def admit_worker_compaction(client, receipt, policy):
     from llmcore.exceptions import LLMCoreError
 
@@ -171,7 +184,7 @@ def admit_worker_compaction(client, receipt, policy):
 
     if not supports_handoff(client):
         raise ValueError("Swarm compaction requires native llmcore history preparation")
-    if policy.get("rolling_tokenizer") == "provider" and "context_reserves" not in policy:
+    if _uses_provider_measurement(policy) and "context_reserves" not in policy:
         defaults = getattr(client, "default_context_reserves", None)
         if defaults is not None:
             policy = {**policy, "context_reserves": defaults.to_record()}

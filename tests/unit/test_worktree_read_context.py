@@ -5,6 +5,7 @@ import pytest
 from llmcore.context.history_handoff import HistoryHandoff, history_handoff_digest
 from llmcore.models import ChatSession, Message, Role
 
+from wairu.sessions.automatic_compaction import _rendered_opening_pressure, _rendered_replacement_pressure
 from wairu.sessions.coding_handoff import (
     HandoffSizeExceeded,
     _archive_extract,
@@ -13,9 +14,9 @@ from wairu.sessions.coding_handoff import (
 )
 from wairu.sessions.headless_compaction import (
     _prepare_cut,
-    _worker_tokenizer,
     rolling_compaction_options,
     valid_rolling_cut,
+    worker_history_tokenizer,
     worker_rolling_policy,
 )
 from wairu.sessions.swarm_compaction import (
@@ -399,13 +400,51 @@ def test_tokenizer_deadline_is_pinned_and_pooled_workers_use_local_sizing():
     settings = {"auto": "literal", "rolling_threshold_tokens": 16000, "rolling_tokenizer": "provider"}
     admitted = worker_compaction_policy(settings)
     assert worker_rolling_policy({"compaction": admitted})["tokenizer_timeout_ms"] == 5000
-    legacy = {key: value for key, value in admitted.items() if key != "rolling_tokenizer_timeout_ms"}
+    assert admitted["opening_tokenizer"] == "provider"
+    assert admitted["opening_tokenizer_timeout_ms"] == 5000
+    explicit = worker_compaction_policy({**settings, "opening_tokenizer": "local"})
+    assert explicit["opening_tokenizer"] == "local" and "opening_tokenizer_timeout_ms" not in explicit
+    legacy = {key: value for key, value in admitted.items()
+              if key not in ("rolling_tokenizer_timeout_ms", "opening_tokenizer", "opening_tokenizer_timeout_ms")}
     assert "tokenizer_timeout_ms" not in worker_rolling_policy({"compaction": validate_worker_compaction_policy(legacy)})
     for invalid in (True, 0, -1, 2**31):
         with pytest.raises(ValueError, match="rolling_tokenizer_timeout_ms"):
             worker_compaction_policy({**settings, "rolling_tokenizer_timeout_ms": invalid})
     pooled = SimpleNamespace(worker=SimpleNamespace(route=CodingPool("review", [], "configured")))
-    assert _worker_tokenizer(object(), pooled, {}) is None
+    assert worker_history_tokenizer(object(), pooled, {}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_window", [32_768, 16_384, None])
+async def test_worker_opening_compares_both_sides_with_the_same_token_counter(reported_window):
+    local = {
+        "method": "local", "before_tokens": 20_562, "watermark_tokens": 20_679,
+        "budget": {"context_window_tokens": 32_768, "reserved_output_tokens": 4_800,
+                   "safety_margin_tokens": 512, "tool_schema_tokens": 2_119},
+    }
+    before = SimpleNamespace(input_tokens=34_464, context_window=32_768)
+    rendered = _rendered_opening_pressure(local, before)
+    assert rendered["budget"]["prompt_tokens_available"] == 27_456
+    assert rendered["budget"]["tool_schema_tokens"] == 0
+
+    async def count(handoff):
+        assert handoff.text == "Verified prefix."
+        if reported_window is None:
+            return None, "timed_out"
+        return SimpleNamespace(input_tokens=10_010, context_window=reported_window), None
+
+    source = Message(role=Role.USER, content="Inspect the source.")
+    body = {"source_ids": [source.id], "source_digest": history_handoff_digest([source]),
+            "text": "Verified prefix.", "estimate": {"source_tokens": 10_000, "handoff_tokens": 5_000}}
+    result = await _rendered_replacement_pressure(
+        local, rendered, ChatSession(name="worker", messages=[source]), None, [source], body, count_opening=count,
+    )
+    if reported_window == 32_768:
+        assert (result["method"], result["before_tokens"], result["after_tokens"]) == ("provider", 34_464, 10_010)
+    else:
+        assert (result["method"], result["before_tokens"], result["after_tokens"]) == ("local", 20_562, 15_562)
+        assert "tokenizer_window" not in result
+        assert result["tokenizer_fallback"] == ("inconsistent_window" if reported_window else "timed_out")
 
 
 @pytest.mark.asyncio

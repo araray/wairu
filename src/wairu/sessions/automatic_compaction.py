@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_handoff import (
@@ -23,7 +24,13 @@ from wairu.sessions.coding_handoff import (
 )
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, history_receipt
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE
-from wairu.sessions.headless_compaction import _reduces_pressure, _replay_bytes
+from wairu.sessions.headless_compaction import (
+    NativeRollingMeasurementUnavailable,
+    _reduces_pressure,
+    _replay_bytes,
+    count_worker_projection,
+    worker_history_tokenizer,
+)
 from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
@@ -144,13 +151,23 @@ def _media_tokens(messages):
     )
 
 
+def _opening_inputs(session, handoff, prompt, guidance, attachments):
+    from llmcore.context.history_handoff import resolve_history_handoff
+    from llmcore.models import Message, Role
+
+    messages = session.messages
+    if handoff:
+        old = resolve_history_handoff(session, handoff)
+        messages = [*messages[:old.start], old.message, *messages[old.end:]]
+    query = Message(role=Role.USER, content=f"{guidance}\n\n{prompt}" if guidance else prompt)
+    return [*messages, *(attachments or ()), query]
+
+
 async def _measure(
     client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments,
     target=None, windows=None, byte_watermark=None, context_reserves=None, response_token_reserve=None,
 ):
     from llmcore.context.budgeting import build_context_budget, estimate_tool_schema_tokens
-    from llmcore.context.history_handoff import resolve_history_handoff
-    from llmcore.models import Message, Role
     from llmcore.tokens import EstimateCounter, LocalMessageCounter
 
     if windows is None:
@@ -166,12 +183,7 @@ async def _measure(
         safety_margin_tokens=config.get("safety_margin_tokens", 0),
         tool_schema_tokens=estimate_tool_schema_tokens(tools, counter=EstimateCounter()),
     )
-    messages = session.messages
-    if before_handoff:
-        old = resolve_history_handoff(session, before_handoff)
-        messages = [*messages[:old.start], old.message, *messages[old.end:]]
-    query = Message(role=Role.USER, content=f"{guidance}\n\n{prompt}" if guidance else prompt)
-    inputs = [*messages, *(attachments or ()), query]
+    inputs = _opening_inputs(session, before_handoff, prompt, guidance, attachments)
     media = _media_tokens(inputs)
     measure = {
         "method": "local", "routes": windows, "budget": budget.to_dict(), "media_tokens": media,
@@ -181,6 +193,35 @@ async def _measure(
         measure["before_bytes"] = await asyncio.to_thread(_replay_bytes, inputs)
         measure["watermark_bytes"] = byte_watermark
     return measure
+
+
+async def _count_opening(tokenizer, timeout_ms, session, prompt, guidance, attachments, handoff):
+    deadline = asyncio.timeout(timeout_ms / 1000)
+    try:
+        async with deadline:
+            count = await count_worker_projection(tokenizer, _opening_inputs(session, handoff, prompt, guidance, attachments))
+    except NativeRollingMeasurementUnavailable as exc:
+        return None, str(exc)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        return None, "timed_out"
+    return count, None
+
+
+def _rendered_opening_pressure(local, before):
+    from llmcore.context.budgeting import build_context_budget
+
+    budget = local["budget"]
+    window = min(before.context_window, budget["context_window_tokens"])
+    rendered_budget = build_context_budget(
+        context_window_tokens=window,
+        reserved_output_tokens=budget["reserved_output_tokens"],
+        safety_margin_tokens=budget["safety_margin_tokens"],
+    )
+    # The rendered count already includes tool schemas and template framing.
+    return {**local, "method": "provider", "before_tokens": before.input_tokens,
+            "budget": rendered_budget.to_dict(), "tokenizer_window": before.context_window}
 
 
 def _previous_state(journal, workspace, parent, source, *, worker=False):
@@ -236,6 +277,14 @@ async def _replacement_pressure(measure, session, previous, covered, body):
         before = await asyncio.to_thread(_replay_bytes, removed)
         result["after_bytes"] = measure["before_bytes"] - before + _replay_bytes([replacement])
     return result
+
+
+async def _rendered_replacement_pressure(local, measure, session, previous, covered, body, *, count_opening):
+    candidate, fallback = await count_opening(_handoff(body))
+    local_result = await _replacement_pressure(local, session, previous, covered, body)
+    if candidate is None or candidate.context_window != measure["tokenizer_window"]:
+        return {**local_result, "tokenizer_fallback": fallback or "inconsistent_window"}
+    return {**local_result, **measure, "after_tokens": candidate.input_tokens}
 
 
 def opening_pressure_reduced(measure):
@@ -346,7 +395,7 @@ def _pool_windows(pool):
     ]
 
 
-async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session):
+async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session, replacement=None):
     from llmcore.context import history_handoff_digest
     from llmcore.exceptions import LLMCoreError
 
@@ -432,9 +481,10 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             summary_outcome = draft["summary"]["outcome"]
             if draft["proposal"]:
                 body = {key: value for key, value in draft.items() if key != "proposal"}
+    result = (await replacement(measure, session, previous, covered, body) if replacement is not None else
+              await _replacement_pressure(measure, session, previous, covered, body))
     if summary_outcome:
-        measure = {**measure, "summary_outcome": summary_outcome}
-    result = await _replacement_pressure(measure, session, previous, covered, body)
+        result["summary_outcome"] = summary_outcome
     outcome = _replacement_outcome(result)
     if outcome != "compacted":
         return {"outcome": outcome, **result}
@@ -479,6 +529,7 @@ async def record_context_pressure(
 ):
     """Seal a decision before dispatch. A published cut survives a crash before the turn binds it."""
     from llmcore.exceptions import LLMCoreError
+
     from wairu.sessions.swarm_compaction import worker_context_reserves
 
     policy = receipts.opened["compaction"]
@@ -538,10 +589,28 @@ async def record_context_pressure(
             worker.forked and worker.checkout is not None and "checkpoint" in worker.checkout.binding
             and "worktree_continuation_evidence" in policy
         )))
+        above = measure is not None and _above_watermark(policy, measure, continuation=continuation)
+        replacement = None
+        if measure is not None and worker and not worker.guarded and policy.get("opening_tokenizer") == "provider":
+            tokenizer = worker_history_tokenizer(client, receipts, {"tools": tools})
+            if tokenizer is not None:
+                count_opening = partial(_count_opening, tokenizer, policy["opening_tokenizer_timeout_ms"],
+                                        session, prompt, guidance, attachments)
+                before, fallback = await count_opening(before_handoff)
+            else:
+                before, fallback = None, "unavailable"
+            if before is None:
+                measure["tokenizer_fallback"] = fallback
+            else:
+                replacement = partial(_rendered_replacement_pressure, measure, count_opening=count_opening)
+                measure = _rendered_opening_pressure(measure, before)
+                above = _above_watermark(policy, measure, continuation=continuation)
         if measure is None:
             decision = {"outcome": "budget_unavailable"}
-        elif _above_watermark(policy, measure, continuation=continuation):
-            decision = await _automatic_candidate(client, receipts, policy, measure, source, state, session=session)
+        elif above:
+            decision = await _automatic_candidate(
+                client, receipts, policy, measure, source, state, session=session, replacement=replacement,
+            )
         else:
             decision = {"outcome": "below_watermark", **measure}
     await receipts.add("context.pressure", "launch", **decision)
