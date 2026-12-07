@@ -770,7 +770,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
-    from llmcore.exceptions import LLMCoreError
+    from llmcore.exceptions import LLMCoreError, StreamCompletionUnconfirmed
     from llmcore.models import ToolCall
     from llmcore.sessions import SessionInputPin
 
@@ -826,6 +826,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                                     pass
             except StreamIdleExpiry as exc:
                 raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
+            except StreamCompletionUnconfirmed as exc:
+                raise UnsettledTurn("provider_outcome_unknown", "The model stream ended without a verified reply") from exc
     reply = await read_bound_saved_completion(client, completion, session)
     if reply is None:
         raise AdviceModelRefused("provider_outcome_unknown")

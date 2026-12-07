@@ -901,8 +901,9 @@ def test_unchanged_numbered_group_reuses_saved_pages_before_a_new_native_read(tm
 
 @pytest.mark.parametrize("boundary", [
     "after-first", "second-post-image", "failed-read", "invalid-args", "reverted", "repair-cut", "repair-unknown",
+    "unconfirmed-stream",
 ])
-def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boundary):
+def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boundary, monkeypatch):
     from llmcore.agents.cognitive.hosted_replay import HostedReplay
 
     if not hasattr(HostedReplay, "record_skipped"):
@@ -923,6 +924,18 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
     reverted = boundary == "reverted"
     repair = boundary in {"repair-cut", "repair-unknown"}
     interrupted = boundary in {"after-first", "second-post-image", "repair-cut"}
+    unconfirmed = boundary == "unconfirmed-stream"
+    if unconfirmed:
+        complete = fixture.completion
+
+        def wrong_tool_stop(body, answer):
+            media, payload = complete(body, answer)
+            if not isinstance(answer, str):
+                assert media == "text/event-stream"
+                payload = payload.replace('"finish_reason": "tool_calls"', '"finish_reason": "stop"')
+            return media, payload
+
+        monkeypatch.setattr(fixture, "completion", wrong_tool_stop)
     expected = byte_revision(b"pending\n")
     counter = tmp_path / "verifier-calls"
     profile = tmp_path / "verifier.toml"
@@ -1056,11 +1069,17 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
                              "revision_context_paths=0\ncompact_observation_actions=false\n")
             result = command("swarm", "resume", prior["id"], "--generation", "1", "--retry-unknown", "--member", "1")
         [member] = result["members"]
-        if invalid:
-            assert member["state"] == "failed" and member["result"]["recovery_state"] == "invalid_tool_arguments"
+        if invalid or unconfirmed:
+            state = "provider_outcome_unknown" if unconfirmed else "invalid_tool_arguments"
+            assert member["state"] == "failed" and member["result"]["recovery_state"] == state
             assert len(writer.requests) == 2 and not counter.exists()
             assert member["result"]["worktree_writes"] == 0
             assert (checkout / "first.txt").read_text() == (checkout / "second.txt").read_text() == "pending\n"
+            if unconfirmed:
+                timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
+                terminal = next(e for e in timeline["worker_events"] if e["kind"] == "recovery.blocked")
+                assert terminal["recovery_state"] == state
+                assert not any(e["kind"] == "tool.result" for e in timeline["worker_events"])
             return
         assert member["state"] == ("failed" if failure or reverted else "completed"), member
         assert member["required_edit"] is True
