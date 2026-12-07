@@ -409,6 +409,7 @@ edit_correction_probe_bytes = 262144  # Max on-disk file size for checking the w
 max_iterations = 6
 max_model_attempts = 14
 max_tool_attempts = 6
+max_draft_repair_turns = 1  # Additional turns after a settled verifier failure. Zero disables.
 max_calls_per_reply = 4
 max_proposal_repairs = 3  # Bounded model retries after rejected native proposals. Zero disables.
 finalize_on_tool_limit = true  # Report from settled effects using a remaining model request.

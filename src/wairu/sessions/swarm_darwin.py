@@ -112,7 +112,7 @@ def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
-        "edit_correction_evidence", "scope_reserved_edit_decisions",
+        "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -135,6 +135,9 @@ def read_darwin_binding(binding):
         ))
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
+        or ("max_draft_repair_turns" in binding and (
+            type(binding["max_draft_repair_turns"]) is not int or binding["max_draft_repair_turns"] < 1
+        ))
         or ("post_edit_evidence" in binding and not _valid_edit_evidence(binding["post_edit_evidence"]))
         or ("revision_context" in binding and not _valid_revision_context(binding["revision_context"]))
         or ("read_redirect" in binding and (
@@ -228,6 +231,9 @@ def admit_darwin_binding(client, config, runtime=None):
     repairs = config.get("max_proposal_repairs", 0)
     if type(repairs) is not int or repairs < 0:
         raise ValueError("Set wairu.swarm_darwin.max_proposal_repairs to a nonnegative integer")
+    draft_repair_turns = config.get("max_draft_repair_turns", 0)
+    if type(draft_repair_turns) is not int or draft_repair_turns < 0:
+        raise ValueError("Set wairu.swarm_darwin.max_draft_repair_turns to a nonnegative integer")
     if repairs:
         policy["max_proposal_repairs"] = repairs
     edit_reserve = config.get("reserve_edit_tool_positions", 0)
@@ -314,6 +320,7 @@ def admit_darwin_binding(client, config, runtime=None):
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({"phase_steering": True} if phase_steering else {}),
+        **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
         **reserve,
         **evidence,
     })
@@ -343,6 +350,10 @@ def validate_member_engines(opened, worktrees, routes):
             raise ValueError("Darwin follow-up history differs from the admitted source")
         if "draft_check_feedback" in engine and not admitted_draft_check(opened, ordinal):
             raise ValueError("Darwin draft feedback needs an admitted writer check")
+        if "max_draft_repair_turns" in engine and (
+            "draft_check_feedback" not in engine or engine["max_draft_repair_turns"] >= opened["policy"]["iterations"]
+        ):
+            raise ValueError("Darwin draft repairs require a checked writer and a remaining turn allowance")
         if bool(engine.get("apply_edit_tool_reserve")) != (
             "edit_tool_reserve" in engine and ordinal in required_edit_members(opened)
         ):

@@ -107,10 +107,14 @@ The request records why it is finalizing, and any verified draft still
 depends on its named check. A pending approval or an unconfirmed effect
 keeps its normal recovery behavior. Set the option to `false` for the
 earlier loop behavior.
-If the named check failed, Wairu keeps the settled report and binds the
-failure to the checked draft. Use the failure's run ID with
-`swarm follow WORKER INSTRUCTION --verification RUN --recheck` to pass
-the exact diagnostics into the next writer.
+`max_draft_repair_turns` defaults to one for checked writers. When Darwin
+finishes with an edited draft whose named check failed, Wairu gives the
+same writer a fresh turn with the original brief and saved diagnostics.
+The new turn verifies the saved checkout and uses the existing engine,
+worktree, verifier and member deadline. The roster fixes the allowance
+within `max_iterations_per_child`. Set it to zero to disable automatic
+repair on new assignments. The latest failed draft stays available for
+an explicit `swarm follow WORKER INSTRUCTION --verification RUN --recheck`.
 
 `max_proposal_repairs` defaults to three corrections across a fresh
 Darwin worker turn. If a tool proposal fails validation, Wairu rejects

@@ -466,11 +466,11 @@ class RecordedWorkerTurn(CodingReceipts):
             from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
 
             repair = body["draft_repair"]
-            # Earlier Darwin builds could append the verified failure pin
-            # before flagging it as ineligible for Lite auto-repair.
-            darwin_failure = self.worker.engine is not None and self.worker.draft_check is not None
+            # Earlier Darwin builds could append a failure pin without authorizing another turn.
+            legacy_darwin_failure = (self.worker.engine is not None and self.worker.draft_check is not None
+                                     and "max_draft_repair_turns" not in self.worker.engine)
             if (not valid_draft_repair_pin(repair) or repair["edit_receipt"] not in self.result_sequences.values()
-                    or (not darwin_failure and self.opened.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY)):
+                    or not (self.allows_draft_repair() or legacy_darwin_failure)):
                 raise ValueError("Invalid draft repair receipt in the worker turn")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
         if kind == "attempt.started" and self.worker.guarded:
@@ -481,6 +481,13 @@ class RecordedWorkerTurn(CodingReceipts):
     def _identity(self) -> dict:
         checkout = self.worker.checkout
         return self.worker.turn_identity(self.iteration, checkout.binding if checkout else None)
+
+    def allows_draft_repair(self) -> bool:
+        if self.worker.draft_check is None:
+            return False
+        if self.worker.engine is not None:
+            return self.iteration < self.worker.engine.get("max_draft_repair_turns", 0)
+        return self.opened.get("tool_limit_synthesis") == CONTINUABLE_WORKER_SYNTHESIS_POLICY
 
     def synthesis_phase(self, step):
         if self.opened.get("tool_limit_synthesis") in WORKER_SYNTHESIS_POLICIES and not self.tool_stall:

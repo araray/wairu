@@ -470,7 +470,10 @@ def append(self, **options):
 
 async def add(self, kind, key, **options):
     await original_add(self, kind, key, **options)
-    expected = {"recover-failed": 2, "recover-passed": 3}.get(os.environ["DARWIN_DRAFT_CUT"])
+    boundary = os.environ["DARWIN_DRAFT_CUT"]
+    if boundary == "tool-limit-auto-repair" and kind == "turn.closed" and "draft_repair" in options:
+        os.kill(os.getpid(), signal.SIGKILL)
+    expected = {"recover-failed": 2, "recover-passed": 3}.get(boundary)
     if (expected is not None and kind == "attempt.started"
             and len(Path(os.environ["DARWIN_DRAFT_COUNT"]).read_text().splitlines()) == expected):
         os.kill(os.getpid(), signal.SIGKILL)
@@ -490,7 +493,7 @@ main()
 
 
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
-                                     "recover-failed", "recover-passed"])
+                                     "recover-failed", "recover-passed", "tool-limit-auto-repair"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -513,7 +516,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     wrapper.write_text(f"#!{sys.executable}\n" + _CUT_DRAFT_WRITER)
     wrapper.chmod(0o700)
     limited = boundary.startswith("tool-limit")
-    failed_check = boundary == "tool-limit-failed-check"
+    auto_repair = boundary == "tool-limit-auto-repair"
+    failed_check = auto_repair or boundary == "tool-limit-failed-check"
 
     class Writer:
         def __init__(self):
@@ -523,6 +527,24 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         def answer(self, wire):
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             phase = len(self.requests)
+            if auto_repair and phase >= 6:
+                assert "Deliver the verified source" in text
+                assert "The selected verifier still fails" in text and "Expected the text verified." in text
+                if phase == 6:
+                    assert not wire.get("tools")
+                    return "Plan:\n1. Read and repair the source.\nReasoning:\nThe saved draft failed its verifier."
+                if phase == 7:
+                    return "read-for-repair", "read_file_lines", {"path": "source.txt"}
+                if phase == 8:
+                    revision = byte_revision(b"incomplete\n")
+                    if revision not in text:
+                        raise ValueError("The repair decision is missing the checked-out source revision")
+                    return "repair-after-limit", "patch_file", {
+                        "path": "source.txt", "old_string": "incomplete", "new_string": "verified",
+                        "expected_revision": revision,
+                    }
+                assert phase == 9 and "passed" in text
+                return "Final Answer: The draft passed after repair. GOAL_COMPLETE"
             if '"review_evidence"' in text:
                 [user] = [message["content"] for message in wire["messages"] if message["role"] == "user"]
                 packet = json.loads(user)["review_evidence"]
@@ -596,7 +618,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     writer = Writer()
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
-        env.update(DARWIN_DRAFT_CUT="transcript" if limited else boundary, DARWIN_DRAFT_COUNT=str(counter))
+        env.update(DARWIN_DRAFT_CUT="transcript" if limited and not auto_repair else boundary,
+                   DARWIN_DRAFT_COUNT=str(counter))
         env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@invalid",
                    GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@invalid")
         config = Path(flags[1])
@@ -605,16 +628,17 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             if limited:
                 stream.write("\n[wairu.swarm_darwin]\n"
                              f"max_tool_attempts={3 if failed_check else 4}\nrepeated_read_excerpt_chars=5\n"
+                             f"max_draft_repair_turns={int(auto_repair)}\n"
                              "redirect_read_probe_bytes=0\n")
 
         def command(*args, cut=False, expected_exit=0):
             code, expired, stdout, stderr = fixture.invoke(
                 wrapper if cut else entry, [*flags[:2], *args], env, origin, 90,
             )
+            assert not writer.failures, writer.failures
             assert not expired and code == (-signal.SIGKILL if cut else expected_exit), (
                 stdout + stderr
             ).decode(errors="replace")
-            assert not writer.failures, writer.failures
             return None if cut else json.loads(stdout)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
@@ -703,12 +727,26 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 assert committed["state"] == "passed" and len(writer.requests) == before[1]
             return
         if limited:
-            config.write_text(config.read_text().replace("repeated_read_excerpt_chars=5",
-                                                         "repeated_read_excerpt_chars=0\nfinalize_on_tool_limit=false"))
+            config.write_text(config.read_text().replace(
+                "repeated_read_excerpt_chars=5", "repeated_read_excerpt_chars=0\nfinalize_on_tool_limit=false",
+            ).replace("max_draft_repair_turns=1", "max_draft_repair_turns=0"))
         roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "1",
-                         expected_exit=1 if failed_check else 0)
+                         expected_exit=1 if failed_check and not auto_repair else 0)
         [member] = roster["members"]
         result = member["result"]
+        if auto_repair:
+            assert member["state"] == "completed" and result["iterations"] == 2
+            assert member["engine_policy"]["max_draft_repair_turns"] == 1
+            assert result["worktree_writes"] == 2 and result["verified_draft"]["state"] == "passed"
+            assert counter.read_text().splitlines() == ["original", "incomplete", "verified"]
+            assert len(writer.requests) == 9 and (checkout / "source.txt").read_text() == "verified\n"
+            timeline = command("swarm", "timeline", batch["id"], "--member", "1")
+            [repair] = [event["draft_repair"] for event in timeline["worker_events"] if "draft_repair" in event]
+            [failed, passed] = [event["draft_check"] for event in timeline["worker_events"] if "draft_check" in event]
+            assert repair["run"] == failed["run"] and repair["state"] == "failed"
+            assert passed == result["verified_draft"]
+            assert (origin / "source.txt").read_text() == "original\n"
+            return
         if failed_check:
             assert member["state"] == "failed", member
             assert result["worktree_writes"] == 1 and "verified_draft" not in result

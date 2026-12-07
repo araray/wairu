@@ -1866,13 +1866,17 @@ class LocalSwarm:
                                     self.runtime,
                                 ),
                             }
+                        engine = dict(engine)
+                        engine.pop("apply_edit_tool_reserve", None)
+                        repair_turns = min(engine.pop("max_draft_repair_turns", 0), policy["iterations"] - 1)
                         position = str(ordinal)
                         if (position in fresh_draft_checks or position in continued_draft_checks
                                 or (verifications.get(position) or {}).get("recheck")):
                             if not getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False):
                                 raise ValueError("Checked Darwin writers require llmcore portable session imports")
-                            engine = {**engine, "draft_check_feedback": DRAFT_CHECK_FEEDBACK}
-                        engine = {key: value for key, value in engine.items() if key != "apply_edit_tool_reserve"}
+                            engine["draft_check_feedback"] = DRAFT_CHECK_FEEDBACK
+                            if repair_turns:
+                                engine["max_draft_repair_turns"] = repair_turns
                         if "edit_tool_reserve" in engine and ordinal in required_edits:
                             engine["apply_edit_tool_reserve"] = True
                         engines[ordinal - 1] = engine
