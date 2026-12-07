@@ -85,8 +85,9 @@ def pinned_follow_routes(journal, workspace, submission):
 
 
 def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expected=None, credential_session=None,
-                       verification=None, expected_pin=None, expected_verification=None, recheck=False, require_edit=False):
-    args = follow_arguments(worker, instruction, require_edit=require_edit)
+                       verification=None, expected_pin=None, expected_verification=None, recheck=False, require_edit=False,
+                       engine=None):
+    args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine)
     budget, submission = bind_operator_follow(
         jobs.session_journal, jobs.workspace, args, request, expected=expected,
         expected_pins=[expected_pin] if expected_pin is not None else None, verification=verification, recheck=recheck,

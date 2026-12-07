@@ -78,6 +78,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             self.requests = []
             self.failures = []
             self.phases = 0
+            self.follow_phases = 0
             self.waiting = threading.Event()
             self.proceed = threading.Event()
 
@@ -85,6 +86,22 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             messages = wire["messages"]
             text = "\n".join(row["content"] or "" for row in messages)
             tools = {tool["function"]["name"] for tool in wire.get("tools", ())}
+            if "Extend the verified file with a marker" in text:
+                assert "Verified public history from the previous assignment" in text
+                assert "Update and verify assigned.txt" in text and instruction in text and "state=done" in text
+                self.follow_phases += 1
+                if self.follow_phases == 1:
+                    assert not tools
+                    return "Plan:\n1. Read the verified state.\n2. Add the marker.\nReasoning:\nKeep the prior edit."
+                if self.follow_phases == 2:
+                    return "follow-read", "read_file_lines", {"path": "assigned.txt"}
+                if self.follow_phases == 3:
+                    return "follow-patch", "patch_file", {
+                        "path": "assigned.txt", "old_string": "state=done", "new_string": "state=done\nmarker=verified",
+                        "expected_revision": byte_revision(b"state=done\n"),
+                    }
+                assert self.follow_phases == 4
+                return "Final Answer: Added the marker to the verified file. GOAL_COMPLETE"
             if "Inspect only the origin" in text:
                 assert "patch_file" not in tools
                 return "Lite review settled. GOAL_COMPLETE"
@@ -205,7 +222,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
         transcript = writer["result"]["transcript"]
-        assert transcript["messages"] == 8 and transcript["session_id"] == writer["result"]["session_id"]
+        assert transcript["messages"] == (9 if steer else 8) and transcript["session_id"] == writer["result"]["session_id"]
         assert writer["result"]["worktree_checkpoint"]["head"] == fixture.git(workspace, "rev-parse", "HEAD").strip()
         assert (workspace / "assigned.txt").read_text() == "state=pending\n"
         assert (checkout / "other.txt").read_bytes() == (workspace / "other.txt").read_bytes()
@@ -251,6 +268,21 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         preview = command("swarm", "commit", batch["id"], "2", "--json")
         assert preview["state"] == "ready" and preview["sha256"]
         assert not model.failures
+        if steer:
+            fixture.git(workspace, "config", "user.name", "Fixture")
+            fixture.git(workspace, "config", "user.email", "fixture@invalid")
+            committed = command("swarm", "commit", batch["id"], "2", "--apply", preview["sha256"], "--json")
+            followed = command("swarm", "follow", writer["agent_id"], "Extend the verified file with a marker",
+                               "--engine", "darwin", "--require-edit")
+            assert followed["state"] == "completed", followed
+            [member] = followed["members"]
+            assert member["agent_id"] == writer["agent_id"] and member["source_id"] == writer["id"]
+            assert member["engine"] == "darwin" and member["engine_policy"]["reflection_mode"] == "on_failure"
+            assert "text" not in member["engine_policy"]["follow_history"]
+            assert member["result"]["transcript"]["messages"] > transcript["messages"]
+            assert member["result"]["worktree_checkpoint"]["head"] == committed["head"]
+            assert (checkout / "assigned.txt").read_text() == "state=done\nmarker=verified\n"
+            assert model.follow_phases == 4 and not model.failures
 
 
 _CUT_DRAFT_WRITER = """

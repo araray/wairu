@@ -138,6 +138,7 @@ class SwarmReceipts(JournalWriter):
                 parent=self.parent,
                 sources=body["continuations"],
                 effect=body.get("parent_effect"),
+                engines=body.get("member_engines"),
             )
 
         def admit(db):
@@ -814,7 +815,9 @@ def read_swarm(
                 member["engine"] = "darwin"
                 member["engine_policy"] = {
                     **{key: value for key, value in engine.items()
-                       if key not in {"descriptor", "post_edit_evidence", "revision_context"}},
+                       if key not in {"descriptor", "post_edit_evidence", "revision_context", "follow_history"}},
+                    **({"follow_history": {key: engine["follow_history"][key] for key in ("quoted_messages", "max_bytes")}}
+                       if "follow_history" in engine else {}),
                     "reflection_mode": descriptor.get("reflection_mode", "on_action"),
                     "require_final_answer": descriptor.get("require_final_answer", False),
                     "compact_context": descriptor.get("compact_context", False),

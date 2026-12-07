@@ -1773,7 +1773,10 @@ class LocalSwarm:
                 schedule = self._can_schedule()
                 compaction = None
                 compaction_policy = self.worker_compaction
-                engine_names = _operator_submission.member_engines if _operator_submission else None
+                resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
+                fresh_engines = _operator_submission.member_engines if _operator_submission else None
+                engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
+                engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
                 operator_worktree = bool(_operator_submission and checkout_mounts and worker_checkpoint)
                 if engine_names and all(name == "darwin" for name in engine_names):
                     compaction_policy = None
@@ -1814,18 +1817,46 @@ class LocalSwarm:
 
                     routes = await asyncio.to_thread(lambda: [pin_destination(route) for route in routes])
                 engines = None
-                if engine_names:
-                    from wairu.sessions.swarm_darwin import DRAFT_CHECK_FEEDBACK, admit_darwin_binding
+                if "darwin" in engine_names:
+                    from wairu.sessions.swarm_darwin import (
+                        DRAFT_CHECK_FEEDBACK,
+                        admit_darwin_binding,
+                        member_engine,
+                    )
+                    from wairu.sessions.swarm_darwin_archive import darwin_follow_history
 
                     if guarded or not worker_checkpoint:
                         raise ValueError("Darwin workers require separate recorded phase history and direct model routes")
-                    binding = admit_darwin_binding(self.dispatcher._llmcore, self._worker_darwin_config, self.runtime)
-                    engines = [binding if name == "darwin" else None for name in engine_names]
-                    for ordinal, engine in enumerate(engines, 1):
-                        if engine is not None and str(ordinal) in fresh_draft_checks:
+                    client = self.dispatcher._llmcore
+                    fresh_binding = (
+                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime)
+                        if "darwin" in engine_names[len(sources):] else None
+                    )
+                    engines = [None] * len(items)
+                    for ordinal, name in enumerate(engine_names, 1):
+                        if name != "darwin":
+                            continue
+                        engine = fresh_binding
+                        if ordinal <= len(sources):
+                            source = sources[ordinal - 1]
+                            _, prior_member = member_ref(source["source_id"])
+                            writer = writers.get(ordinal)
+                            prior_engine = member_engine(writer[2], prior_member) if writer else None
+                            if prior_engine is None:
+                                raise ValueError("A Darwin follow-up needs a saved Darwin worktree result")
+                            engine = {
+                                **prior_engine,
+                                "follow_history": await darwin_follow_history(
+                                    client, source["history"], self._worker_darwin_config.get("follow_history_bytes", 16_384),
+                                ),
+                            }
+                        position = str(ordinal)
+                        if (position in fresh_draft_checks or position in continued_draft_checks
+                                or (verifications.get(position) or {}).get("recheck")):
                             if not getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False):
                                 raise ValueError("Checked Darwin writers require llmcore portable session imports")
-                            engines[ordinal - 1] = {**engine, "draft_check_feedback": DRAFT_CHECK_FEEDBACK}
+                            engine = {**engine, "draft_check_feedback": DRAFT_CHECK_FEEDBACK}
+                        engines[ordinal - 1] = engine
                 pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None
                 if fork:
@@ -2872,7 +2903,10 @@ class LocalSwarm:
                     if darwin_archive:
                         from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
 
-                        session_id = await publish_darwin_transcript(self.dispatcher._llmcore, worker, result)
+                        source = sources[position - 1] if sources and position <= len(sources) else None
+                        session_id = await publish_darwin_transcript(
+                            self.dispatcher._llmcore, worker, result, source=source["history"] if source else None,
+                        )
                     elif rejected_archive:
                         from wairu.sessions.swarm_rejected_proposal import publish_rejected_transcript
 

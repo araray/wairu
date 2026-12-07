@@ -162,8 +162,11 @@ def stable_worker_chain(db, workspace: str, parent: str, worker: str) -> list[Wo
     return chain
 
 
-def claim_sources(db, destination: str, workspace: str, parent: str, sources: list[dict], *, effect=None) -> None:
+def claim_sources(db, destination: str, workspace: str, parent: str, sources: list[dict], *, effect=None,
+                  engines=None) -> None:
     """Run inside the new batch's journal append. Any failed claim rolls back the entire batch."""
+    from wairu.sessions.swarm_darwin import member_engine
+
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_continuations (
         source TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL,
         destination TEXT NOT NULL REFERENCES streams(id), position INTEGER NOT NULL,
@@ -187,10 +190,19 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
                 "Source swarm changed during admission. Inspect its current roster."
             )
         opening = db.execute(
-            "SELECT json_extract(body,'$.parent_effect.goal') FROM events WHERE stream=? AND seq=1", (batch,),
+            "SELECT body FROM events WHERE stream=? AND seq=1", (batch,),
         ).fetchone()
-        if opening is None or opening[0] != (effect or {}).get("goal"):
+        manifest = json.loads(opening["body"]) if opening else None
+        if manifest is None or (manifest.get("parent_effect") or {}).get("goal") != (effect or {}).get("goal"):
             raise JournalConflict("Continue this writer through its original goal runner")
+        if engines and (binding := engines[position - 1]) is not None:
+            original = member_engine(manifest, member)
+            replaceable = {"follow_history", "draft_check_feedback"}
+            if not original or (
+                {key: value for key, value in original.items() if key not in replaceable}
+                != {key: value for key, value in binding.items() if key not in replaceable}
+            ):
+                raise JournalConflict("Darwin follow-up must retain its original engine policy")
         if db.execute(
             "SELECT 1 FROM swarm_continuations WHERE source=? AND member=?", (batch, member)
         ).fetchone():

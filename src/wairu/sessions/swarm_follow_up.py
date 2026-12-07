@@ -110,10 +110,11 @@ class ScopedFollowUp:
             raise ValueError("This conversation no longer grants the original reviewer scope")
 
 
-def follow_arguments(worker, instruction, *, require_edit=False):
+def follow_arguments(worker, instruction, *, require_edit=False, engine=None):
     return validate_submission({
         "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
         **({"require_edit": True} if require_edit else {}),
+        **({"resume_engines": {worker: engine}} if engine is not None else {}),
     })
 
 
@@ -168,6 +169,9 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
             )
     reviewers = [_settled_reviewer(journal, workspace, agent, allow_failed_draft=verification is not None or agent in selections)
                  for agent in args["resume_agent_ids"]]
+    for agent, (_, _, row, _) in zip(args["resume_agent_ids"], reviewers, strict=True):
+        if agent in args.get("resume_engines", {}) and (row.get("engine") != "darwin" or not row.get("worktree")):
+            raise ValueError("A Darwin follow-up needs a saved Darwin worktree result")
     if args.get("require_edit") and not reviewers[0][2].get("worktree"):
         raise ValueError("--require-edit needs a saved writable worker")
     pins = [row[3] for row in reviewers]

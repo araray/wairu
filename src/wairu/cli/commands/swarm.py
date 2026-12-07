@@ -247,7 +247,7 @@ def _submit_operator(
             budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget)
         else:
             submission = OperatorSubmission.bind(workspace, request_id, args, budget)
-    if submission.member_engines and budget is not None:
+    if (submission.member_engines or submission.resume_engines) and budget is not None:
         raise ValueError("Darwin worktree workers do not yet support shared spending guards.")
     if expected_submission is not None and submission.sha256 != expected_submission:
         raise ValueError("The swarm manifest changed after launch. Submit the current manifest with a new request ID.")
@@ -265,6 +265,7 @@ def _submit_operator(
         args.pop("review_commits", None)
         args.pop("member_draft_checks", None)
         args.pop("member_engines", None)
+        args.pop("resume_engines", None)
         args.pop("check_base", None)
         args.pop("require_edit", None)
         args.pop("member_required_edits", None)
@@ -500,6 +501,7 @@ def follow_worker(
         False, "--recheck", help="Run the selected check after edit rounds in a detached draft checkout under your account.",
     ),
     require_edit: bool = typer.Option(False, "--require-edit", help="Require a recorded edit and a changed writer checkout."),
+    engine: str | None = typer.Option(None, "--engine", help="Choose lite or retain the original darwin worker."),
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
     trace_http_bodies: _WorkerTraceBodies = None,
@@ -507,7 +509,7 @@ def follow_worker(
     """Give a saved operator worker a new assignment under its original grant."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        args = follow_arguments(worker, instruction, require_edit=require_edit)
+        args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine)
         budget, submission = bind_operator_follow(
             journal, workspace, args, request_id, verification=verification, recheck=recheck,
         )

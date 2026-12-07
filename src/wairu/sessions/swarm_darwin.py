@@ -88,6 +88,7 @@ def _valid_revision_context(policy):
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
+        "follow_history",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -121,9 +122,22 @@ def read_darwin_binding(binding):
         ))
         or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
         or ("phase_steering" in binding and binding["phase_steering"] is not True)
+        or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
     return binding
+
+
+def _valid_follow_history(history):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    return (
+        isinstance(history, dict) and history.keys() == {"source_digest", "text", "quoted_messages", "max_bytes"}
+        and isinstance(history["source_digest"], str) and re.fullmatch("[a-f0-9]{64}", history["source_digest"])
+        and type(history["max_bytes"]) is int and 0 < history["max_bytes"] <= MAX_HANDOFF_BYTES
+        and isinstance(history["text"], str) and 0 < len(history["text"].encode()) <= history["max_bytes"]
+        and type(history["quoted_messages"]) is int and history["quoted_messages"] > 0
+    )
 
 
 def member_engine(opened, ordinal):
@@ -223,6 +237,10 @@ def admit_darwin_binding(client, config, runtime=None):
 def validate_member_engines(opened, worktrees, routes):
     if "member_engines" not in opened:
         return
+    from wairu.sessions.swarm_continuations import continuation_records
+    from wairu.sessions.swarm_submissions import admitted_draft_check
+
+    sources = continuation_records(opened)
     for ordinal in range(1, len(opened["items"]) + 1):
         if (engine := member_engine(opened, ordinal)) is None:
             continue
@@ -233,7 +251,12 @@ def validate_member_engines(opened, worktrees, routes):
             or not opened.get("worker_checkpoint") or opened.get("budget_id")
         ):
             raise ValueError("Darwin needs its own recorded phase history and a direct worktree route")
-        if "draft_check_feedback" in engine and not opened.get("fresh_draft_checks", {}).get(str(ordinal)):
+        history = engine.get("follow_history")
+        if (bool(history) != (ordinal <= len(sources))
+                or (history and (history["source_digest"] != sources[ordinal - 1]["history"]["digest"]
+                                 or history["quoted_messages"] > sources[ordinal - 1]["history"]["messages"]))):
+            raise ValueError("Darwin follow-up history differs from the admitted source")
+        if "draft_check_feedback" in engine and not admitted_draft_check(opened, ordinal):
             raise ValueError("Darwin draft feedback needs an admitted writer check")
 
 
@@ -915,8 +938,11 @@ async def run_darwin_worker(dispatcher, receipts):
     if descriptor["native_calls_per_reply"] > 1:
         replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
 
+    question = receipts.opened["prompt"]
+    if history := binding.get("follow_history"):
+        question += "\n\nVerified public history from the previous assignment:\n" + history["text"]
     result = await dispatcher._llmcore.run_hosted_tool_engine(
-        "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=receipts.opened["prompt"],
+        "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
         context=receipts.opened["system_prompt"], provider=route.instance or route.provider, model=route.model,
         tools=tools, request_model=dispatch, request_tool=effect, replay=replay, **policy,
     )

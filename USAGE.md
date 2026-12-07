@@ -9817,6 +9817,12 @@ with a saved checkout, `wairu swarm follow AGENT_ID "INSTRUCTION"` continues
 the same worker there. In AVUI, the saved-reviewer picker can select a writer
 from a background batch launched by that conversation.
 
+Add `--engine darwin` to retain a settled Darwin writer's original engine
+policy. The CLI and typed `/swarm follow` keep its verified checkout and
+give the new assignment bounded evidence from its prior public transcript.
+Set `wairu.swarm_darwin.follow_history_bytes` to control the excerpt size.
+Follow-ups without an engine selection use Lite.
+
 Add `--require-edit` to `wairu swarm follow` or `/swarm follow` when the
 follow-up must change a file. Wairu requires a recorded native edit and
 a changed checkout. If the worker returns a report with the original

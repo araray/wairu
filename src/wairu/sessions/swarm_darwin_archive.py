@@ -19,7 +19,34 @@ def darwin_transcript_id(source_session: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"{_SCHEMA}:{source_session}"))
 
 
-def _public_rows(worker, iterations):
+async def darwin_follow_history(client, source, max_bytes):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+    from wairu.sessions.coding_handoff import (
+        HandoffSizeExceeded,
+        _archive_extract,
+        _bounded_literal_extract,
+    )
+    from wairu.sessions.swarm_history import read_review_prefix
+
+    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_HANDOFF_BYTES:
+        raise ValueError(f"Set wairu.swarm_darwin.follow_history_bytes from 1 through {MAX_HANDOFF_BYTES}")
+    _, messages = await read_review_prefix(client, source)
+    options = {"native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True}
+    try:
+        try:
+            text, excerpts = await asyncio.to_thread(_bounded_literal_extract, messages, max_bytes, **options)
+        except HandoffSizeExceeded:
+            text, excerpts = await asyncio.to_thread(
+                _archive_extract, messages, max_bytes, archive_notice="Some older exchanges remain in the source archive.",
+                **options,
+            )
+    except HandoffSizeExceeded as exc:
+        raise ValueError("The recorded instructions exceed wairu.swarm_darwin.follow_history_bytes") from exc
+    return {"source_digest": source["digest"], "text": text, "quoted_messages": len(excerpts), "max_bytes": max_bytes}
+
+
+def _public_rows(worker, iterations, prefix=()):
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
     rows, turns = [], []
@@ -39,10 +66,24 @@ def _public_rows(worker, iterations):
             system = turn.opened["system_prompt"]
             if not rows:
                 row("system", system)
+                for message in prefix:
+                    fields = {"metadata": message.metadata} if message.metadata else {}
+                    if message.tool_calls:
+                        fields["tool_calls"] = message.tool_calls
+                    if message.tool_call_id:
+                        fields["tool_call_id"] = message.tool_call_id
+                    row(message.role, message.content, **fields)
             elif rows[0]["content"] != system:
                 raise ValueError("Darwin worker instruction changed between turns")
             row("user", turn.opened["prompt"])
             for step, reply in turn.steps.items():
+                if steering := turn._step_inputs.get(step):
+                    actual, instructions = turn._read_input(db, step, steering)
+                    if actual != steering:
+                        raise ValueError("Darwin transcript steering differs from its settled phase")
+                    for message in instructions:
+                        row("user", "Recorded operator instruction:\n" + json.dumps(message, ensure_ascii=False),
+                            metadata={"steering_sequence": message["sequence"]})
                 for call in reply["calls"]:
                     call_id = call["id"]
                     key = turn.call_key(step, call_id)
@@ -66,11 +107,18 @@ def _public_rows(worker, iterations):
     return rows, turns
 
 
-async def publish_darwin_transcript(client, worker, result):
+async def publish_darwin_transcript(client, worker, result, *, source=None):
     """Import once at a reserved ID and verify the original projection on reopen."""
-    rows, turns = await asyncio.to_thread(_public_rows, worker, result.iterations)
+    from wairu.sessions.swarm_history import read_review_prefix
+
+    prefix = ()
+    if source is not None:
+        _, prefix = await read_review_prefix(client, source)
+    rows, turns = await asyncio.to_thread(_public_rows, worker, result.iterations, prefix)
     if not rows:
         raise ValueError("Darwin transcript has no settled turns")
     ident = darwin_transcript_id(worker.session)
     metadata = {"schema": _SCHEMA, "source": worker.session, "turns": turns, "sha256": contract_digest({"rows": rows})}
+    if source is not None:
+        metadata["continued_from"] = source
     return await publish_worker_transcript(client, ident, worker.session, metadata, rows)

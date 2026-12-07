@@ -39,7 +39,7 @@ _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
-    "member_engines",
+    "member_engines", "resume_engines",
     "member_timeout_seconds", "require_edit", "member_required_edits",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
 }
@@ -270,7 +270,7 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         if (
             not isinstance(engines, list) or len(engines) != len(items)
             or any(engine not in (None, "lite", "darwin") for engine in engines)
-            or instructions or compare or "preset" in args
+            or compare or "preset" in args
         ):
             raise ValueError("Choose lite or darwin for each fresh assignment in member_engines")
         worktrees = args.get("member_worktrees") or [None] * len(items)
@@ -280,6 +280,17 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             args["member_engines"] = [engine if engine == "darwin" else None for engine in engines]
         else:
             args.pop("member_engines")
+    if "resume_engines" in args:
+        engines = args["resume_engines"]
+        if (not isinstance(engines, dict) or not engines or not engines.keys() <= instructions.keys()
+                or any(engine not in ("lite", "darwin") for engine in engines.values())
+                or "preset" in args):
+            raise ValueError("Choose lite or darwin for a saved worker named in resume_agent_ids")
+        engines = {worker: engine for worker, engine in engines.items() if engine == "darwin"}
+        if engines:
+            args["resume_engines"] = engines
+        else:
+            args.pop("resume_engines")
     if "review_commits" in args and (
         not valid_review_commits(args["review_commits"]) or not items or instructions or "member_worktrees" in args
     ):
@@ -380,6 +391,7 @@ class OperatorSubmission:
     require_edit: bool = False
     member_required_edits: tuple[int, ...] = ()
     member_engines: list[str | None] | None = None
+    resume_engines: dict[str, str] | None = None
 
     @property
     def verification_run(self):
@@ -439,6 +451,7 @@ class OperatorSubmission:
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
                    check_base=args.get("check_base") is True, spec_board=spec_board,
                    require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"),
+                   resume_engines=args.get("resume_engines"),
                    member_required_edits=tuple(args.get("member_required_edits", ())))
 
     def record(self):
