@@ -5225,6 +5225,9 @@ class ToolDispatcher:
             ):
                 raise UnsettledTurn("provider_retry_refused", "The saved route cannot override its HTTP read timeout")
             capacity = self._recorded_capacity if completion and replay_pin else None
+            worker_capacity = (
+                self._request_schedule if worker_turn and replay_pin and not receipts.budget_id else None
+            )
             throttle = None
             if (
                 receipts.category == "coding" and completion and replay_pin
@@ -5302,7 +5305,7 @@ class ToolDispatcher:
                     **({"replay_pin": replay_pin} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
-                    **({"capacity_queue": True} if capacity is not None else {}),
+                    **({"capacity_queue": True} if capacity is not None or worker_capacity is not None else {}),
                     **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
@@ -5375,10 +5378,11 @@ class ToolDispatcher:
                         and not receipts.response_schema
                         and live_response_supported() else nullcontext()
                     )
-                    tracked_capacity = (
-                        self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
-                        if capacity is not None else nullcontext()
-                    )
+                    tracked_capacity = nullcontext()
+                    if capacity is not None:
+                        tracked_capacity = self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
+                    elif worker_capacity is not None:
+                        tracked_capacity = self.recorded_capacity(worker_capacity.for_request(receipts.id, receipts.tail))
                     accounting = self._accounting_scope(
                         completion, step, receipts.tail, source="dispatch",
                         defer=self._supports_deferred_accounting() and receipts.managed_budget_route is not None,
@@ -8655,7 +8659,7 @@ class ToolDispatcher:
         ):
             response = await _do_chat()
         else:
-            schedule = self._request_schedule or self._recorded_capacity
+            schedule = self._recorded_capacity or self._request_schedule
             response = await retry_call(
                 _do_chat, policy=self._retry_policy,
                 delay_managed=schedule.handles_retry_delay if schedule else None,
@@ -8777,8 +8781,8 @@ class ToolDispatcher:
         self.last_service = None
         self._assistant_message_id = None
         recorded_tool_stream = recorded_transport == "tools"
-        if self._recorded_capacity is not None:
-            kwargs["request_schedule"] = self._recorded_capacity
+        if schedule := self._recorded_capacity or self._request_schedule:
+            kwargs["request_schedule"] = schedule
         route = self._member_route
         verify_direct_destination = route is not None and route.destination_revision is not None and self._spend_guard is None
         if self._coding_pool:
@@ -8804,8 +8808,6 @@ class ToolDispatcher:
                         if not self._supports_chat_field("expected_destinations"):
                             raise UnsettledTurn("contract_changed", "The worker requires native destination binding")
                         kwargs["expected_destinations"] = destinations
-            if self._request_schedule is not None:
-                kwargs["request_schedule"] = self._request_schedule
             if self._spend_guard is not None:
                 kwargs["spend_guard"] = self._spend_guard
         if (route or self._request_schedule is not None or self._spend_guard is not None) and not recorded_tool_stream:

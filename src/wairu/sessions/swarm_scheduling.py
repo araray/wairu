@@ -10,7 +10,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from sqlite3 import Connection, OperationalError
 from threading import Lock
 from typing import Callable
@@ -77,15 +77,20 @@ def _ensure_scheduling(db: Connection) -> None:
         seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
         provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
         member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
-        started_at REAL, ended_at REAL, request_start_seq INTEGER)""")
-    if not _has_request_starts(db):
+        started_at REAL, ended_at REAL, request_start_seq INTEGER, request_stream TEXT)""")
+    columns = _slot_columns(db)
+    if "request_start_seq" not in columns:
         db.execute("ALTER TABLE swarm_slots ADD COLUMN request_start_seq INTEGER")
+    if "request_stream" not in columns:
+        db.execute("ALTER TABLE swarm_slots ADD COLUMN request_stream TEXT")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
         ON swarm_slots(workspace,provider,model,state,seq)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
         ON swarm_slots(workspace,batch,generation)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_request
         ON swarm_slots(workspace,batch,request_start_seq) WHERE request_start_seq IS NOT NULL""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_worker_request
+        ON swarm_slots(request_stream,request_start_seq) WHERE request_stream IS NOT NULL""")
     enable_capacity(db)
 
 
@@ -107,13 +112,13 @@ def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: i
     return bool(row["waited"]) and row["admitted"] == 0
 
 
-def _has_request_starts(db: Connection) -> bool:
-    return db.execute("SELECT 1 FROM pragma_table_info('swarm_slots') WHERE name='request_start_seq'").fetchone() is not None
+def _slot_columns(db: Connection) -> set[str]:
+    return {row["name"] for row in db.execute("PRAGMA table_info('swarm_slots')")}
 
 
 def queued_requests_before_dispatch_in(db: Connection, workspace: str, batch: str, members: dict[int, int]) -> set[int]:
     """Prove exact request starts enrolled at least one ticket and received no grant."""
-    if not members or not _has_request_starts(db):
+    if not members or "request_start_seq" not in _slot_columns(db):
         return set()
     return {row["request_start_seq"] for row in db.execute("""
         SELECT request_start_seq,min(member) AS first,max(member) AS last
@@ -123,6 +128,17 @@ def queued_requests_before_dispatch_in(db: Connection, workspace: str, batch: st
         AND sum(state IN ('queued','held','abandoned','cancelled','expired'))>0
     """, (workspace, batch, json.dumps(list(members))))
         if row["first"] == row["last"] == members[row["request_start_seq"]]}
+
+
+def worker_request_waited_without_dispatch(db: Connection, workspace: str, batch: str, generation: int,
+                                           member: int, turn: str, sequence: int) -> bool:
+    if "request_stream" not in _slot_columns(db):
+        return False
+    row = db.execute("""SELECT count(started_at) AS admitted,
+        sum(state IN ('queued','held','abandoned','cancelled','expired')) AS waited
+        FROM swarm_slots WHERE workspace=? AND batch=? AND generation=? AND member=?
+        AND request_stream=? AND request_start_seq=?""", (workspace, batch, generation, member, turn, sequence)).fetchone()
+    return bool(row["waited"]) and row["admitted"] == 0
 
 
 def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int, dict]:
@@ -412,11 +428,13 @@ class RouteScheduler:
                     # A request admitted without a limit still invalidates no-send proof.
                     db.execute(
                         """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
-                        state,queued_at,started_at,ended_at,request_start_seq) VALUES(?,?,?,?,?,?,?,'released',?,?,?,?)
+                        state,queued_at,started_at,ended_at,request_start_seq,request_stream)
+                        VALUES(?,?,?,?,?,?,?,'released',?,?,?,?,?)
                         ON CONFLICT(id) DO UPDATE SET state=excluded.state,
                         started_at=excluded.started_at,ended_at=excluded.ended_at
                         WHERE swarm_slots.state='queued'""",
-                        (token, *key, owner.batch, owner.generation, owner.member, now, now, now, owner.request_start_seq),
+                        (token, *key, owner.batch, owner.generation, owner.member, now, now, now,
+                         owner.request_start_seq, owner.request_stream),
                     )
                 else:
                     db.execute(
@@ -430,10 +448,10 @@ class RouteScheduler:
                 (*key, ceiling if ceiling is not None else MAX_ROUTE_CALLS),
             )
             db.execute(
-                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at,request_start_seq)
-                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at,
+                request_start_seq,request_stream) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
                 (token, *key, owner.batch, owner.generation, owner.member, "held" if held else "queued", now,
-                 owner.request_start_seq),
+                 owner.request_start_seq, owner.request_stream),
             )
             ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
             if held and ticket["state"] == "held":
@@ -642,9 +660,13 @@ class MemberSchedule:
     shared_only: bool = False
     track_dispatch: bool = False
     request_start_seq: int | None = None
+    request_stream: str | None = None
     ended_before_admission: bool = field(default=False, init=False)
 
     _delay_managed_error: Exception | None = None
+
+    def for_request(self, stream: str, sequence: int) -> MemberSchedule:
+        return replace(self, request_start_seq=sequence, request_stream=stream, track_dispatch=True)
 
     def handles_retry_delay(self, exc: BaseException) -> bool:
         return exc is self._delay_managed_error

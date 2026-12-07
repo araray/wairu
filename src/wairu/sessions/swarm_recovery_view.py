@@ -8,6 +8,7 @@ from uuid import UUID
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_CAPACITY_REQUEST,
     SAVED_DRAFT_CHECK,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
@@ -58,6 +59,9 @@ def _worker_action(roster, member):
     elif pending:
         action = "resume"
         reason = "The guarded attempt has a spending record and no verified reply."
+    elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
+        action = "resume"
+        reason = "The saved request never got a route slot. Resume can queue the same input."
     elif (member.get("result") or {}).get("recovery_state") == "provider_outcome_unknown":
         action = "resume"
         reason = ("The provider reply is unconfirmed. Resume to look for the saved reply. "

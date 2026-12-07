@@ -1538,10 +1538,10 @@ class CodingReceipts(JournalWriter):
             elif self.budget_id:
                 raise ValueError("Budgeted coding requires a pinned stream completion")
             if "capacity_queue" in body and (
-                body["capacity_queue"] is not True or self.category != "coding" or self.budget_id
+                body["capacity_queue"] is not True or self.category not in {"coding", "swarm-turn"} or self.budget_id
                 or not body.get("completion") or not body.get("replay_pin")
             ):
-                raise ValueError("Capacity recovery requires a pinned ordinary coding request")
+                raise ValueError("Capacity recovery requires a pinned unguarded Lite request")
             if "tool_inventory" in body:
                 from wairu.sessions.tool_inventory_receipts import valid_tool_inventory
 

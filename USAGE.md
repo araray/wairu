@@ -3941,6 +3941,13 @@ If the original request was admitted and its reply is missing, use
 `--retry-unknown` only to authorize another send at the original input. An
 earlier hold or charge remains in the ledger.
 
+For a recorded Lite worker that was still in the local route queue,
+`wairu swarm recovery BATCH_ID` can show that its saved request never got
+a slot. Use the displayed resume command to queue the same input and
+reuse its settled tool results. The timeline links the fresh request to
+the saved no-dispatch receipt. Old tickets without the exact link and
+requests that got a slot still use the explicit retry path.
+
 For a standalone buffered worker on a supported direct route, you can
 give the saved request a longer HTTP read timeout. Inspect the current
 generation with `wairu swarm status` first.

@@ -16,6 +16,7 @@ from wairu.sessions.journal import (
 )
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
+SAVED_CAPACITY_REQUEST = "saved_capacity_request"
 SAVED_SYNTHESIS = "saved_synthesis"
 SAVED_READ_CHECK = "saved_read_check"
 SAVED_FINDING_CHECK = "saved_finding_check"
@@ -122,7 +123,8 @@ def needs_replay_authority(member):
         return False
     if (member["state"] == "started"
             and member.get("dispatch_state") not in {
-                "before_first_request", SAVED_TOOL_REQUEST, SAVED_SYNTHESIS, SAVED_READ_CHECK, SAVED_FINDING_CHECK,
+                "before_first_request", SAVED_CAPACITY_REQUEST, SAVED_TOOL_REQUEST, SAVED_SYNTHESIS,
+                SAVED_READ_CHECK, SAVED_FINDING_CHECK,
             }
             or member.get("sent_messages")):
         return True

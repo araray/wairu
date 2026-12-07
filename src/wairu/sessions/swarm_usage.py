@@ -50,6 +50,7 @@ _BUFFERED_END = {
     "attempt.settled": "observed",
     "attempt.reconciled": "reconciled",
     "attempt.not_sent": "not_sent",
+    "attempt.capacity_retry": "not_sent",
     "attempt.undispatched_retry": "not_sent",
     "attempt.input_changed": "not_sent",
     "attempt.feedback_input_changed": "not_sent",

@@ -117,6 +117,132 @@ main()
                 if row["kind"] == "attempt.started" and "http_read_timeout" in row] == [8]
 
 
+@pytest.mark.parametrize("cut", ["queued", "sent"])
+def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path, cut):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("The fixture answer is 42.\n")
+    feedback_seen, release_feedback = threading.Event(), threading.Event()
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            feedback = [row for row in body["messages"] if row["role"] == "tool"]
+            if not feedback:
+                return "read", "read_file_lines", {"path": "answer.txt", "offset": 1, "limit": 1}
+            assert len(feedback) == 1 and "The fixture answer is 42." in feedback[0]["content"]
+            feedback_seen.set()
+            assert release_feedback.wait(45)
+            return "Verified that the fixture answer is 42. GOAL_COMPLETE"
+
+    script = Reviewer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        cli = Path(sys.executable).with_name("wairu")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        scheduler = RouteScheduler(journal, str(workspace))
+        scheduler.set_route_limit("deepseek", fixture.MODEL, 1)
+        holder = JournalWriter(journal, str(workspace), "occupier", "swarm")
+        pause_after_read = """
+import asyncio
+import os
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def pause_after_read(self, kind, *args, **body):
+    await original(self, kind, *args, **body)
+    if kind == 'attempt.capacity_retry':
+        os._exit(74)
+    if kind == 'tool.result':
+        Path('read-settled').touch()
+        while not Path('allow-feedback').exists():
+            await asyncio.sleep(.025)
+
+RecordedWorkerTurn.add = pause_after_read
+main()
+"""
+
+        def run(*args, expected=0):
+            code, expired, out, err = fixture.invoke(cli, [*flags[:2], "swarm", *args], env, workspace, 40)
+            assert code == expected and not expired and not script.failures, (out.decode(), err.decode(), script.failures)
+            return json.loads(out) if out else err.decode()
+
+        with holder.claim():
+            child = subprocess.Popen(
+                [sys.executable, "-B", "-c", pause_after_read, *flags[:2], "swarm", "run", "--task",
+                 "Read answer.txt and report the answer.", "--model", f"deepseek:{fixture.MODEL}"],
+                cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.monotonic() + 35
+                while not (workspace / "read-settled").exists():
+                    assert child.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+                if cut == "queued":
+                    scheduler.start_generation(holder.id, 1)
+                    member = scheduler.bind(holder.id, 1, 1, time.time() + 45)
+                    assert scheduler.poll("occupier", member, "deepseek", fixture.MODEL) == 0
+                (workspace / "allow-feedback").touch()
+                if cut == "queued":
+                    with journal.transaction() as db:
+                        while not db.execute("SELECT 1 FROM swarm_slots WHERE state='queued' AND request_stream IS NOT NULL").fetchone():
+                            assert not feedback_seen.is_set() and child.poll() is None and time.monotonic() < deadline
+                            time.sleep(.025)
+                else:
+                    assert feedback_seen.wait(30)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=10)
+                release_feedback.set()
+            if cut == "queued":
+                scheduler.finish("occupier", "completed")
+
+        requests_before_resume = 1 if cut == "queued" else 2
+        assert len(script.requests) == requests_before_resume
+        [batch] = journal.streams(str(workspace), "swarm")
+        batch = batch["id"]
+        [worker] = run("recovery", batch)["workers"]
+        assert worker["retry_unknown"] == (cut == "sent")
+        retry_args = ("resume", batch, "--generation", "1", "--member", "1")
+        if cut == "sent":
+            assert "Ineligible swarm members" in run(*retry_args, expected=2)
+            assert len(script.requests) == requests_before_resume
+            completed = run(*retry_args, "--retry-unknown")
+            assert script.requests[1] == script.requests[2]
+        else:
+            assert "never got a route slot" in worker["reason"]
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", pause_after_read, *flags[:2], "swarm", *retry_args], env, workspace, 40,
+            )
+            assert code == 74 and not expired and len(script.requests) == 1, (out.decode(), err.decode())
+            [recovering] = run("recovery", batch)["workers"]
+            assert not recovering["retry_unknown"]
+            completed = run("resume", batch, "--generation", "2", "--member", "1")
+        assert completed["members"][0]["state"] == "completed"
+        assert len(script.requests) == requests_before_resume + 1
+        timeline = run("timeline", batch)["worker_events"]
+        starts = [row for row in timeline if row["kind"] == "attempt.started"]
+        assert len(starts) == 3 and len({row["turn_id"] for row in starts}) == 1
+        [retry] = [row for row in timeline if row["kind"] in {"attempt.capacity_retry", "attempt.owner_retry"}]
+        assert retry["kind"] == ("attempt.capacity_retry" if cut == "queued" else "attempt.owner_retry")
+        assert retry["original_attempt_sequence"] == starts[1]["sequence"]
+        assert starts[2]["retry_sequence"] == retry["sequence"]
+        assert len([row for row in timeline if row["kind"] == "tool.result"]) == 1
+        usage = run("usage", batch, "--attempts")
+        [original] = [row for row in usage["attempts"] if row["start_sequence"] == starts[1]["sequence"]]
+        assert original["state"] == ("not_sent" if cut == "queued" else "unconfirmed")
+
+
 def test_operator_swarm_keeps_distinct_personas_and_the_old_roster_after_retirement(tmp_path):
     from benchmarks import replacement as fixture
     from grimoire import Grimoire

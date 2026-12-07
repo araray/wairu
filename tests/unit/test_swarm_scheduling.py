@@ -25,6 +25,7 @@ from wairu.sessions.swarm_scheduling import (
     ScheduleDeadline,
     queued_before_dispatch,
     queued_requests_before_dispatch_in,
+    worker_request_waited_without_dispatch,
 )
 
 
@@ -51,6 +52,29 @@ def test_council_queue_proof_is_scoped_and_rejects_a_bypassed_route_grant(tmp_pa
     assert scheduler.poll("fallback", first, "ungrouped", "text") == 0
     with journal.transaction() as db:
         assert queued_requests_before_dispatch_in(db, "repo", batch, {4: 1, 8: 1}) == {8}
+
+
+def test_worker_queue_proof_does_not_cross_turns_or_generations(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch, holder = uuid.uuid4().hex, uuid.uuid4().hex
+    turn, prior_turn = uuid.uuid4().hex, uuid.uuid4().hex
+    route = ("main", "text")
+    scheduler.set_route_limit(*route, 1)
+    scheduler.start_generation(holder, 1)
+    scheduler.start_generation(batch, 2)
+    assert scheduler.poll("active", scheduler.bind(holder, 1, 1, 2000), *route) == 0
+    base = scheduler.bind(batch, 2, 1, 2000, shared_only=True)
+    assert scheduler.poll("prior", base.for_request(prior_turn, 4), "ungrouped", "text") == 0
+    assert scheduler.poll("waiting", base.for_request(turn, 4), *route) > 0
+    with journal.transaction() as db:
+        assert worker_request_waited_without_dispatch(db, "repo", batch, 2, 1, turn, 4)
+        assert not worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 4)
+        assert not worker_request_waited_without_dispatch(db, "repo", batch, 2, 2, turn, 4)
+        assert not worker_request_waited_without_dispatch(db, "repo", batch, 2, 1, prior_turn, 4)
+    assert scheduler.poll("fallback", base.for_request(turn, 4), "ungrouped", "text") == 0
+    with journal.transaction() as db:
+        assert not worker_request_waited_without_dispatch(db, "repo", batch, 2, 1, turn, 4)
 
 
 def test_configured_capacity_lookup_respects_exact_route_and_workspace(tmp_path):

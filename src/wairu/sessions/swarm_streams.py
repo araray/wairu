@@ -847,6 +847,27 @@ class RecordedWorkerTurn(CodingReceipts):
     def _candidate_charges(self, key):
         return self.pool.attempt_ids(key) if self.pool else [key]
 
+    def provider_no_send_source(self, db=None) -> str | None:
+        attempt = self.provider_attempt
+        if not attempt or not attempt.get("capacity_queue") or attempt["step"] != self.inflight:
+            return None
+        from wairu.sessions.swarm_scheduling import worker_request_waited_without_dispatch
+
+        worker = self.worker
+
+        def check(reader):
+            return worker_request_waited_without_dispatch(
+                reader, self.workspace, worker.batch, attempt["worker_generation"], worker.member,
+                self.id, attempt["sequence"],
+            )
+
+        if db is None:
+            with self.journal.transaction() as reader:
+                proved = check(reader)
+        else:
+            proved = check(db)
+        return "capacity_queue" if proved else None
+
     def _has_charge(self, db, attempt):
         charges = self._candidate_charges(attempt["completion"]["key"])
         return BudgetLedger(self.journal, self.workspace).has_admission(db, self.budget_id, charges)

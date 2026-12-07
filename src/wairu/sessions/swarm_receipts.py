@@ -41,6 +41,7 @@ from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
+    SAVED_CAPACITY_REQUEST,
     SAVED_DRAFT_CHECK,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
@@ -68,6 +69,7 @@ from wairu.sessions.swarm_streams import (
 from wairu.sessions.swarm_submissions import admitted_draft_check, bound_verifications, operator_admission
 from wairu.sessions.swarm_wake import admit_wake, public_wake_ancestry, require_wake_ancestry
 from wairu.sessions.swarm_worktrees import (
+    WorkerCheckout,
     member_worktrees,
     required_edit_members,
     reserve_worktrees,
@@ -555,6 +557,13 @@ def _saved_worker_boundary(db, worker):
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
             return None
+        if (
+            (turn.provider_retry_eligible and turn.provider_no_send_source(db) == "capacity_queue")
+            or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
+        ):
+            return SAVED_CAPACITY_REQUEST
+        if worker.checkout:
+            return None
         if (turn.closed or turn.inflight is not None or turn.pending_provider_retry
                 or turn.cancelled or turn.archive_request or turn.context_retry_stop or not turn.steps):
             return None
@@ -573,13 +582,18 @@ def _saved_worker_boundary(db, worker):
         return None
 
 
-def _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, source_count, compaction):
+def _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees):
+    from wairu.sessions.tower_surveys import worker_context
+
+    candidates = [member for member in members if member["state"] == "started"
+                  and not member.get("dispatch_state") and member.get("engine") != "darwin"]
+    if not candidates:
+        return
     with journal.transaction() as db:
         db.execute("BEGIN")
-        for member in members:
-            if member["state"] != "started" or member.get("worktree") or member.get("dispatch_state"):
-                continue
+        for member in candidates:
             ordinal = member["ordinal"]
+            binding = worktrees[ordinal - 1] if worktrees else None
             worker = RecordedWorker(
                 journal, workspace, opened["session_id"], batch, ordinal,
                 member.get("generation", 1), member["stream_origin"], None, routes[ordinal - 1] if routes else None,
@@ -588,6 +602,11 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 required_reads=tuple(member.get("required_reads", ())),
                 finding_policy=member_finding_policy(opened, ordinal),
                 native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
+                checkout=WorkerCheckout(None, binding) if binding else None,
+                task_board=opened.get("task_board"),
+                tower_context=worker_context(opened.get("operator_submission", {}).get("tower"), ordinal),
+                draft_check=admitted_draft_check(opened, ordinal),
+                continued_draft_check=str(ordinal) in opened.get("continued_draft_checks", {}),
             )
             if boundary := _saved_worker_boundary(db, worker):
                 member["dispatch_state"] = boundary
@@ -1028,7 +1047,7 @@ def read_swarm(
     if compaction:
         _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
     if checkpoint:
-        _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction)
+        _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction, worktrees)
         if operator:
             _mark_saved_draft_checks(journal, workspace, batch, opened, members, len(sources))
     if transport and opened.get("budget_id"):
