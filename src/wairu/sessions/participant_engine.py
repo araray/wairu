@@ -1,8 +1,7 @@
-"""Host-mediated Darwin execution for read-only conversation advice."""
+"""Host-mediated Darwin execution for isolated coordination advice."""
 
 import asyncio
 
-from wairu.sessions.council import _ask
 from wairu.sessions.journal import contract_digest
 
 
@@ -17,16 +16,15 @@ def participant_engine(client, name):
     return describe(name)
 
 
-async def ask_darwin(client, member, call, seat, brief, system, guard, options, phase_event):
+async def run_darwin_advice(client, descriptor, question, seat, brief, system, limits, request, phase_event):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused, AdviceModelReply
 
-    descriptor = member["engine_descriptor"]
     if participant_engine(client, "darwin") != descriptor:
-        return {"status": "engine_changed"}
-    limits = member["limits"]
-    attempts = []
+        return "engine_changed", ""
+    attempts = 0
 
     async def dispatch(intent):
+        nonlocal attempts
         phase_system, phase_input = [], []
         for message in intent.messages:
             if message.role == "system":
@@ -39,33 +37,51 @@ async def ask_darwin(client, member, call, seat, brief, system, guard, options, 
             raise AdviceModelRefused("engine_prompt_unsupported")
         prompt = "\n\n".join(phase_input)
         instructions = "\n\n".join([system, *phase_system])
-        identity = {"request_id": call["request_id"], "engine": "darwin",
-                    "phase": intent.operation, "attempt": len(attempts) + 1,
+        attempts += 1
+        identity = {"engine": "darwin", "phase": intent.operation, "model_call": attempts,
                     "input_sha256": contract_digest({"prompt": prompt, "system": instructions})}
-        await asyncio.to_thread(phase_event, "started", identity)
-        reply = await _ask(
-            client, seat, prompt, instructions,
-            limits["timeout_seconds"], guard, **options,
-        )
+        started = await phase_event("started", identity)
+        if started is False:
+            raise AdviceModelRefused("paused")
+        reply = await request(prompt, instructions, started)
         receipt = {**identity, "status": reply["status"], "resolved": reply.get("resolved"), "usage": reply.get("usage")}
-        await asyncio.to_thread(phase_event, "returned", receipt)
-        attempts.append(receipt)
+        await phase_event("returned", receipt)
         if reply["status"] != "returned":
             raise AdviceModelRefused(reply["status"])
         usage = receipt["usage"] or {}
-        return AdviceModelReply(reply["response"], usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+        return AdviceModelReply(reply["response"], usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0)
+
+    result = await client.run_hosted_advice_engine(
+        "darwin", descriptor=descriptor, question=question, context=brief if brief != question else "",
+        provider=seat.instance or seat.provider, model=seat.model,
+        max_iterations=limits["darwin_max_iterations"], max_model_attempts=limits["darwin_max_model_attempts"],
+        planning_mode=limits["darwin_planning_mode"], request_model=dispatch,
+    )
+    return result.status, result.response
+
+
+async def ask_darwin(client, member, call, seat, brief, system, guard, options, phase_event):
+    from wairu.sessions.council import _ask
+
+    limits = member["limits"]
+    attempts = []
+
+    async def event(kind, identity):
+        identity = dict(identity)
+        identity["attempt"] = identity.pop("model_call")
+        identity["request_id"] = call["request_id"]
+        await asyncio.to_thread(phase_event, kind, identity)
+        if kind == "returned":
+            attempts.append(identity)
+
+    async def request(prompt, instructions, _started):
+        return await _ask(client, seat, prompt, instructions, limits["timeout_seconds"], guard, **options)
 
     try:
         async with asyncio.timeout(limits["timeout_seconds"]):
-            result = await client.run_hosted_advice_engine(
-                "darwin", descriptor=descriptor, question=call["question"],
-                context=brief if brief != call["question"] else "",
-                provider=seat.instance or seat.provider, model=seat.model,
-                max_iterations=limits["darwin_max_iterations"],
-                max_model_attempts=limits["darwin_max_model_attempts"],
-                planning_mode=limits["darwin_planning_mode"], request_model=dispatch,
+            status, response = await run_darwin_advice(
+                client, member["engine_descriptor"], call["question"], seat, brief, system, limits, request, event,
             )
-        status, response = result.status, result.response
     except TimeoutError:
         status, response = "timed_out", ""
 
