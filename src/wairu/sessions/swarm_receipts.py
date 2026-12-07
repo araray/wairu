@@ -750,6 +750,7 @@ def read_swarm(
                     "require_final_answer": descriptor.get("require_final_answer", False),
                     "compact_context": descriptor.get("compact_context", False),
                     "max_calls_per_reply": descriptor["native_calls_per_reply"],
+                    **({"history_limits": descriptor["history_limits"]} if "history_limits" in descriptor else {}),
                     "post_edit_evidence_paths": engine.get("post_edit_evidence", {}).get("max_paths", 0),
                 }
             else:

@@ -100,11 +100,29 @@ every proposal against the offered schema. Each dispatched call keeps its
 individual receipt and approvals. `swarm timeline` shows the batch size and
 any positions that never ran.
 
+Darwin timeline entries pair a settled phase's token usage with the request
+that produced it. Run `swarm timeline BATCH --member POSITION --tree` for
+the text view. New requests also record UTF-8 text and tool schema sizes
+at the Wairu-to-llmcore boundary. Provider usage retains its provenance
+and can include cache and reasoning counters when the provider supplies
+them. These timeline entries carry counts without copying prompt text.
+
 The default `compact_context=true` sends the native schemas once and
 keeps one copy of a tool result when the observation repeats it. Distinct
 observations and expected outcomes remain in context. Set it to `false`
 to retain the full prompt projection for a new run. `swarm status BATCH`
 shows the recorded settings for each Darwin writer under `engine_policy`.
+
+The optional `[wairu.swarm_darwin.history_limits]` table sets
+`iterations` and `excerpt_chars` for the recent history projected into
+decisions, and `finalize_iterations` and `finalize_excerpt_chars` for
+the final synthesis request. Each supplied value must be a positive
+integer. With an empty table, decisions retain up to three iterations
+and 3,000 characters per observation or tool result. Final synthesis
+retains up to five and 4,000 by default. If a native reply contained
+several calls, they share the result excerpt allowance. Complete tool
+receipts stay available to the operator. `swarm status` shows overrides
+recorded in the roster, which also apply on resume.
 
 Set `post_edit_evidence_paths` to a positive limit to opt in to a
 briefing on that many recently edited checkout paths. The default is

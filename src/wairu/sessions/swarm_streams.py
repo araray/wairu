@@ -366,7 +366,8 @@ class RecordedWorkerTurn(CodingReceipts):
                     raise ValueError("Darwin reconciles the original phase before settling it")
                 project_phase(self, kind, body, sequence)
                 return
-            if any(key in body for key in ("darwin_input", "darwin_reply", "darwin_edit_evidence", "darwin_read_group")):
+            if any(key in body for key in ("darwin_input", "darwin_reply", "darwin_edit_evidence",
+                                           "darwin_read_group", "darwin_context")):
                 raise ValueError("Darwin phases require a recorded engine binding")
         if kind in {"approval.requested", "approval.decided", "effect.started", "tool.result"}:
             if self.worker.engine is not None:

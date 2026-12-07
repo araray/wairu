@@ -305,7 +305,13 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
-    from wairu.sessions.swarm_draft_checks import base_check_at, draft_check_at, valid_draft_repair_pin
+    from wairu.sessions.swarm_darwin import valid_darwin_context
+    from wairu.sessions.swarm_draft_checks import (
+        base_check_at,
+        draft_check_at,
+        valid_draft_repair_pin,
+    )
+    from wairu.sessions.turn_usage import valid_model_usage
 
     turn = worker_turn.id
     worker = worker_turn.worker
@@ -366,22 +372,34 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
     for sequence, body in phases.items():
-        entries[sequence]["darwin_phase"] = body["darwin_input"]["operation"]
+        entry = entries[sequence]
+        operation = body["darwin_input"]["operation"]
+        entry["darwin_phase"] = operation
+        if entry["kind"] == "attempt.started" and valid_darwin_context(context := body.get("darwin_context"), operation):
+            entry["darwin_context"] = context
+        if entry["kind"] == "attempt.settled" and valid_model_usage(usage := body.get("model_usage")):
+            entry["darwin_usage"] = {
+                "source": usage["source"],
+                **{key: usage["fields"][key] for key in ("prompt_tokens", "completion_tokens",
+                                                        "cached_tokens", "cache_write_tokens", "reasoning_tokens")
+                   if key in usage["fields"]},
+            }
+            entry["original_attempt_sequence"] = body["attempt_sequence"]
         if len(body.get("calls", ())) > 1:
-            entries[sequence]["darwin_native_calls"] = len(body["calls"])
+            entry["darwin_native_calls"] = len(body["calls"])
         if group := body.get("darwin_read_group"):
-            entries[sequence]["darwin_read_group"] = {
+            entry["darwin_read_group"] = {
                 "calls": len(group), "ranges": sum(len(call["arguments"]["ranges"]) for call in group),
             }
         if evidence := body.get("darwin_edit_evidence"):
-            entries[sequence]["darwin_edit_evidence"] = {
+            entry["darwin_edit_evidence"] = {
                 "content_sha256": evidence["content_sha256"],
                 "files": len(evidence["files"]),
                 "read_backs": sum("read" in file for file in evidence["files"]),
             }
         if body.get("darwin_provider_recovered") is True:
-            entries[sequence]["original_attempt_sequence"] = body["attempt_sequence"]
-            entries[sequence]["provider_reply_recovered"] = True
+            entry["original_attempt_sequence"] = body["attempt_sequence"]
+            entry["provider_reply_recovered"] = True
     for sequence, blocker in skipped.items():
         entries[sequence].update(outcome="not_dispatched", darwin_blocked_by=blocker)
     if manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads"):
@@ -878,6 +896,22 @@ def format_swarm_worker_entry(entry):
     text = format_timeline_entry(entry)
     heading, sep, details = text.partition("\n")
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
+    if phase := entry.get("darwin_phase"):
+        heading += f" · Darwin {phase.removeprefix('cognitive.')}"
+    if context := entry.get("darwin_context"):
+        details += ("\n" if details else "") + (
+            f"  Input · system {context['system_bytes']:,} B · user {context['user_bytes']:,} B · "
+            f"earlier messages {context['prior_message_bytes']:,} B · "
+            f"schemas {context['tool_schema_bytes']:,} B ({context['tool_count']})"
+        )
+    if usage := entry.get("darwin_usage"):
+        labels = {
+            "prompt_tokens": "input", "completion_tokens": "output", "cached_tokens": "cached",
+            "cache_write_tokens": "cache write", "reasoning_tokens": "reasoning",
+        }
+        counts = " · ".join(f"{usage[key]:,} {label}" for key, label in labels.items() if key in usage)
+        if counts:
+            details += ("\n" if details else "") + f"  Tokens ({usage['source']}) · {counts}"
     if entry["kind"] == "tool.result":
         details += ("\n" if details else "") + f"  Worker turn {entry['turn_id']}"
     if check := entry.get("base_check"):

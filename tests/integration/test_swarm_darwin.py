@@ -439,6 +439,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+            if boundary == "after-first":
+                stream.write("\n[wairu.swarm_darwin.history_limits]\niterations=2\n")
 
         def command(*args, cut=False):
             code, expired, stdout, stderr = fixture.invoke(
@@ -460,6 +462,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             assert (checkout / "second.txt").read_text() == ("intermediate\n" if boundary == "after-first" else "done\n")
             [prior] = command("swarm", "list")
             # A new profile policy cannot shrink an already admitted batch.
+            if boundary == "after-first":
+                config.write_text(config.read_text().replace("iterations=2", "iterations=1"))
             with config.open("a") as stream:
                 stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\n")
             result = command("swarm", "resume", prior["id"], "--generation", "1", "--retry-unknown", "--member", "1")
@@ -478,12 +482,27 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             assert (checkout / name).read_text() == ("pending\n" if failure else "done\n")
             assert (origin / name).read_text() == "pending\n"
         if checked:
+            assert member["engine_policy"]["history_limits"] == {"iterations": 2}
             assert counter.read_text().splitlines() == ["checked"]
             assert member["result"]["verified_draft"]["state"] == "passed"
         timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
         calls = [event for event in timeline["worker_events"] if event["kind"] == "tool.result"]
         assert [event["tool"] for event in calls] == ["read_file_lines", "patch_files", "patch_file", "read_file_lines"]
         assert [event["darwin_native_calls"] for event in timeline["worker_events"] if "darwin_native_calls" in event] == [4]
+        starts = [event for event in timeline["worker_events"] if event["kind"] == "attempt.started"]
+        settlements = [event for event in timeline["worker_events"] if event["kind"] == "attempt.settled"]
+        for request, start, settled in zip(writer.requests, starts, settlements, strict=True):
+            wire = request["body"]
+            summary = start["darwin_context"]
+            assert summary["tool_count"] == len(wire.get("tools") or ())
+            assert bool(summary["tool_schema_bytes"]) == bool(summary["tool_count"])
+            assert summary["user_bytes"] == len(wire["messages"][-1]["content"].encode())
+            assert summary["system_bytes"] == len(next(m["content"] for m in wire["messages"] if m["role"] == "system").encode())
+            assert summary["prior_messages"] == summary["prior_message_bytes"] == 0
+            assert settled["original_attempt_sequence"] == start["sequence"]
+            assert settled["darwin_usage"]["source"] == "provider-reported"
+            assert settled["darwin_usage"]["prompt_tokens"] == 20
+            assert settled["darwin_usage"]["completion_tokens"] == 5
         if failure:
             assert [event["outcome"] for event in calls] == ["failed", "not_dispatched", "not_dispatched", "not_dispatched"]
             assert all(event["darwin_blocked_by"].endswith("/tool/2/1") for event in calls[1:])

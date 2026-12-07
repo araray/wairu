@@ -406,6 +406,12 @@ require_final_answer = true
 compact_context = true
 post_edit_evidence_paths = 0  # Set a positive path limit to include recorded post-edit evidence.
 
+# [wairu.swarm_darwin.history_limits]
+# iterations = 3
+# excerpt_chars = 3000
+# finalize_iterations = 5
+# finalize_excerpt_chars = 4000
+
 [wairu.council]
 # Maximum voting requests in flight within a concurrent round.
 max_parallel = 3

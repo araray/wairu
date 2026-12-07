@@ -28,6 +28,11 @@ from wairu.sessions.usage import (
 _PROTOCOL = "llmcore.hosted-darwin-tools.v2"
 _BATCH_PROTOCOL = "llmcore.hosted-darwin-tools.v3"
 _PHASES = frozenset({"cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"})
+_CONTEXT_COUNTS = frozenset({
+    "system_bytes", "user_bytes", "prior_message_bytes", "prior_messages", "tool_schema_bytes", "tool_count",
+})
+_HISTORY_LIMITS = frozenset({"iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars"})
+_DESCRIPTOR_OPTIONS = ("reflection_mode", "require_final_answer", "compact_context", "history_limits")
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
@@ -46,6 +51,13 @@ def _valid_edit_evidence(policy):
     )
 
 
+def _valid_history_limits(limits):
+    return (
+        isinstance(limits, dict) and limits.keys() <= _HISTORY_LIMITS
+        and all(type(value) is int and value > 0 for value in limits.values())
+    )
+
+
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {"post_edit_evidence", "draft_check_feedback"} != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
@@ -58,6 +70,9 @@ def read_darwin_binding(binding):
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
         or ("compact_context" in descriptor and descriptor["compact_context"] is not True)
+        or ("history_limits" in descriptor and (
+            not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
+        ))
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
         or ("post_edit_evidence" in binding and not _valid_edit_evidence(binding["post_edit_evidence"]))
@@ -94,6 +109,11 @@ def admit_darwin_binding(client, config, runtime=None):
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
     if batch_limit > 1:
         policy["max_calls_per_reply"] = batch_limit
+    history_limits = config.get("history_limits", {})
+    if not _valid_history_limits(history_limits):
+        raise ValueError("Set wairu.swarm_darwin.history_limits fields to positive integers")
+    if history_limits:
+        policy["history_limits"] = history_limits
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
@@ -137,6 +157,44 @@ def phase_identity(request):
         "operation": request.operation,
         "input_sha256": request.input_sha256,
     }
+
+
+def _phase_input(request, evidence, binding):
+    messages = list(request.messages)
+    if not messages or messages[-1].role != "user":
+        from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+
+        raise AdviceModelRefused("engine_prompt_unsupported")
+    prompt = messages.pop().content
+    system = "\n\n".join(message.content for message in messages if message.role == "system")
+    if evidence:
+        guidance = binding["post_edit_evidence"]["guidance"]["text"]
+        system = "\n\n".join((system, render_edit_evidence(guidance, evidence["files"])))
+    inputs = [message for message in messages if message.role != "system"]
+    return prompt, system, inputs
+
+
+def _phase_context(phase_input, tools):
+    prompt, system, inputs = phase_input
+    schemas = json.dumps([tool.model_dump(mode="json") for tool in tools], separators=(",", ":"), ensure_ascii=False)
+    return {
+        "system_bytes": len(system.encode()),
+        "user_bytes": len(prompt.encode()),
+        "prior_message_bytes": sum(len(message.content.encode()) for message in inputs),
+        "prior_messages": len(inputs),
+        "tool_schema_bytes": len(schemas.encode()) if tools else 0,
+        "tool_count": len(tools),
+    }
+
+
+def valid_darwin_context(summary, operation):
+    return (
+        isinstance(summary, dict) and summary.keys() == _CONTEXT_COUNTS
+        and all(type(value) is int and 0 <= value < 2**63 for value in summary.values())
+        and (not summary["prior_message_bytes"] or summary["prior_messages"] > 0)
+        and bool(summary["tool_schema_bytes"]) == bool(summary["tool_count"])
+        and (not summary["tool_count"] or operation == "cognitive.think")
+    )
 
 
 def phase_calls(receipts, step, calls):
@@ -250,8 +308,9 @@ def project_phase(receipts, kind, body, sequence=None):
         if (
             ("darwin_edit_evidence" in body) != (evidence is not None)
             or (evidence is not None and contract_digest(body["darwin_edit_evidence"]) != contract_digest(evidence))
+            or ("darwin_context" in body and not valid_darwin_context(body["darwin_context"], identity["operation"]))
         ):
-            raise ValueError("Darwin phase evidence differs from the settled worktree receipts")
+            raise ValueError("Darwin phase context or evidence is invalid")
         if sequence is not None:
             receipts.inflight = step
             receipts.provider_attempt = {**body, "sequence": sequence}
@@ -266,7 +325,8 @@ def project_phase(receipts, kind, body, sequence=None):
         }):
             raise ValueError("Darwin's grouped range reads differ from the admitted native feedback")
     if (
-        receipts.inflight != step or not prior or identity != prior["darwin_input"] or "darwin_edit_evidence" in body
+        receipts.inflight != step or not prior or identity != prior["darwin_input"]
+        or "darwin_edit_evidence" in body or "darwin_context" in body
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
         or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
@@ -306,7 +366,7 @@ def validate_darwin_close(receipts, body):
         raise ValueError("Darwin worker closure requires its settled final answer")
 
 
-async def _complete_phase(dispatcher, receipts, request, attempt, *, recovering):
+async def _complete_phase(dispatcher, receipts, request, attempt, phase_input):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
     from llmcore.models import ToolCall
@@ -321,16 +381,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, *, recovering)
     completion = attempt["completion"]
     session = completion["key"]
     dispatcher._require_worker_destination(route)
-    if not recovering:
-        ordered = list(request.messages)
-        if not ordered or ordered[-1].role != "user":
-            raise AdviceModelRefused("engine_prompt_unsupported")
-        prompt = ordered.pop().content
-        system = "\n\n".join(message.content for message in ordered if message.role == "system")
-        if evidence := attempt.get("darwin_edit_evidence"):
-            guidance = receipts.worker.engine["post_edit_evidence"]["guidance"]["text"]
-            system = "\n\n".join((system, render_edit_evidence(guidance, evidence["files"])))
-        inputs = [message for message in ordered if message.role != "system"]
+    if phase_input is not None:
+        prompt, system, inputs = phase_input
         if await dispatcher._moderate_input(prompt):
             raise AdviceModelRefused("policy_blocked")
         schedule = dispatcher._request_schedule
@@ -424,7 +476,7 @@ async def run_darwin_worker(dispatcher, receipts):
         raise UnsettledTurn("contract_changed", "Darwin requires a direct recorded worktree route with its own phase history")
     descriptor = binding["descriptor"]
     policy = {
-        key: descriptor[key] for key in ("reflection_mode", "require_final_answer", "compact_context")
+        key: descriptor[key] for key in _DESCRIPTOR_OPTIONS
         if key in descriptor
     }
     if descriptor["native_calls_per_reply"] > 1:
@@ -457,6 +509,7 @@ async def run_darwin_worker(dispatcher, receipts):
         step = request.ordinal - 1
         identity = phase_identity(request)
         attempt = receipts.provider_attempt
+        phase_input = None
         if receipts.inflight is not None:
             if receipts.inflight != step or attempt["darwin_input"] != identity:
                 raise AdviceModelRefused("replay_changed")
@@ -480,13 +533,15 @@ async def run_darwin_worker(dispatcher, receipts):
             evidence = post_edit_evidence(
                 receipts, step, request.operation, binding.get("post_edit_evidence"),
             )
+            phase_input = _phase_input(request, evidence, binding)
             await receipts.add(
                 "attempt.started", str(step), step=step, darwin_input=identity, completion=completion,
+                darwin_context=_phase_context(phase_input, request.tools),
                 **({"darwin_edit_evidence": evidence} if evidence else {}),
             )
             attempt = receipts.provider_attempt
         try:
-            reply, phase_usage = await _complete_phase(dispatcher, receipts, request, attempt, recovering=recovering)
+            reply, phase_usage = await _complete_phase(dispatcher, receipts, request, attempt, phase_input)
         except UnsettledTurn as exc:
             raise AdviceModelRefused(exc.state) from None
         recovered_phase = recovering
