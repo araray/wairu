@@ -15,14 +15,22 @@ from wairu.sessions.worktree_verifiers import require_draft_verifier
 from wairu.sessions.worktrees import Worktrees, _git
 
 
-def recover_checked_draft(journal, workspace: Path, batch: str, member: int, *, output=False, worktree: Path | None = None):
+def recover_checked_draft(
+    journal, workspace: Path, batch: str, member: int, *,
+    run: str | None = None, output=False, worktree: Path | None = None,
+):
     batch = UUID(batch).hex
+    if run is not None:
+        try:
+            run = UUID(run).hex
+        except ValueError:
+            raise ValueError("Use the full verifier run ID from the worker timeline") from None
     try:
         with journal.transaction() as db:
             receipt = swarm_reader(journal, db, str(workspace), batch)
         with receipt.claim() if worktree is not None else nullcontext():
             manager = Worktrees(journal, workspace)
-            report, draft = _checked_draft(receipt, manager, member, output=output, provision=worktree is not None)
+            report, draft = _checked_draft(receipt, manager, member, run=run, output=output, provision=worktree is not None)
             if worktree is not None:
                 original = manager._events(report["assignment"])[0]["body"]
                 provenance = {key: report[key] for key in (
@@ -40,7 +48,7 @@ def recover_checked_draft(journal, workspace: Path, batch: str, member: int, *, 
         raise ValueError("No recorded swarm journal in this workspace") from None
 
 
-def _checked_draft(receipt, manager, member, *, output, provision):
+def _checked_draft(receipt, manager, member, *, run, output, provision):
     journal, batch = receipt.journal, receipt.id
     with journal.transaction() as db:
         db.execute("BEGIN")
@@ -53,10 +61,10 @@ def _checked_draft(receipt, manager, member, *, output, provision):
                 continue
             turn = replay_worker_turn(worker, iteration, manifest, generation)
             turn.load_in(db)
-            saved = latest_draft_for_turn_in(db, turn)
-            if provision:
-                if turn.effects.keys() - turn.results.keys():
-                    raise ValueError("The original worker has an unresolved native effect")
+            if provision and turn.effects.keys() - turn.results.keys():
+                raise ValueError("The original worker has an unresolved native effect")
+            saved = latest_draft_for_turn_in(db, turn, run=run)
+            if provision and run is None:
                 after = saved[0]["edit_receipt"] if saved else 0
                 if any(r["executed"] and r["result"]["tool_name"] in _EDITS and turn.result_sequences[k] > after
                        for k, r in turn.results.items()):
@@ -64,6 +72,8 @@ def _checked_draft(receipt, manager, member, *, output, provision):
             if saved is not None:
                 break
         else:
+            if run is not None:
+                raise ValueError("No matching retained checked edit for this swarm member")
             raise ValueError("No retained checked edit for this swarm member")
 
         draft, admission = saved
@@ -73,7 +83,10 @@ def _checked_draft(receipt, manager, member, *, output, provision):
         if check["state"] not in ("passed", "failed") or type(exit_code) is not int or (
             (exit_code == 0) != (check["state"] == "passed")
         ):
-            raise ValueError("The latest edited draft has no settled verifier exit")
+            message = "The selected edited draft has no settled verifier exit" if run else (
+                "The latest edited draft has no settled verifier exit"
+            )
+            raise ValueError(message)
         check_generation = admission.get("worker_generation")
         if type(check_generation) is not int or starts.get((member, check_generation), {}).get("origin") != origin:
             raise ValueError("The draft check has no matching worker generation")

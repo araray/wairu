@@ -1109,15 +1109,16 @@ def tool_receipt(
 def recover_draft(
     batch_id: str,
     member: int = typer.Argument(..., min=1, help="Original member ordinal to inspect."),
+    run: str | None = typer.Option(None, "--run", help="Select an exact verifier run ID from the worker timeline."),
     output: bool = typer.Option(False, "--output", help="Include the bounded diagnostic saved by the verifier."),
     worktree: Path | None = typer.Option(None, "--worktree", help="Seed a fresh managed assignment at this path."),
 ) -> None:
-    """Inspect or recover a checked writer draft after an interrupted turn."""
+    """Inspect or recover a retained checked edit from a worktree writer."""
     from wairu.sessions.swarm_draft_recovery import recover_checked_draft
 
     try:
         report = recover_checked_draft(default_journal(), Path.cwd().resolve(), batch_id, member,
-                                      output=output, worktree=worktree)
+                                      run=run, output=output, worktree=worktree)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))

@@ -1454,6 +1454,19 @@ main()
                 assert member["state"] == "completed" and result["worktree_writes"] == 2
                 assert result["verified_draft"]["state"] == "passed"
                 assert len(script.requests) == 5 and count.read_text().splitlines() == ["checked", "checked"]
+                if case == "partial-repair":
+                    base_args = ("swarm", "recover-draft", started["batch_id"], "1")
+                    latest = run(*base_args)
+                    assert latest["check"]["run"] == result["verified_draft"]["run"]
+                    tool_receipt = run("swarm", "receipt", started["batch_id"], latest["turn_id"],
+                                       str(latest["edit_receipt"]), "--json", "--output")
+                    assert tool_receipt["tool"] == "patch_file"
+                    old_path = tmp_path / "before-repair"
+                    earlier = run(*base_args, "--run", script.failed["run"], "--worktree", str(old_path))
+                    assert earlier["worktree"]["base"] == script.failed["draft_commit"]
+                    assert (old_path / "source.txt").read_text() == "incomplete\n"
+                    assert (checkout / "source.txt").read_text() == "verified\n"
+                    assert len(script.requests) == 5 and count.read_text().splitlines() == ["checked", "checked"]
             assert (origin / "source.txt").read_text() == "original\n"
             return
         if limit == 1:

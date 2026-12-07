@@ -31,7 +31,7 @@ from wairu.sessions.swarm_streams import (
 )
 from wairu.sessions.swarm_findings import finding_counts, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_submissions import admitted_draft_check, operator_admission
-from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees
+from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees, required_edit_members
 from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, ToolReceiptNotFound, read_tool_receipt_in
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
@@ -265,10 +265,12 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     roles = manifest_roles(manifest)
     role = roles[worker.member - 1] if roles else None
     parent = manifest.get("parent_effect") or {}
+    edit_required = worker.member in required_edit_members(manifest)
     return replace(
         worker, generation=generation, checkout=WorkerCheckout(None, binding) if binding else None,
         draft_check=admitted_draft_check(manifest, worker.member),
         continued_draft_check=str(worker.member) in manifest.get("continued_draft_checks", {}),
+        required_edit_focus_read_rounds=manifest.get("required_edit_focus_read_rounds") if edit_required else None,
         steering=manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS or bool(
             manifest.get("worker_checkpoint") and manifest.get("steering") == 1
         ),
@@ -1017,7 +1019,7 @@ def format_swarm_worker_entry(entry):
             details += f" · {duration / 1000:.2f} s"
         if count := entry.get("draft_check_source_excerpts"):
             details += f" · source excerpts {count}"
-        details += f"\n  Checked draft {check['draft_commit']}"
+        details += f"\n  Checked draft {check['draft_commit']} · run {check['run']}"
     if repair := entry.get("draft_repair"):
         action = "Repair handoff" if entry.get("darwin_host_handoff") else "Repair planned"
         details += ("\n" if details else "") + f"  {action} · failed {repair['check']} · edit #{repair['edit_receipt']}"

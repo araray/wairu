@@ -3679,9 +3679,21 @@ worker's checkout do not affect the preview.
 
 Add `--worktree NEW_DIRECTORY` to provision a clean assignment at that exact
 draft. The original batch must be idle and the selected writer must have no
-unresolved effect or later recorded edit. The new assignment keeps its file
-scope, verifier profile and target. Repeating the same request at that path
-returns the same assignment.
+unresolved native effect. The latest-draft shortcut also requires every
+later edit to be covered by its selected check. To recover an earlier
+revision, copy its verifier run ID from the worker timeline and pass it
+explicitly.
+
+```sh
+wairu swarm timeline BATCH_ID --member MEMBER --tree
+wairu swarm recover-draft BATCH_ID MEMBER --run RUN_ID --output
+wairu swarm recover-draft BATCH_ID MEMBER --run RUN_ID --worktree NEW_DIRECTORY
+```
+
+The selected run must have a settled verifier exit for an edit by that
+worker's current stream. The new assignment keeps its file scope, verifier
+profile and target. Repeating the same request at that path returns the
+same assignment.
 
 Pass the returned `worktree.assignment` to `wairu swarm run --worktree
 1=ASSIGNMENT_ID`. The fresh writer gets the saved verifier result in its

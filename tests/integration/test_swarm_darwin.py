@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -804,6 +805,30 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             assert command(*recover_args)["worktree"] == recovered
             assert (checkout / "source.txt").read_text() == "later local change\n"
             assert (counter.read_text(), len(writer.requests)) == before
+            if state == "passed":
+                timeline = command("swarm", "timeline", batch["id"], "--member", "1")
+                [earlier] = [event["draft_check"] for event in timeline["worker_events"]
+                             if event.get("draft_check", {}).get("state") == "failed"]
+                previous = tmp_path / "earlier"
+                select = ("swarm", "recover-draft", batch["id"], "1", "--run", earlier["run"])
+                old = command(*select, "--output")
+                assert old["check"]["draft_commit"] == earlier["draft_commit"] != head
+                assert old["diagnostics"]["stdout"] == "Expected the text verified.\n"
+                restored = command(*select, "--worktree", str(previous))["worktree"]
+                assert restored["base"] == restored["head"] == earlier["draft_commit"]
+                assert restored["review_base"] == recovered["review_base"]
+                assert (previous / "source.txt").read_text() == "incomplete\n"
+                assert (checkout / "source.txt").read_text() == "later local change\n"
+                assert command(*select, "--worktree", str(previous))["worktree"] == restored
+                assert command("swarm", "recover-draft", batch["id"], "1") == report
+                assert (counter.read_text(), len(writer.requests)) == before
+                wrong_run = uuid.uuid4().hex
+                not_created = tmp_path / "not-created"
+                code, expired, _, stderr = fixture.invoke(
+                    entry, [*flags[:2], *select[:-1], wrong_run, "--worktree", str(not_created)], env, origin, 90,
+                )
+                assert not expired and code == 2 and b"No matching retained checked edit" in stderr
+                assert not not_created.exists()
             if state == "failed":
                 rerun = command("swarm", "run", "--task", "Repair the recovered source", "--model", f"deepseek:{fixture.MODEL}",
                                 "--worktree", f"1={new_id}", "--member-engine", "1=darwin", "--require-edit", "1")
