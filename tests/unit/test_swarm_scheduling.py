@@ -26,6 +26,22 @@ from wairu.sessions.swarm_scheduling import (
 )
 
 
+def test_configured_capacity_lookup_respects_exact_route_and_workspace(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo")
+    other = RouteScheduler(journal, "another-repo")
+    assert not scheduler.has_configured_limits() and not journal.path.exists()
+    scheduler.set_route_limit("primary", "chat", 1)
+    assert scheduler.has_configured_limits() and scheduler.has_configured_limits(("primary", "chat"))
+    assert not scheduler.has_configured_limits(("primary", "reasoning")) and not other.has_configured_limits()
+    scheduler.set_capacity("shared", 2, ["primary"], account=True)
+    assert other.has_configured_limits(("primary", "reasoning"))
+    assert not other.has_configured_limits(("secondary", "reasoning"))
+    scheduler.set_route_limit("primary", "chat", None)
+    assert scheduler.remove_capacity("shared", account=True)
+    assert not scheduler.has_configured_limits() and not other.has_configured_limits()
+
+
 def test_fifo_capacity_and_independent_routes(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)

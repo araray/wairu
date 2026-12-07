@@ -4262,7 +4262,7 @@ class WairuAvui:
             return TerminalActivity("Idle")
         observed = chat is None or usage_turn_number(self.session) != chat.previous_usage_turn
         return TerminalActivity(label, current_turn_meter=observed, recorded_turn_id=recorded_turn_id,
-                                request_rows=request_rows)
+                                request_rows=request_rows, read_from_end=self.streaming_block is None)
 
     async def _inspect_statistics(self, token: str, args: str) -> None:
         # The foreground handler may be streaming, using the shared console

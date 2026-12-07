@@ -48,7 +48,8 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a real process cut")
-def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_graph(tmp_path, monkeypatch):
+@pytest.mark.parametrize("capacity", ["group", "route"])
+def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_graph(tmp_path, monkeypatch, capacity):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     entry = Path(sys.executable).with_name("wairu")
@@ -99,7 +100,12 @@ def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_grap
         ledger = BudgetLedger(journal, str(workspace.resolve()))
         budget = ledger.create(1_000_000_000, 1800)
         scheduler = RouteScheduler(journal, str(workspace.resolve()))
-        scheduler.set_capacity("team", 1, ["deepseek", "review-alias"])
+        if capacity == "group":
+            scheduler.set_capacity("team", 1, ["deepseek", "review-alias"])
+            held_route = ("review-alias", "other-model")
+        else:
+            scheduler.set_route_limit("deepseek", fixture.MODEL, 1)
+            held_route = ("deepseek", fixture.MODEL)
         holder = JournalWriter(journal, str(workspace.resolve()), "peer", "swarm")
         options = ["--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
                    "--model", fixture.MODEL, "--tui-backend", "avui"]
@@ -150,13 +156,18 @@ def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_grap
             with holder.claim():
                 scheduler.start_generation(holder.id, 1)
                 member = scheduler.bind(holder.id, 1, 1, float("inf"))
-                assert scheduler.poll("occupied", member, "review-alias", "other-model") == 0
+                assert scheduler.poll("occupied", member, *held_route) == 0
                 charges = ledger.status(budget, attempts=True)["attempts"]
                 peer.send(f"{request}Draft with a live review in progress.\r".encode())
                 deadline = time.monotonic() + 15
-                while scheduler.capacities()[0]["queued"] != 1:
-                    assert peer.process.poll() is None and time.monotonic() < deadline
-                    time.sleep(.025)
+                with journal.transaction() as db:
+                    while not db.execute(
+                        "SELECT 1 FROM swarm_slots WHERE workspace=? AND provider='deepseek' AND model=? AND state='queued'",
+                        (str(workspace.resolve()), fixture.MODEL),
+                    ).fetchone():
+                        assert peer.process.poll() is None and time.monotonic() < deadline
+                        assert len(model.drafts) == len(charges), "Draft was dispatched before the slot was free"
+                        time.sleep(.025)
                 assert len(model.drafts) == len(charges) == 3
                 assert ledger.status(budget, attempts=True)["attempts"] == charges
                 git(workspace, "commit", "--allow-empty", "-qm", "target moves while drafting")

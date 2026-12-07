@@ -409,7 +409,8 @@ async def test_native_recorded_schedule_opens_the_adapter_only_after_consumption
     assert actions == ["admit", "sdk open", "sdk close", "release"]
 
 
-def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("capacity", ["account", "route"])
+def test_recorded_avui_stream_and_headless_turns_share_one_slot(tmp_path, monkeypatch, capacity):
     pytest.importorskip("avui")
     from llmcore.api import LLMCore
 
@@ -461,11 +462,17 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
             request.wfile.write(body)
 
     with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as harness:
-        first, second, captures = (tmp_path / name for name in ("print-checkout", "terminal-checkout", "traces"))
-        for folder in (first, second, captures):
+        first, captures = tmp_path / "print-checkout", tmp_path / "traces"
+        second = tmp_path / "terminal-checkout" if capacity == "account" else first
+        for folder in {first, second, captures}:
             folder.mkdir()
-        harness.cli("swarm", "capacity", "set", "team", "--account", "--limit", "1", "deepseek")
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        if capacity == "account":
+            harness.cli("swarm", "capacity", "set", "team", "--account", "--limit", "1", "deepseek")
+        else:
+            from wairu.sessions.swarm_scheduling import RouteScheduler
+
+            RouteScheduler(journal, str(first)).set_route_limit("deepseek", "deepseek-chat", 1)
         children = []
 
         def launch(prompt):
@@ -503,10 +510,11 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
                 before_restart = expect_queued(second)
                 peer.send(b"/status\r")
                 peer.terminal("Provider capacity · deepseek:deepseek-chat · Queued".encode())
-                peer.terminal("Account group · team · 1/1 active · 1 queued".encode())
+                if capacity == "account":
+                    peer.terminal("Account group · team · 1/1 active · 1 queued".encode())
                 assert len(harness.calls) == 1, "Opening a lazy stream spent a provider request while queued"
                 peer.kill()
-            [batch] = journal.streams(str(second), "coding")
+            [batch] = [row for row in journal.streams(str(second), "coding") if row["parent"] == "owner"]
             resume = [*argv, "--resume-turn", batch["id"], "--trace-dir", str(captures), "--trace-http"]
             with Peer(resume, harness.env, second, 90, tmp_path / "capacity.log") as peer:
                 expect_queued(second, after=before_restart)
@@ -559,8 +567,9 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
         assert (original["outcome"], original["outcome_sequence"]) == ("not sent", recovered["sequence"])
 
 
+@pytest.mark.parametrize("capacity", ["account", "route"])
 @pytest.mark.parametrize("cut", ["queued", "active"])
-def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
+def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut, capacity):
     from llmcore.api import LLMCore
 
     from benchmarks import replacement
@@ -588,7 +597,10 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
         workspace = str(tmp_path)
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         scheduler = RouteScheduler(journal, workspace)
-        scheduler.set_capacity("team", 1, ["deepseek"], account=True)
+        if capacity == "account":
+            scheduler.set_capacity("team", 1, ["deepseek"], account=True)
+        else:
+            scheduler.set_route_limit("deepseek", "deepseek-chat", 1)
         holder = JournalWriter(journal, workspace, "peer", "swarm")
         options = ["--engine", "lite", "--provider", "deepseek", "--model", "deepseek-chat", "--output-format", "json"]
         with holder.claim():
@@ -607,6 +619,7 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
                     deadline = time.monotonic() + 30
                     with journal.transaction() as db:
                         while not db.execute("SELECT 1 FROM swarm_slots WHERE state='queued'").fetchone():
+                            assert not reached_provider.is_set(), "Model called before the configured slot was free"
                             assert child.poll() is None and time.monotonic() < deadline
                             time.sleep(.025)
                     assert not reached_provider.is_set()

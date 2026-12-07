@@ -2873,9 +2873,10 @@ journal and workspace, including scheduled swarm workers, council seats,
 workflow model steps, recorded Lite turns, model-assisted compaction,
 and Tower draft requests. Buffered Council seats honor configured groups
 and explicit route ceilings, including runs without `--record` or `--budget`.
-For recorded turns, the CLI and interactive host
-check groups when a turn starts or resumes. Each grouped model request waits
-before sending or reserving spend. Tool execution and approvals take place
+The CLI and interactive host check configured groups and exact route limits
+when a recorded turn starts or resumes. Model-assisted handoff summaries and
+Tower drafts use those limits on their selected route. Each covered request
+waits before sending or reserving spend. Tool execution and approvals take place
 between slots. Queued work can be cancelled before dispatch. A running stream
 holds its slot until it closes. Lowering a limit lets active calls finish and
 defers new calls until usage drops below the new limit.

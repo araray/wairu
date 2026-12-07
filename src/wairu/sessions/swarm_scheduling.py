@@ -202,8 +202,29 @@ class RouteScheduler:
         except FileNotFoundError:
             return []
 
-    def has_configured_limits(self) -> bool:
-        return self.journal.path.is_file() and bool(self.route_limits() or self.capacities())
+    def has_configured_limits(self, route: tuple[str, str] | None = None) -> bool:
+        """Check current route ceilings and capacity groups in one snapshot."""
+        instance, model = route if route is not None else (None, None)
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                tables = {row["name"] for row in db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table' "
+                    "AND name IN ('swarm_capacity_instances','swarm_route_limits')"
+                )}
+                if "swarm_route_limits" in tables and db.execute(
+                    "SELECT 1 FROM swarm_route_limits WHERE workspace=? "
+                    "AND (? IS NULL OR (provider=? AND model=?)) LIMIT 1",
+                    (self.workspace, instance, instance, model),
+                ).fetchone():
+                    return True
+                return "swarm_capacity_instances" in tables and db.execute(
+                    "SELECT 1 FROM swarm_capacity_instances WHERE workspace IN (?,'') "
+                    "AND (? IS NULL OR provider=?) LIMIT 1",
+                    (self.workspace, instance, instance),
+                ).fetchone() is not None
+        except FileNotFoundError:
+            return False
 
     def remove_capacity(self, name: str, *, account: bool = False) -> bool:
         if not self.journal.path.is_file():
@@ -511,16 +532,15 @@ async def _write(journal: SessionJournal, operation, *args, **kwargs):
 
 
 async def shared_model_schedule(
-    writer: JournalWriter, instance: str, wait_seconds: float, *, recovering: bool = False,
+    writer: JournalWriter, instance: str, model: str, wait_seconds: float, *, recovering: bool = False,
     workspace: str | None = None,
 ) -> MemberSchedule | None:
     """Bind a single model request under its existing coordinator lease."""
     scheduler = RouteScheduler(writer.journal, workspace if workspace is not None else writer.workspace)
-    groups = await asyncio.to_thread(scheduler.capacities)
-    grouped = any(instance in group["instances"] for group in groups)
-    if recovering or grouped:
+    configured = await asyncio.to_thread(scheduler.has_configured_limits, (instance, model))
+    if recovering or configured:
         await _write(writer.journal, scheduler.start_generation, writer.id, writer.tail, recover_existing=True)
-    if grouped:
+    if configured:
         return scheduler.bind(writer.id, writer.tail, 1, scheduler.clock() + wait_seconds, shared_only=True)
     return None
 
@@ -549,7 +569,7 @@ async def recorded_capacity_schedule(client, receipts) -> MemberSchedule | None:
     from wairu.sessions.coding_receipts import UnsettledTurn
 
     scheduler = RouteScheduler(receipts.journal, receipts.workspace)
-    scheduled = bool(await asyncio.to_thread(scheduler.capacities))
+    scheduled = await asyncio.to_thread(scheduler.has_configured_limits)
     if scheduled and getattr(client, "supports_scheduled_recorded_streams", False) is not True:
         raise UnsettledTurn("contract_changed", "Recorded provider capacity requires llmcore scheduled native streams")
     return await bind_turn_schedule(scheduler, receipts, scheduled=scheduled)

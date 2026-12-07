@@ -35,6 +35,8 @@ class TerminalActivity:
     current_turn_meter: bool | None = None
     recorded_turn_id: str | None = None
     request_rows: tuple[tuple[str, str], ...] = ()
+    # The terminal transcript follows the bottom of a report outside streaming.
+    read_from_end: bool = False
 
 
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
@@ -431,7 +433,10 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         )
         if attempt:
             provider_rows.append(attempt)
-    position = 1 + len(activity.request_rows) if activity else 0
+    if activity and activity.read_from_end:
+        position = len(rows)
+    else:
+        position = 1 if activity else 0
     rows[position:position] = provider_rows
     context = await _last_context(client, saved_id, workspace, parent)
     rows.append(("Last context", context))
@@ -2234,16 +2239,16 @@ def _provider_tool_counts(counts: Mapping[str, int]) -> str:
 
 def _live_token_detail_rows(label: str, details: TokenDetails, calls: int) -> Rows:
     rows = []
-    for field, metric in (
+    for token_key, metric in (
         ("cached_tokens", "cache read"), ("cache_write_tokens", "cache write"), ("reasoning_tokens", "reasoning output"),
     ):
-        if coverage := details.samples[field]:
-            count = details.tokens[field]
+        if coverage := details.samples[token_key]:
+            count = details.tokens[token_key]
             value = f"{count:,} tokens"
-            if field == "reasoning_tokens":
+            if token_key == "reasoning_tokens":
                 value += " within output"
             value += f" · {coverage:,}/{calls:,} calls"
-            if field == "cached_tokens" and details.cache_read_input:
+            if token_key == "cached_tokens" and details.cache_read_input:
                 value += f" · {count / details.cache_read_input:.1%} of input where known"
             rows.append((f"{label} · {metric}", value))
     return rows

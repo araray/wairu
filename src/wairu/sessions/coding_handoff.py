@@ -740,7 +740,7 @@ async def _model_proposal(
             if existing["kind"] == SUMMARY_FINISHED and writer.tail == 2:
                 result = json.loads(existing["body"])
             elif existing["kind"] == "summary.started" and writer.tail == 1:
-                await shared_model_schedule(writer, target.instance, TIMEOUT_SECONDS, recovering=True)
+                await shared_model_schedule(writer, target.instance, target.model, TIMEOUT_SECONDS, recovering=True)
                 result = {"outcome": "interrupted"}
             else:
                 raise ValueError("Invalid saved summary review")
@@ -750,7 +750,7 @@ async def _model_proposal(
             await writer.record("start", "summary.started", {
                 "source_turn": turn.id, "source_digest": baseline["source_digest"], "request": request,
             }, before_insert=check)
-            schedule = await shared_model_schedule(writer, target.instance, TIMEOUT_SECONDS)
+            schedule = await shared_model_schedule(writer, target.instance, target.model, TIMEOUT_SECONDS)
             result = await ask_for_summary(
                 client, target, cap, guard, evidence, excerpts, destinations=destinations,
                 check_dispatch=check_dispatch if binding is not None or schedule is not None else None,

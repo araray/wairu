@@ -71,13 +71,17 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     focus = "Preserve the verifier's café migration check." if (provider, outcome) == ("deepseek", "validated") else None
     requested_focus = focus
     scheduler = RouteScheduler(turn.journal, turn.workspace)
-    shares_capacity = (provider, outcome) == ("kimi", "validated")
-    if shares_capacity:
+    shares_capacity = outcome == "validated"
+    if shares_capacity and provider == "kimi":
         scheduler.set_capacity("team", 1, ["kimi", "kimi-secondary"])
+    elif shares_capacity:
+        scheduler.set_route_limit(provider, model, 1)
 
     async def reply(payload, message):
         if shares_capacity:
-            assert scheduler.capacities()[0]["active"] == 1
+            [slot] = [slot for review in turn.journal.streams(turn.workspace, REVIEW_CATEGORY)
+                      for slot in scheduler.snapshot(review["id"], 1) if slot["active"]]
+            assert (slot["provider"], slot["model"], slot["active"]) == (provider, model, 1)
         assert not payload.get("tools") and not payload.get("stream")
         query = payload["messages"][-1]["content"]
         plain = f"{baseline['text']}\n\n{QUERY}"
@@ -115,8 +119,7 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     assert finished["body"]["outcome"] == outcome
     if shares_capacity:
         [slot] = scheduler.snapshot(stream["id"], 1)
-        assert slot["provider"] == provider and slot["requests"] == 1
-        assert scheduler.capacities()[0]["active"] == 0
+        assert (slot["provider"], slot["model"], slot["requests"], slot["active"]) == (provider, model, 1, 0)
     assert "Keep the verified behavior." not in json.dumps(started)
     if budget:
         recorded = _command(["budget", "show", budget, "--attempts"])

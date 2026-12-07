@@ -400,7 +400,8 @@ async def _drive(tower, identifier, config_path, notify, *, selection=None):
         # Tower's stream belongs to the Git common directory. The request
         # spends and competes for slots in the admitted checkout.
         capacity = await shared_model_schedule(
-            writer, model["instance"], MODEL_TIMEOUT_SECONDS, recovering=recovering, workspace=ledger.workspace,
+            writer, model["instance"], model["model"], MODEL_TIMEOUT_SECONDS,
+            recovering=recovering, workspace=ledger.workspace,
         )
         schedule = SingleModelAttempt(admitted, partial(_require_current, tower, selection), schedule=capacity)
         outcome = await run_model(factory, ledger, identifier, request, recovering=recovering,
