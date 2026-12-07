@@ -30,6 +30,7 @@ from wairu.sessions.swarm_retry import (
     needs_replay_authority,
     retry_candidate,
 )
+from wairu.sessions.swarm_worktrees import REQUIRED_EDIT_MISSING
 from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
 
 SWARM_VIEW = "wairu.swarm.view.v1"
@@ -466,8 +467,11 @@ def worker_result_text(result: dict) -> str:
         verdict = incomplete["verification"]
         sections.append(f"Draft check {verdict['check']} passed at {verdict['draft_commit'][:12]}. "
                         "Follow this writer to continue the incomplete assignment.")
-    if result.get("error"):
-        sections.append(f"Error\n{result['error']}")
+    if error := result.get("error"):
+        if error == REQUIRED_EDIT_MISSING:
+            sections.insert(0, f"Delivery incomplete\n{error}. Follow the saved writer to continue.")
+        else:
+            sections.append(f"Error\n{error}")
     return _CONTROL.sub("", "\n\n".join(sections).replace("\r\n", "\n"))
 
 

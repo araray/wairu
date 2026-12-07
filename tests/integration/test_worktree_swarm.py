@@ -724,7 +724,7 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
 
 @pytest.mark.parametrize("case", [
     "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
-    "incomplete",
+    "incomplete", "required-edit",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -742,7 +742,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "commit", "-qm", "base")
     base = fixture.git(origin, "rev-parse", "HEAD").strip()
-    inherit = case in {"inherit", "inherit-rebased"}
+    inherit = case in {"inherit", "inherit-rebased", "required-edit"}
     parallel_target = case in {"target-advanced", "inherit-rebased"}
     check_base = inherit or parallel_target or case in {"base", "watch", "draft-blocked", "incomplete"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
@@ -851,8 +851,11 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
             if inherit:
                 if step in (3, 4):
                     assert "Wairu runs the pinned draft check candidate after successful edits." in messages[-1]["content"]
+                    if case == "required-edit":
+                        assert "The owner requires a real change to an owned file" in messages[-1]["content"]
                     if step == 3:
-                        return "Read-only advice. GOAL_COMPLETE"
+                        return ("I already made the edit and the check passed. GOAL_COMPLETE" if case == "required-edit"
+                                else "Read-only advice. GOAL_COMPLETE")
                     return "follow-read", "read_file_lines", {"path": "source.txt"}
                 if step == 5:
                     read = json.loads(fixture.native_feedback(messages, "follow-read")[-1][1])
@@ -1138,22 +1141,37 @@ main()
         if inherit:
             agent = settled["members"][0]["agent_id"]
             checked = count.read_text().splitlines()
-            ask = ("swarm", "follow", agent, "Explain the next change without editing", "--request-id", uuid.uuid4().hex)
+            required = ("--require-edit",) if case == "required-edit" else ()
+            ask = ("swarm", "follow", agent, "Add the requested change" if required else "Explain the next change without editing",
+                   "--request-id", uuid.uuid4().hex)
             if parallel_target:
                 sibling = checkout / "parallel.txt"
                 sibling.write_text("unrecorded workspace edit\n")
                 assert "differs from the writer's rebased files" in run(*ask, status=2)
                 assert len(script.requests) == 3
                 sibling.write_text("independent delivery\n")
-            advice = run(*ask)
-            assert advice["state"] == "completed"
+            advice = run(*ask, *required)
             result = advice["members"][0]["result"]
+            if required:
+                assert advice["state"] == "partial"
+                assert advice["members"][0]["state"] == "failed"
+                assert "required an edit" in result["error"] and not result["ok"]
+                code, expired, rendered, _ = fixture.invoke(
+                    cli, [*flags[:2], "swarm", "result", advice["batch_id"], "1"], env, origin, 45,
+                )
+                assert code == 0 and not expired
+                assert rendered.index(b"Delivery incomplete") < rendered.index(b"I already made the edit")
+                assert "successful writer" in run("swarm", "commit", advice["batch_id"], "1", "--json", status=2)
+                assert "different --require-edit" in run(*ask, status=2)
+                assert run(*ask, *required)["submission_reused"] and len(script.requests) == 4
+            else:
+                assert advice["state"] == "completed"
             assert result["worktree_checkpoint"]["head"] == head
             assert result["worktree_writes"] == 0 and "verified_draft" not in result
             assert count.read_text().splitlines() == checked
 
             follow = ("swarm", "follow", agent, "Add a blank line and verify it", "--request-id", uuid.uuid4().hex)
-            changed = run(*follow)
+            changed = run(*follow, *required)
             assert changed["state"] == "completed"
             result = changed["members"][0]["result"]
             assert result["worktree_writes"] == 1 and result["worktree_checkpoint"]["head"] == head
@@ -1161,7 +1179,7 @@ main()
             assert result["verified_draft"]["run"] != verified["run"]
             assert (checkout / "source.txt").read_text() == "verified\n\n"
             assert count.read_text().splitlines() == checked + ["checked"]
-            replay = run(*follow)
+            replay = run(*follow, *required)
             assert replay["submission_reused"] and replay["batch_id"] == changed["batch_id"]
             assert len(script.requests) == 7
 
@@ -1434,6 +1452,9 @@ main()
                 peer.terminal(b"Enter sends")
                 peer.send(f'/swarm follow {agent} "Repair the failed check" --recheck\r'.encode())
                 peer.terminal(b"--recheck requires --verification")
+                peer.send(f'/swarm follow {agent} "Repair the failed check" --verification {script.selection} '
+                          f'--request-id {request} --recheck --require-edit\r'.encode())
+                peer.terminal(b"different --require-edit")
                 peer.send(f'/swarm follow {agent} "Repair the failed check" --verification {script.selection} '
                           f'--request-id {request} --recheck\r'.encode())
                 peer.terminal(b"is already admitted")

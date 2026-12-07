@@ -858,10 +858,13 @@ def read_swarm(
                     or result["ok"] != findings_pass(finding_report)
                 ):
                     raise ValueError("The saved result differs from the member's required findings")
+                require_edit = opened.get("operator_submission", {}).get("require_edit") is True
+                if require_edit and result["ok"] and not result.get("worktree_checkpoint"):
+                    raise ValueError("A successful required edit lacks a settled worktree")
                 if "worktree_checkpoint" in result:
                     if not worktrees or not worktrees[body["ordinal"] - 1]:
                         raise ValueError("A read-only member cannot settle a worktree")
-                    worker_settlement(worktrees[body["ordinal"] - 1], result)
+                    worker_settlement(worktrees[body["ordinal"] - 1], result, require_edit=require_edit)
                 if "verified_draft" in result:
                     from wairu.sessions.swarm_draft_checks import valid_verified_draft
 

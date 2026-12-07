@@ -200,7 +200,7 @@ def _request_id(value):
 
 
 def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
-    usage = 'Use /swarm follow WORKER "INSTRUCTION" [--verification RUN_ID [--recheck]] [--request-id UUID].'
+    usage = 'Use /swarm follow WORKER "INSTRUCTION" [--require-edit] [--verification RUN_ID [--recheck]] [--request-id UUID].'
     fields = shlex.split(arguments)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     if not fields or fields[0] == "--before":
@@ -215,9 +215,9 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
     options = {}
     arguments = iter(fields[2:])
     for option in arguments:
-        if option in options or option not in {"--verification", "--request-id", "--recheck"}:
+        if option in options or option not in {"--verification", "--request-id", "--recheck", "--require-edit"}:
             raise ValueError(usage)
-        value = True if option == "--recheck" else next(arguments, None)
+        value = True if option in {"--recheck", "--require-edit"} else next(arguments, None)
         if value is None or (isinstance(value, str) and value.startswith("--")):
             raise ValueError(usage)
         options[option] = value
@@ -225,7 +225,8 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
                                              credential_session=credential_session,
                                              verification=options.get("--verification"),
-                                             recheck=options.get("--recheck", False)))
+                                             recheck=options.get("--recheck", False),
+                                             require_edit=options.get("--require-edit", False)))
 
 
 def _format_saved_reviewers(page):

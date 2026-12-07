@@ -110,9 +110,10 @@ class ScopedFollowUp:
             raise ValueError("This conversation no longer grants the original reviewer scope")
 
 
-def follow_arguments(worker, instruction):
+def follow_arguments(worker, instruction, *, require_edit=False):
     return validate_submission({
         "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
+        **({"require_edit": True} if require_edit else {}),
     })
 
 
@@ -135,6 +136,8 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
         batch = OperatorSubmission.bind(workspace, request_id, args, None).batch
         if replay := operator_manifest(journal, workspace, batch):
             marker = replay["operator_submission"]
+            if marker.get("require_edit", False) != args.get("require_edit", False):
+                raise ValueError("This request ID has a different --require-edit value")
             pins = marker.get("source_pins", [])
             _require_source(pins[0] if len(pins) == 1 else None, expected)
             _require_pins(pins, expected_pins)
@@ -165,6 +168,8 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
             )
     reviewers = [_settled_reviewer(journal, workspace, agent, allow_failed_draft=verification is not None or agent in selections)
                  for agent in args["resume_agent_ids"]]
+    if args.get("require_edit") and not reviewers[0][2].get("worktree"):
+        raise ValueError("--require-edit needs a saved writable worker")
     pins = [row[3] for row in reviewers]
     _require_source(pins[0] if len(pins) == 1 else None, expected)
     _require_pins(pins, expected_pins)

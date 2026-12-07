@@ -9649,6 +9649,13 @@ with a saved checkout, `wairu swarm follow AGENT_ID "INSTRUCTION"` continues
 the same worker there. In AVUI, the saved-reviewer picker can select a writer
 from a background batch launched by that conversation.
 
+Add `--require-edit` to `wairu swarm follow` or `/swarm follow` when the
+follow-up must change a file. Wairu requires a recorded native edit and
+a changed checkout. If the worker returns a report with the original
+contents, the result shows an incomplete delivery and retains the
+unchanged checkout for another follow-up. A named draft check still
+needs to pass for a changed draft.
+
 Create a clean managed worktree for each writer and grant its ID in the lite
 REPL or AVUI session.
 

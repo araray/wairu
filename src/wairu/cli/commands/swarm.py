@@ -261,6 +261,7 @@ def _submit_operator(
         args.pop("review_commits", None)
         args.pop("member_draft_checks", None)
         args.pop("check_base", None)
+        args.pop("require_edit", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -480,6 +481,7 @@ def follow_worker(
     recheck: bool = typer.Option(
         False, "--recheck", help="Run the selected check after edit rounds in a detached draft checkout under your account.",
     ),
+    require_edit: bool = typer.Option(False, "--require-edit", help="Require a recorded edit and a changed writer checkout."),
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
     trace_http_bodies: _WorkerTraceBodies = None,
@@ -487,7 +489,7 @@ def follow_worker(
     """Give a saved operator worker a new assignment under its original grant."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        args = follow_arguments(worker, instruction)
+        args = follow_arguments(worker, instruction, require_edit=require_edit)
         budget, submission = bind_operator_follow(
             journal, workspace, args, request_id, verification=verification, recheck=recheck,
         )

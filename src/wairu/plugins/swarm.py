@@ -127,6 +127,7 @@ from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request
 from wairu.sessions.swarm_worktrees import (
     count_worktree_writes,
     ASSIGNMENT_ID,
+    REQUIRED_EDIT_MISSING,
     WorkerCheckout,
     bind_goal_handoff,
     member_worktrees,
@@ -1186,7 +1187,10 @@ class LocalSwarm:
                 if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
                     raise ValueError("Continue a writer under its original transport and budget")
                 draft = (verifications or {}).get(str(position), {}).get("draft_failure")
-                checkpoint = worker_settlement(binding, result, draft_failure=draft, allow_incomplete=operator)
+                checkpoint = worker_settlement(
+                    binding, result, draft_failure=draft, allow_incomplete=operator,
+                    require_edit=operator and manifest.get("operator_submission", {}).get("require_edit") is True,
+                )
                 writers[position] = (binding, checkpoint, manifest, "incomplete_draft" in result)
             service = result.get("last_service") or {}
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
@@ -1613,6 +1617,10 @@ class LocalSwarm:
                     routes = prior_routes + (routes or [None] * len(items))
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
+                require_edit = bool(_operator_submission and _operator_submission.require_edit)
+                if require_edit:
+                    prompts[0] += ("\n\nThe owner requires a real change to an owned file in this follow-up. "
+                                   "Check the current file and use a native edit tool before reporting delivery.")
                 if (_operator_submission
                         and (_operator_submission.source_pins is not None or _operator_submission.destinations is not None)
                         and continued_source_pins(sources) != (_operator_submission.source_pins or [])):
@@ -1974,6 +1982,7 @@ class LocalSwarm:
                     verifications=verifications,
                     fresh_draft_checks=fresh_draft_checks,
                     continued_draft_checks=continued_draft_checks,
+                    require_edit=require_edit,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2398,6 +2407,7 @@ class LocalSwarm:
                     verifications=bound_verifications(manifest.get("operator_submission", {})),
                     fresh_draft_checks=manifest.get("fresh_draft_checks"),
                     continued_draft_checks=manifest.get("continued_draft_checks"),
+                    require_edit=manifest.get("operator_submission", {}).get("require_edit") is True,
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2732,6 +2742,7 @@ class LocalSwarm:
         verifications: dict | None = None,
         fresh_draft_checks: dict | None = None,
         continued_draft_checks: dict | None = None,
+        require_edit: bool = False,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -2789,9 +2800,10 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__
                     )
-            if draft_check and result and result.ok and not result.transcript:
+            if (draft_check or require_edit) and result and result.ok and not result.transcript:
                 result.ok = False
-                result.error = "The checked writer has no settled transcript"
+                result.error = ("The required edit has no settled worker transcript" if require_edit
+                                else "The checked writer has no settled transcript")
             if (ordinal in continued_checks and sources and sources[position - 1] and result and result.transcript
                     and not result.worktree_writes and not result.recovery_state and not result.cancelled
                     and not result.timed_out):
@@ -2810,7 +2822,16 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug("No inherited checked draft: %s", exc)
             if result and result.ok and result.transcript and checkout:
                 try:
-                    if draft_check and (ordinal not in continued_checks or result.worktree_writes):
+                    checkpoint = None
+                    if require_edit:
+                        checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
+                        if checkpoint == checkout.binding["checkpoint"]:
+                            result.ok = False
+                            result.error = REQUIRED_EDIT_MISSING
+                            result.worktree_checkpoint = checkpoint
+                        elif not result.worktree_writes:
+                            raise ValueError("The writer's checkout changed without a recorded edit")
+                    if result.ok and draft_check and (ordinal not in continued_checks or result.worktree_writes):
                         from wairu.sessions.swarm_draft_checks import verified_checkpoint
 
                         checkpoint, verification = await asyncio.to_thread(
@@ -2818,19 +2839,22 @@ class LocalSwarm:
                         )
                         result.worktree_checkpoint = checkpoint
                         result.verified_draft = verification
-                    else:
-                        checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
+                    elif result.ok:
+                        checkpoint = checkpoint or await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
                         if ordinal in continued_checks and checkpoint != checkout.binding["checkpoint"]:
                             raise ValueError("The continued writer's draft changed without a recorded edit")
                         result.worktree_checkpoint = checkpoint
                 except (OSError, ValueError) as exc:
-                    if draft_check:
+                    if require_edit:
+                        result.ok = False
+                        result.error = "The writer could not verify the required change"
+                    elif draft_check:
                         result.ok = False
                         result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
             if (draft_check and result and not result.ok and result.transcript and not result.recovery_state
                     and not result.incomplete_draft
-                    and not result.cancelled and not result.timed_out):
+                    and not result.cancelled and not result.timed_out and result.error != REQUIRED_EDIT_MISSING):
                 from wairu.sessions.swarm_draft_checks import seal_failed_draft, verified_checkpoint
 
                 try:

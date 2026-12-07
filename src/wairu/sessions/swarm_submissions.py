@@ -39,7 +39,7 @@ _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
-    "member_timeout_seconds",
+    "member_timeout_seconds", "require_edit",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
@@ -259,6 +259,11 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("--check-base requires a named draft check on a fresh writable assignment")
         if not args["check_base"]:
             args.pop("check_base")
+    if "require_edit" in args:
+        if type(args["require_edit"]) is not bool or (args["require_edit"] and (items or len(instructions) != 1)):
+            raise ValueError("require_edit needs one continued writable assignment")
+        if not args["require_edit"]:
+            args.pop("require_edit")
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if compare and per_member == "member_models":
             continue
@@ -328,6 +333,7 @@ class OperatorSubmission:
     member_draft_checks: list[str | None] | None = None
     check_base: bool = False
     spec_board: dict | None = None
+    require_edit: bool = False
 
     @property
     def verification_run(self):
@@ -385,7 +391,8 @@ class OperatorSubmission:
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
                    member_verifications=member_verifications, review_commits=review_commits,
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
-                   check_base=args.get("check_base") is True, spec_board=spec_board)
+                   check_base=args.get("check_base") is True, spec_board=spec_board,
+                   require_edit=args.get("require_edit") is True)
 
     def record(self):
         if self.tower_plan is not None:
@@ -397,6 +404,8 @@ class OperatorSubmission:
             options["requires_findings"] = True
         if self.spec_board is not None:
             options["spec_board"] = self.spec_board
+        if self.require_edit:
+            options["require_edit"] = True
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
@@ -514,7 +523,7 @@ def operator_admission(body, workspace):
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
             or marker.keys() - {"source_pins", "key_destination", "requires_reads", "requires_findings", "verification",
                                 "recheck", "draft_failure",
-                                "member_verifications", "spec_board"} !=
+                                "member_verifications", "spec_board", "require_edit"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
@@ -551,6 +560,11 @@ def operator_admission(body, workspace):
         assignments = [binding["assignment"] for binding in member_worktrees(body) if binding]
         if not assignments or assignments != marker["worktrees"]:
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
+    if "require_edit" in marker:
+        bindings = member_worktrees(body)
+        if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1
+                or not bindings[0] or "checkpoint" not in bindings[0] or len(continuation_records(body)) != 1):
+            raise ValueError("A required edit needs one admitted continued writer")
     if "recheck" in marker and (marker["recheck"] is not True or "verification" not in marker):
         raise ValueError("Invalid writer recheck admission")
     if "verification" in marker:

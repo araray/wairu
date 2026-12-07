@@ -131,7 +131,14 @@ def _worker_instruction(session: Any) -> str:
 async def review_transcript(client: Any, result: dict, *, output_pin: dict | None = None) -> dict:
     """Identify a closed worker prefix by its actual messages and its terminal receipt."""
     from llmcore.context.messages import sanitize_tool_message_pairs
-    from wairu.sessions.signals import GOAL_COMPLETE, strip_worker_control_tokens, token_regex, worker_completion
+
+    from wairu.sessions.signals import (
+        GOAL_COMPLETE,
+        strip_worker_control_tokens,
+        token_regex,
+        worker_completion,
+    )
+    from wairu.sessions.swarm_worktrees import REQUIRED_EDIT_MISSING
     from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS, stalled_tool_response
 
     session_id = result.get("session_id")
@@ -152,6 +159,7 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     text = (final.content or "").strip()
     stall = result.get("error")
     saved = result.get("transcript")
+    failed_delivery = result.get("failed_draft") or result.get("incomplete_draft") or stall == REQUIRED_EDIT_MISSING
     cutoff = result.get("output_truncated") is True
     if not result["ok"] and (cutoff or isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS):
         if output_pin is not None:
@@ -165,9 +173,8 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
         text = strip_worker_control_tokens(text) if cutoff else stalled_tool_response(stall, text)
     elif not text:
         raise ValueError("The saved worker answer is empty")
-    elif result["ok"] or (saved and (result.get("failed_draft") or result.get("incomplete_draft"))
-                         and text != result.get("summary")):
-        # A passing-check gate can reject the model's completion after its transcript is sealed.
+    elif result["ok"] or (saved and failed_delivery and text != result.get("summary")):
+        # A host delivery check can reject the model's completion after its transcript is sealed.
         completed = worker_completion(text)
         text = completed if completed == result.get("summary") else token_regex(GOAL_COMPLETE).sub("", text).strip()
     if text != result.get("summary", ""):

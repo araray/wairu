@@ -37,6 +37,7 @@ WORKTREE_READS = frozenset({"read_file_lines"})
 WORKTREE_SEARCHES = frozenset({"glob", "grep"})
 WORKTREE_EDITS = frozenset({"patch_file", "edit_file"})
 WORKTREE_TOOLS = WORKTREE_READS | WORKTREE_SEARCHES | WORKTREE_EDITS | {"read_file_ranges"}
+REQUIRED_EDIT_MISSING = "The follow-up required an edit, but the worktree matches its admitted checkout"
 
 
 def assigned_worktrees(db) -> set[str]:
@@ -56,7 +57,7 @@ def _valid_checkpoint(checkpoint):
     )
 
 
-def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=False):
+def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=False, require_edit=False):
     checkpoint = result.get("worktree_checkpoint")
     expected_outcome = True
     incomplete = result.get("incomplete_draft")
@@ -79,6 +80,13 @@ def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=F
                 or (not result["worktree_writes"] and incomplete["checkpoint"] != binding.get("checkpoint"))):
             raise ValueError("The writer's checked, incomplete draft is available only for continuation")
         checkpoint, expected_outcome = incomplete["checkpoint"], False
+    elif require_edit:
+        if result.get("error") == REQUIRED_EDIT_MISSING:
+            if checkpoint != binding.get("checkpoint") or result.get("verified_draft"):
+                raise ValueError("The unchanged writer checkpoint differs from the admitted checkout")
+            expected_outcome = False
+        elif checkpoint == binding.get("checkpoint") or not result.get("worktree_writes"):
+            raise ValueError("The required writer edit is missing from the settled result")
     head = binding.get("checkpoint", {}).get("head", binding["base"])
     if (result.get("ok") is not expected_outcome or result.get("cancelled") or result.get("recovery_state")
         or not result.get("transcript") or not _valid_checkpoint(checkpoint) or checkpoint["head"] != head):
@@ -208,7 +216,10 @@ def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False)
     if not previous:
         raise ValueError("The original writer has no settled assignment")
     result = json.loads(settled["body"])["result"]
-    checkpoint = worker_settlement(previous, result, draft_failure=draft_failure, allow_incomplete=allow_incomplete)
+    checkpoint = worker_settlement(
+        previous, result, draft_failure=draft_failure, allow_incomplete=allow_incomplete,
+        require_edit=allow_incomplete and manifest.get("operator_submission", {}).get("require_edit") is True,
+    )
     return previous, checkpoint, manifest, "incomplete_draft" in result
 
 
