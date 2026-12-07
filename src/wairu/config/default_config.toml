@@ -381,6 +381,7 @@ warn_usd = 0.0
 # [wairu.subagents]
 # research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page"]
 # max_tool_rounds_per_iteration = 6
+# required_edit_retry_turns = 1  # focus stalled Lite writers within the existing iteration limit, zero disables
 # member_settle_grace_s = 5.0  # persist an already received reply after the member deadline
 #
 # [wairu.swarm_compaction]

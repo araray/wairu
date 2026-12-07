@@ -49,6 +49,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     SAVED_WORKER_COMPACTION,
+    SAVED_WORKER_OPENING,
     admit_retry,
     resumed_fresh_members,
     select_retry_members,
@@ -568,6 +569,8 @@ def _saved_worker_boundary(db, worker):
         if worker.engine and (turn.pending_provider_retry or {}).get("retry_generation"):
             return SAVED_PROVIDER_RETRY
         if worker.checkout:
+            if last["kind"] == "turn.opened" and turn.tail == 1:
+                return SAVED_WORKER_OPENING
             # Replay validated that the prior feedback settled before this cut.
             # A later attempt can have reached the provider.
             if (turn.rolling_cut and turn.rolling_cut["sequence"] == turn.tail

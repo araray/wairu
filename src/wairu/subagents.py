@@ -75,7 +75,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import RecordedWorker
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
+from wairu.sessions.swarm_worktrees import FRESH_EDIT_MISSING, REQUIRED_EDIT_MISSING, WORKTREE_EDITS
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
 from wairu.sessions.tool_outcomes import (
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, max_output_tokens_from_config,
@@ -710,6 +710,13 @@ class SubagentRunner:
         pending_error: Optional[str] = None
         worker_output = None
         repair_input = None
+        edit_retry_limit = (
+            self._recorded_worker.required_edit_retry_turns
+            if has_worktree_editor and self._recorded_worker and self._recorded_worker.engine is None
+            else 0
+        )
+        edit_retries = 0
+        edit_recorded = False
 
         while True:
             if breaker is not None:
@@ -796,6 +803,8 @@ class SubagentRunner:
                 name = executed.get("tool_name")
                 if name:
                     result.tools_used.append(str(name))
+                if edit_retry_limit and name in WORKTREE_EDITS | {PATCH_FILES} and executed.get("success") is True:
+                    edit_recorded = True
 
             text = turn.response_text or ""
             if turn.output_truncated:
@@ -874,7 +883,21 @@ class SubagentRunner:
                 if self._recorded_worker.engine is not None:
                     message = f"{self._initial_message(description)}\n\n{message}"
                 continue
-            if self._recorded_worker and (complete or escalate):
+            stalled_edit = (
+                edit_retry_limit > 0 and not edit_recorded and not escalate
+                and (complete or not any(entry.get("success") is True for entry in turn.tools_executed) or edit_retries > 0)
+            )
+            if stalled_edit and edit_retries < edit_retry_limit and turns < iteration_limit:
+                edit_retries += 1
+                message = (
+                    "Wairu has recorded no successful edit for this required-change assignment. "
+                    "Make the next small authorized change with a native edit tool in this turn. "
+                    f"Use the full worktree-relative path under {self._checkout.binding['owned_paths']!r}. "
+                    "Use the file evidence already available and read the exact window only if its revision or anchor is missing. "
+                    "Use the returned draft check when supplied. If you are blocked, give the specific reason with NEEDS_ESCALATION."
+                )
+                continue
+            if self._recorded_worker and (complete or escalate or stalled_edit):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
                     message = ""
@@ -883,7 +906,7 @@ class SubagentRunner:
                 if pin != worker_output:
                     result.error = "history_changed: The terminal recorded worker reply changed"
                     break
-            if self._inbox and (complete or escalate):
+            if self._inbox and (complete or escalate or stalled_edit):
                 try:
                     closed = await asyncio.to_thread(self._inbox.close_if_empty)
                 except (StopBeforeDispatch, asyncio.CancelledError) as exc:
@@ -898,6 +921,11 @@ class SubagentRunner:
                         break
                     message = ""
                     continue
+            if stalled_edit:
+                result.error = FRESH_EDIT_MISSING if self._checkout.edit_baseline else REQUIRED_EDIT_MISSING
+                result.summary = completion if complete else text.strip()
+                result.terminal_output_pin = worker_output
+                break
             if complete:
                 result.ok = True
                 result.error = None

@@ -566,7 +566,8 @@ def operator_admission(body, workspace):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
-                          "continued_draft_checks", "required_edit_baselines", "required_edit_guidance"}:
+                          "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
+                          "required_edit_retry_turns"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
@@ -578,7 +579,8 @@ def operator_admission(body, workspace):
         from wairu.sessions.tower_missions import validate_launch
 
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
-                          "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance"}:
+                          "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
+                          "required_edit_retry_turns"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -623,6 +625,11 @@ def operator_admission(body, workspace):
         assignments = [binding["assignment"] for binding in member_worktrees(body) if binding]
         if not assignments or assignments != marker["worktrees"]:
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
+    if "required_edit_retry_turns" in body:
+        retries = body["required_edit_retry_turns"]
+        if (type(retries) is not int or not 0 < retries < body["policy"]["iterations"]
+                or not (marker.get("require_edit") or marker.get("member_required_edits"))):
+            raise ValueError("Invalid saved required-edit continuation allowance")
     if "require_edit" in marker:
         bindings = member_worktrees(body)
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1

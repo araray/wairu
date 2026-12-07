@@ -101,6 +101,10 @@ class SubagentsPlugin(WairuPlugin):
         self._max_tool_rounds: int = self._as_positive_int(
             self.config.get("max_tool_rounds_per_iteration"), DEFAULT_CHILD_TOOL_ROUNDS,
         )
+        retries = self.config.get("required_edit_retry_turns", 1)
+        if type(retries) is not int or retries < 0:
+            raise ValueError("Set wairu.subagents.required_edit_retry_turns to a nonnegative integer")
+        self.required_edit_retry_turns = retries
         settle_grace = self.config.get("member_settle_grace_s", DEFAULT_MEMBER_SETTLE_GRACE_S)
         if type(settle_grace) not in {int, float} or not math.isfinite(settle_grace) or settle_grace < 0:
             raise ValueError("Swarm member settlement grace must be nonnegative and finite")

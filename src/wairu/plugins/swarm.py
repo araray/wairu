@@ -1649,6 +1649,9 @@ class LocalSwarm:
                     prompts = list(requests.values()) + prompts
                 operator_marker = _operator_submission.record() if _operator_submission else {}
                 required_edits = required_edit_members({"operator_submission": operator_marker})
+                edit_retries = (
+                    min(self.plugin.required_edit_retry_turns, policy["iterations"] - 1) if required_edits else 0
+                )
                 if operator_marker.get("require_edit") is True:
                     prompts[0] += ("\n\nThe owner requires a real change to an owned file in this follow-up. "
                                    "Check the current file and use a native edit tool before reporting delivery.")
@@ -2012,6 +2015,7 @@ class LocalSwarm:
                            if member_required_findings is not None else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
+                        **({"required_edit_retry_turns": edit_retries} if edit_retries else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),
                         **({"member_control": 1} if controls else {}),
@@ -2078,6 +2082,7 @@ class LocalSwarm:
                     fresh_draft_checks=fresh_draft_checks,
                     continued_draft_checks=continued_draft_checks,
                     required_edits=required_edits,
+                    required_edit_retry_turns=edit_retries,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2522,6 +2527,7 @@ class LocalSwarm:
                     fresh_draft_checks=manifest.get("fresh_draft_checks"),
                     continued_draft_checks=manifest.get("continued_draft_checks"),
                     required_edits=required_edit_members(manifest),
+                    required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2858,6 +2864,7 @@ class LocalSwarm:
         fresh_draft_checks: dict | None = None,
         continued_draft_checks: dict | None = None,
         required_edits: tuple[int, ...] = (),
+        required_edit_retry_turns: int = 0,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -2944,7 +2951,8 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__
                     )
-            if result and result.ok and not result.transcript and (draft_check or require_edit or darwin_archive):
+            if (result and (result.ok or result.error in MISSING_REQUIRED_EDIT) and not result.transcript
+                    and (draft_check or require_edit or darwin_archive)):
                 result.ok = False
                 if darwin_archive:
                     result.recovery_state = "worker_transcript_unavailable"
@@ -2968,7 +2976,7 @@ class LocalSwarm:
                     result.ok = False
                     result.error = "The writer could not retain its checked draft"
                     logging.getLogger(__name__).debug("No inherited checked draft: %s", exc)
-            if result and result.ok and result.transcript and checkout:
+            if result and (result.ok or result.error in MISSING_REQUIRED_EDIT) and result.transcript and checkout:
                 try:
                     checkpoint = None
                     if require_edit:
@@ -3104,6 +3112,7 @@ class LocalSwarm:
                     draft_check=draft_checks.get(ordinal),
                     continued_draft_check=ordinal in continued_checks,
                     engine=member_engines[ordinal - 1] if member_engines else None,
+                    required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

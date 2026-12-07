@@ -38,6 +38,9 @@ async def add(self, kind, key, **body):
                 os.killpg(os.getpid(), signal.SIGKILL)
             await asyncio.sleep(0.02)
     await original(self, kind, key, **body)
+    if (os.getenv("CUT_REQUIRED_EDIT_RETRY") and kind == "turn.opened"
+        and body["prompt"].startswith("Wairu has recorded no successful edit")):
+        os.killpg(os.getpid(), signal.SIGKILL)
 
 RecordedWorkerTurn.add = add
 
@@ -307,6 +310,87 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
         assert not (origin / "intake.py").exists()
         assert not (checkout / "intake.py").exists()
         assert (origin / "existing.txt").read_text() == "base\n"
+
+
+@pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "disabled", "escalate"])
+def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "base.txt").write_text("base\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.native_feedback(messages, "edit"):
+                return "Created the file. GOAL_COMPLETE"
+            if "Wairu has recorded no successful edit" in messages[-1]["content"]:
+                assert "assigned.txt" in messages[-1]["content"]
+                if case in ("repair", "false-completion", "restart"):
+                    return "edit", "patch_file", {
+                        "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
+                        "expected_revision": "absent",
+                    }
+                assert case == "stop"
+                return "I'll make the edit in the next turn."
+            if case == "escalate":
+                return "NEEDS_ESCALATION: The owner must resolve conflicting requirements."
+            if case in ("disabled", "false-completion"):
+                return "The change is complete. GOAL_COMPLETE"
+            return "I'll make the edit in the next turn."
+
+    script = Script()
+    with fixture.serve(script) as base:
+        env, _ = fixture.configure("wairu", tmp_path, base)
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+            stream.write(f'\n[wairu.subagents]\nrequired_edit_retry_turns={int(case != "disabled")}\n')
+
+        def command(*args):
+            code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, 90)
+            assert not expired and code == 0, (out + err).decode(errors="replace")
+            return json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")
+        launch = ("swarm", "run", "--task", "Create assigned.txt.", "--model", f"deepseek:{fixture.MODEL}",
+                  "--worktree", f"1={assignment['assignment']}", "--require-edit", "1")
+        if case == "restart":
+            code, expired, out, err = fixture.invoke(
+                host, ["--config", str(config), *launch], {**env, "CUT_REQUIRED_EDIT_RETRY": "1"}, origin, 90,
+            )
+            assert not expired and code == -signal.SIGKILL, (out + err).decode(errors="replace")
+            assert len(script.requests) == 1 and not (checkout / "assigned.txt").exists()
+            config.write_text(config.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0"))
+            [batch] = command("swarm", "list")
+            roster = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        else:
+            roster = command(*launch)
+        result = roster["members"][0]["result"]
+        repaired = case in ("repair", "false-completion", "restart")
+        assert len(script.requests) == (3 if repaired else 2 if case == "stop" else 1)
+        assert result["worktree_writes"] == int(repaired)
+        assert not (origin / "assigned.txt").exists()
+        if repaired:
+            assert result["ok"] and (checkout / "assigned.txt").read_text() == "worker output\n"
+        else:
+            assert not result["ok"] and not (checkout / "assigned.txt").exists()
+            if case == "escalate":
+                assert result["error"] == "subagent requested escalation"
+            else:
+                assert "required an edit" in result["error"]
+                assert result["worktree_checkpoint"] and result["transcript"]
 
 
 @pytest.mark.parametrize(("reason", "retry", "recover"), [

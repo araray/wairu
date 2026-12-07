@@ -23,6 +23,7 @@ SAVED_READ_CHECK = "saved_read_check"
 SAVED_FINDING_CHECK = "saved_finding_check"
 SAVED_DRAFT_CHECK = "saved_draft_check"
 SAVED_WORKER_COMPACTION = "saved_worker_compaction"
+SAVED_WORKER_OPENING = "saved_worker_opening"
 WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
 WORKER_FEEDBACK_PENDING = "worker_feedback_pending"
 WORKER_REPLY_PENDING = "worker_reply_pending"
@@ -129,7 +130,7 @@ def needs_replay_authority(member):
     if (member["state"] == "started"
             and boundary not in {
                 "before_first_request", SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_TOOL_REQUEST, SAVED_SYNTHESIS,
-                SAVED_READ_CHECK, SAVED_FINDING_CHECK, SAVED_WORKER_COMPACTION,
+                SAVED_READ_CHECK, SAVED_FINDING_CHECK, SAVED_WORKER_COMPACTION, SAVED_WORKER_OPENING,
             }
             or member.get("sent_messages")):
         return True

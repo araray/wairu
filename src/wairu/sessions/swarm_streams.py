@@ -43,7 +43,7 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, re
 from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
-from wairu.sessions.swarm_worktrees import WorkerCheckout
+from wairu.sessions.swarm_worktrees import WorkerCheckout, required_edit_members
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
@@ -119,6 +119,7 @@ class RecordedWorker:
     continued_draft_check: bool = False
     owner_memory: dict | None = None
     engine: dict | None = None
+    required_edit_retry_turns: int = 0
 
     @property
     def review_depth(self) -> int:
@@ -207,6 +208,9 @@ class RecordedWorker:
         manifest = json.loads(opened["body"])
         if self.engine != member_engine(manifest, self.member):
             raise ValueError("The worker's engine differs from admission")
+        retries = manifest.get("required_edit_retry_turns", 0) if self.member in required_edit_members(manifest) else 0
+        if self.required_edit_retry_turns != retries:
+            raise ValueError("The worker's required edit continuation allowance differs from admission")
         if self.owner_memory is not None or "member_memory" in manifest:
             from wairu.sessions.swarm_memory import member_memory
 
