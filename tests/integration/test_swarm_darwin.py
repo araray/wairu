@@ -523,6 +523,16 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         def answer(self, wire):
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             phase = len(self.requests)
+            if '"review_evidence"' in text:
+                [user] = [message["content"] for message in wire["messages"] if message["role"] == "user"]
+                packet = json.loads(user)["review_evidence"]
+                assert packet["recovered_draft"]["state"] == "failed" and packet["recovered_draft"]["exit_code"] == 9
+                assert packet["recovered_draft"]["draft_commit"] != packet["head"]
+                assert packet["verifications"][0]["state"] == "passed"
+                assert "-original" in packet["diff"] and "+verified" in packet["diff"]
+                assert "Expected the text verified." not in user and str(tmp_path) not in user
+                return json.dumps({"choice": "approve", "rationale": "The patch and named check agree.",
+                                   "strongest_objection": "The check covers one file.", "verification": "The check passed."})
             assert "Recorded base check." in text and "Expected the text verified." in text
             if "Repair the recovered source" in text:
                 assert '"recovered_from"' in text and '"state": "failed"' in text
@@ -587,6 +597,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env.update(DARWIN_DRAFT_CUT="transcript" if limited else boundary, DARWIN_DRAFT_COUNT=str(counter))
+        env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@invalid",
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@invalid")
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
@@ -670,6 +682,22 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                            if "recovered_base_check" in event]
                 assert check["batch_id"] == batch["id"] and check["edit_receipt"] == report["edit_receipt"]
                 assert check["draft_commit"] == head and check["state"] == "failed"
+                commit_args = ("swarm", "commit", rerun["batch_id"], "1", "--json")
+                preview = command(*commit_args)
+                repaired = command(*commit_args, "--apply", preview["sha256"])["head"]
+                revision = ("--base", recovered["review_base"], "--head", repaired)
+                verified = command("worktree", "verify-profile", new_id, *revision)
+                receipts = ("--verification", str(verified["checks"][0]["seq"]))
+                council_args = ("council", "run", "--worktree", new_id, *revision, *receipts,
+                                "--seat", f"reviewer=deepseek:{fixture.MODEL}",
+                                "--seat", f"tester=deepseek:{fixture.MODEL}", "--min-votes", "2",
+                                "--max-rounds", "1", "--prompt-ballots")
+                preview = command(*council_args, "--preview-roster")
+                report = command(*council_args, "--expect-evidence", preview["evidence_preview"]["sha256"])
+                assert report["review_evidence"]["recovered_draft"] == preview["evidence_preview"]["worktree"]["recovered_draft"]
+                approved = command("worktree", "review", new_id, *revision, *receipts, "--reviewer", "fixture",
+                                   "--decision", "approve", "--council", report["council_id"], "--council-seat", "reviewer")
+                assert approved["council"]["evidence_sha256"] == report["review_evidence"]["sha256"]
             else:
                 committed = command("worktree", "verify-profile", new_id, "--base", recovered["review_base"], "--head", head)
                 assert committed["state"] == "passed" and len(writer.requests) == before[1]

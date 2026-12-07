@@ -53,6 +53,9 @@ def worktree_council_arguments(packet):
 def worktree_council_summary(packet):
     lines = [f"Committed worktree · {packet['assignment']}", f"Base {packet['base']}", f"Head {packet['head']}"]
     lines.extend(f"  {json.dumps(path, ensure_ascii=False)}" for path in packet["paths"])
+    if recovery := packet.get("recovered_draft"):
+        lines.append(f"Recovered {recovery['draft_commit']} · {recovery['check']} {recovery['state']}"
+                     f" · original edit #{recovery['edit_receipt']}")
     for check in packet["verifications"]:
         lines.append(f"{check.get('check', check['executable'])} · {check['state']} · verification #{check['seq']}")
     return lines
@@ -138,6 +141,25 @@ def _seal_review_packet(evidence, packet_limit):
     if len(json.dumps(evidence, ensure_ascii=True).encode()) > packet_limit:
         raise ValueError(f"The complete worktree review packet exceeds {_limit_label(packet_limit)}")
     return {**evidence, "sha256": contract_digest(evidence)}
+
+
+def with_recovered_draft(packet, provenance, exit_code):
+    """Bind the historical check to the current review without exposing its output."""
+    evidence = {key: value for key, value in packet.items() if key != "sha256"}
+    evidence["recovered_draft"] = {key: provenance[key] for key in (
+        "assignment", "batch_id", "member", "generation", "stream_origin", "turn_id", "edit_receipt",
+        "draft_commit", "run", "check", "state", "evidence_sha256",
+    )} | {"exit_code": exit_code}
+    return _seal_review_packet(evidence, worktree_review_limits(packet.get("review_limits"))["max_packet_bytes"])
+
+
+def _matches_review_packet(recorded, current):
+    if recorded == current:
+        return True
+    if not isinstance(recorded, dict) or "recovered_draft" in recorded or "recovered_draft" not in current:
+        return False
+    legacy = {key: value for key, value in current.items() if key not in {"recovered_draft", "sha256"}}
+    return recorded == {**legacy, "sha256": contract_digest(legacy)}
 
 
 def worktree_focus(selectors: list[str], seats: set[str]) -> dict[str, list[str]]:
@@ -229,8 +251,12 @@ def council_advice(
         raise ValueError("The worktree council has no closed decision memo")
     opening, closing = events[0], events[-1]
     report = closing["body"]
-    if "focus" in opening["body"].get("review_evidence", {}):
+    admitted = opening["body"].get("review_evidence")
+    if isinstance(admitted, dict) and "focus" in admitted:
         raise ValueError("Focused worktree councils provide advice. Use a complete worktree review for integration.")
+    matches = _matches_review_packet(admitted, evidence)
+    if matches:
+        evidence = admitted
     if profile and (
         council != pinned_council_id(evidence)
         or stream["workspace"] != profile["workspace"]
@@ -245,7 +271,7 @@ def council_advice(
     ):
         raise ValueError("The council did not complete the pinned reviewer profile")
     if (
-        opening["kind"] != "council.opened" or opening["body"].get("review_evidence") != evidence
+        opening["kind"] != "council.opened" or not matches
         or report.get("review_evidence") != evidence or report.get("council_id") != council
         or tuple(report.get("options", ())) != WORKTREE_REVIEW_OPTIONS
     ):

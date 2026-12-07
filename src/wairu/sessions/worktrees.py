@@ -24,7 +24,8 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.worktree_advice import (
-    council_advice, focus_review_packet, review_packet, review_patch, worktree_review_limits,
+    council_advice, focus_review_packet, pinned_council_id, review_packet, review_patch, with_recovered_draft,
+    worktree_review_limits,
 )
 from wairu.sessions.worktree_retirement import (
     CANCELLED,
@@ -1215,8 +1216,23 @@ class Worktrees:
     def _council_evidence(self, manifest, base, head, paths, touched, runs):
         limits = manifest.get("review_limits")
         patch = review_patch(self.origin, base, head, limits=limits)
-        return review_packet(manifest["assignment"], base, head, patch, paths, touched, runs,
-                             manifest.get("reviewer_profile"), limits=limits)
+        profile = manifest.get("reviewer_profile")
+        packet = review_packet(manifest["assignment"], base, head, patch, paths, touched, runs, profile, limits=limits)
+        recovery = manifest.get("recovered_draft")
+        if recovery is None:
+            return packet
+        from wairu.sessions.swarm_draft_recovery import recovered_draft_feedback_in
+
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if profile is not None and db.execute(
+                "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='council'",
+                (pinned_council_id(packet), profile["workspace"]),
+            ).fetchone():
+                # Preserve the admitted packet and request identity of a pinned council already under way.
+                return packet
+            original = recovered_draft_feedback_in(db, self.journal, recovery)
+        return with_recovered_draft(packet, recovery, original["exit_code"])
 
     def review_swarm_draft(self, assignment: str, base: str, head: str, run: str) -> str:
         """Read the recorded draft object under this assignment's diff limit."""
