@@ -17,6 +17,7 @@ COUNCIL_LABELS = {
     "owner.paused": "Council paused",
     "owner.pause_resolved": "Owner resolved pause",
     "owner.retry_authorized": "Owner authorized retry",
+    "owner.queue_recovered": "Recovered queued requests",
     "seat.started": "Seat request started",
     "seat.returned": "Seat result recorded",
     "seat.phase_started": "Seat model phase started",
@@ -105,7 +106,8 @@ class CouncilTimeline:
                 entry["outcome"] = body["status"]
             if "late_at" in body:
                 entry["late_at"] = body["late_at"]
-        elif kind in {"owner.decided", "owner.paused", "owner.pause_resolved", "owner.retry_authorized", "council.closed"}:
+        elif kind in {"owner.decided", "owner.paused", "owner.pause_resolved", "owner.retry_authorized",
+                      "owner.queue_recovered", "council.closed"}:
             self._control(entry, body)
         elif kind == "round.sealed":
             self._seal(entry, body)
@@ -150,7 +152,9 @@ class CouncilTimeline:
             if boundary := self.owner_boundaries.get(scope[:2]):
                 entry["owner_boundary_sequence"] = boundary
             if retry := self.retries.get(scope):
-                entry["retry_sequence"], entry["prior_start_sequence"] = retry
+                at, prior = retry
+                key = "queue_recovery_sequence" if self.entries[at]["kind"] == "owner.queue_recovered" else "retry_sequence"
+                entry[key], entry["prior_start_sequence"] = at, prior
             self.starts[scope] = sequence
             return
         if phase == "returned" and (start := self.starts.get(scope)) is not None:
@@ -255,7 +259,7 @@ class CouncilTimeline:
             entry["previous_resolution_sequence"] = resolution["sequence"]
         if kind in {"owner.decided", "owner.pause_resolved"}:
             self.owner_boundaries[(entry.get("round"), entry.get("brief_revision"))] = sequence
-        if kind in {"owner.retry_authorized", "owner.pause_resolved"}:
+        if kind in {"owner.retry_authorized", "owner.pause_resolved", "owner.queue_recovered"}:
             for pending in body.get("requests", ()):
                 self._authorize(entry, pending)
 
@@ -276,8 +280,12 @@ class CouncilTimeline:
         if (start.get("round"), start.get("brief_revision")) != (entry.get("round"), pause.get("brief_revision")):
             return
         original, authorization = start["sequence"], entry["sequence"]
-        entry.setdefault("authorized_starts", []).append(original)
-        start["retry_authorized_sequence"] = authorization
+        if entry["kind"] == "owner.queue_recovered":
+            entry.setdefault("recovered_starts", []).append(original)
+            start["queued_recovered_at"] = authorization
+        else:
+            entry.setdefault("authorized_starts", []).append(original)
+            start["retry_authorized_sequence"] = authorization
         scope = (entry.get("round"), entry.get("brief_revision"), role, ordinal, attempt + 1)
         self.retries[scope] = (authorization, original)
 

@@ -1051,7 +1051,8 @@ def format_timeline_entry(entry):
                        ("previous_resolution_sequence", "Previous pause resolution"),
                        ("late_at", "Late after pause"), ("owner_boundary_sequence", "Owner boundary"),
                        ("retry_sequence", "Retry authorization"), ("prior_start_sequence", "Prior request start"),
-                       ("retry_authorized_sequence", "Retry authorized at"),
+                       ("queued_recovered_at", "Undispatched request recovered at"),
+                       ("retry_authorized_sequence", "Retry authorized at"), ("queue_recovery_sequence", "Queue recovery"),
                        ("rejection_sequence", "Context rejection"), ("context_retry_sequence", "Context retry preparation"),
                        ("pressure_sequence", "History compaction decision"),
                        ("rolling_cut_sequence", "Active history handoff"),
@@ -1080,7 +1081,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Model call {entry['model_call']} · {entry['phase']}")
     if entry["kind"] in ("seat.started", "seat.phase_started", "facilitator.started") and "return_sequence" not in entry:
         lines.append("  Council result unconfirmed")
-    for key, label in (("authorized_starts", "Authorized starts"), ("sealed_seat_sequences", "Sealed seat receipts")):
+    for key, label in (("authorized_starts", "Authorized starts"), ("recovered_starts", "Recovered starts"),
+                       ("sealed_seat_sequences", "Sealed seat receipts")):
         if entry.get(key):
             lines.append(f"  {label} · " + ", ".join(f"#{sequence}" for sequence in entry[key]))
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))

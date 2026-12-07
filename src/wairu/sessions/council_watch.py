@@ -57,7 +57,10 @@ def _participant_activity(entries, providers, times, number, revision, active):
         sequence = entry["sequence"]
         if "phase" in entry:
             if current := participants.get((role, ordinal)):
-                state = "in_progress" if active else "unconfirmed"
+                state = (
+                    "never_dispatched" if current["state"] == "never_dispatched"
+                    else "in_progress" if active else "unconfirmed"
+                )
                 current["model_phase"] = {"phase": entry["phase"], "model_call": entry["model_call"],
                                           "outcome": entry.get("outcome", state)}
                 if kind == "seat.phase_started" and (observed := providers.get(sequence)):
@@ -67,6 +70,8 @@ def _participant_activity(entries, providers, times, number, revision, active):
         if kind.endswith(".started"):
             row["state"] = "in_progress" if active else "unconfirmed"
             row.update(start_sequence=sequence, started_at=times[sequence])
+            if recovered := entry.get("queued_recovered_at"):
+                row.update(state="never_dispatched", queue_recovery_sequence=recovered)
         elif kind.endswith(".returned"):
             row["state"] = "late_return" if "late_at" in entry and sequence not in reused else "returned"
             row["returned_at"] = times[sequence]
@@ -289,6 +294,8 @@ def format_council_watch(snapshot):
             details.append(f"model call {phase['model_call']} · {phase['phase']} · {outcome}")
         if "sequence" in row:
             details.append(f"journal #{row['sequence']}")
+        if recovery := row.get("queue_recovery_sequence"):
+            details.append(f"queue recovery #{recovery}")
         if "prior_findings" in row:
             findings = row["prior_findings"]
             rounds = ", ".join(f"round {number}" for number in sorted({item["round"] for item in findings}))

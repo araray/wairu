@@ -24,7 +24,33 @@ from wairu.sessions.swarm_scheduling import (
     RouteScheduler,
     ScheduleDeadline,
     queued_before_dispatch,
+    queued_requests_before_dispatch_in,
 )
+
+
+def test_council_queue_proof_is_scoped_and_rejects_a_bypassed_route_grant(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch = uuid.uuid4().hex
+    holder = uuid.uuid4().hex
+    constrained = ("main", "text")
+    scheduler.set_route_limit(*constrained, 1)
+    scheduler.start_generation(batch, 1)
+    scheduler.start_generation(holder, 1)
+    assert scheduler.poll("active", scheduler.bind(holder, 1, 1, 2000), *constrained) == 0
+    base = scheduler.bind(batch, 1, 1, 2000, shared_only=True)
+    first = replace(base, request_start_seq=4, track_dispatch=True)
+    second = replace(base, request_start_seq=8, track_dispatch=True)
+    assert scheduler.poll("waiting", first, *constrained) > 0
+    assert scheduler.poll("waiting-two", second, *constrained) > 0
+    assert scheduler.poll("legacy", base, *constrained) > 0
+    with journal.transaction() as db:
+        assert queued_requests_before_dispatch_in(db, "repo", batch, {4: 1, 8: 1, 9: 1}) == {4, 8}
+        assert not queued_requests_before_dispatch_in(db, "other", batch, {4: 1})
+        assert not queued_requests_before_dispatch_in(db, "repo", batch, {4: 2})
+    assert scheduler.poll("fallback", first, "ungrouped", "text") == 0
+    with journal.transaction() as db:
+        assert queued_requests_before_dispatch_in(db, "repo", batch, {4: 1, 8: 1}) == {8}
 
 
 def test_configured_capacity_lookup_respects_exact_route_and_workspace(tmp_path):

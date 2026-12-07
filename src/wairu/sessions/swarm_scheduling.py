@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -76,11 +77,15 @@ def _ensure_scheduling(db: Connection) -> None:
         seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
         provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
         member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
-        started_at REAL, ended_at REAL)""")
+        started_at REAL, ended_at REAL, request_start_seq INTEGER)""")
+    if not _has_request_starts(db):
+        db.execute("ALTER TABLE swarm_slots ADD COLUMN request_start_seq INTEGER")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
         ON swarm_slots(workspace,provider,model,state,seq)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
         ON swarm_slots(workspace,batch,generation)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_request
+        ON swarm_slots(workspace,batch,request_start_seq) WHERE request_start_seq IS NOT NULL""")
     enable_capacity(db)
 
 
@@ -100,6 +105,24 @@ def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: i
         (workspace, turn, attempt),
     ).fetchone()
     return bool(row["waited"]) and row["admitted"] == 0
+
+
+def _has_request_starts(db: Connection) -> bool:
+    return db.execute("SELECT 1 FROM pragma_table_info('swarm_slots') WHERE name='request_start_seq'").fetchone() is not None
+
+
+def queued_requests_before_dispatch_in(db: Connection, workspace: str, batch: str, members: dict[int, int]) -> set[int]:
+    """Prove exact request starts enrolled at least one ticket and received no grant."""
+    if not members or not _has_request_starts(db):
+        return set()
+    return {row["request_start_seq"] for row in db.execute("""
+        SELECT request_start_seq,min(member) AS first,max(member) AS last
+        FROM swarm_slots WHERE workspace=? AND batch=? AND request_start_seq IS NOT NULL
+        AND request_start_seq IN (SELECT value FROM json_each(?))
+        GROUP BY request_start_seq HAVING count(started_at)=0
+        AND sum(state IN ('queued','held','abandoned','cancelled','expired'))>0
+    """, (workspace, batch, json.dumps(list(members))))
+        if row["first"] == row["last"] == members[row["request_start_seq"]]}
 
 
 def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int, dict]:
@@ -389,11 +412,11 @@ class RouteScheduler:
                     # A request admitted without a limit still invalidates no-send proof.
                     db.execute(
                         """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
-                        state,queued_at,started_at,ended_at) VALUES(?,?,?,?,?,?,?,'released',?,?,?)
+                        state,queued_at,started_at,ended_at,request_start_seq) VALUES(?,?,?,?,?,?,?,'released',?,?,?,?)
                         ON CONFLICT(id) DO UPDATE SET state=excluded.state,
                         started_at=excluded.started_at,ended_at=excluded.ended_at
                         WHERE swarm_slots.state='queued'""",
-                        (token, *key, owner.batch, owner.generation, owner.member, now, now, now),
+                        (token, *key, owner.batch, owner.generation, owner.member, now, now, now, owner.request_start_seq),
                     )
                 else:
                     db.execute(
@@ -407,9 +430,10 @@ class RouteScheduler:
                 (*key, ceiling if ceiling is not None else MAX_ROUTE_CALLS),
             )
             db.execute(
-                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at)
-                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
-                (token, *key, owner.batch, owner.generation, owner.member, "held" if held else "queued", now),
+                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at,request_start_seq)
+                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                (token, *key, owner.batch, owner.generation, owner.member, "held" if held else "queued", now,
+                 owner.request_start_seq),
             )
             ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
             if held and ticket["state"] == "held":
@@ -617,6 +641,7 @@ class MemberSchedule:
     check_waiting: Callable[[Connection], None] | None = None
     shared_only: bool = False
     track_dispatch: bool = False
+    request_start_seq: int | None = None
     ended_before_admission: bool = field(default=False, init=False)
 
     _delay_managed_error: Exception | None = None

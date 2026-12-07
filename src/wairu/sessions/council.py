@@ -1407,6 +1407,8 @@ async def _facilitate(
         started = await publish(f"facilitator-start-{number}", "facilitator.started", opening)
         if not started:
             return None
+        if schedule is not None and type(started) is int:
+            schedule = replace(schedule, request_start_seq=started, track_dispatch=True)
         trace_inputs = None
         if trace and trace.captures_council_inputs and type(started) is int and source_seal_sequence is not None:
             from wairu.sessions.trace_council_inputs import facilitator_input_basis
@@ -2425,6 +2427,8 @@ async def deliberate(
                     reply = {"requested": seat.target, "resolved": None, "usage": None, "status": "memory_changed"}
                 else:
                     schedule = schedule_for(ordinals[seat.name])
+                    if schedule is not None and type(started) is int:
+                        schedule = replace(schedule, request_start_seq=started, track_dispatch=True)
 
                     async def request(prompt, instructions, source, schema):
                         start_kind = "seat.phase_started" if hosted else "seat.started"

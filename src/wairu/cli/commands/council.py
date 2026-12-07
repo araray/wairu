@@ -1906,6 +1906,8 @@ async def _continue_council(
                     managed_budget=managed_budget,
                     private_call=private_call, deliver=not ending,
                 )
+            if control is None and retry_unknown_at is None and continuing_brief and not saved.undispatched_retry:
+                await saved.recover_queued(writer)
             unconfirmed = saved.unconfirmed()
             if review_unknown and (unconfirmed or saved.undispatched_retry):
                 return saved.inspect()

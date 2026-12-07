@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from wairu.sessions.council_sources import (
 )
 from wairu.sessions.council_usage import council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.swarm_scheduling import queued_requests_before_dispatch_in
 
 if TYPE_CHECKING:
     from wairu.sessions.openrouter_recovery import RecoveredCouncilReply
@@ -124,6 +126,7 @@ _STREAM_TRANSPORTS = {
     MANAGED_OPENROUTER_STREAM_VERSION: MANAGED_OPENROUTER_STREAM_TRANSPORT,
 }
 OWNER_VERSIONS = frozenset(range(3, CITATION_COUNCIL_VERSION + 1))
+QUEUE_RECOVERY = "owner.queue_recovered"
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -794,6 +797,9 @@ class CouncilReview:
                 },
             }
         retry = request.get("retry_unknown_at")
+        if retry is None and action == "continue":
+            await self.recover_queued(writer)
+            pending = self.unconfirmed()
         if pending and retry is None:
             raise ValueError("A council request is unconfirmed. Use --retry-unknown-at with the current journal cursor.")
         if retry is not None and (retry != writer.tail or not pending):
@@ -1114,9 +1120,12 @@ class CouncilReview:
                 pending.pop(("seat", body["record"]["seat"]), None)
             elif kind == "facilitator.returned":
                 pending.pop(("facilitator", None), None)
-            elif kind in {"owner.retry_authorized", "owner.pause_resolved"}:
+            elif kind in {"owner.retry_authorized", "owner.pause_resolved", QUEUE_RECOVERY}:
                 for item in body["requests"]:
-                    pending.pop((item["role"], item["seat"]), None)
+                    key = (item["role"], item["seat"])
+                    if kind == QUEUE_RECOVERY and pending.get(key) != item:
+                        raise ValueError("Queue recovery does not match a pending council request")
+                    pending.pop(key, None)
         return [item for key, item in pending.items()
                 if key not in self.recovered or self.recovered[key].start["seq"] != item["started_seq"]]
 
@@ -1133,7 +1142,7 @@ class CouncilReview:
         redirect = self.live_redirect
         for event in self.pending_events():
             kind, body = event["kind"], event["body"]
-            if kind in {"owner.retry_authorized", "owner.pause_resolved"}:
+            if kind in {"owner.retry_authorized", "owner.pause_resolved", QUEUE_RECOVERY}:
                 for item in event["body"]["requests"]:
                     numbers[(item["role"], item["seat"])] = item["attempt"] + 1
             elif self.live and kind in {"seat.started", "seat.returned", "facilitator.started", "facilitator.returned"}:
@@ -1142,6 +1151,37 @@ class CouncilReview:
                     key = (role, body.get("record", body).get("seat"))
                     numbers[key] = max(numbers.get(key, 1), body["attempt"] + 1)
         return numbers
+
+    async def recover_queued(self, writer: JournalWriter) -> None:
+        """Retire proved unsent starts while the successor holds the Council lease."""
+        pending = self.unconfirmed()
+        if not pending:
+            return
+        ordinals = {row["seat"]: number for number, row in enumerate(self.opened["roster"], 1)}
+        members = {row["started_seq"]: (
+            len(ordinals) + 1 if row["role"] == "facilitator" else ordinals[row["seat"]]
+        ) for row in pending}
+
+        def eligible(db):
+            return queued_requests_before_dispatch_in(db, writer.workspace, writer.id, members)
+
+        def observe():
+            with writer.journal.transaction() as db:
+                return eligible(db)
+
+        proved = await asyncio.to_thread(observe)
+        if not proved:
+            return
+        boundary = self.active_boundary() or {"round": len(self.seals) + 1, "brief_revision": 1}
+        body = {"round": boundary["round"], "brief_revision": boundary["brief_revision"], "through_seq": writer.tail,
+                "requests": [row for row in pending if row["started_seq"] in proved]}
+
+        def confirm(db):
+            if not proved <= eligible(db):
+                raise JournalConflict("Council queue recovery evidence changed")
+
+        at = await writer.record(f"recover-queue-{writer.tail}", QUEUE_RECOVERY, body, before_insert=confirm)
+        self.events.append({"kind": QUEUE_RECOVERY, "body": body, "seq": at})
 
     async def authorize_retry(
         self, writer: JournalWriter, intent: dict | None, cursor: int | None, request: int | None = None,

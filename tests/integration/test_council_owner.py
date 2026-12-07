@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,10 +34,15 @@ def install_provider(directory, stop="", *, offline=False):
             provider, model = route.split(":")
             return SimpleNamespace(provider=provider, model=model, instance=instance)
 
-        async def chat_with_usage(self, message, *, target, spend_guard=None, **kwargs):
+        async def chat_with_usage(self, message, *, target, spend_guard=None, request_schedule=None, **kwargs):
             assert spend_guard is None, "guarded process cut must precede provider admission"
-            brief = json.loads(message)
             route = self.preview_chat_target(target)
+            slot = request_schedule.slot(route.instance, route.model) if request_schedule is not None else nullcontext()
+            async with slot:
+                return await self.reply(message, route, **kwargs)
+
+        async def reply(self, message, route, **kwargs):
+            brief = json.loads(message)
             role = "moderator" if "source_round" in brief else route.model
             with (directory / "calls").open("a") as log:
                 log.write(
@@ -148,7 +153,7 @@ def open_council(trace_file=None):
 
 
 @contextmanager
-def stopped_command(directory, command, boundary, *, configured_client=False):
+def stopped_command(directory, command, boundary, *, configured_client=False, ready=None):
     marker = directory / "paused"
     marker.unlink(missing_ok=True)
     proc = subprocess.Popen(
@@ -160,7 +165,7 @@ def stopped_command(directory, command, boundary, *, configured_client=False):
     )
     try:
         deadline = time.monotonic() + 25
-        while not marker.exists():
+        while not (ready() if ready is not None else marker.exists()):
             if proc.poll() is not None:
                 pytest.fail(proc.stdout.read().decode())
             assert time.monotonic() < deadline, boundary
@@ -175,6 +180,73 @@ def stopped_command(directory, command, boundary, *, configured_client=False):
 
 def sent(directory):
     return [json.loads(line)[0] for line in (directory / "calls").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("interrupted_sibling", [False, True], ids=["settled-sibling", "uncertain-sibling"])
+def test_successor_requeues_only_proved_unsent_council_requests(workspace, interrupted_sibling):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    journal = default_journal()
+    root = str(workspace)
+    scheduler = RouteScheduler(journal, root)
+    scheduler.set_route_limit("alpha", "one", 1)
+    holder = JournalWriter(journal, root, "occupier", "swarm")
+    args = ["council", "run", "--question", "Is the patch ready?", "--option", "A", "--option", "B",
+            "--seat", "lead=alpha/one", "--seat", "reviewer=beta/two", "--max-rounds", "2",
+            "--review-between-rounds"]
+
+    def ready():
+        councils = journal.streams(root, "council")
+        if not councils:
+            return False
+        with journal.transaction() as db:
+            waiting = db.execute("SELECT 1 FROM swarm_slots WHERE batch=? AND provider='alpha' AND state='queued'",
+                                 (councils[0]["id"],)).fetchone()
+        if not waiting:
+            return False
+        if interrupted_sibling:
+            return (workspace / "paused").exists()
+        return any(event["kind"] == "seat.returned" for event in journal.replay(root, "council", councils[0]["id"]))
+
+    with holder.claim():
+        scheduler.start_generation(holder.id, 1)
+        occupant = scheduler.bind(holder.id, 1, 1, time.time() + 60)
+        assert scheduler.poll("hold", occupant, "alpha", "one") == 0
+        with stopped_command(workspace, args, "first-two" if interrupted_sibling else "", ready=ready):
+            [stream] = journal.streams(root, "council")
+            before = invoke(["council", "show", stream["id"]])
+            assert any(item["seat"] == "lead" for item in before["unconfirmed"])
+            assert sent(workspace) == ["two"]
+        scheduler.finish("hold", "completed")
+
+    council = stream["id"]
+    resume = ["council", "resume", council]
+    if interrupted_sibling:
+        invoke(resume, error="unconfirmed outcome")
+        assert sent(workspace) == ["two"]
+        after = invoke(["council", "show", council])
+        assert [row["seat"] for row in after["unconfirmed"]] == ["reviewer"]
+        watch = invoke(["council", "watch", council, "--once", "--json"])
+        assert [seat["state"] for seat in watch["seats"]] == ["never_dispatched", "unconfirmed"]
+        resume.extend(["--retry-unknown-at", str(after["through_seq"])])
+    else:
+        with stopped_command(workspace, resume, "owner.queue_recovered"):
+            assert sent(workspace) == ["two"]
+    result = invoke(resume)
+    assert all(seat["status"] == "voted" for seat in result["seats"])
+    calls = sent(workspace)
+    assert calls.count("one") == 1 and calls.count("two") == (2 if interrupted_sibling else 1)
+    events = list(journal.replay(root, "council", council))
+    [proof] = [row for row in events if row["kind"] == "owner.queue_recovered"]
+    [lead] = [row for row in before["unconfirmed"] if row["seat"] == "lead"]
+    assert proof["body"]["requests"] == [lead]
+    timeline = invoke(["council", "timeline", council])
+    [recovery] = [row for row in timeline["events"] if row["kind"] == "owner.queue_recovered"]
+    assert recovery["recovered_starts"] == [lead["started_seq"]]
+    [retried] = [row for row in timeline["events"] if row["kind"] == "seat.started"
+                 and row.get("queue_recovery_sequence") == proof["seq"] and row.get("attempt") == 2]
+    assert retried["prior_start_sequence"] == lead["started_seq"]
 
 
 def test_selective_retry_recovers_one_unconfirmed_seat_after_receipt_cut(workspace):
