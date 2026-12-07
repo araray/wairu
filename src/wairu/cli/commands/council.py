@@ -1165,8 +1165,10 @@ async def consult_options(
         **({"minimum_votes": minimum_votes} if minimum_votes is not None else {}),
         **({"required_seats": required_seat} if required_seat else {}),
     }
-    if custom_quorum and (preset is not None or decision_method is not None):
-        raise ValueError("Use --min-votes and --require-seat with an explicit voting roster.")
+    if custom_quorum and preset is not None:
+        raise ValueError("A preset supplies its quorum. Omit --preset to set --min-votes or --require-seat.")
+    if custom_quorum and decision_method is not None:
+        raise ValueError("A decision method supplies its quorum. Omit --method to set --min-votes or --require-seat.")
     if decision_method is not None and (preset or worktree is not None or review_between_rounds or order or knowledge):
         raise ValueError("A decision method supplies its own stages and order. Supply explicit seats and options.")
     if blind_swarm and not (swarm or finding):
@@ -2322,7 +2324,9 @@ def run(
     seat: list[str] = typer.Option(
         [], "--seat", help="Repeat NAME=PROVIDER:MODEL[?effort=LEVEL&engine=darwin] or NAME=pool:NAME.",
     ),
-    minimum_votes: int | None = typer.Option(None, "--min-votes", min=1, help="Minimum votes for an explicit roster."),
+    minimum_votes: int | None = typer.Option(
+        None, "--min-votes", min=1, help="Minimum votes for explicit seats without --preset or --method.",
+    ),
     required_seat: list[str] = typer.Option([], "--require-seat", help="Repeat for each seat required to agree."),
     option: list[str] = typer.Option([], "--option", help="Repeat for each alternative."),
     decision_method: str | None = typer.Option(
