@@ -1373,6 +1373,14 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
     assert report["assignments"] == {"failed": 1, "completed": 1}
     summary = cli(["swarm", "usage", batch])
     assert "provider_requests" not in summary
+    timing = summary["provider_latency"]
+    assert timing == report["provider_latency"]
+    assert timing["coverage"]["requests"] == timing["coverage"]["requests_with_routes"] == 2
+    routes = {route["instance"]: route for route in timing["by_route"]}
+    assert routes["kimi"]["route_outcomes"] == {"returned": 1}
+    assert routes["deepseek"]["coverage"]["observed_http_exchanges"] == 1
+    header = routes["deepseek"]["stages"]["http_to_headers"]["longest"]
+    assert header["status_code"] == 401 and header["member"] == header["generation"] == 1
     assert len(summary["routes"]) == 2 and summary["routes"] == report["routes"]
     served = next(row for row in summary["routes"] if row["model"] == "kimi-fixture")
     unresolved, = [row for row in summary["routes"] if row is not served]
@@ -1383,8 +1391,10 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
         assert unresolved["held"] == unresolved["unconfirmed_hold"] == report["held"] > 0
         assert unresolved["settled"] == served["held"] == 0 and served["settled"] == report["settled"] > 0
     else:
-        assert unresolved["provider"] is None and unresolved["model"] is None
+        assert unresolved["provider"] == "deepseek" and unresolved["model"] == "deepseek-fixture"
         assert unresolved["held"] is None and served["settled"] is None
+        [admitted] = [attempt for attempt in report["attempts"] if attempt["member"] == 1]
+        assert admitted["route_source"] == "admitted" and admitted["usage"] is None
     assert valid_swarm_provider_requests(report["provider_requests"], None, None, report["through_seq"])
     assert not valid_swarm_provider_requests(report["provider_requests"], 2, 1, report["through_seq"])
     failed, completed = report["provider_requests"]
@@ -1404,6 +1414,7 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
     assert "Member 1 · g1" in output.output and "deepseek:deepseek-fixture ·" in output.output
     assert "HTTP 401" in output.output
     assert "Provider phases" in output.output
+    assert "Provider timing coverage · 1/1 requests with routes" in output.output
     assert await REPLCommandHandler(SimpleNamespace()).handle(f"/usage swarm {batch}")
     printed = capsys.readouterr().out
     assert "Route · kimi:kimi-fixture" in printed and "1 unresolved" in printed
@@ -1423,10 +1434,15 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
     assert [payload["model"] for path, payload in calls[before_retry:] if path == "/v1/chat/completions"] == [
         "deepseek-fixture",
     ]
-    [retry] = cli([*argv, "--generation", "2"])["provider_requests"]
+    retried = cli([*argv, "--generation", "2"])
+    [retry] = retried["provider_requests"]
     assert retry["member"] == 1 and retry["generation"] == 2
     assert retry["routes"][-1]["outcome"] == "returned"
-    assert cli(filtered)["provider_requests"] == [failed]
+    assert retried["provider_latency"]["route_outcomes"] == {"returned": 1}
+    generation_one = cli(filtered)
+    assert generation_one["provider_requests"] == [failed]
+    assert generation_one["provider_latency"]["route_outcomes"] == {failed["routes"][-1]["outcome"]: 1}
+    assert cli(["swarm", "usage", batch])["provider_latency"]["coverage"]["requests"] == 3
 
 
 async def test_one_batch_spreads_workers_across_routes_and_reports_each_receipt(pinned_routes):
@@ -3201,7 +3217,7 @@ async def test_council_deadline_while_queued_records_no_provider_attempt(pinned_
             async with schedule.slot("kimi", "kimi-fixture"):
                 report = await consult_options(
                     question_file=None, question="Which design is verifiable?", seat=[f"one={KIMI}", f"two={DEEP}"],
-                    option=["A", "B"], seat_seconds=4, rounds=1, record=False, facilitator=None,
+                    option=["A", "B"], seat_seconds=8, rounds=1, record=False, facilitator=None,
                     budget=budget, swarm=None, member=[], session=session, guarded_stream=True,
                 )
         queued, returned = report["seats"]
@@ -3219,6 +3235,14 @@ async def test_council_deadline_while_queued_records_no_provider_attempt(pinned_
         reopened = cli(["council", "show", report["council_id"]])
         assert reopened["seats"][0]["provider_diagnostics"] == queued["provider_diagnostics"]
         assert "Route queue deadline" in format_memo(reopened)
+        timing = cli(["council", "usage", report["council_id"], "--round", "1"])["provider_latency"]
+        assert timing["coverage"]["requests"] == 2
+        assert timing["queue_outcomes"] == {"ended": 1}
+        routes = {row["instance"]: row for row in timing["by_route"]}
+        stopped = routes["kimi"]["stages"]["route_queue_to_exit"]["longest"]
+        assert stopped["round"] == 1 and stopped["participant"] == "seat"
+        assert stopped["elapsed_ns"] == wait["end_ns"] - wait["queued_ns"]
+        assert routes["deepseek"]["coverage"]["observed_http_exchanges"] == 1
     finally:
         await client.close()
 

@@ -12,6 +12,7 @@ from wairu.sessions.council_usage import (
     read_council_usage,
 )
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.recorded_provider import _record
 from wairu.sessions.spending import BudgetLedger
 
 
@@ -97,6 +98,39 @@ def test_unmetered_history_counts_returned_usage_without_pricing_or_carries(tmp_
     assert [row["sequence"] for row in report["observations"]] == [2, 4]
     assert (report["input_tokens"], report["output_tokens"], report["usage_samples"]) == (11, 3, 1)
     assert report["token_sources"] == {"recorded": 1}
+    assert "provider_latency" not in report
+
+
+def test_council_timing_counts_hosted_calls_and_carries_scoped_observations(tmp_path):
+    workspace, council = str(tmp_path), uuid4().hex
+    journal = SessionJournal(tmp_path / "journal")
+    events = [
+        ("council.opened", {}),
+        ("seat.started", {"round": 1, "seat": "direct"}),
+        ("seat.started", {"round": 2, "seat": "hosted", "engine": "darwin"}),
+        ("seat.phase_started", {"round": 2, "seat": "hosted", "model_call": 1, "started_seq": 3}),
+        ("seat.phase_started", {"round": 2, "seat": "hosted", "model_call": 2, "started_seq": 3}),
+        ("facilitator.started", {"for_round": 2, "brief_revision": 2}),
+        ("seat.carried", {"round": 2, "record": {"seat": "direct"}}),
+    ]
+    for pos, (kind, body) in enumerate(events):
+        append(journal, workspace, council, pos, kind, body)
+    route = {"instance": "lab", "model": "text", "outcome": "unconfirmed", "phases": [
+        {"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 12_000},
+    ]}
+    for at in (2, 4, 6):
+        _record(journal, workspace, council, at, {
+            "attempt_sequence": at, "step": int(at != 2), "observed_routes": 1, "routes": [route],
+        }, category="council", start_kind=events[at - 1][0])
+    report = read_council_usage(journal, workspace, council, number=2)
+    timing = report["provider_latency"]
+    assert (timing["coverage"]["requests"], timing["coverage"]["requests_with_routes"]) == (3, 2)
+    [rollup] = timing["by_route"]
+    assert rollup["coverage"]["requests"] == 2 and rollup["route_outcomes"] == {"unconfirmed": 2}
+    longest = rollup["stages"]["resolution_to_adapter"]["longest"]
+    assert (longest["round"], longest["model_call"], longest["request_sequence"]) == (2, 1, 4)
+    assert "Provider timing coverage · 2/3 requests with routes" in format_council_usage(report)
+    assert read_council_usage(journal, workspace, council)["provider_latency"]["coverage"]["requests"] == 4
 
 
 def test_unmetered_usage_keeps_unconfirmed_starts_when_a_revised_brief_returns(tmp_path, monkeypatch):

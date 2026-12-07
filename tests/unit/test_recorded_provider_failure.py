@@ -328,6 +328,34 @@ async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp
     assert rows["HTTP first observed body sample to end"].endswith("at request #2 route 2 exchange #1")
 
 
+def test_coordination_timing_keeps_omitted_routes_and_open_waits_out_of_distributions():
+    from wairu.sessions.provider_latency import coordination_provider_latency
+
+    resolved = {"phase": "resolved", "elapsed_ns": 0}
+    base = {"instance": "lab", "model": "text", "outcome": "unconfirmed", "phases": [resolved],
+            "dispatch_timing": {"resolved_ns": 8}}
+    waiting = {**base, "client_timing": {"queue_wait": {"state": "queued", "queued_ns": 10}}}
+    peer = {**base, "instance": "other", "client_timing": {
+        "queue_wait": {"state": "ended", "queued_ns": 10, "end_ns": 90},
+    }}
+    report = coordination_provider_latency([
+        ({"turn_id": "one", "request_sequence": 2}, {"routes": [waiting, peer], "observed_routes": 3}),
+        ({"turn_id": "two", "request_sequence": 2}, {"routes": [waiting], "observed_routes": 1}),
+        ({"turn_id": "three", "request_sequence": 2}, None),
+    ])
+    assert report["coverage"]["requests"] == 3 and report["coverage"]["requests_with_routes"] == 2
+    assert report["coverage"]["observed_routes"] == 4 and report["coverage"]["retained_routes"] == 3
+    assert report["queue_outcomes"] == {"queued": 2, "ended": 1}
+    timing = report["stages"]
+    assert timing["dispatch_to_first_resolution"]["longest"]["turn_id"] == "two"
+    assert timing["route_queue_to_admission"]["p95_ns"] is None
+    assert timing["route_queue_to_exit"]["p50_ns"] == 80
+    assert timing["route_queue_to_exit"]["longest"]["route_position"] == 2
+    lab, other = report["by_route"]
+    assert lab["coverage"]["requests"] == lab["coverage"]["observed_routes"] == 2
+    assert other["coverage"]["requests"] == other["coverage"]["observed_routes"] == 1
+
+
 async def test_prepared_comparison_uses_the_adjacent_request_and_matching_route(tmp_path):
     from wairu.sessions.recorded_provider import provider_activity_in
 

@@ -10,6 +10,8 @@ from uuid import UUID
 
 from wairu.sessions.council_history import conversation_councils_in
 from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.provider_latency import coordination_latency_lines, coordination_provider_latency
+from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.usage import UsageRoute, format_token_sources
 
@@ -229,6 +231,26 @@ def council_budget_snapshot(ledger: BudgetLedger, budget: str, council_id: str) 
     return {"budget": shared, "spend": _metered(rows, budget, council_id)}
 
 
+def _council_timing_in(db, council_id, number):
+    starts = db.execute("""
+        SELECT seq, kind, COALESCE(json_extract(body,'$.round'), json_extract(body,'$.for_round')) AS round,
+               COALESCE(json_extract(body,'$.brief_revision'), 1) AS brief_revision,
+               COALESCE(json_extract(body,'$.attempt'), 1) AS attempt, json_extract(body,'$.model_call') AS model_call
+        FROM events WHERE stream=? AND kind IN ('seat.started','seat.phase_started','facilitator.started')
+        AND (kind<>'seat.started' OR COALESCE(json_extract(body,'$.engine'), 'lite')<>'darwin')
+        AND (? IS NULL OR round=?) ORDER BY seq
+    """, (council_id, number, number)).fetchall()
+    if not starts:
+        return None
+    checkpoints = provider_outcomes_for_turn_in(db, council_id, council=True)
+    return [({
+        "request_sequence": row["seq"], "round": row["round"], "brief_revision": row["brief_revision"],
+        "participant": "facilitator" if row["kind"] == "facilitator.started" else "seat",
+        "request_attempt": row["attempt"],
+        **({"model_call": row["model_call"]} if row["model_call"] is not None else {}),
+    }, checkpoints.get(row["seq"])) for row in starts]
+
+
 def read_council_usage(journal, workspace: str, council_id: str, *, number=None, details=False) -> dict:
     council_id = UUID(council_id).hex
     with journal.transaction() as db:
@@ -246,10 +268,12 @@ def read_council_usage(journal, workspace: str, council_id: str, *, number=None,
         budget = council["budget"]
         rows = council_attempts_in(db, journal, workspace, council_id, budget)
         usage = _summarize(rows, budget, number=number, details=details)
+        timing = _council_timing_in(db, council_id, number)
     return {
         "council_id": council_id, "through_seq": council["tail"],
         "closed": council["kind"] == "council.closed", "round": number,
         **({"decision_method": council["method"]} if council["method"] else {}),
+        **({"provider_latency": coordination_provider_latency(timing)} if timing else {}),
         **usage,
     }
 
@@ -325,6 +349,8 @@ def format_council_usage(report: dict) -> str:
         lines.append(f"Provider cache read · {report['cached_input_tokens']:,} tokens · {samples:,} records")
     if report["states"]:
         lines.append(" · ".join(f"{count} {state.replace('_', ' ')}" for state, count in report["states"].items()))
+    if timing := report.get("provider_latency"):
+        lines.extend(coordination_latency_lines(timing))
     if routes := report.get("routes"):
         lines.append("Ledger quotes by route" if report["metered"] else "Recorded replies by serving route")
         lines.extend(f"  {_route_line(row, metered=report['metered'])}" for row in routes)
