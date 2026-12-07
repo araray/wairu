@@ -38,7 +38,8 @@ from wairu.sessions.council_blind import (
     swarm_finding,
 )
 from wairu.sessions.council_decision import (
-    MAX_COUNCIL_ROUNDS, council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs,
+    DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, configured_quorum_diversity, council_quorum, format_quorum, method_rounds,
+    quorum_diversity, terminal_seal, validate_method_inputs,
 )
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_findings import checked_finding_grants, checked_quotation_rows, has_checked_grants
@@ -1145,6 +1146,8 @@ async def consult_options(
     spec_draft: str | None = None,
     minimum_votes: int | None = None,
     required_seat: list[str] | None = None,
+    minimum_serving_routes: int | None = None,
+    minimum_model_identities: int | None = None,
     max_output_tokens: int | None = None,
     count_reasoning_tokens: bool | None = None,
     reasoning_tokens: int | None = None,
@@ -1164,11 +1167,13 @@ async def consult_options(
     custom_quorum = {
         **({"minimum_votes": minimum_votes} if minimum_votes is not None else {}),
         **({"required_seats": required_seat} if required_seat else {}),
+        **({"minimum_serving_routes": minimum_serving_routes} if minimum_serving_routes is not None else {}),
+        **({"minimum_model_identities": minimum_model_identities} if minimum_model_identities is not None else {}),
     }
     if custom_quorum and preset is not None:
-        raise ValueError("A preset supplies its quorum. Omit --preset to set --min-votes or --require-seat.")
+        raise ValueError("A preset supplies its quorum. Omit --preset to set an explicit quorum.")
     if custom_quorum and decision_method is not None:
-        raise ValueError("A decision method supplies its quorum. Omit --method to set --min-votes or --require-seat.")
+        raise ValueError("A decision method supplies its quorum. Omit --method to set an explicit quorum.")
     if decision_method is not None and (preset or worktree is not None or review_between_rounds or order or knowledge):
         raise ValueError("A decision method supplies its own stages and order. Supply explicit seats and options.")
     if blind_swarm and not (swarm or finding):
@@ -1286,6 +1291,9 @@ async def consult_options(
     if selected and selected.seat_memory and not consultation:
         raise ValueError("A preset with owner-taught memory requires private Council consultation mode.")
     focused_paths = worktree_focus(worktree_focus_paths or [], {voter.name for voter in seats})
+    if selected is None and decision_method is None:
+        defaults = configured_quorum_diversity({**(council_config or {}), **custom_quorum})
+        custom_quorum = {**defaults, **custom_quorum}
     quorum = selected.quorum if selected else (
         council_quorum(custom_quorum, [voter.name for voter in seats]) if custom_quorum else None
     )
@@ -1487,6 +1495,7 @@ async def consult_options(
             JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
             if decision_method or evidence_requests or record or review_between_rounds or source_packet or blind_swarm
             or guarded_stream or worktree is not None
+            or (quorum is not None and any(key in quorum for key in DIVERSITY_MINIMA))
             or getattr(session, "_record_coding_turns", False) is True
             else None
         )
@@ -2328,6 +2337,12 @@ def run(
         None, "--min-votes", min=1, help="Minimum votes for explicit seats without --preset or --method.",
     ),
     required_seat: list[str] = typer.Option([], "--require-seat", help="Repeat for each seat required to agree."),
+    minimum_serving_routes: int | None = typer.Option(
+        None, "--min-serving-routes", min=1, help="Minimum distinct serving routes among supporting votes.",
+    ),
+    minimum_model_identities: int | None = typer.Option(
+        None, "--min-model-identities", min=1, help="Minimum distinct model identities among supporting votes.",
+    ),
     option: list[str] = typer.Option([], "--option", help="Repeat for each alternative."),
     decision_method: str | None = typer.Option(
         None, "--method", help="Use a fixed decision method: single, self-critique, paired or facilitated.",
@@ -2772,7 +2787,14 @@ def format_memo(report: dict) -> str:
                 if missing := support["missing_required_seats"]:
                     lines.append(f"{option} · awaiting support from {', '.join(missing)}")
             if support.get("diversity_shortfall"):
-                lines.append(f"{option} has enough votes with insufficient distinct model identities.")
+                routes, models = quorum_diversity(result.get("quorum"))
+                deficits = []
+                if (count := support.get("distinct_routes", routes)) < routes:
+                    deficits.append(f"insufficient distinct serving routes ({count} · need {routes})")
+                if (count := support.get("distinct_model_identities", models)) < models:
+                    deficits.append(f"insufficient distinct model identities ({count} · need {models})")
+                if deficits:
+                    lines.append(f"{option} · " + " · ".join(deficits))
             if unverified := support.get("unverified_model_identity_seats"):
                 lines.append(f"{option} · model identity unavailable for {', '.join(unverified)}")
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")

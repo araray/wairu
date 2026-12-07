@@ -5858,6 +5858,8 @@ facilitator = "providerC/modelC"
 [wairu.council.presets.migration.quorum]
 minimum_votes = 2
 required_seats = ["reviewer"]
+minimum_serving_routes = 2
+minimum_model_identities = 2
 ```
 
 ```sh
@@ -5877,11 +5879,17 @@ A quorum can raise `minimum_votes` above the full roster's majority and require
 support from specific voting seats. When omitted, `minimum_votes` defaults to
 that majority. Every required seat must cast a valid vote for the same option.
 An abstention, dissent or failed request from a required seat leaves the option
-unresolved. Support still needs two distinct resolved routes and model identities.
-Recorded councils keep the quorum from their opening roster across later rounds.
+unresolved. By default, supporting votes must represent two distinct resolved
+routes and two distinct model identities. The two thresholds can be set independently.
+For ad hoc councils set `minimum_serving_routes` and `minimum_model_identities`
+under `[wairu.council]`. Named presets use their own quorum table.
 For an explicit `--seat` roster, use `--min-votes N` to raise the threshold and
-repeat `--require-seat NAME` for each reviewer who must agree. `--preview-roster`
-shows the quorum and includes it in the roster digest.
+repeat `--require-seat NAME` for each reviewer who must agree. Use
+`--min-serving-routes N` and `--min-model-identities N` to override the profile
+for one run. Each diversity minimum ranges from one to the number of voting
+seats. Councils with explicit diversity settings are recorded, and their
+opening roster pins the settings across later rounds and restarts.
+`--preview-roster` includes the effective quorum in the roster digest.
 
 ### Choose a council in AVUI
 
@@ -5890,8 +5898,8 @@ question. If this conversation has a closed council, **Reuse last roster**
 offers its voters and voting settings. Add options and preview the council
 before starting the vote. The draft and its staged attachments stay in chat.
 
-In a custom roster, open **Quorum** to set the vote threshold and mark required
-seats. **Use this roster** applies the rules to the current decision. **Save
+In a custom roster, open **Quorum** to set the vote and diversity thresholds
+and mark required seats. **Use this roster** applies the rules to the current decision. **Save
 roster as preset** keeps the rules with the named roster.
 
 To ask a council about a swarm finding, open its completed reviewer in

@@ -49,7 +49,8 @@ from wairu.sessions.council import (
 )
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_decision import (
-    MAX_COUNCIL_ROUNDS, METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs,
+    DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, METHODS, configured_quorum_diversity, council_quorum, format_quorum,
+    method_rounds, quorum_diversity, validate_method_inputs,
 )
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, persona_voter_catalog, role_catalog, voter_system
@@ -115,6 +116,7 @@ class CouncilPicker:
         self.knowledge = "previous-round"
         self.minimum_votes = None
         self.required_seats: set[str] = set()
+        self.diversity: dict[str, int] = {}
         self.question = "Should we keep this recorded edit?" if worker_edit else ""
         self.options = ["approve", "changes-requested"] if worker_edit else []
         self.worker_edit = worker_edit
@@ -162,6 +164,7 @@ class CouncilPicker:
         self.order = prior.order
         self.knowledge = prior.knowledge
         self.minimum_votes, self.required_seats = prior.minimum_votes, set(prior.required_seats)
+        self.diversity = dict(prior.diversity)
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.saved_seat_routes = dict(prior.saved_seat_routes)
         self.cite = prior.cite
@@ -280,6 +283,9 @@ class CouncilPicker:
         quorum = roster.quorum or {}
         self.minimum_votes = quorum.get("minimum_votes")
         self.required_seats = set(quorum.get("required_seats", ()))
+        configured = configured_quorum_diversity(self.section)
+        self.diversity = {key: value for key, value in zip(DIVERSITY_MINIMA, quorum_diversity(quorum), strict=True)
+                          if key in quorum or key in configured}
         self.brief()
 
     def custom(self):
@@ -352,9 +358,10 @@ class CouncilPicker:
             self.hint.set_text(f"Saved council preset · {name}")
 
     def custom_quorum(self):
-        if self.minimum_votes is None and not self.required_seats:
+        diversity = {**configured_quorum_diversity(self.section), **self.diversity}
+        if self.minimum_votes is None and not self.required_seats and not diversity:
             return None
-        policy = {"required_seats": list(self.required_seats)}
+        policy = {"required_seats": list(self.required_seats), **diversity}
         if self.minimum_votes is not None:
             policy["minimum_votes"] = self.minimum_votes
         return council_quorum(policy, [seat.name for seat in self.seats])
@@ -368,8 +375,12 @@ class CouncilPicker:
              partial(self.toggle_required_seat, seat.name))
             for seat in self.seats
         )
+        effective = {**configured_quorum_diversity(self.section), **self.diversity}
+        for key, count in zip(DIVERSITY_MINIMA, quorum_diversity(effective), strict=True):
+            label = key.replace("_", " ").capitalize()
+            choices.append((f"{label} · {count}", partial(self.choose_diversity, key, label)))
         self.menu("Council quorum", [*choices, ("Back to roster", self.custom)],
-                  details="A recommended option needs the minimum votes and support from every required seat.")
+                  details="A recommended option must meet the vote, required seat and diversity thresholds.")
 
     def choose_minimum_votes(self):
         majority = len(self.seats) // 2 + 1
@@ -381,6 +392,18 @@ class CouncilPicker:
     def set_minimum_votes(self, count):
         self.minimum_votes = count
         self.choose_quorum()
+
+    def choose_diversity(self, key, label):
+        def select(count):
+            if count is None:
+                self.diversity.pop(key, None)
+            else:
+                self.diversity[key] = count
+            self.choose_quorum()
+
+        choices = [("Use profile minimum", partial(select, None))]
+        choices.extend((str(count), partial(select, count)) for count in range(1, len(self.seats) + 1))
+        self.menu(label, [*choices, ("Back to quorum", self.choose_quorum)])
 
     def toggle_required_seat(self, name):
         self.required_seats.symmetric_difference_update((name,))
@@ -1178,6 +1201,9 @@ class CouncilPicker:
                     args.extend(("--min-votes", str(quorum["minimum_votes"])))
                     for name in quorum["required_seats"]:
                         args.extend(("--require-seat", name))
+                    for key, flag in zip(DIVERSITY_MINIMA, ("--min-serving-routes", "--min-model-identities"), strict=True):
+                        if key in quorum:
+                            args.extend((flag, str(quorum[key])))
             selectors = self.selected.roles if self.selected else self.roles
             if not self.selected:
                 for name, role_id in selectors.items():

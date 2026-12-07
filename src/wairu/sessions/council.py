@@ -40,6 +40,7 @@ from wairu.sessions.council_decision import (
     decision_stage,
     method_calls,
     method_rounds,
+    quorum_diversity,
     record_method_outcome,
     terminal_seal,
     validate_method_inputs,
@@ -2756,11 +2757,12 @@ def summarize_round(
     pooled = any(seat.pool_name for seat in seats)
     minimum = quorum["minimum_votes"] if quorum else len(seats) // 2 + 1
     required = quorum["required_seats"] if quorum else []
+    min_routes, min_models = quorum_diversity(quorum)
     for option in options:
         agreeing = [
             r for r in records if r["status"] == "voted" and r["ballot"]["choice"] == option
         ]
-        gate = voting_support(agreeing, minimum, required)
+        gate = voting_support(agreeing, minimum, required, quorum=quorum)
         support[option] = {
             "distinct_routes": gate["distinct_routes"],
             "distinct_model_identities": gate["distinct_model_identities"],
@@ -2772,7 +2774,7 @@ def summarize_round(
         if quorum:
             support[option].update(votes_short=max(0, minimum - votes[option]),
                                    missing_required_seats=gate["missing_required_seats"])
-        diverse = gate["distinct_routes"] >= 2 and gate["distinct_model_identities"] >= 2
+        diverse = gate["distinct_routes"] >= min_routes and gate["distinct_model_identities"] >= min_models
         if (pooled or quorum or any(VLLM_IDENTITY in row for row in agreeing)) and votes[option] >= minimum and not diverse:
             support[option]["diversity_shortfall"] = True
         if not gate["failed_checks"]:

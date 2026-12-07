@@ -2059,6 +2059,53 @@ def test_explicit_roster_quorum_pins_a_draft_and_recording(tmp_path, monkeypatch
     assert reopened.exit_code == 0 and json.loads(reopened.stdout) == memo
 
 
+def test_council_freezes_configured_diversity_across_owner_review(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "160")
+    profile = tmp_path / ".config" / "wairu" / "config.toml"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("[wairu.council]\nminimum_serving_routes=1\nminimum_model_identities=1\n")
+    specs = ["reader=p/a", "critic=p/b", "verifier=p/a"]
+    answers = {f"p:{model}#p": ("A", model, "same-build") for model in ("a", "b")}
+    flags = ["--record", "--max-rounds", "2", "--review-between-rounds"]
+    preview, provider = run_council(tmp_path, monkeypatch, specs, answers, *flags, "--preview-roster")
+    assert preview.exit_code == 0 and not provider.calls, preview.output
+    roster = json.loads(preview.stdout)["roster_preview"]
+    rules = {"minimum_votes": 2, "required_seats": [], "minimum_serving_routes": 1, "minimum_model_identities": 1}
+    assert roster["quorum"] == rules
+    run, provider = run_council(tmp_path, monkeypatch, specs, answers, *flags, "--expect-roster", roster["sha256"])
+    assert run.exit_code == 0 and len(provider.calls) == 3, run.output
+    paused = json.loads(run.stdout)
+    assert paused["status"] == "awaiting_owner" and paused["rounds"][0]["recommendation"] == "A"
+    identifier = paused["council_id"]
+    profile.write_text("[wairu.council]\nminimum_serving_routes=3\nminimum_model_identities=2\n")
+    cli = CliRunner()
+    resumed = cli.invoke(app, ["council", "review", identifier, "pass", "--seal", str(paused["boundary"]["seal_seq"]),
+                              "--revision", "1"])
+    assert resumed.exit_code == 0 and len(provider.calls) == 6, resumed.output
+    memo = json.loads(resumed.stdout)
+    assert memo["recommendation"] == "A" and [r["quorum"] for r in memo["rounds"]] == [rules, rules]
+    assert memo["support"]["A"]["distinct_model_identities"] == 1
+    assert json.loads(cli.invoke(app, ["council", "show", identifier]).stdout) == memo
+    sensitivity = json.loads(cli.invoke(app, ["council", "ballots", identifier, "--json"]).stdout)["recommendation_sensitivity"]
+    assert sensitivity["minimum_omitted_seats"] == 2 and sensitivity["minimum_model_identities"] == 1
+
+    stale, provider = run_council(tmp_path, monkeypatch, specs, answers, *flags, "--expect-roster", roster["sha256"])
+    assert stale.exit_code == 2 and "quorum changed" in stale.output and not provider.calls
+    strict, _ = run_council(tmp_path, monkeypatch, specs, answers, "--min-model-identities", "1")
+    assert strict.exit_code == 0, strict.output
+    checked = json.loads(strict.stdout)
+    assert checked["recommendation"] is None and checked["support"]["A"]["diversity_shortfall"]
+    public = cli.invoke(app, ["council", "memo", checked["council_id"], "--shareable", "--format", "json"])
+    policy = json.loads(public.stdout)["rounds"][0]["quorum"]
+    assert policy["minimum_serving_routes"] == 3 and policy["minimum_model_identities"] == 1
+    assert policy["choices"][0]["distinct_routes"] == 2 and policy["choices"][0]["diversity_shortfall"]
+    invalid, provider = run_council(tmp_path, monkeypatch, specs, answers, "--min-serving-routes", "4")
+    assert invalid.exit_code == 2 and "integer from 1 to 3" in invalid.output and not provider.calls
+
+
 @pytest.mark.parametrize("record", [False, True])
 def test_council_trace_discloses_only_host_metadata_and_optional_journal_cursors(tmp_path, monkeypatch, record):
     from wairu.sessions.journal import default_journal

@@ -1300,6 +1300,8 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
                 [(b"Quorum", b"Quorum\r"),
                  (b"Minimum votes", b"\r"),
                  (b"Back to quorum", b"\r" + down * 2 + b"\r" + down * 3 + b"\r"),
+                 (b"Use profile minimum", down + b"\r" + down * 4 + b"\r"),
+                 (b"model identities", down + b"\r" + down * 5 + b"\r"),
                  (b"Save roster as preset", b"Save roster\r"),
                  (b"this council preset", b"daily-review\r"),
                  (b"Saved council preset", b"Choose a preset\r"),
@@ -1334,7 +1336,8 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         [saved] = cli("council", "presets", "daily-review")
         assert memo["preset"] == saved
         assert saved["seats"] == ["reader=aa-kimi/moonshot-v1-8k", "critic=ab-deep/deepseek-chat"]
-        assert saved["quorum"] == memo["quorum"] == {"minimum_votes": 2, "required_seats": ["critic"]}
+        assert saved["quorum"] == memo["quorum"] == {"minimum_votes": 2, "required_seats": ["critic"],
+                                                     "minimum_serving_routes": 1, "minimum_model_identities": 1}
         pinned = f"daily-review@{saved['sha256']}"
         preview = cli("council", "run", "--preset", pinned, "--question", "Another decision?",
                       "--option", "A", "--option", "B", "--preview-roster")
@@ -1346,6 +1349,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         public = cli("council", "memo", row["id"], "--shareable", "--format", "json")
         quorum = public["rounds"][0]["quorum"]
         assert quorum["minimum_votes"] == 2 and quorum["required_seats"] == [2]
+        assert quorum["minimum_serving_routes"] == quorum["minimum_model_identities"] == 1
         assert [choice["missing_required_seats"] for choice in quorum["choices"]] == [[2], []]
         assert [choice["votes_short"] for choice in quorum["choices"]] == [1, 1]
         assert "critic" not in json.dumps(public) and len(calls) == 2

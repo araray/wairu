@@ -8,12 +8,33 @@ from wairu.config import load_default_config
 from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY
 
 MAX_COUNCIL_ROUNDS = load_default_config()["wairu"]["council"]["max_rounds"]
+# Saved quorums without these fields use the original voting rule.
+_LEGACY_DIVERSITY_MINIMUM = 2
+DIVERSITY_MINIMA = ("minimum_serving_routes", "minimum_model_identities")
+
+
+def configured_quorum_diversity(settings: dict) -> dict[str, int]:
+    result = {}
+    for key in DIVERSITY_MINIMA:
+        value = settings.get(key, _LEGACY_DIVERSITY_MINIMUM)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"[wairu.council] {key} must be a positive integer")
+        if value != _LEGACY_DIVERSITY_MINIMUM:
+            result[key] = value
+    return result
+
+
+def quorum_diversity(quorum: dict | None) -> tuple[int, int]:
+    quorum = quorum or {}
+    routes, models = DIVERSITY_MINIMA
+    return quorum.get(routes, _LEGACY_DIVERSITY_MINIMUM), quorum.get(models, _LEGACY_DIVERSITY_MINIMUM)
 
 
 def council_quorum(policy: dict, seats: list[str]) -> dict:
     """Validate a preset's quorum and freeze required seats in roster order."""
-    if not isinstance(policy, dict) or not policy or policy.keys() - {"minimum_votes", "required_seats"}:
-        raise ValueError("Council quorum accepts minimum_votes and required_seats")
+    fields = {"minimum_votes", "required_seats", *DIVERSITY_MINIMA}
+    if not isinstance(policy, dict) or not policy or policy.keys() - fields:
+        raise ValueError("Council quorum accepts " + ", ".join(sorted(fields)))
     majority = len(seats) // 2 + 1
     minimum = policy.get("minimum_votes", majority)
     if type(minimum) is not int or not majority <= minimum <= len(seats):
@@ -23,12 +44,21 @@ def council_quorum(policy: dict, seats: list[str]) -> dict:
         raise ValueError("Council quorum required_seats must name voting seats in the roster")
     if len(set(required)) != len(required):
         raise ValueError("Council quorum required_seats must be unique")
-    return {"minimum_votes": minimum, "required_seats": [seat for seat in seats if seat in required]}
+    diversity = {key: policy[key] for key in DIVERSITY_MINIMA if key in policy}
+    for key, value in diversity.items():
+        if type(value) is not int or not 1 <= value <= len(seats):
+            raise ValueError(f"Council quorum {key} must be an integer from 1 to {len(seats)}")
+    return {"minimum_votes": minimum, "required_seats": [seat for seat in seats if seat in required], **diversity}
 
 
 def format_quorum(quorum: dict) -> str:
     required = ", ".join(quorum["required_seats"])
-    return f"Quorum · {quorum['minimum_votes']} votes" + (f" · required {required}" if required else "")
+    label = f"Quorum · {quorum['minimum_votes']} votes" + (f" · required {required}" if required else "")
+    if any(key in quorum for key in DIVERSITY_MINIMA):
+        routes, models = quorum_diversity(quorum)
+        label += f" · {routes} serving {'route' if routes == 1 else 'routes'}"
+        label += f" · {models} model {'identity' if models == 1 else 'identities'}"
+    return label
 
 
 def sealed_quorum_evidence(decision, *, option_ids=None, seat_ids=None):
@@ -41,6 +71,7 @@ def sealed_quorum_evidence(decision, *, option_ids=None, seat_ids=None):
         "minimum_votes": len(records) // 2 + 1, "required_seats": [],
     }
     minimum, required = rules["minimum_votes"], rules["required_seats"]
+    min_routes, min_models = quorum_diversity(rules)
     choice_id = option_ids.__getitem__ if option_ids is not None else str
     seat_id = seat_ids.__getitem__ if seat_ids is not None else str
     support = decision.get("support", {})
@@ -57,15 +88,20 @@ def sealed_quorum_evidence(decision, *, option_ids=None, seat_ids=None):
         choices.append({
             "option": choice_id(option), "votes": votes, "votes_short": max(0, minimum - votes),
             "missing_required_seats": [seat_id(name) for name in required if name not in agreeing],
-            "diversity_shortfall": votes >= minimum and any(value < 2 for value in counts.values()),
+            "diversity_shortfall": votes >= minimum and (
+                counts.get("distinct_routes", min_routes) < min_routes
+                or counts.get("distinct_model_identities", min_models) < min_models
+            ),
             **counts,
         })
-    return {"minimum_votes": minimum, "required_seats": [seat_id(name) for name in required], "choices": choices}
+    return {"minimum_votes": minimum, "required_seats": [seat_id(name) for name in required], "choices": choices,
+            **{key: rules[key] for key in DIVERSITY_MINIMA if key in rules}}
 
 
 def quorum_explanation(quorum, *, option_label=str, seat_label=str):
     """Format only the binding quorum conditions for supported choices."""
     lines = [format_quorum({**quorum, "required_seats": [seat_label(seat) for seat in quorum["required_seats"]]})]
+    min_routes, min_models = quorum_diversity(quorum)
     for choice in quorum["choices"]:
         if not choice["votes"]:
             continue
@@ -75,11 +111,11 @@ def quorum_explanation(quorum, *, option_label=str, seat_label=str):
         if missing := choice["missing_required_seats"]:
             reasons.append("missing support from " + ", ".join(seat_label(seat) for seat in missing))
         if choice["diversity_shortfall"]:
-            if choice.get("distinct_model_identities", 2) < 2:
+            if choice.get("distinct_model_identities", min_models) < min_models:
                 count = choice["distinct_model_identities"]
-                reasons.append(f"{count} distinct model {'identity' if count == 1 else 'identities'} · need 2")
+                reasons.append(f"{count} distinct model {'identity' if count == 1 else 'identities'} · need {min_models}")
             else:
-                reasons.append("fewer than 2 distinct serving routes")
+                reasons.append(f"fewer than {min_routes} distinct serving routes")
         if reasons:
             lines.append(" · ".join([option_label(choice["option"]), *reasons]))
     return lines
@@ -125,17 +161,18 @@ def model_identity(record: dict) -> tuple[str, str] | None:
     return adapter, record.get("reported_model") or model
 
 
-def voting_support(agreeing: list[dict], minimum: int, required: list[str]) -> dict:
+def voting_support(agreeing: list[dict], minimum: int, required: list[str], *, quorum: dict | None = None) -> dict:
     """Evaluate the ordinary voting rules with a fixed roster quorum."""
     seats = {row["seat"] for row in agreeing}
     routes = len({row["resolved"] for row in agreeing})
     models = len({identity for row in agreeing if (identity := model_identity(row)) is not None})
     missing = [seat for seat in required if seat not in seats]
+    min_routes, min_models = quorum_diversity(quorum)
     checks = {
         "minimum_votes": len(agreeing) >= minimum,
         "required_seats": not missing,
-        "serving_routes": routes >= 2,
-        "model_diversity": models >= 2,
+        "serving_routes": routes >= min_routes,
+        "model_diversity": models >= min_models,
     }
     return {
         "votes": len(agreeing), "distinct_routes": routes, "distinct_model_identities": models,
@@ -158,7 +195,7 @@ def sealed_recommendation_sensitivity(decision: dict, *, seat_ids: dict) -> dict
     policy = decision.get("quorum", {})
     minimum = policy.get("minimum_votes", len(records) // 2 + 1)
     required = policy.get("required_seats", [])
-    baseline = voting_support(agreeing, minimum, required)
+    baseline = voting_support(agreeing, minimum, required, quorum=policy)
     sealed = decision.get("support", {}).get(choice, {})
     counts = ("distinct_routes", "distinct_model_identities")
     if baseline["failed_checks"] or any(sealed.get(key) != baseline[key] for key in counts):
@@ -170,18 +207,21 @@ def sealed_recommendation_sensitivity(decision: dict, *, seat_ids: dict) -> dict
             by_model.setdefault(identity, []).append(row["seat"])
 
     def omit(seats: list[str]) -> dict:
-        support = voting_support([row for row in agreeing if row["seat"] not in seats], minimum, required)
+        support = voting_support([row for row in agreeing if row["seat"] not in seats], minimum, required, quorum=policy)
         support["missing_required_seats"] = [seat_ids[seat] for seat in support["missing_required_seats"]]
         return {"omitted_seats": [seat_ids[seat] for seat in seats], **support}
 
     count = len(agreeing)
-    # To erase diversity, retain just the largest group and omit all other supporters.
+    # To drop below a diversity floor, retain its largest permitted groups.
+    min_routes, min_models = quorum_diversity(policy)
     route_sizes = Counter(row["resolved"] for row in agreeing)
-    smallest_loss = min(count - minimum + 1,
-                        count - max(route_sizes.values()),
-                        sum(map(len, by_model.values())) - max(map(len, by_model.values())))
+    model_sizes = sorted(map(len, by_model.values()), reverse=True)
+    retained_routes = sum(size for _, size in route_sizes.most_common(min_routes - 1))
+    retained_models = sum(model_sizes[:min_models - 1])
+    smallest_loss = min(count - minimum + 1, count - retained_routes, sum(model_sizes) - retained_models)
     return {
         "status": "available", "minimum_votes": minimum,
+        **{key: policy[key] for key in DIVERSITY_MINIMA if key in policy},
         "minimum_omitted_seats": 1 if required else smallest_loss,
         "seat_omissions": [omit([row["seat"]]) for row in agreeing],
         "model_omissions": [omit(seats) for seats in by_model.values()],
@@ -193,6 +233,7 @@ def sensitivity_explanation(report: dict, *, seat_label=str) -> list[str]:
     if report["status"] == "unavailable":
         return ["Recommendation sensitivity unavailable for this seal."]
     minimum = report["minimum_votes"]
+    min_routes, min_models = quorum_diversity(report)
     loss = report["minimum_omitted_seats"]
     seats = "seat" if loss == 1 else "seats"
     lines = [f"Recommendation sensitivity · At least {loss} supporting {seats} would have to be absent "
@@ -212,9 +253,9 @@ def sensitivity_explanation(report: dict, *, seat_label=str) -> list[str]:
             if "required_seats" in failed:
                 reasons.append("missing required support from " + ", ".join(map(seat_label, row["missing_required_seats"])))
             if "serving_routes" in failed:
-                reasons.append("fewer than 2 serving routes")
+                reasons.append(f"fewer than {min_routes} serving routes")
             if "model_diversity" in failed:
-                reasons.append("fewer than 2 model identities")
+                reasons.append(f"fewer than {min_models} model identities")
             subject = f"Without {names}" if group == "seat" else f"Without the model serving {names}"
             lines.append(" · ".join([subject, *reasons]))
     return lines
