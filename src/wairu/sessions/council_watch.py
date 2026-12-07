@@ -8,7 +8,7 @@ from time import sleep
 
 from wairu.host.job_access import plain_output
 from wairu.sessions.council_decision import active_seats, quorum_diversity, terminal_seal, voting_support
-from wairu.sessions.council_memo import COMPLETION_ISSUES
+from wairu.sessions.council_memo import COMPLETION_ISSUES, context_rejection_lines
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
@@ -83,6 +83,8 @@ def _participant_activity(entries, providers, times, number, revision, active):
             row["attempt"] = entry["attempt"]
         row.update({key: entry[key] for key in ("outcome", "finish_reason", "completion_issue", "citation_offsets_corrected")
                     if key in entry})
+        if rejection := entry.get("preflight_context_rejection"):
+            row["context_rejection"] = rejection
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
             row.update(provider_activity_fields(summary))
@@ -301,4 +303,5 @@ def format_council_watch(snapshot):
         if corrections := row.get("citation_offsets_corrected"):
             details.append(f"Citation offsets corrected · {corrections}")
         lines.append(" · ".join(details))
+        lines.extend(f"  {line}" for line in context_rejection_lines(row.get("context_rejection")))
     return plain_output("\n".join(lines))

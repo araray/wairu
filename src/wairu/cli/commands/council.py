@@ -45,8 +45,8 @@ from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_findings import checked_finding_grants, checked_quotation_rows, has_checked_grants
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import (
-    COMPLETION_ISSUES, format_citation_offset_corrections, format_citation_rejection,
-    format_council_discussion, format_council_memo, read_council_memo,
+    COMPLETION_ISSUES, context_rejection_lines, format_citation_offset_corrections, format_citation_rejection,
+    format_council_discussion, format_council_memo, read_council_memo, recorded_context_rejection,
 )
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
@@ -2514,14 +2514,7 @@ def format_evidence_requests(rows: list[dict]) -> str:
 
 
 def _serving_route_lines(record: dict) -> list[str]:
-    lines = []
-    if context := record.get("context_rejection"):
-        if "required_input_tokens" in context:
-            detail = (f"{context['required_input_tokens']:,} required input tokens · "
-                      f"{context['input_token_allowance']:,} input allowance")
-        else:
-            detail = f"{context['reported_tokens']:,} reported tokens"
-        lines.append(f"  Context preflight · {detail} · {context['context_window']:,} window · generation skipped")
+    lines = [f"  {line}" for line in context_rejection_lines(recorded_context_rejection(record))]
     if not (resolved := record.get("resolved")):
         return lines
     label = "Original serving route" if record.get("carried_from") else "Served by"

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from wairu.sessions.council_memo import COMPLETION_ISSUES, recorded_citation_offset_corrections
+from wairu.sessions.council_memo import (
+    COMPLETION_ISSUES,
+    recorded_citation_offset_corrections,
+    recorded_context_rejection,
+)
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import valid_provider_summary
 from wairu.sessions.trace import _COUNCIL_KINDS, _COUNCIL_STATUSES
@@ -153,6 +157,8 @@ class CouncilTimeline:
             entry["start_sequence"] = start
             self.entries[start]["return_sequence"] = sequence
         if phase == "returned":
+            if rejection := recorded_context_rejection(record):
+                entry["preflight_context_rejection"] = rejection
             if valid_provider_summary(diagnostics := record.get("provider_diagnostics")):
                 entry["provider_diagnostics"] = diagnostics
             if (finish := record.get("finish_reason")) in ("stop", "length"):

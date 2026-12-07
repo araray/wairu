@@ -30,6 +30,70 @@ _SEAT_STATES = {
 }
 _CITATION_FIELDS = {"rationale", "strongest_objection", "verification"}
 _VOTE_TEXT = ("rationale", "strongest_objection", "verification")
+_WINDOW_SOURCES = {
+    "provider_catalog": "provider model catalog",
+    "provider_cache": "cached provider window",
+    "configured_fallback": "configured fallback",
+    "model_card": "model card",
+    "default_fallback": "adapter default fallback",
+    "adapter_limit": "adapter limit",
+    "guarded_input": "admitted input limit",
+    "provider_tokenizer": "serving tokenizer",
+}
+_WINDOW_DISCOVERY = {
+    "advertised": "catalog supplied the window",
+    "unavailable": "model discovery failed",
+    "missing_model": "catalog omitted the model",
+    "missing_window": "catalog omitted the window",
+    "not_requested": "model discovery skipped",
+}
+
+
+def recorded_context_rejection(record):
+    """Project the known preflight fields without carrying provider error text."""
+    context = record.get("context_rejection")
+    if not isinstance(context, dict):
+        return None
+    window = context.get("context_window")
+    if type(window) is not int or window <= 0:
+        return None
+    required, allowed = context.get("required_input_tokens"), context.get("input_token_allowance")
+    reported = context.get("reported_tokens")
+    result = {"context_window": window}
+    if type(required) is int and type(allowed) is int and required > allowed >= 0:
+        result.update(required_input_tokens=required, input_token_allowance=allowed)
+    elif type(reported) is int and reported > 0:
+        result["reported_tokens"] = reported
+    else:
+        return None
+    if isinstance(evidence := context.get("window_evidence"), dict):
+        source, discovery = evidence.get("source"), evidence.get("discovery")
+        if (type(evidence.get("tokens")) is int and evidence["tokens"] == window
+                and isinstance(source, str) and source in _WINDOW_SOURCES
+                and isinstance(discovery, str) and discovery in _WINDOW_DISCOVERY):
+            result["window_evidence"] = {"tokens": window, "source": source, "discovery": discovery}
+    return result
+
+
+def context_rejection_lines(context):
+    if not context:
+        return []
+    if "required_input_tokens" in context:
+        detail = (f"{context['required_input_tokens']:,} required input tokens · "
+                  f"{context['input_token_allowance']:,} input allowance")
+    else:
+        detail = f"{context['reported_tokens']:,} measured input tokens"
+    lines = [f"Context preflight · {detail} · {context['context_window']:,} window · generation skipped"]
+    if evidence := context.get("window_evidence"):
+        source, discovery = evidence["source"], evidence["discovery"]
+        lines.append(f"Window source · {_WINDOW_SOURCES[source]} · {_WINDOW_DISCOVERY[discovery]}")
+        if discovery == "unavailable" and source != "provider_tokenizer":
+            lines.append("Check provider model discovery or narrow the brief. Configure a fallback using a verified deployment limit.")
+        elif source == "default_fallback":
+            lines.append("Verify the deployment window before configuring a larger fallback.")
+    return lines
+
+
 COMPLETION_ISSUES = {
     "output_limit": "Provider reported a token limit before returning a valid reply",
     "empty_response": "Provider returned no response text",
@@ -439,6 +503,8 @@ def _project_ballot_rounds(rounds, seals, options, *, shareable):
             if sensitivity := sealed_recommendation_sensitivity(decision, seat_ids=seats):
                 summary["recommendation_sensitivity"] = sensitivity
             facilitator = decision.get("facilitation") or {}
+            if rejection := recorded_context_rejection(facilitator):
+                summary["facilitator_context_rejection"] = rejection
             if failure := _provider_failure(facilitator):
                 summary["facilitator_failure"] = failure
             if (issue := facilitator.get("completion_issue")) in COMPLETION_ISSUES:
@@ -514,6 +580,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
         vote["carried_from_round"] = carried["round"]
     if not shareable:
         vote["label"] = name
+        if rejection := recorded_context_rejection(row):
+            vote["context_rejection"] = rejection
         if failure := _provider_failure(row):
             vote["provider_failure"] = failure
         if (issue := row.get("completion_issue")) in COMPLETION_ISSUES:
@@ -650,6 +718,8 @@ def format_council_memo(report: dict) -> str:
             lines.append("")
         if failure := decision.get("facilitator_failure"):
             lines.extend((f"**Facilitator** {format_provider_failure(failure)}", ""))
+        lines.extend(f"**Facilitator** {line}"
+                     for line in context_rejection_lines(decision.get("facilitator_context_rejection")))
         if message := COMPLETION_ISSUES.get(decision.get("facilitator_completion_issue")):
             lines.extend((f"**Facilitator** {message}", ""))
         for vote in decision["seats"]:
@@ -673,6 +743,7 @@ def format_council_memo(report: dict) -> str:
                 lines.append(f"  - **Model identity** {basis}")
             if failure := vote.get("provider_failure"):
                 lines.append(f"  - {format_provider_failure(failure)}")
+            lines.extend(f"  - {line}" for line in context_rejection_lines(vote.get("context_rejection")))
             if message := COMPLETION_ISSUES.get(vote.get("completion_issue")):
                 lines.append(f"  - {message}")
             if message := format_citation_rejection(vote):

@@ -1,0 +1,144 @@
+"""Exercise recorded Council context refusals through a loopback vLLM route."""
+
+import inspect
+import json
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+
+@pytest.mark.parametrize(
+    ("mode", "source", "discovery", "window"),
+    [
+        ("unavailable", "default_fallback", "unavailable", 4096),
+        ("missing_window", "default_fallback", "missing_window", 4096),
+        ("configured", "configured_fallback", "unavailable", 4096),
+        ("catalog", "provider_catalog", "advertised", 4096),
+        ("tokenizer", "provider_tokenizer", "advertised", 4096),
+        ("wide", "configured_fallback", "unavailable", 16384),
+    ],
+)
+def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mode, source, discovery, window):
+    pytest.importorskip("openai")
+    from llmcore import LLMCore
+
+    if "include_window_evidence" not in inspect.signature(LLMCore.preview_context_for_chat).parameters:
+        pytest.skip("requires llmcore context window evidence")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    model = "council-window-fixture"
+    question = "Review the evidence." + " independent evidence item" * 2100
+    requests = []
+    response_text = json.dumps({
+        "choice": "A", "rationale": "Evidence supports A.",
+        "strongest_objection": "Check the other option.", "verification": "Inspect the supplied evidence.",
+    })
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def respond(self, code, data):
+            encoded = data.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self):
+            requests.append((self.path, None))
+            if mode in {"unavailable", "configured", "wide"}:
+                self.respond(503, '{"error":{"message":"private upstream detail"}}')
+                return
+            card = {"id": model}
+            if mode != "missing_window":
+                card["max_model_len"] = 16384 if mode == "tokenizer" else window
+            self.respond(200, json.dumps({"object": "list", "data": [card]}))
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
+            if self.path == "/tokenize":
+                self.respond(200, '{"count":6300,"max_model_len":4096}')
+            elif self.path == "/v1/chat/completions":
+                _, output = fixture.completion(body, response_text)
+                self.respond(200, output)
+            else:
+                self.respond(404, "{}")
+
+    env = fixture.isolated_environment(tmp_path)
+    if cache := os.environ.get("TIKTOKEN_CACHE_DIR"):
+        env["TIKTOKEN_CACHE_DIR"] = cache
+    command = Path(sys.executable).with_name("wairu")
+    assert command.is_file(), "run with the environment that installs Wairu"
+    profile = tmp_path / "wairu.toml"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        settings = f"fallback_context_length={window}\n" if mode in {"configured", "wide"} else ""
+        tokenizer = "true" if mode == "tokenizer" else "false"
+        profile.write_text(
+            '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
+            f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
+            f'default_model="{model}"\ntransport="httpx"\nrendered_chat_tokenizer={tokenizer}\n'
+            f'{settings}[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+
+        def cli(*args, status=0):
+            flags = ["--config", str(profile), "council", *args]
+            code, expired, stdout, stderr = fixture.invoke(command, flags, env, tmp_path, 45)
+            assert not expired and code == status, {
+                "expired": expired, "status": code, "output_tail": (stdout + stderr)[-5000:].decode(errors="replace"),
+            }
+            return stdout.decode()
+
+        try:
+            run = json.loads(cli(
+                "run", "--question", question, "--option", "A", "--option", "B",
+                "--seat", f"first=serving:{model}", "--seat", f"second=serving:{model}",
+                "--context-preflight", "--max-output-tokens", "128", "--record", status=0 if mode == "wide" else 1,
+            ))
+        finally:
+            server.shutdown()
+            thread.join()
+
+    observed = [path for path, _ in requests]
+    assert "/v1/models" in observed
+    expected = {"tokens": window, "source": source, "discovery": discovery}
+    if mode == "wide":
+        dispatched = [body for path, body in requests if path == "/v1/chat/completions"]
+        assert len(dispatched) == 2
+        assert all(question in next(row["content"] for row in body["messages"] if row["role"] == "user")
+                   for body in dispatched)
+        assert all(row["status"] == "voted" and row["request_context"]["window_evidence"] == expected
+                   for row in run["seats"])
+        return
+
+    assert "/v1/chat/completions" not in observed
+    assert observed.count("/tokenize") == (2 if mode == "tokenizer" else 0)
+    councils = [row["context_rejection"] for row in run["seats"]]
+    assert len(councils) == 2
+    for row, context in zip(run["seats"], councils, strict=True):
+        assert row["status"] == "failed"
+        assert context["window_evidence"] == expected
+        assert row.get("provider_diagnostics", {}).get("observed_routes", 0) == 0
+        if mode == "tokenizer":
+            assert context["reported_tokens"] == 6300
+        else:
+            assert context["required_input_tokens"] > context["input_token_allowance"] == window - 1
+    council_id = run["council_id"]
+    reopened = json.loads(cli("show", council_id))
+    assert [row["context_rejection"] for row in reopened["seats"]] == councils
+    watch = json.loads(cli("watch", council_id, "--once", "--json"))
+    assert [row["context_rejection"] for row in watch["seats"]] == councils
+    memo = cli("memo", council_id)
+    assert memo.count("generation skipped") == 2 and "private upstream detail" not in memo
+    assert ("model discovery failed" in memo) == (discovery == "unavailable")
+    assert "Window source" not in cli("memo", council_id, "--shareable")

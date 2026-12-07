@@ -465,15 +465,21 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     instance = seat.instance or seat.provider
     # Measure intact instructions with only the minimum generation space.
     # Use the same discoverable model window as dispatch, even on a cold route.
+    preview_options = {"response_token_reserve": 1} if reserve_output else {}
+    if "include_window_evidence" in preview_parameters:
+        preview_options["include_window_evidence"] = True
     prepared = await preview(brief, provider_name=instance, model_name=seat.model,
                              system_message=system, local_only=not reserve_output, enable_rag=False,
-                             **({"response_token_reserve": 1} if reserve_output else {}))
+                             **preview_options)
     messages = [Message.model_validate(row) for row in prepared["prepared_messages"]]
     if ((system and not any(m.role == Role.SYSTEM and m.content == system for m in messages))
             or not any(m.role == Role.USER and m.content == brief for m in messages)):
         raise ContextLengthError(seat.model, message="Council preparation altered required instructions or evidence.")
-    evidence = {"basis": "local_estimate", "input_tokens": prepared["final_token_count"],
-                "context_window": prepared["max_tokens_for_model"]}
+    local_evidence = {"basis": "local_estimate", "input_tokens": prepared["final_token_count"],
+                      "context_window": prepared["max_tokens_for_model"]}
+    if selection := prepared.get("context_window_evidence"):
+        local_evidence["window_evidence"] = selection
+    evidence = local_evidence
     margin = prepared.get("safety_margin_tokens") or 0
     local_remaining = evidence["context_window"] - evidence["input_tokens"] - margin
     get_provider = getattr(llm, "get_provider", None)
@@ -493,18 +499,27 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
                 exact = None
             if exact is not None:
                 evidence = {"basis": "provider_tokenizer", "input_tokens": exact.input_tokens,
-                            "context_window": exact.context_window}
+                            "context_window": exact.context_window, "window_evidence": {
+                                "tokens": exact.context_window, "source": "provider_tokenizer",
+                                "discovery": (selection or {}).get("discovery", "not_requested"),
+                            }}
     window = evidence["context_window"]
     input_tokens = evidence["input_tokens"]
     remaining = window - input_tokens - margin
-    if reserve_output:
+    limiting = evidence
+    if reserve_output and local_remaining < remaining:
         # The request must also fit llmcore's mandatory-context packing.
-        remaining = min(remaining, local_remaining)
+        remaining = local_remaining
+        limiting = local_evidence
     if remaining < 1:
-        raise ContextLengthError(seat.model, limit=window, actual=input_tokens)
+        error = ContextLengthError(seat.model, limit=limiting["context_window"], actual=limiting["input_tokens"])
+        error.council_window_evidence = limiting.get("window_evidence")
+        raise error
     generation = _fit_generation(generation, remaining)
     if reserve_output:
         evidence["response_token_reserve"] = generation["max_output_tokens"]
+        if limiting is not evidence:
+            evidence["packing_input"] = local_evidence | {"output_allowance": local_remaining}
     return generation, evidence
 
 
@@ -998,6 +1013,13 @@ async def _ask(
                             record["context_rejection"] = {
                                 "context_window": exc.limit, "reported_tokens": exc.actual,
                             }
+                        if (rejection := record.get("context_rejection")) is not None:
+                            window = getattr(exc, "context_window_evidence", None)
+                            window_record = window.to_record() if window is not None else getattr(
+                                exc, "council_window_evidence", None,
+                            )
+                            if window_record and window_record["tokens"] == exc.limit:
+                                rejection["window_evidence"] = window_record
                         raise
                     if context is not None:
                         record["request_context"] = context
@@ -1067,7 +1089,8 @@ async def _ask(
                     _record_provider_failure(record, exc, observed_failure=False, timeout_scope="route_queue")
                 status = "schedule_release_failed" if exc.during_release else "schedule_denied"
                 return {**record, "status": status}
-        _record_provider_failure(record, exc, observed_failure=True)
+        if not record.get("context_rejection", {}).get("window_evidence"):
+            _record_provider_failure(record, exc, observed_failure=True)
         if guard and await guard.has_unconfirmed():
             return {**record, "status": "budget_unconfirmed", "error_type": type(exc).__name__}
         return {**record, "status": "failed", "error_type": type(exc).__name__}
