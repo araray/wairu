@@ -45,14 +45,23 @@ _BLOCKERS = {
 
 def _worker_action(roster, member):
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
-    if roster.get("submission") == "operator" and settled_missing_edit(member):
+    result = member.get("result") or {}
+    seal = result.get("failed_draft")
+    incomplete = result.get("incomplete_draft")
+    missing = settled_missing_edit(member)
+    if roster.get("submission") == "operator" and (missing or seal or incomplete):
         from wairu.sessions.swarm_follow_up import can_follow_review
 
         if member.get("agent_id") and can_follow_review(member, allow_failed_draft=True):
-            seal = (member.get("result") or {}).get("failed_draft")
+            if missing:
+                reason = "The worker settled without the required edit. Give its saved conversation a new instruction."
+            elif seal:
+                reason = "The draft check failed. Follow the saved writer and recheck its next edit."
+            else:
+                reason = "The check passed on an incomplete draft. Follow the saved writer to finish the assignment."
             return {**row, "action": "follow", "worker_id": member["agent_id"],
                     **({"verification_run": seal["failure"]["run"]} if seal else {}),
-                    "reason": "The worker settled without the required edit. Give its saved conversation a new instruction."}
+                    "reason": reason}
     if not retry_candidate(member):
         if member.get("continued_as"):
             reason = "The reviewer continued in another batch."

@@ -1344,6 +1344,10 @@ main()
         if limit == 1:
             seal = member["result"]["failed_draft"]
             assert member["state"] == "failed" and seal["failure"]["run"] == script.failed["run"]
+            [choice] = run("swarm", "recovery", started["batch_id"])["choices"]
+            recovery_command = (f"wairu swarm follow {member['agent_id']} <instruction> --require-edit"
+                                f" --verification {script.failed['run']} --recheck")
+            assert choice["command"] == recovery_command and len(script.requests) == 3
             journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
             roster = read_swarm(journal, str(origin), started["batch_id"], include_result_sequences=True)
             ref = worker_result_ref(started["batch_id"], 1, roster["members"][0])
@@ -1360,8 +1364,7 @@ main()
                 assert "required an edit" in result["error"] and result["worktree_writes"] == 0
                 assert "worktree_checkpoint" not in result
                 [choice] = run("swarm", "recovery", stalled["batch_id"])["choices"]
-                assert choice["command"] == (f"wairu swarm follow {member['agent_id']} <instruction> --require-edit"
-                                              f" --verification {script.failed['run']} --recheck")
+                assert choice["command"] == recovery_command
             roster = read_swarm(journal, str(origin), stalled["batch_id"], include_result_sequences=True)
             ref = worker_result_ref(stalled["batch_id"], 1, roster["members"][0])
             _, [(selected, _)] = writer_failure_choices(journal, str(origin), ref)
@@ -1376,6 +1379,9 @@ main()
             result = member["result"]
             seal = result["incomplete_draft"]
             assert member["state"] == "failed" and seal["verification"]["run"] == script.passing["run"]
+            [choice] = run("swarm", "recovery", started["batch_id"])["choices"]
+            assert choice["command"] == f"wairu swarm follow {member['agent_id']} <instruction> --require-edit"
+            assert len(script.requests) == 3
             assert not {"worktree_checkpoint", "verified_draft", "failed_draft"}.intersection(result)
             assert "Follow the incomplete draft directly" in run(
                 "swarm", "follow", member["agent_id"], "Continue the draft",
