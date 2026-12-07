@@ -121,6 +121,22 @@ observations and expected outcomes remain in context. Set it to `false`
 to retain the full prompt projection for a new run. `swarm status BATCH`
 shows the recorded settings for each Darwin writer under `engine_policy`.
 
+With `compact_observation_actions=true`, the compact history can keep
+the rendered action details separately when the structured arguments
+were clipped. It suppresses a duplicate tool-result excerpt only when
+it can verify that both views match the original operation. Set it to
+`false` to keep the earlier compact projection.
+
+`revision_context_paths` defaults to six and `revision_context_ranges`
+defaults to two per path. The briefing keeps the latest observed file
+revisions, applicable named draft check, and bounded range addresses
+outside the rolling text history. Each address links to the saved
+result and identifies the exact read. Set the path limit to zero to
+omit the briefing. Customize its wording through the Grimoire system
+spell `wairu/subagents/revision_context`. Each roster pins the limits
+and the rendered instructions. `swarm timeline` reports the files,
+ranges and draft check included in each request.
+
 The optional `[wairu.swarm_darwin.history_limits]` table sets
 `iterations` and `excerpt_chars` for the recent history projected into
 decisions, and `finalize_iterations` and `finalize_excerpt_chars` for

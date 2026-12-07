@@ -14,6 +14,7 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
+from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
 from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
@@ -33,22 +34,32 @@ _CONTEXT_COUNTS = frozenset({
     "system_bytes", "user_bytes", "prior_message_bytes", "prior_messages", "tool_schema_bytes", "tool_count",
 })
 _HISTORY_LIMITS = frozenset({"iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars"})
-_DESCRIPTOR_OPTIONS = ("reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs")
+_DESCRIPTOR_OPTIONS = (
+    "reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs",
+    "compact_observation_actions",
+)
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
 _EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
+_REVISION_CONTEXT_SPELL = "wairu/subagents/revision_context"
 DRAFT_CHECK_FEEDBACK = "native_v1"
+
+
+def _valid_guidance(guidance):
+    return (
+        isinstance(guidance, dict)
+        and set(guidance) == {"spell", "layer", "source_revision", "text"}
+        and all(isinstance(guidance[key], str) and guidance[key].strip() for key in ("spell", "text"))
+        and all(guidance[key] is None or isinstance(guidance[key], str) for key in ("layer", "source_revision"))
+    )
 
 
 def _valid_edit_evidence(policy):
     return (
         isinstance(policy, dict) and set(policy) == {"max_paths", "guidance"}
         and type(policy["max_paths"]) is int and policy["max_paths"] > 0
-        and isinstance(guidance := policy["guidance"], dict)
-        and set(guidance) == {"spell", "layer", "source_revision", "text"}
-        and all(isinstance(guidance[key], str) and guidance[key].strip() for key in ("spell", "text"))
-        and all(guidance[key] is None or isinstance(guidance[key], str) for key in ("layer", "source_revision"))
+        and _valid_guidance(policy["guidance"])
     )
 
 
@@ -59,8 +70,18 @@ def _valid_history_limits(limits):
     )
 
 
+def _valid_revision_context(policy):
+    return (
+        isinstance(policy, dict) and policy.keys() - {"guidance"} == {"max_paths", "max_ranges"}
+        and all(type(policy[key]) is int and policy[key] > 0 for key in ("max_paths", "max_ranges"))
+        and ("guidance" not in policy or _valid_guidance(policy["guidance"]))
+    )
+
+
 def read_darwin_binding(binding):
-    if not isinstance(binding, dict) or set(binding) - {"post_edit_evidence", "draft_check_feedback"} != set(_ENGINE_ARGS):
+    if not isinstance(binding, dict) or set(binding) - {
+        "post_edit_evidence", "draft_check_feedback", "revision_context",
+    } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
     batch_limit = descriptor.get("native_calls_per_reply") if isinstance(descriptor, dict) else None
@@ -73,12 +94,16 @@ def read_darwin_binding(binding):
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
         or ("compact_context" in descriptor and descriptor["compact_context"] is not True)
+        or ("compact_observation_actions" in descriptor and (
+            descriptor["compact_observation_actions"] is not True or descriptor.get("compact_context") is not True
+        ))
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
         ))
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
         or ("post_edit_evidence" in binding and not _valid_edit_evidence(binding["post_edit_evidence"]))
+        or ("revision_context" in binding and not _valid_revision_context(binding["revision_context"]))
         or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
@@ -107,6 +132,11 @@ def admit_darwin_binding(client, config, runtime=None):
             raise ValueError(f"Set wairu.swarm_darwin.{setting} to true or false")
         if value:
             policy[setting] = True
+    compact_actions = config.get("compact_observation_actions", False)
+    if type(compact_actions) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.compact_observation_actions to true or false")
+    if compact_actions and policy.get("compact_context"):
+        policy["compact_observation_actions"] = True
     batch_limit = config.get("max_calls_per_reply", 1)
     if type(batch_limit) is not int or batch_limit < 1:
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
@@ -125,16 +155,27 @@ def admit_darwin_binding(client, config, runtime=None):
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
+    revision_paths = config.get("revision_context_paths", 0)
+    revision_ranges = config.get("revision_context_ranges", 2)
+    if type(revision_paths) is not int or revision_paths < 0 or type(revision_ranges) is not int or revision_ranges < 1:
+        raise ValueError("Set revision_context_paths to a nonnegative integer and revision_context_ranges to a positive integer")
     try:
         descriptor = describe("darwin", replayable=True, **policy)
     except TypeError as exc:
         raise ValueError("The installed llmcore cannot bind this Darwin worker policy") from exc
     evidence = {}
-    if evidence_paths:
+    if evidence_paths or revision_paths:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
-        guidance = (runtime or bundled_runtime()).capture_spell(_EDIT_EVIDENCE_SPELL, system=True)
-        evidence["post_edit_evidence"] = {"max_paths": evidence_paths, "guidance": guidance}
+        runtime = runtime or bundled_runtime()
+        if evidence_paths:
+            guidance = runtime.capture_spell(_EDIT_EVIDENCE_SPELL, system=True)
+            evidence["post_edit_evidence"] = {"max_paths": evidence_paths, "guidance": guidance}
+        if revision_paths:
+            guidance = runtime.capture_spell(_REVISION_CONTEXT_SPELL, system=True)
+            evidence["revision_context"] = {
+                "max_paths": revision_paths, "max_ranges": revision_ranges, "guidance": guidance,
+            }
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
@@ -167,13 +208,16 @@ def phase_identity(request):
     }
 
 
-def _phase_input(request, evidence, binding):
+def _phase_input(request, evidence, revisions, binding):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
         from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
 
         raise AdviceModelRefused("engine_prompt_unsupported")
     prompt = messages.pop().content
+    if revisions:
+        sources = {key: value for key, value in revisions.items() if key != "content_sha256"}
+        prompt += "\n\n" + render_revision_context(sources, binding["revision_context"])
     system = "\n\n".join(message.content for message in messages if message.role == "system")
     if evidence:
         guidance = binding["post_edit_evidence"]["guidance"]["text"]
@@ -323,10 +367,13 @@ def project_phase(receipts, kind, body, sequence=None):
         evidence = post_edit_evidence(
             receipts, step, identity["operation"], binding.get("post_edit_evidence"),
         )
+        revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
         if (
             ("darwin_edit_evidence" in body) != (evidence is not None)
             or (evidence is not None and contract_digest(body["darwin_edit_evidence"]) != contract_digest(evidence))
             or ("darwin_context" in body and not valid_darwin_context(body["darwin_context"], identity["operation"]))
+            or ("darwin_revision_context" in body) != (revisions is not None)
+            or (revisions is not None and contract_digest(body["darwin_revision_context"]) != contract_digest(revisions))
         ):
             raise ValueError("Darwin phase context or evidence is invalid")
         if sequence is not None:
@@ -355,7 +402,7 @@ def project_phase(receipts, kind, body, sequence=None):
     if (
         receipts.inflight != step or not prior or identity != prior["darwin_input"]
         or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
-        or "darwin_edit_evidence" in body or "darwin_context" in body
+        or "darwin_edit_evidence" in body or "darwin_context" in body or "darwin_revision_context" in body
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
         or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
@@ -603,13 +650,17 @@ async def run_darwin_worker(dispatcher, receipts):
             evidence = post_edit_evidence(
                 receipts, step, request.operation, binding.get("post_edit_evidence"),
             )
-            phase_input = _phase_input(request, evidence, binding)
+            revisions = await asyncio.to_thread(
+                revision_context, receipts, step, request.operation, binding.get("revision_context"),
+            )
+            phase_input = _phase_input(request, evidence, revisions, binding)
             repair_of = getattr(request, "repair_of", None)
             await receipts.add(
                 "attempt.started", str(step), step=step, darwin_input=identity, completion=completion,
                 darwin_context=_phase_context(phase_input, request.tools),
                 **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
                 **({"darwin_edit_evidence": evidence} if evidence else {}),
+                **({"darwin_revision_context": revisions} if revisions else {}),
             )
             attempt = receipts.provider_attempt
         try:

@@ -750,10 +750,14 @@ def read_swarm(
                 descriptor = engine["descriptor"]
                 member["engine"] = "darwin"
                 member["engine_policy"] = {
-                    **{key: value for key, value in engine.items() if key not in {"descriptor", "post_edit_evidence"}},
+                    **{key: value for key, value in engine.items()
+                       if key not in {"descriptor", "post_edit_evidence", "revision_context"}},
                     "reflection_mode": descriptor.get("reflection_mode", "on_action"),
                     "require_final_answer": descriptor.get("require_final_answer", False),
                     "compact_context": descriptor.get("compact_context", False),
+                    "compact_observation_actions": descriptor.get("compact_observation_actions", False),
+                    "revision_context_paths": engine.get("revision_context", {}).get("max_paths", 0),
+                    "revision_context_ranges": engine.get("revision_context", {}).get("max_ranges", 0),
                     "max_calls_per_reply": descriptor["native_calls_per_reply"],
                     "max_proposal_repairs": descriptor.get("max_proposal_repairs", 0),
                     **({"history_limits": descriptor["history_limits"]} if "history_limits" in descriptor else {}),

@@ -405,6 +405,9 @@ planning_mode = "first"
 reflection_mode = "on_failure"
 require_final_answer = true
 compact_context = true
+compact_observation_actions = true
+revision_context_paths = 6  # Set to zero to omit the latest file revisions and draft-check receipt.
+revision_context_ranges = 2
 post_edit_evidence_paths = 0  # Set a positive path limit to include recorded post-edit evidence.
 
 # [wairu.swarm_darwin.history_limits]

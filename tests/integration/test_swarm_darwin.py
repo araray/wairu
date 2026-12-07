@@ -279,6 +279,9 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             edit = next(iteration["tool_result"] for iteration in reversed(history["recent_iterations"])
                         if iteration["action"]["name"] == "patch_file")
             checker = json.loads(edit["content"])["draft_check"]
+            [revision_line] = [line for line in text.splitlines() if line.startswith('{"draft_check":')]
+            revisions = json.loads(revision_line)
+            assert revisions["draft_check"]["run"] == checker["run"]
             if phase == 4:
                 assert (checker["state"], checker["exit_code"], checker["stdout"]) == (
                     "failed", 9, "Expected the text verified.\n",
@@ -452,6 +455,15 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             if failure and phase == 6:
                 return "Verified the first file edit. GOAL_COMPLETE"
             [history] = [json.loads(line) for line in text.splitlines() if line.startswith('{"recent_iterations"')]
+            if boundary == "after-first":
+                [revision_line] = [line for line in text.splitlines() if line.startswith('{"draft_check":')]
+                revisions = json.loads(revision_line)
+                observed = {row["path"]: row for row in revisions["files"]}
+                expected_revision = byte_revision(b"done\n")
+                assert observed["first.txt"]["revision"] == observed["second.txt"]["revision"] == expected_revision
+                assert not observed["first.txt"]["reads"]
+                assert observed["second.txt"]["reads"][0]["first_line"] == 1
+                assert revisions["draft_check"]["state"] == "passed"
             calls = history["recent_iterations"][-1]["tool_result"]["calls"]
             assert [item["provider_call_id"] for item in calls] == [
                 "read-first", "patch-first", "patch-second", "read-second",
@@ -502,7 +514,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             if boundary == "after-first":
                 config.write_text(config.read_text().replace("iterations=2", "iterations=1"))
             with config.open("a") as stream:
-                stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\nmax_proposal_repairs=0\n")
+                stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\nmax_proposal_repairs=0\n"
+                             "revision_context_paths=0\ncompact_observation_actions=false\n")
             result = command("swarm", "resume", prior["id"], "--generation", "1", "--retry-unknown", "--member", "1")
         [member] = result["members"]
         if invalid:
@@ -524,6 +537,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             assert (origin / name).read_text() == "pending\n"
         if checked:
             assert member["engine_policy"]["history_limits"] == {"iterations": 2}
+            assert member["engine_policy"]["revision_context_paths"] == 6
+            assert member["engine_policy"]["compact_observation_actions"] is True
             assert counter.read_text().splitlines() == ["checked"]
             assert member["result"]["verified_draft"]["state"] == "passed"
         timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
@@ -531,6 +546,8 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
         assert [event["tool"] for event in calls] == ["read_file_lines", "patch_files", "patch_file", "read_file_lines"]
         assert [event["darwin_native_calls"] for event in timeline["worker_events"] if "darwin_native_calls" in event] == [4]
         starts = [event for event in timeline["worker_events"] if event["kind"] == "attempt.started"]
+        if checked:
+            assert starts[-1]["darwin_revision_context"]["draft_check"]["state"] == "passed"
         settlements = [event for event in timeline["worker_events"] if event["kind"] == "attempt.settled"]
         if repair:
             assert member["engine_policy"]["max_proposal_repairs"] == 3

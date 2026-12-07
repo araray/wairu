@@ -403,6 +403,13 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 "files": len(evidence["files"]),
                 "read_backs": sum("read" in file for file in evidence["files"]),
             }
+        if revisions := body.get("darwin_revision_context"):
+            entry["darwin_revision_context"] = {
+                "files": len(revisions["files"]),
+                "ranges": sum(len(file["reads"]) for file in revisions["files"]),
+                "content_sha256": revisions["content_sha256"],
+                **({"draft_check": revisions["draft_check"]} if "draft_check" in revisions else {}),
+            }
         if body.get("darwin_provider_recovered") is True:
             entry["original_attempt_sequence"] = body["attempt_sequence"]
             entry["provider_reply_recovered"] = True
@@ -914,6 +921,12 @@ def format_swarm_worker_entry(entry):
             f"earlier messages {context['prior_message_bytes']:,} B · "
             f"schemas {context['tool_schema_bytes']:,} B ({context['tool_count']})"
         )
+    if revisions := entry.get("darwin_revision_context"):
+        details += ("\n" if details else "") + (
+            f"  Revision evidence · {revisions['files']} files · {revisions['ranges']} ranges"
+        )
+        if check := revisions.get("draft_check"):
+            details += f" · {check['check']} {check['state']}"
     if usage := entry.get("darwin_usage"):
         labels = {
             "prompt_tokens": "input", "completion_tokens": "output", "cached_tokens": "cached",
