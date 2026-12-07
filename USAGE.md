@@ -6427,8 +6427,9 @@ additional model requests for advice arriving near the end of the review.
 
 Give the ordered list of active, conversation-visible invitations, the round
 count, and your question. Each round uses each invitation's route and budget.
-The first round answers independently. In later rounds each speaker sees the
-same bounded set of attributed replies from the preceding round.
+Active speakers can work in parallel within a round. The first round answers
+independently. In later rounds each speaker sees the same bounded set of
+attributed replies from the preceding round, in roster order.
 
 AVUI runs the discussion alongside the main composer. Use the same commands
 to inspect or stop it. The saved discussion skips settled requests on resume.
@@ -6436,6 +6437,9 @@ If an interrupted request has an uncertain outcome, Wairu shows it in the
 discussion and waits. Stopping fences future requests and publication of late
 replies. Configure `discussion_max_rounds`, `discussion_timeout_seconds`,
 and `guidance_max_bytes` in `[wairu.coordination.participants]`.
+Set `discussion_max_parallel` there to choose the maximum number of active
+speakers per round. The default is four. Set it to one for sequential
+delivery. Wairu records the effective limit when a discussion opens.
 
 Use `/participants use` to give selected reply IDs to the read-only main
 assistant. Add `--deliver` immediately after `discuss` to queue returned replies
