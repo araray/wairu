@@ -43,6 +43,7 @@ def open_discussion(host, aliases, rounds, question, limits, *, delivery_turn=No
         discussion = {
             "id": uuid4().hex, "question": question, "rounds": rounds,
             "roster": [{key: member[key] for key in ("alias", "membership_id")} for member in members],
+            "max_parallel": min(limits.get("discussion_max_parallel", 1), len(members)),
             "deadline": min(now + limits["discussion_timeout_seconds"], *(member["expires_at"] for member in members)),
             "context_bytes": min(limits["guidance_max_bytes"], MAX_GUIDANCE_BYTES),
             **({"delivery_turn": delivery_turn} if delivery_turn is not None else {}),
@@ -154,31 +155,45 @@ def inspect_discussion(host, state, discussion):
     return report
 
 
+async def _ask_round(host, client, discussion, number, members, check_persona):
+    pending = iter(members)
+
+    async def ask_next():
+        for member in pending:
+            await host.ask(
+                client, member, discussion["question"],
+                check_persona=lambda: check_persona(member),
+                delivery_turn=discussion.get("delivery_turn"),
+                discussion=(discussion["id"], number),
+            )
+
+    width = min(discussion.get("max_parallel", 1), len(members))
+    return await asyncio.gather(*(ask_next() for _ in range(width)), return_exceptions=True)
+
+
 async def run_discussion(host, client, discussion, check_persona):
     try:
         with discussion_lease(host, discussion).claim():
             for number in range(1, discussion["rounds"] + 1):
-                for slot in discussion["roster"]:
-                    state = await asyncio.to_thread(host.snapshot)
-                    status = discussion_status(state, discussion, host.clock())
-                    if status["status"] != "ready":
-                        return status
-                    request_id = discussion_request_id(discussion, number, slot)
-                    if request_id not in state.outcomes:
-                        member = state.members[slot["alias"]]
-                        remaining = discussion["deadline"] - host.clock()
-                        if remaining <= 0:
-                            return {**status, "status": "expired"}
-                        try:
-                            async with asyncio.timeout(remaining):
-                                await host.ask(
-                                    client, member, discussion["question"],
-                                    check_persona=lambda: check_persona(member),
-                                    delivery_turn=discussion.get("delivery_turn"),
-                                    discussion=(discussion["id"], number),
-                                )
-                        except TimeoutError:
-                            return discussion_status(await asyncio.to_thread(host.snapshot), discussion, host.clock())
+                state = await asyncio.to_thread(host.snapshot)
+                status = discussion_status(state, discussion, host.clock())
+                if status["status"] != "ready":
+                    return status
+                members = [state.members[slot["alias"]] for slot in discussion["roster"]
+                           if discussion_request_id(discussion, number, slot) not in state.outcomes]
+                if not members:
+                    continue
+                try:
+                    async with asyncio.timeout(discussion["deadline"] - host.clock()):
+                        results = await _ask_round(host, client, discussion, number, members, check_persona)
+                except TimeoutError:
+                    return discussion_status(await asyncio.to_thread(host.snapshot), discussion, host.clock())
+                for result in results:
+                    if isinstance(result, BaseException):
+                        status = discussion_status(await asyncio.to_thread(host.snapshot), discussion, host.clock())
+                        if status["status"] in {"stopped", "expired", "invitation_closed"}:
+                            return status
+                        raise result
             return discussion_status(await asyncio.to_thread(host.snapshot), discussion, host.clock())
     except CoordinatorBusy:
         raise ValueError("This participant discussion is already running.") from None

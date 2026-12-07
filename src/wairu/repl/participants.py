@@ -232,7 +232,8 @@ def _discussion_text(opening, report, *, include_replies=True):
     roster = ", ".join(f"@{slot['alias']}" for slot in opening["roster"])
     header = f"Discussion {opening['id']} · {roster}"
     status = report["status"].replace("_", " ")
-    summary = f"{status} · {len(report['replies'])}/{report['expected']} settled replies · {opening['rounds']} rounds"
+    summary = (f"{status} · {len(report['replies'])}/{report['expected']} settled replies"
+               f" · {opening['rounds']} rounds · {opening.get('max_parallel', 1)} speakers at a time")
     replies = [_reply_text(reply) for reply in report["replies"]] if include_replies else []
     return "\n\n".join([header, *replies, summary]) if replies else f"{header}\n{summary}"
 

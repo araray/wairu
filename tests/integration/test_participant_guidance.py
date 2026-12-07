@@ -36,6 +36,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             self.requests = []
             self.failures = []
             self.discussion = []
+            self.round_barriers = {number: threading.Barrier(len(replies)) for number in (1, 2)}
 
         def answer(self, body):
             query = body["messages"][-1]["content"]
@@ -49,9 +50,16 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             self.discussion.append(data)
             if number == 1:
                 assert data["previous_round"] == []
-                return replies[alias]
-            assert [row["text"] for row in data["previous_round"]] == list(replies.values())
-            return f"Refined {alias}: {replies[alias]}" + "\n\nA recorded receipt makes the comparison repeatable." * 12
+                answer = replies[alias]
+            else:
+                assert [row["text"] for row in data["previous_round"]] == list(replies.values())
+                answer = f"Refined {alias}: {replies[alias]}" + "\n\nA recorded receipt makes the comparison repeatable." * 12
+
+            def overlapping_answer():
+                self.round_barriers[number].wait(timeout=10)
+                return answer
+
+            return overlapping_answer
 
     model = Model()
     with fixture.serve(model) as endpoint:
@@ -88,7 +96,8 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             "[providers.deepseek]", '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=32768',
         ).replace(f'default_model="{fixture.MODEL}"\nthinking="disabled"', 'default_model="qwen4"')
         config.write_text(profile + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
-                          f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n")
+                          f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
+                          "\n[wairu.coordination.participants]\ndiscussion_max_parallel=2\n")
 
         def use_replies():
             state = host.snapshot()
@@ -106,12 +115,12 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             cwd=workspace, dimensions=(39, 132), line_input=False,
         )
         assert not model.failures and len(model.requests) == 5
-        assert [(c["round"], c["speaker"]) for c in model.discussion] == [
-            (1, "maintainer"), (1, "verifier"), (2, "maintainer"), (2, "verifier"),
-        ]
+        assert [c["round"] for c in model.discussion] == [1, 1, 2, 2]
+        assert {c["speaker"] for c in model.discussion[:2]} == {c["speaker"] for c in model.discussion[2:]} == replies.keys()
         assert model.discussion[2]["previous_round"] == model.discussion[3]["previous_round"]
         state = host.snapshot()
         assert len(state.discussions) == 1 and len(state.outcomes) == 4
+        assert next(iter(state.discussions.values()))["max_parallel"] == 2
         assert all(reply["actor"] == "persona" and reply["audience"] == "conversation" for reply in state.outcomes.values())
 
 

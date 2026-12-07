@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -72,6 +73,43 @@ async def test_discussion_resume_preserves_an_unconfirmed_slot(tmp_path):
     host.finish(state.members["reviewer"], last, {"status": "failed"})
     assert (await run_discussion(reopened, None, opening, None))["status"] == "no_replies"
     assert len(reopened.snapshot().requests) == 2
+
+
+async def test_discussion_fills_a_free_seat_without_waiting_for_its_sibling(tmp_path, monkeypatch):
+    host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    limits = {"max_members": 3, "ttl_seconds": 60, "calls": 1, "question_chars": 100,
+              "response_chars": 500, "discussion_max_rounds": 1, "discussion_timeout_seconds": 30,
+              "discussion_max_parallel": 2, "guidance_max_bytes": 4096}
+    aliases = ["held", "fast", "next"]
+    for alias in aliases:
+        host.invite(alias, {"revision": 1}, Seat.from_spec(f"{alias}=fixture:model"), "budget", "Advice.", limits)
+    opening = open_discussion(host, aliases, 1, "Where are the risks?", limits)
+    held = asyncio.Event()
+    release = asyncio.Event()
+    active = set()
+
+    async def ask(client, member, question, *, check_persona, discussion, delivery_turn):
+        call = host.start(member, question, discussion=discussion, delivery_turn=delivery_turn)
+        alias = member["alias"]
+        active.add(alias)
+        assert len(active) <= 2
+        if alias == "held":
+            held.set()
+            await release.wait()
+        elif alias == "fast":
+            await held.wait()
+        else:
+            assert active == {"held", "next"}
+            release.set()
+        active.remove(alias)
+        host.finish(member, call, {"status": "returned", "response": alias})
+
+    monkeypatch.setattr(host, "ask", ask)
+    report = await asyncio.wait_for(run_discussion(host, None, opening, None), timeout=5)
+    assert opening["max_parallel"] == 2
+    assert report["status"] == "complete"
+    assert [reply["alias"] for reply in report["replies"]] == aliases
+    assert [reply["alias"] for reply in host.snapshot().outcomes.values()] == ["fast", "next", "held"]
 
 
 def test_participant_admission_and_reply_are_fenced_to_the_live_membership(tmp_path):
