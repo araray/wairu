@@ -3648,6 +3648,14 @@ The first command shows the tool's outcome and linked receipts. Use
 `--offset` with `--output` to continue at the displayed character offset.
 The address keeps pointing to the original result after a retry or restart.
 
+Use `wairu swarm recover-draft BATCH_ID MEMBER --output` from the original
+workspace to inspect the latest settled check on a writer's retained edit,
+even if the worker stopped before delivering its report. The JSON includes
+the exact Git commit, changed paths, worker generation, edit receipt and
+verifier result. Omit `--output` to leave out the saved diagnostic text.
+Inspection uses the retained Git object and journal, so later changes in the
+worker's checkout do not affect the preview.
+
 For richer provider and prepared-input traces, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
 to include native exchange metadata. Use `--trace-worker-http-bodies MINUTES`

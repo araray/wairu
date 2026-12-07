@@ -452,9 +452,11 @@ from pathlib import Path
 from llmcore.api import LLMCore
 from wairu.cli.main import main
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 original_append = SessionJournal.append
 original_import = LLMCore.import_session
+original_add = RecordedWorkerTurn.add
 
 def append(self, **options):
     result = original_append(self, **options)
@@ -462,6 +464,13 @@ def append(self, **options):
             and len(Path(os.environ["DARWIN_DRAFT_COUNT"]).read_text().splitlines()) == 2):
         os.kill(os.getpid(), signal.SIGKILL)
     return result
+
+async def add(self, kind, key, **options):
+    await original_add(self, kind, key, **options)
+    expected = {"recover-failed": 2, "recover-passed": 3}.get(os.environ["DARWIN_DRAFT_CUT"])
+    if (expected is not None and kind == "attempt.started"
+            and len(Path(os.environ["DARWIN_DRAFT_COUNT"]).read_text().splitlines()) == expected):
+        os.kill(os.getpid(), signal.SIGKILL)
 
 async def import_session(self, *args, **options):
     result = await original_import(self, *args, **options)
@@ -472,11 +481,13 @@ async def import_session(self, *args, **options):
 
 SessionJournal.append = append
 LLMCore.import_session = import_session
+RecordedWorkerTurn.add = add
 main()
 """
 
 
-@pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check"])
+@pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
+                                     "recover-failed", "recover-passed"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -579,9 +590,34 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--draft-check", "1=candidate",
                 "--check-base", cut=True)
         assert counter.read_text().splitlines() == (
-            ["original", "incomplete"] if boundary == "check" or failed_check else ["original", "incomplete", "verified"]
+            ["original", "incomplete"] if boundary in ("check", "recover-failed") or failed_check
+            else ["original", "incomplete", "verified"]
         )
         [batch] = command("swarm", "list")
+        if boundary.startswith("recover-"):
+            state = boundary.removeprefix("recover-")
+            candidate = "verified" if state == "passed" else "incomplete"
+            before = counter.read_text(), len(writer.requests)
+            report = command("swarm", "recover-draft", batch["id"], "1", "--output")
+            assert report["member_result"] is None
+            assert report["changed_paths"] == ["source.txt"] and report["assignment"] == assignment
+            assert report["member"] == report["generation"] == report["stream_origin"] == 1
+            assert report["check"]["state"] == state
+            assert report["check"]["exit_code"] == (0 if state == "passed" else 9)
+            if state == "failed":
+                assert report["diagnostics"]["stdout"] == "Expected the text verified.\n"
+            head = report["check"]["draft_commit"]
+            assert fixture.git(origin, "show", f"{head}:source.txt").strip() == candidate
+            receipt = command("swarm", "receipt", batch["id"], report["turn_id"], str(report["edit_receipt"]), "--json")
+            assert receipt["worker"]["member"] == 1
+            assert (checkout / "source.txt").read_text().strip() == candidate
+            (checkout / "source.txt").write_text("later local change\n")
+            diagnostics = report.pop("diagnostics")
+            assert diagnostics["state"] == state
+            assert command("swarm", "recover-draft", batch["id"], "1") == report
+            assert (origin / "source.txt").read_text() == "original\n"
+            assert (counter.read_text(), len(writer.requests)) == before
+            return
         if limited:
             config.write_text(config.read_text().replace("repeated_read_excerpt_chars=5",
                                                          "repeated_read_excerpt_chars=0\nfinalize_on_tool_limit=false"))

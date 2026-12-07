@@ -181,27 +181,34 @@ def draft_feedback(check, *, base=False):
 
 def latest_draft_for_turn(turn):
     """Read the newest check caused by an edit in this turn only."""
-    worker = turn.worker
-    with worker.journal.transaction() as db:
+    with turn.worker.journal.transaction() as db:
         db.execute("BEGIN")
-        row = db.execute("""SELECT e.kind, e.digest, e.body FROM streams s
-            JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='draft_check.admitted'
-            WHERE s.workspace=? AND s.parent=? AND s.category=?
-              AND json_extract(e.body,'$.step') >= 0
-            ORDER BY json_extract(e.body,'$.step') DESC LIMIT 1""",
-            (worker.workspace, turn.id, _CATEGORY)).fetchone()
-        if row is None:
-            return None
-        admitted = _event_body(row, label="draft check admission")
-        step, call = admitted["step"], admitted["calls"][-1]
-        key = turn.call_key(step, call)
-        saved = turn.results.get(key)
-        if not saved or not saved["executed"] or not saved["result"]["success"] or saved["result"]["tool_name"] not in _EDITS:
-            raise ValueError("The draft check has no matching settled edit")
-        evidence = draft_check_at(db, worker.workspace, turn.id, step, call, worker.draft_check, output=True)
-        if evidence is None:
-            raise ValueError("The draft check differs from the admitted writer")
-        return {"evidence": evidence, "checkpoint": admitted["checkpoint"], "edit_receipt": turn.result_sequences[key]}
+        saved = latest_draft_for_turn_in(db, turn)
+    return saved[0] if saved is not None else None
+
+
+def latest_draft_for_turn_in(db, turn):
+    """Read the newest edited draft and its admission in the caller's snapshot."""
+    worker = turn.worker
+    row = db.execute("""SELECT e.kind, e.digest, e.body FROM streams s
+        JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='draft_check.admitted'
+        WHERE s.workspace=? AND s.parent=? AND s.category=?
+          AND json_extract(e.body,'$.step') >= 0
+        ORDER BY json_extract(e.body,'$.step') DESC LIMIT 1""",
+        (worker.workspace, turn.id, _CATEGORY)).fetchone()
+    if row is None:
+        return None
+    admitted = _event_body(row, label="draft check admission")
+    step, call = admitted["step"], admitted["calls"][-1]
+    key = turn.call_key(step, call)
+    saved = turn.results.get(key)
+    if not saved or not saved["executed"] or not saved["result"]["success"] or saved["result"]["tool_name"] not in _EDITS:
+        raise ValueError("The draft check has no matching settled edit")
+    evidence = draft_check_at(db, worker.workspace, turn.id, step, call, worker.draft_check, output=True)
+    if evidence is None:
+        raise ValueError("The draft check differs from the admitted writer")
+    return {"evidence": evidence, "checkpoint": admitted["checkpoint"],
+            "edit_receipt": turn.result_sequences[key]}, admitted
 
 
 def draft_repair_for_turn(turn):

@@ -1100,6 +1100,22 @@ def tool_receipt(
                format_tool_receipt(report, command=command, coordinate=coordinate))
 
 
+@app.command("recover-draft")
+def recover_draft(
+    batch_id: str,
+    member: int = typer.Argument(..., min=1, help="Original member ordinal to inspect."),
+    output: bool = typer.Option(False, "--output", help="Include the bounded diagnostic saved by the verifier."),
+) -> None:
+    """Inspect a checked writer draft even after an interrupted turn."""
+    from wairu.sessions.swarm_draft_recovery import inspect_checked_draft
+
+    try:
+        report = inspect_checked_draft(default_journal(), Path.cwd().resolve(), batch_id, member, output=output)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 @app.command("lineage")
 def lineage(
     worker: str = typer.Argument(..., help="Original stable agent ID from swarm status."),
