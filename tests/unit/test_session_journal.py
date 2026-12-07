@@ -110,20 +110,27 @@ async def test_writer_burst_keeps_executor_reads_available_until_cancelled_write
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     release = threading.Event()
+    cancellations = []
 
     def hold(_db):
         loop.call_soon_threadsafe(started.set)
         assert release.wait(10)
 
+    async def write_first():
+        try:
+            if recorded:
+                return await writer.record("first", "written", {}, before_insert=hold)
+            return await journal.run_write(
+                append, journal, stream=writer.id, expected_tail=1, command="first", kind="written", before_insert=hold,
+            )
+        except asyncio.CancelledError as exc:
+            cancellations.append(exc.args)
+            raise
+
     with ThreadPoolExecutor(max_workers=2) as executor:
         loop.set_default_executor(executor)
         await writer.record("open", "opened", {})
-        first = asyncio.create_task(
-            writer.record("first", "written", {}, before_insert=hold)
-            if recorded else journal.run_write(
-                append, journal, stream=writer.id, expected_tail=1, command="first", kind="written", before_insert=hold,
-            )
-        )
+        first = asyncio.create_task(write_first())
         waiting = []
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -133,9 +140,9 @@ async def test_writer_burst_keeps_executor_reads_available_until_cancelled_write
                     append, reopened, stream=writer.id, expected_tail=i, command=f"write-{i}", kind="written",
                 )))
             await asyncio.sleep(0)
-            first.cancel()
+            first.cancel("initial cancellation")
             await asyncio.sleep(0)
-            first.cancel()
+            first.cancel("latest cancellation")
             snapshot = await asyncio.wait_for(asyncio.to_thread(journal.events, "repo", "swarm", writer.id), timeout=5)
             assert [row["kind"] for row in snapshot] == ["opened"]
             assert not first.done()
@@ -144,6 +151,7 @@ async def test_writer_burst_keeps_executor_reads_available_until_cancelled_write
             release.set()
             results = await asyncio.gather(first, *waiting, return_exceptions=True)
     assert isinstance(results[0], asyncio.CancelledError)
+    assert cancellations == [("latest cancellation",)]
     assert results[1:] == list(range(3, 15))
     if recorded:
         assert writer.tail == 2

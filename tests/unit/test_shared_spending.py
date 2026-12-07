@@ -198,14 +198,14 @@ async def test_spending_admission_waits_for_the_ledger_after_repeated_cancel(tmp
     dispatch = asyncio.create_task(guard.admit("interrupted", Quote()))
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        for _ in range(2):
-            dispatch.cancel()
+        for reason in ("initial cancellation", "latest cancellation"):
+            dispatch.cancel(reason)
             await asyncio.sleep(0)
             assert not dispatch.done()
         assert store.attempt_state(budget, "seat", "interrupted") is None
     finally:
         release.set()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError, match="latest cancellation"):
         await dispatch
     assert store.attempt_state(budget, "seat", "interrupted") == "started"
 

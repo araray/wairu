@@ -1089,7 +1089,7 @@ class BudgetGuard:
         ))
         self.admissions += 1
         if cancelled:
-            raise asyncio.CancelledError
+            raise cancelled
 
     async def bind_openrouter_generation(self, attempt, generation_id):
         return await asyncio.to_thread(self.ledger.bind_openrouter_generation, self.budget, self.owner, attempt, generation_id)
@@ -1114,7 +1114,7 @@ class BudgetGuard:
         self.openrouter_completion_staged = result[1]
         self._staged_council_attempt = attempt if result[1] else None
         if cancelled:
-            raise asyncio.CancelledError
+            raise cancelled
         return result
 
     async def stage_openrouter_native_completion(self, key, generation_id, pending):
@@ -1122,7 +1122,7 @@ class BudgetGuard:
             self.ledger.stage_openrouter_native_completion, self.budget, self.owner, key, generation_id, pending,
         ))
         if cancelled:
-            raise asyncio.CancelledError
+            raise cancelled
         return result[1]
 
     async def read_openrouter_native_completion(self, key):
@@ -1137,7 +1137,7 @@ class BudgetGuard:
             self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
         ))
         if cancelled:
-            raise asyncio.CancelledError
+            raise cancelled
 
     async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None, generation_sha256=None,
                               reported_fee_usd=None):

@@ -56,14 +56,14 @@ def _async_writer_lock(path: Path):
 
 
 async def drain_write(operation):
-    """Return a write's result and whether its waiter was cancelled during it."""
+    """Return the write result and any cancellation deferred during the write."""
     task = asyncio.ensure_future(operation)
-    cancelled = False
+    cancelled = None
     while not task.done():
         try:
             await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
+        except asyncio.CancelledError as exc:
+            cancelled = exc
     return task.result(), cancelled
 
 
@@ -153,7 +153,7 @@ class SessionJournal:
         async with _async_writer_lock(self.path):
             result, cancelled = await drain_write(asyncio.to_thread(operation, *args, **kwargs))
             if cancelled:
-                raise asyncio.CancelledError
+                raise cancelled
             return result
 
     @contextmanager
@@ -558,5 +558,5 @@ class JournalWriter:
             )
             self.tail = max(self.tail, sequence)
             if cancelled:
-                raise asyncio.CancelledError
+                raise cancelled
             return sequence
