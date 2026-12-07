@@ -517,7 +517,11 @@ class TestExecuteTool:
     async def test_type_error_on_wrong_arguments(self):
         """LLM provides wrong argument names → TypeError."""
 
+        called = False
+
         async def strict_handler(command: str, timeout: int = 30) -> str:  # noqa: ASYNC109
+            nonlocal called
+            called = True
             return f"ran {command}"
 
         td = _make_tool(handler=strict_handler)
@@ -525,7 +529,10 @@ class TestExecuteTool:
 
         assert result["success"] is False
         assert result["error_code"] == "invalid_args"
-        assert "Invalid arguments" in result["error"]
+        assert "Missing required fields: command." in result["error"]
+        assert "Accepted fields: command, timeout." in result["error"]
+        assert "wrong_arg" not in result["error"] and "oops" not in result["error"]
+        assert not called
 
     @pytest.mark.asyncio
     async def test_general_exception(self):

@@ -1819,7 +1819,7 @@ async def execute_tool(
     """
     handler = tool_def.handler
     if not _accepts_arguments(handler, arguments):
-        return _invalid_handler_arguments(tool_def.name)
+        return _invalid_handler_arguments(tool_def, arguments)
     return await _run_tool_invocation(
         lambda: handler(**arguments),
         tool_def.name,
@@ -1871,8 +1871,21 @@ def _accepts_arguments(callable_obj, arguments):
     return True
 
 
-def _invalid_handler_arguments(name):
-    return tool_failure("invalid_args", f"Invalid arguments for {name}: the arguments do not match the handler signature.")
+def _invalid_handler_arguments(tool, arguments):
+    parameters = inspect.signature(tool.handler).parameters.values()
+    named = {
+        param.name: param for param in parameters
+        if param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+    }
+    required = [name for name, param in named.items() if param.default is param.empty and name not in arguments]
+    detail = f"Invalid arguments for {tool.name}."
+    if required:
+        detail += " Missing required fields: " + ", ".join(required) + "."
+    if arguments.keys() - named.keys() and not any(param.kind is param.VAR_KEYWORD for param in parameters):
+        detail += " Accepted fields: " + (", ".join(named) or "none") + "."
+    if any(param.kind is param.POSITIONAL_ONLY and param.default is param.empty for param in parameters):
+        detail += " The handler requires positional arguments."
+    return tool_failure("invalid_args", detail)
 
 
 def _unconfirmed_mcp_tool(name):
@@ -7097,7 +7110,8 @@ class ToolDispatcher:
                     recorder.tool_event("call.blocked", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 round_results.append({
-                    "tool_name": call["name"], "call_id": call["id"], **_invalid_handler_arguments(tool_def.name),
+                    "tool_name": call["name"], "call_id": call["id"],
+                    **_invalid_handler_arguments(tool_def, execution_arguments),
                 })
                 continue
             if (tool_source is None and tool_def.name in ("generate_image", "generate_speech")
