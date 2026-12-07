@@ -83,9 +83,14 @@ Provider endpoints and their default models live under
 ## Section index
 
 `[wairu.swarm_darwin]` sets `max_iterations`, `max_model_attempts`,
-`max_tool_attempts`, and `planning_mode` for managed workers selected
-with `swarm run --member-engine POSITION=darwin`. Resume uses the values
-recorded at the original launch.
+`max_tool_attempts`, and `planning_mode` for managed workers selected with
+`swarm run --member-engine POSITION=darwin`. Set `reflection_mode` to
+`on_action` for reflection after tool actions, `on_failure` (the default)
+for model reflection only after failed actions, or `always` for every
+unfinished iteration. With the default `require_final_answer=true`, a
+worker continues after it completes the plan until it returns a final
+report or reaches its limit. Resume uses the policies recorded at the
+original launch.
 
 | Section | Controls |
 |---|---|

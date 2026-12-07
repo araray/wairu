@@ -35,6 +35,8 @@ def read_darwin_binding(binding):
     if (
         not isinstance(descriptor, dict) or descriptor.get("protocol") != _PROTOCOL
         or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
+        or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
+        or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
     ):
@@ -56,10 +58,18 @@ def admit_darwin_binding(client, config):
     describe = getattr(client, "describe_hosted_tool_engine", None)
     if not callable(describe) or not getattr(client, "supports_saved_buffered_tool_results", False):
         raise ValueError("Darwin workers require llmcore hosted replay and saved native responses")
+    reflection_mode = config.get("reflection_mode", "on_action")
+    require_final_answer = config.get("require_final_answer", False)
+    if type(require_final_answer) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.require_final_answer to true or false")
+    policy = {
+        **({"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}),
+        **({"require_final_answer": True} if require_final_answer else {}),
+    }
     try:
-        descriptor = describe("darwin", replayable=True)
+        descriptor = describe("darwin", replayable=True, **policy)
     except TypeError as exc:
-        raise ValueError("The installed llmcore cannot replay hosted Darwin phases") from exc
+        raise ValueError("The installed llmcore cannot bind this Darwin worker policy") from exc
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
@@ -274,8 +284,13 @@ async def run_darwin_worker(dispatcher, receipts):
         or not worker.checkout or worker.guarded or worker.compaction
     ):
         raise UnsettledTurn("contract_changed", "Darwin requires a direct recorded worktree route with its own phase history")
-    describe = dispatcher._llmcore.describe_hosted_tool_engine
-    if describe("darwin", replayable=True) != binding["descriptor"]:
+    descriptor = binding["descriptor"]
+    policy = {key: descriptor[key] for key in ("reflection_mode", "require_final_answer") if key in descriptor}
+    try:
+        current = dispatcher._llmcore.describe_hosted_tool_engine("darwin", replayable=True, **policy)
+    except (AttributeError, TypeError) as exc:
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen this Darwin worker policy") from exc
+    if current != descriptor:
         raise UnsettledTurn("engine_changed", "The admitted Darwin prompts changed")
 
     entries = dispatcher._aggregate_tools(local_only=True)
@@ -367,7 +382,7 @@ async def run_darwin_worker(dispatcher, receipts):
     result = await dispatcher._llmcore.run_hosted_tool_engine(
         "darwin", **binding, run_id=receipts.id, question=receipts.opened["prompt"],
         context=receipts.opened["system_prompt"], provider=route.instance or route.provider, model=route.model,
-        tools=tools, request_model=dispatch, request_tool=effect, replay=HostedReplay(save, prior, effect),
+        tools=tools, request_model=dispatch, request_tool=effect, replay=HostedReplay(save, prior, effect), **policy,
     )
     if result.status != "returned":
         raise UnsettledTurn(result.status, "The Darwin worker stopped at its last recorded operation")

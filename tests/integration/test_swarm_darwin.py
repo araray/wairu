@@ -40,8 +40,11 @@ main()
 """
 
 
-@pytest.mark.parametrize("boundary", ["effect", "model"])
-def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary):
+@pytest.mark.parametrize(
+    ("boundary", "reflection"),
+    [("effect", "on_action"), ("model", "on_action"), ("effect", "on_failure")],
+)
+def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary, reflection):
     from llmcore.api import LLMCore
 
     if not hasattr(LLMCore, "run_hosted_tool_engine"):
@@ -57,6 +60,10 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     fixture.git(workspace, "init", "-qb", "main")
     fixture.git(workspace, "add", ".")
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    skip_successful_reflection = reflection == "on_failure"
+    patch_phase = 3 if skip_successful_reflection else 4
+    verify_phase = 4 if skip_successful_reflection else 6
+    final_phase = 5 if skip_successful_reflection else 8
 
     class Model:
         def __init__(self):
@@ -77,19 +84,19 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             if self.phases == 1:
                 assert not tools
                 return "Plan:\n1. Read, patch, and verify the assignment.\nReasoning:\nPrivate fixture plan."
-            if self.phases in (3, 5, 7):
+            if not skip_successful_reflection and self.phases in (3, 5, 7):
                 assert not tools
                 return "Evaluation: Private fixture reflection.\nProgress: 20%\nStep_Completed: no"
             assert {"read_file_lines", "patch_file"} <= tools
-            if self.phases in (2, 6):
+            if self.phases in (2, verify_phase):
                 return f"read-{self.phases}", "read_file_lines", {"path": "assigned.txt"}
-            if self.phases == 4:
+            if self.phases == patch_phase:
                 assert "state=pending" in text
                 return "patch", "patch_file", {
                     "path": "assigned.txt", "old_string": "state=pending", "new_string": "state=done",
                     "expected_revision": byte_revision(b"state=pending\n"),
                 }
-            assert self.phases == 8 and "state=done" in text
+            assert self.phases == final_phase and "state=done" in text
             return "Final Answer: Verified the managed patch. GOAL_COMPLETE"
 
     model = Model()
@@ -100,6 +107,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+            if not skip_successful_reflection:
+                stream.write('\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\n')
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
 
         def command(*args, cut=False):
@@ -115,14 +124,17 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 "--worktree", f"2={assignment}", "--member-engine", "2=darwin", "--model", f"deepseek:{fixture.MODEL}",
                 cut=True)
         assert (checkout / "assigned.txt").read_text() == ("state=done\n" if boundary == "effect" else "state=pending\n")
-        assert model.phases == 4
+        assert model.phases == patch_phase
         [batch] = command("swarm", "list")
+        if skip_successful_reflection:
+            with config.open("a") as stream:
+                stream.write('\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\n')
         roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "2")
         reader, writer = roster["members"]
         assert reader["state"] == writer["state"] == "completed", writer
         assert reader["engine"] == "lite" and writer["engine"] == "darwin"
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
-        assert writer["result"]["worktree_writes"] == 1 and model.phases == 8
+        assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
         assert (workspace / "assigned.txt").read_text() == "state=pending\n"
         assert (checkout / "other.txt").read_bytes() == (workspace / "other.txt").read_bytes()
         events = [
@@ -138,7 +150,12 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         phases = [event for event in timeline["worker_events"]
                   if event.get("darwin_phase") and event["kind"] == "attempt.started"]
         resumed = [event for event in timeline["worker_events"] if event.get("provider_reply_recovered")]
-        assert len(phases) == 8 and [event["darwin_phase"] for event in phases[:2]] == ["cognitive.plan", "cognitive.think"]
+        assert len(phases) == final_phase and [event["darwin_phase"] for event in phases[:2]] == [
+            "cognitive.plan", "cognitive.think",
+        ]
+        assert len([event for event in phases if event["darwin_phase"] == "cognitive.reflect"]) == (
+            0 if skip_successful_reflection else 3
+        )
         assert [event["original_attempt_sequence"] for event in resumed] == (
             [phases[3]["sequence"]] if boundary == "model" else []
         )
