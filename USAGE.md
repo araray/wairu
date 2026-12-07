@@ -9394,6 +9394,15 @@ argv = ["/usr/bin/make", "build"]
 timeout_seconds = 180
 ```
 
+For a Swarm writer, set `diagnostic_source_bytes` on a named check to
+attach exact source around a reported failure. The default is `0`
+and the limit is `8192` UTF-8 bytes. Set `diagnostic_context_lines` to
+choose how many surrounding lines to include on each side, from `0`
+to `20`. It defaults to `2`. Wairu reads only files successfully
+edited in the round and matches the excerpt to the checked revision.
+The writer receives the source alongside the failure, and the Swarm
+timeline shows how many excerpts were attached.
+
 ```sh
 wairu worktree create "$checkout" --target main --owns src --verifier-profile checks.toml
 wairu worktree verify-profile "$assignment" --base "$base" --head "$head"

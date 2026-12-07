@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import defaultdict
 from pathlib import Path
 
 from wairu.plugins.line_reader import numbered_page_handoff
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.handoff_summary import json_line
+from wairu.sessions.worktree_verifiers import failed_diagnostic_locations
 
 COALESCED_WORKTREE_HISTORY = 2
 BATCHED_WORKTREE_HISTORY = 3
 SHARED_BATCH_CURSOR_HISTORY = 4
-_PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
-_NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
 
 
 def _native_results(messages):
@@ -160,12 +158,7 @@ def _diagnostic_locations(prompt):
                             "Use these observations to diagnose the failed check.")):
         return []
     evidence = _object(footer)
-    diagnostics = evidence.get("diagnostics", evidence)
-    if not isinstance(diagnostics, dict) or diagnostics.get("state") != "failed":
-        return []
-    text = "\n".join(str(diagnostics.get(key, "")) for key in ("stderr", "stdout"))
-    return [(path.strip(), int(line))
-            for pattern in (_PYTHON_LOCATION, _NUMBERED_LOCATION) for path, line in pattern.findall(text)]
+    return failed_diagnostic_locations(evidence.get("diagnostics", evidence))
 
 
 def _focus_line(checkout, page, diagnostics):

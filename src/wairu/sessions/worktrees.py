@@ -1009,12 +1009,12 @@ class Worktrees:
                 )
         return {**request, "admitted_seq": admitted, "seq": seq, **result}
 
-    def _execute_verifier(self, head: str, argv: list[str], timeout: int, *, report=None) -> dict[str, Any]:
+    def _execute_verifier(self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import run_local_command
 
         empty = {"returncode": None, "stdout": "", "stderr": "", "timed_out": False}
         with tempfile.TemporaryDirectory(prefix="wairu-verify-", ignore_cleanup_errors=True) as storage:
-            checkout = Path(storage) / "checkout"
+            checkout = (Path(storage).resolve() if failure_source is not None else Path(storage)) / "checkout"
             hooks = Path(storage) / "hooks"
             hooks.mkdir()
             env, report_path = verifier_environment(Path(storage), report)
@@ -1050,6 +1050,8 @@ class Worktrees:
             result["state"] = state
             if preserved:
                 collect_verifier_counters(result, report_path)
+                if state == "failed" and failure_source is not None:
+                    result["source_excerpts"] = failure_source(checkout, result)
             return result
 
     def _changed_paths(self, manifest, base, head, *, require_changes=True):

@@ -21,6 +21,10 @@ COUNTER_REPORT_ENV = "WAIRU_VERIFIER_REPORT"
 GOAL_DIAGNOSTICS = "diagnostics"
 _COUNTER_NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _REPORT_BYTES = 8192
+MAX_DIAGNOSTIC_SOURCE_BYTES = 8192
+DEFAULT_DIAGNOSTIC_CONTEXT_LINES = 2
+_PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
+_NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
 
 
 def valid_check_name(name: object) -> bool:
@@ -83,8 +87,9 @@ def _profile_payload(document):
         raise ValueError("A verifier profile requires 1 to 8 checks")
     seen = set()
     fields = {"name", "argv", "timeout_seconds"}
+    optional = {"report", "goal_feedback", "goal_baseline", "diagnostic_source_bytes", "diagnostic_context_lines"}
     for check in checks:
-        if not isinstance(check, dict) or not fields <= check.keys() <= fields | {"report", "goal_feedback", "goal_baseline"}:
+        if not isinstance(check, dict) or not fields <= check.keys() <= fields | optional:
             raise ValueError("Each verifier check requires name, argv and timeout_seconds")
         if "report" in check and check["report"] != COUNTER_REPORT:
             raise ValueError("The verifier report must use counters-v1")
@@ -92,6 +97,12 @@ def _profile_payload(document):
             raise ValueError("Goal check feedback must use diagnostics")
         if "goal_baseline" in check and type(check["goal_baseline"]) is not bool:
             raise ValueError("Goal baseline must be true or false")
+        budget = check.get("diagnostic_source_bytes", 0)
+        radius = check.get("diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
+        if type(budget) is not int or not 0 <= budget <= MAX_DIAGNOSTIC_SOURCE_BYTES:
+            raise ValueError("Verifier diagnostic_source_bytes must be between 0 and 8192")
+        if type(radius) is not int or not 0 <= radius <= 20 or ("diagnostic_context_lines" in check and not budget):
+            raise ValueError("Verifier diagnostic_context_lines needs a source byte allowance and a value from 0 to 20")
         name, argv, timeout = check["name"], check["argv"], check["timeout_seconds"]
         if not valid_check_name(name) or name in seen:
             raise ValueError("Verifier check names must be unique lowercase identifiers")
@@ -164,6 +175,15 @@ def verifier_output(run):
             if len(data) > 2048:
                 evidence[f"{name}_truncated"] = True
     return evidence
+
+
+def failed_diagnostic_locations(diagnostics):
+    """Read source coordinates from the bounded diagnostic text."""
+    if not isinstance(diagnostics, dict) or diagnostics.get("state") != "failed":
+        return []
+    text = "\n".join(str(diagnostics.get(key, "")) for key in ("stderr", "stdout"))
+    return [(path.strip(), int(line))
+            for pattern in (_PYTHON_LOCATION, _NUMBERED_LOCATION) for path, line in pattern.findall(text)]
 
 
 def profile_rounds(events):

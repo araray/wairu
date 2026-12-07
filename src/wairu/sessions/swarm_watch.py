@@ -347,6 +347,8 @@ def format_worker_activity(row):
             details.append(f"{duration / 1000:.2f} s")
         if generation := check.get("generation"):
             details.append(f"check generation {generation}")
+        if count := check.get("source_excerpt_count"):
+            details.append(f"source excerpts {count}")
         return phase, " · ".join(details)
     details = [f"{phase.capitalize()} · journal #{row['at']}"]
     if retry := row.get("context_retry_sequence"):

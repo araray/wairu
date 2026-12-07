@@ -1,0 +1,54 @@
+from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.swarm_diagnostic_source import (
+    collect_diagnostic_source,
+    valid_diagnostic_source,
+)
+from wairu.sessions.swarm_worktrees import WorkerCheckout
+
+
+def test_failed_check_quotes_only_exact_checked_post_images(tmp_path):
+    writer, checked = tmp_path / "writer", tmp_path / "checked"
+    checked.mkdir()
+    data = b"first\r\nline two\r\nthird\r\n"
+    (checked / "source.py").write_bytes(data)
+    (checked / "other.py").write_bytes(data)
+    (checked / "link.py").symlink_to(checked / "source.py")
+    checkout = WorkerCheckout(None, {"path": str(writer), "owned_paths": ["source.py", "other.py", "link.py"]})
+    revision = byte_revision(data)
+    edits = [
+        {"tool_name": "patch_file", "result": {"path": str(writer / "source.py"), "revision": revision}},
+        {"tool_name": "patch_files", "result": {"files": [
+            {"path": "link.py", "after": revision, "state": "after"},
+            {"path": "unowned.py", "after": revision, "state": "after"},
+        ]}},
+    ]
+    diagnostics = {"state": "failed", "stderr": 'File "/different/checkout/source.py", line 1',
+                   "stdout": "other.py:2: not edited\nlink.py:1: failed\nsource.py:2:5: failed\n"}
+    profile = {"diagnostic_source_bytes": 512, "diagnostic_context_lines": 1}
+    expected = {"path": "source.py", "revision": revision, "line": 2, "offset": 1,
+                "lines": ["1|first", "2|line two", "3|third"]}
+    assert collect_diagnostic_source(checkout, checked, diagnostics, profile, edits) == [expected]
+    assert valid_diagnostic_source([expected])
+    assert not valid_diagnostic_source([{**expected, "path": "../source.py"}])
+    assert not valid_diagnostic_source([{**expected, "line": 6}])
+    assert collect_diagnostic_source(checkout, checked, diagnostics, {"diagnostic_source_bytes": 10}, edits) == []
+    (checked / "source.py").write_bytes(b"the verifier edited the snapshot\n")
+    assert collect_diagnostic_source(checkout, checked, diagnostics, profile, edits) == []
+
+
+def test_failed_check_leaves_secret_lines_out_of_exact_source(tmp_path, monkeypatch):
+    secret = "sk-test-" + "x" * 42
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    checked = tmp_path / "checked"
+    checked.mkdir()
+    source = f'key = "{secret}"\nbroken = expression\n'
+    (checked / "source.py").write_text(source)
+    writer = tmp_path / "writer"
+    checkout = WorkerCheckout(None, {"path": str(writer), "owned_paths": ["source.py"]})
+    edits = [{"tool_name": "patch_file",
+              "result": {"path": str(writer / "source.py"), "revision": byte_revision(source.encode())}}]
+    profile = {"diagnostic_source_bytes": 1024, "diagnostic_context_lines": 2}
+    diagnostics = {"state": "failed", "stderr": f'File "{checked / "source.py"}", line 2'}
+    [excerpt] = collect_diagnostic_source(checkout, checked, diagnostics, profile, edits)
+    assert excerpt["lines"] == ["2|broken = expression"]
+    assert collect_diagnostic_source(checkout, checked, {**diagnostics, "state": "passed"}, profile, edits) == []

@@ -852,6 +852,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     check_base = inherit or parallel_target or case in {"base", "watch", "draft-blocked", "incomplete"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     limit = 1 if case == "follow" else 2
+    diagnostic_source = case in {"follow", "resume"}
+    location = "source.txt:1: expected verified"
     count = tmp_path / "check-count.txt"
     reading, release_read = threading.Event(), threading.Event()
     secret = "sk-" + "fixture_base_check_secret_1234567890"
@@ -872,13 +874,15 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
         "    Path(report).write_text(json.dumps({'version': 1, 'counters': {'faults_rejected': 9 if passing else 0}}))\n"
         "if not passing:\n"
         "    print('Expected the text verified.')\n"
-        f"    print('authorization: Bearer {secret}', file=sys.stderr)\n"
+        + (f"    print({location!r})\n" if diagnostic_source else "")
+        + f"    print('authorization: Bearer {secret}', file=sys.stderr)\n"
         "    raise SystemExit(9)\n"
     )
     profile = tmp_path / "checks.toml"
     timeout = 30 if case == "watch" else 10
     profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n'
+                       + ("diagnostic_source_bytes=512\n" if diagnostic_source else "")
                        + ('report="counters-v1"\n' if check_base else ""))
 
     class Writer:
@@ -933,7 +937,11 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     return "Ten faults rejected. GOAL_COMPLETE"
                 self.failed = edit["draft_check"]
                 assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
-                assert self.failed["stdout"] == "Expected the text verified.\n"
+                assert self.failed["stdout"] == "Expected the text verified.\n" + (f"{location}\n" if diagnostic_source else "")
+                if diagnostic_source:
+                    assert self.failed["source_excerpts"] == [{
+                        "path": "source.txt", "revision": edit["revision"], "line": 1, "offset": 1, "lines": ["1|incomplete"],
+                    }]
                 if case == "resume":
                     return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                     "new_string": "verified", "expected_revision": edit["revision"]}
@@ -984,6 +992,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 assert ("Recorded failed draft check" if limit == 1 else "still fails on the latest edited draft") in prompt
                 evidence = json.loads(prompt.splitlines()[-1])
                 assert evidence["run"] == self.failed["run"] and evidence["diagnostics"]["exit_code"] == 9
+                if diagnostic_source:
+                    assert evidence["diagnostics"]["source_excerpts"] == self.failed["source_excerpts"]
                 if case == "follow" and step == 3:
                     return "No file changes.\n\nNEEDS_ESCALATION: Pause this repair."
                 edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])

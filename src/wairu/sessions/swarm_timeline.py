@@ -351,7 +351,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             if draft_source and row["kind"] == "turn.closed" and (repair := row["body"].get("draft_repair")):
                 if not valid_draft_repair_pin(repair) or (check := draft_checks.get(repair["edit_receipt"])) is None:
                     raise ValueError("Draft repair has no matching edit in the worker timeline")
-                if any(repair[key] != value for key, value in check.items() if key != "timing"):
+                if any(repair[key] != value for key, value in check.items() if key not in {"timing", "source_excerpt_count"}):
                     raise ValueError("Draft repair differs from the worker timeline's selected check")
                 draft_repairs[row["seq"]] = repair
             if row["kind"] == "turn.closed" and (report := row["body"].get("finding_evidence")):
@@ -461,6 +461,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entries[sequence]["inbox_delivery"] = evidence
     for sequence, check in draft_checks.items():
         entries[sequence]["draft_check_timing"] = check.pop("timing")
+        if count := check.pop("source_excerpt_count", 0):
+            entries[sequence]["draft_check_source_excerpts"] = count
         entries[sequence]["draft_check"] = check
     for sequence, repair in draft_repairs.items():
         entries[sequence]["draft_repair"] = repair
@@ -967,6 +969,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Draft check {check['check']} · {check['state']}"
         if duration is not None:
             details += f" · {duration / 1000:.2f} s"
+        if count := entry.get("draft_check_source_excerpts"):
+            details += f" · source excerpts {count}"
         details += f"\n  Checked draft {check['draft_commit']}"
     if repair := entry.get("draft_repair"):
         details += ("\n" if details else "") + f"  Repair planned · failed {repair['check']} · edit #{repair['edit_receipt']}"
