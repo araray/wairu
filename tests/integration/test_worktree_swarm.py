@@ -1087,7 +1087,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n'
                        + ("diagnostic_source_bytes=512\n" if diagnostic_source else "")
-                       + ("diagnostic_head_bytes=383\n" if verbose_failure else "")
+                       + ("diagnostic_head_bytes=383\ndiagnostic_bytes=6144\n" if verbose_failure else "")
                        + ('report="counters-v1"\n' if check_base else ""))
 
     class Writer:
@@ -1148,7 +1148,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     assert self.failed["stdout"].endswith("1 failed, 4 passed\n")
                     head, _, _ = self.failed["stdout"].partition("\n... (middle omitted) ...\n")
                     assert len(head.encode()) in (382, 383)
-                    assert len(self.failed["stdout"].encode()) <= 2048 and self.failed["stdout_truncated"] is True
+                    assert 6142 <= len(self.failed["stdout"].encode()) <= 6144
+                    assert self.failed["stdout_truncated"] is True
                     assert "[REDACTED]" in self.failed["stderr"] and secret not in self.failed["stderr"]
                 else:
                     assert self.failed["stdout"] == opening
@@ -1219,6 +1220,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 assert evidence["run"] == self.failed["run"] and evidence["diagnostics"]["exit_code"] == 9
                 if diagnostic_source:
                     assert evidence["diagnostics"]["source_excerpts"] == self.failed["source_excerpts"]
+                if verbose_failure:
+                    assert evidence["diagnostics"]["stdout"] == self.failed["stdout"]
                 if focused_failure:
                     names = {tool["function"]["name"] for tool in body["tools"]}
                     assert {"patch_file", "read_file_lines"} <= names

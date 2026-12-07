@@ -830,16 +830,17 @@ def two_check_profile(tmp_path):
     return path, counter
 
 
-@pytest.mark.parametrize("head_bytes", [None, 0, 381])
-def test_profile_verifier_preserves_bounded_diagnostics(workspace, tmp_path, head_bytes):
+@pytest.mark.parametrize(("head_bytes", "diagnostic_bytes"), [(None, None), (0, None), (381, None), (381, 6144)])
+def test_profile_verifier_preserves_bounded_diagnostics(workspace, tmp_path, head_bytes, diagnostic_bytes):
     origin, journal = workspace
     marker = "NameError: missing declaration"
+    later_failure = "AssertionError: second verifier finding"
     summary = "1 failed, 11 passed\n"
     secret = "sk-fixture-verifier-secret-12345678"
     counter = tmp_path / "executions"
     code = (
         "import sys\nwith open(sys.argv[1], 'a') as log:\n    log.write('x')\n"
-        f"print({marker!r}); print('é' * 20000); print({summary.strip()!r}); "
+        f"print({marker!r}); print('é' * 20000); print({later_failure!r}); print('z' * 2800); print({summary.strip()!r}); "
         f"print('α' * 20000, file=sys.stderr); print({f'Bearer {secret}'!r}, file=sys.stderr); "
         "raise SystemExit(9)"
     )
@@ -847,7 +848,8 @@ def test_profile_verifier_preserves_bounded_diagnostics(workspace, tmp_path, hea
     profile.write_text(
         "version = 1\n[[checks]]\nname = 'boundary'\ntimeout_seconds = 10\n"
         f"argv = {json.dumps([sys.executable, '-B', '-c', code, str(counter)])}\n"
-        + (f"diagnostic_head_bytes = {head_bytes}\n" if head_bytes is not None else ""),
+        + (f"diagnostic_head_bytes = {head_bytes}\n" if head_bytes is not None else "")
+        + (f"diagnostic_bytes = {diagnostic_bytes}\n" if diagnostic_bytes is not None else ""),
     )
     path = tmp_path / "candidate"
     assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
@@ -863,20 +865,42 @@ def test_profile_verifier_preserves_bounded_diagnostics(workspace, tmp_path, hea
     preview = verifier_output(run)
     assert preview["state"] == "failed" and preview["exit_code"] == 9
     assert run.get("diagnostic_head_bytes") == head_bytes
+    assert run.get("diagnostic_bytes") == diagnostic_bytes
     assert run["stdout"].startswith(marker) and run["stdout"].endswith(summary)
     assert (marker in preview["stdout"]) is (head_bytes != 0)
     assert preview["stdout"].endswith(summary)
+    assert (later_failure in preview["stdout"]) is (diagnostic_bytes is not None)
     if head_bytes:
         opening, _, _ = preview["stdout"].partition("\n... (middle omitted) ...\n")
         assert head_bytes - 1 <= len(opening.encode()) <= head_bytes
     assert "Bearer [REDACTED]" in preview["stderr"] and secret not in preview["stderr"]
     for stream in ("stdout", "stderr"):
-        assert len(preview[stream].encode()) <= 2048 and preview[f"{stream}_truncated"] is True
-    earlier_run = {key: value for key, value in run.items() if key != "diagnostic_preview"}
+        limit = diagnostic_bytes or 2048
+        assert limit - 2 <= len(preview[stream].encode()) <= limit
+        assert preview[f"{stream}_truncated"] is True
+    earlier_run = {key: value for key, value in run.items() if key not in {"diagnostic_preview", "diagnostic_bytes"}}
     earlier = verifier_output(earlier_run)
     assert marker not in earlier["stdout"] and earlier["stdout"].endswith(summary)
     if head_bytes == 0:
         assert preview == earlier
+
+
+@pytest.mark.parametrize(("setting", "error"), [
+    ("diagnostic_bytes = 127", "diagnostic_bytes"),
+    ("diagnostic_bytes = 8193", "diagnostic_bytes"),
+    ("diagnostic_bytes = true", "diagnostic_bytes"),
+    ("diagnostic_bytes = 128\ndiagnostic_head_bytes = 128", "diagnostic_head_bytes"),
+])
+def test_worktree_create_rejects_invalid_verifier_diagnostic_capacity(workspace, tmp_path, setting, error):
+    profile = tmp_path / "checks.toml"
+    profile.write_text(
+        "version = 1\n[[checks]]\nname = 'boundary'\ntimeout_seconds = 10\n"
+        f"argv = {json.dumps([sys.executable, '-B', '-c', 'pass'])}\n{setting}\n",
+    )
+    destination = tmp_path / "writer"
+    result = call("create", destination, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
+    assert result.exit_code == 2 and error in result.output
+    assert not destination.exists()
 
 
 def test_frozen_verifier_profile_requires_one_complete_latest_round(workspace, tmp_path, monkeypatch):

@@ -19,6 +19,7 @@ from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
 from wairu.sessions.worktree_verifiers import (
+    DEFAULT_DIAGNOSTIC_BYTES,
     DIAGNOSTIC_STREAM_FIELDS,
     format_verifier_counters,
     require_draft_verifier,
@@ -111,7 +112,9 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
                         or ("report_error" in diagnostics and (
                             diagnostics["report_error"] not in ("missing", "invalid") or "counters" in diagnostics
                         ))
-                        or not valid_verifier_diagnostic_streams(diagnostics)):
+                        or not valid_verifier_diagnostic_streams(
+                            diagnostics, diagnostic_bytes=admitted.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES),
+                        )):
                     raise ValueError("Invalid saved draft check diagnostics")
                 check["diagnostics"] = diagnostics
             return check
@@ -448,6 +451,7 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
             if saved:
                 admitted = saved[0]["body"]
                 if (any(admitted[key] != value for key, value in request.items())
+                        or admitted.get("diagnostic_bytes") != run.get("diagnostic_bytes")
                         or manager._ref(ref) != admitted["head"]
                         or (not historical and admitted["checkpoint"] != manager.worker_checkpoint(binding))):
                     raise ValueError("The admitted draft check differs from the writer's current files")
@@ -478,17 +482,20 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
             worker.journal.append(
                 stream=run_id, workspace=worker.workspace, parent=turn.id, category=_CATEGORY,
                 expected_tail=0, command="admit", kind="draft_check.admitted",
-                body={**request, "checkpoint": checkpoint, "head": head, "worker_generation": worker.generation},
+                body={**request, "checkpoint": checkpoint, "head": head, "worker_generation": worker.generation,
+                      **({"diagnostic_bytes": run["diagnostic_bytes"]} if "diagnostic_bytes" in run else {})},
                 before_insert=authorize,
             )
-        options = {key: run[key] for key in ("report", "diagnostic_head_bytes") if key in run}
+        options = {key: run[key] for key in ("report", "diagnostic_head_bytes", "diagnostic_bytes") if key in run}
+        diagnostic_bytes = run.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
         if run.get("diagnostic_source_bytes") and edits:
             def failure_source(checked_root, result):
-                return collect_diagnostic_source(checkout, checked_root, verifier_output(result), run, edits)
+                evidence = verifier_output(result, diagnostic_bytes=diagnostic_bytes)
+                return collect_diagnostic_source(checkout, checked_root, evidence, run, edits)
 
             options["failure_source"] = failure_source
         result = manager._execute_verifier(head, run["argv"], run["timeout_seconds"], **options)
-        output = verifier_output(result)
+        output = verifier_output(result, diagnostic_bytes=diagnostic_bytes)
         if excerpts := result.get("source_excerpts"):
             output["source_excerpts"] = excerpts
         worker.journal.append(

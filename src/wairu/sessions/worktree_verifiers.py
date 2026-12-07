@@ -23,12 +23,12 @@ _COUNTER_NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _REPORT_BYTES = 8192
 MAX_DIAGNOSTIC_SOURCE_BYTES = 8192
 DEFAULT_DIAGNOSTIC_CONTEXT_LINES = 2
-DEFAULT_DIAGNOSTIC_HEAD_BYTES = 1024
+DEFAULT_DIAGNOSTIC_BYTES = 2048
+MIN_DIAGNOSTIC_BYTES = 128
+MAX_DIAGNOSTIC_BYTES = 8192
 _DIAGNOSTIC_STREAMS = ("stdout", "stderr")
 DIAGNOSTIC_STREAM_FIELDS = {*_DIAGNOSTIC_STREAMS, *(f"{name}_truncated" for name in _DIAGNOSTIC_STREAMS)}
-_DIAGNOSTIC_BYTES = 2048
 _DIAGNOSTIC_OMISSION = b"\n... (middle omitted) ...\n"
-_MAX_DIAGNOSTIC_HEAD_BYTES = _DIAGNOSTIC_BYTES - len(_DIAGNOSTIC_OMISSION) - 1
 _PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
 _NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
 
@@ -85,6 +85,10 @@ def collect_verifier_counters(result, path):
         result["state"] = "unavailable"
 
 
+def _valid_diagnostic_bytes(value):
+    return type(value) is int and MIN_DIAGNOSTIC_BYTES <= value <= MAX_DIAGNOSTIC_BYTES
+
+
 def _profile_payload(document):
     if set(document) != {"version", "checks"} or type(document["version"]) is not int or document["version"] != 1:
         raise ValueError("A verifier profile requires version = 1 and an ordered checks array")
@@ -95,7 +99,7 @@ def _profile_payload(document):
     fields = {"name", "argv", "timeout_seconds"}
     optional = {
         "report", "goal_feedback", "goal_baseline", "diagnostic_source_bytes",
-        "diagnostic_context_lines", "diagnostic_head_bytes",
+        "diagnostic_context_lines", "diagnostic_head_bytes", "diagnostic_bytes",
     }
     for check in checks:
         if not isinstance(check, dict) or not fields <= check.keys() <= fields | optional:
@@ -106,9 +110,13 @@ def _profile_payload(document):
             raise ValueError("Goal check feedback must use diagnostics")
         if "goal_baseline" in check and type(check["goal_baseline"]) is not bool:
             raise ValueError("Goal baseline must be true or false")
-        head = check.get("diagnostic_head_bytes", DEFAULT_DIAGNOSTIC_HEAD_BYTES)
-        if type(head) is not int or not 0 <= head <= _MAX_DIAGNOSTIC_HEAD_BYTES:
-            raise ValueError(f"Verifier diagnostic_head_bytes must be between 0 and {_MAX_DIAGNOSTIC_HEAD_BYTES}")
+        diagnostic_bytes = check.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
+        if not _valid_diagnostic_bytes(diagnostic_bytes):
+            raise ValueError(f"Verifier diagnostic_bytes must be between {MIN_DIAGNOSTIC_BYTES} and {MAX_DIAGNOSTIC_BYTES}")
+        head = check.get("diagnostic_head_bytes", diagnostic_bytes // 2)
+        max_head = diagnostic_bytes - len(_DIAGNOSTIC_OMISSION) - 1
+        if type(head) is not int or not 0 <= head <= max_head:
+            raise ValueError(f"Verifier diagnostic_head_bytes must be between 0 and {max_head}")
         budget = check.get("diagnostic_source_bytes", 0)
         radius = check.get("diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
         if type(budget) is not int or not 0 <= budget <= MAX_DIAGNOSTIC_SOURCE_BYTES:
@@ -174,46 +182,54 @@ def format_verifier_counters(counters):
     return " · ".join(f"{value:,} {name.replace('_', ' ')}" for name, value in sorted(counters.items()))
 
 
-def verifier_diagnostic_preview(run, head_bytes):
+def verifier_diagnostic_preview(run, head_bytes=None, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES):
     """Keep the first failure detail and the verifier's final summary within the byte limit."""
     from wairu.sessions.session_redaction import redact_known_secrets
 
+    if not _valid_diagnostic_bytes(diagnostic_bytes):
+        raise ValueError("Invalid verifier diagnostic byte allowance")
+    if head_bytes is None:
+        head_bytes = diagnostic_bytes // 2
+    if type(head_bytes) is not int or not 0 <= head_bytes < diagnostic_bytes - len(_DIAGNOSTIC_OMISSION):
+        raise ValueError("Invalid verifier diagnostic opening allowance")
     preview = {}
     for name in _DIAGNOSTIC_STREAMS:
         data = redact_known_secrets(run.get(name) or "").encode()
         if not data:
             continue
-        if len(data) <= _DIAGNOSTIC_BYTES:
+        if len(data) <= diagnostic_bytes:
             preview[name] = data.decode()
             continue
         if head_bytes:
-            tail_bytes = _DIAGNOSTIC_BYTES - head_bytes - len(_DIAGNOSTIC_OMISSION)
+            tail_bytes = diagnostic_bytes - head_bytes - len(_DIAGNOSTIC_OMISSION)
             head = data[:head_bytes].decode(errors="ignore")
             tail = data[-tail_bytes:].decode(errors="ignore")
             preview[name] = head + _DIAGNOSTIC_OMISSION.decode() + tail
         else:
-            preview[name] = data[-_DIAGNOSTIC_BYTES:].decode(errors="ignore")
+            preview[name] = data[-diagnostic_bytes:].decode(errors="ignore")
         preview[f"{name}_truncated"] = True
     return preview
 
 
-def valid_verifier_diagnostic_streams(preview):
-    return all(
-        (name not in preview or isinstance(preview[name], str) and len(preview[name].encode()) <= _DIAGNOSTIC_BYTES)
-        and (f"{name}_truncated" not in preview or preview[f"{name}_truncated"] is True and name in preview)
+def valid_verifier_diagnostic_streams(preview, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES):
+    return _valid_diagnostic_bytes(diagnostic_bytes) and all(
+        (name not in preview or (isinstance(preview[name], str) and len(preview[name].encode()) <= diagnostic_bytes))
+        and (f"{name}_truncated" not in preview or (preview[f"{name}_truncated"] is True and name in preview))
         for name in _DIAGNOSTIC_STREAMS
     )
 
 
-def verifier_output(run, *, head_bytes=0):
+def verifier_output(run, *, head_bytes=0, diagnostic_bytes=None):
     """Reuse admitted diagnostic bytes. Older receipts keep their original tail projection."""
+    if diagnostic_bytes is None:
+        diagnostic_bytes = run.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
     if "diagnostic_preview" in run:
         preview = run["diagnostic_preview"]
         if (not isinstance(preview, dict) or preview.keys() - DIAGNOSTIC_STREAM_FIELDS
-                or not valid_verifier_diagnostic_streams(preview)):
+                or not valid_verifier_diagnostic_streams(preview, diagnostic_bytes=diagnostic_bytes)):
             raise ValueError("Invalid saved verifier diagnostic preview")
     else:
-        preview = verifier_diagnostic_preview(run, head_bytes)
+        preview = verifier_diagnostic_preview(run, head_bytes, diagnostic_bytes=diagnostic_bytes)
     return {"state": run["state"], "exit_code": run.get("returncode"), **counter_evidence(run), **preview}
 
 
@@ -277,6 +293,7 @@ def failed_check(events, profile, base, head, run_id):
     spec = next((check for check in profile["checks"] if check["name"] == selected["check"]), None)
     if (not spec or selected["argv"] != spec["argv"] or selected["timeout_seconds"] != spec["timeout_seconds"]
             or selected.get("diagnostic_head_bytes") != spec.get("diagnostic_head_bytes")
+            or selected.get("diagnostic_bytes") != spec.get("diagnostic_bytes")
             or type(selected.get("returncode")) is not int or selected["returncode"] == 0):
         raise ValueError("The failed receipt differs from its pinned check")
     return selected

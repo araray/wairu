@@ -9584,6 +9584,7 @@ version = 1
 name = "unit"
 argv = ["/usr/bin/python3", "-m", "pytest", "-q"]
 timeout_seconds = 120
+diagnostic_bytes = 4096
 diagnostic_head_bytes = 1024
 
 [[checks]]
@@ -9593,10 +9594,14 @@ timeout_seconds = 180
 ```
 
 Wairu keeps the start and end of long verifier output so the model can
-see both the first error and the final summary. Each stream gets up to
-2,048 UTF-8 bytes. Set `diagnostic_head_bytes` on a named check to change
-how many bytes are reserved for the opening. It defaults to `1024`.
-Use `0` to give the entire allowance to the end of the stream.
+see both the first error and the final summary. Set `diagnostic_bytes`
+on a named check to choose the per-stream allowance, between 128 and
+8,192 UTF-8 bytes. The default is 2,048. `diagnostic_head_bytes`
+defaults to half that allowance and can reserve a specific number of
+bytes for the opening. Use `0` to retain only the end of the stream.
+With a nonzero opening allowance, leave room for the omission marker
+and at least one tail byte. The profile pins these settings for draft
+checks, goal feedback and later review of recorded failures.
 
 For a Swarm writer, set `diagnostic_source_bytes` on a named check to
 attach exact source around a reported failure. The default is `0`

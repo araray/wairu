@@ -45,7 +45,7 @@ from wairu.sessions.worktree_retirement import (
     worktree_owner,
 )
 from wairu.sessions.worktree_verifiers import (
-    DEFAULT_DIAGNOSTIC_HEAD_BYTES,
+    DEFAULT_DIAGNOSTIC_BYTES,
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
     VERIFIER_FINISHED,
@@ -1051,12 +1051,13 @@ class Worktrees:
                     assignment, base, head, check["argv"], check["timeout_seconds"], run,
                     profile_fields={"round": round_id, "profile_sha256": digest, "check": name},
                     report=check.get("report"), diagnostic_head_bytes=check.get("diagnostic_head_bytes"),
+                    diagnostic_bytes=check.get("diagnostic_bytes"),
                 )
             return round_summary(profile, admission, verifier_runs(self._events(assignment)))
 
     def _verify(
         self, assignment, base, head, argv, timeout, run, *,
-        profile_fields=None, report=None, diagnostic_head_bytes=None,
+        profile_fields=None, report=None, diagnostic_head_bytes=None, diagnostic_bytes=None,
     ):
         if not _ASSIGNMENT_ID.fullmatch(run):
             raise ValueError("A verifier run ID must be 32 lowercase hexadecimal characters")
@@ -1064,11 +1065,9 @@ class Worktrees:
             raise ValueError("Verification requires the exact base and head object IDs")
         if not argv or not argv[0] or any("\x00" in arg for arg in argv) or not 1 <= timeout <= 3600:
             raise ValueError("Choose verifier arguments and a timeout of 1 to 3600 seconds")
-        options = {}
-        if report is not None:
-            options["report"] = report
-        if diagnostic_head_bytes is not None:
-            options["diagnostic_head_bytes"] = diagnostic_head_bytes
+        options = {key: value for key, value in (
+            ("report", report), ("diagnostic_head_bytes", diagnostic_head_bytes), ("diagnostic_bytes", diagnostic_bytes),
+        ) if value is not None}
         request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout,
                    **(profile_fields or {}), **options}
         lease_id = uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:verify:{self.workspace}:{assignment}:{run}")
@@ -1104,7 +1103,7 @@ class Worktrees:
 
     def _execute_verifier(
         self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None,
-        diagnostic_head_bytes=DEFAULT_DIAGNOSTIC_HEAD_BYTES,
+        diagnostic_head_bytes=None, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
     ) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import run_local_command
 
@@ -1133,7 +1132,9 @@ class Worktrees:
                 ))
             except (OSError, ValueError) as exc:
                 result = {**empty, "state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
-                result["diagnostic_preview"] = verifier_diagnostic_preview(result, diagnostic_head_bytes)
+                result["diagnostic_preview"] = verifier_diagnostic_preview(
+                    result, diagnostic_head_bytes, diagnostic_bytes=diagnostic_bytes,
+                )
                 return result
             try:
                 preserved = unchanged()
@@ -1146,7 +1147,9 @@ class Worktrees:
             else:
                 state = "passed" if preserved else "snapshot_changed"
             result["state"] = state
-            result["diagnostic_preview"] = verifier_diagnostic_preview(result, diagnostic_head_bytes)
+            result["diagnostic_preview"] = verifier_diagnostic_preview(
+                result, diagnostic_head_bytes, diagnostic_bytes=diagnostic_bytes,
+            )
             if preserved:
                 collect_verifier_counters(result, report_path)
                 if state == "failed" and failure_source is not None:
