@@ -1773,8 +1773,11 @@ class LocalSwarm:
                 schedule = self._can_schedule()
                 compaction = None
                 compaction_policy = self.worker_compaction
+                engine_names = _operator_submission.member_engines if _operator_submission else None
                 operator_worktree = bool(_operator_submission and checkout_mounts and worker_checkpoint)
-                if (native_stream or operator_worktree) and not self._worker_compaction_config:
+                if engine_names and all(name == "darwin" for name in engine_names):
+                    compaction_policy = None
+                elif (native_stream or operator_worktree) and not self._worker_compaction_config:
                     from wairu.sessions.swarm_compaction import default_worker_compaction_policy
 
                     compaction_policy = default_worker_compaction_policy(
@@ -1811,13 +1814,13 @@ class LocalSwarm:
 
                     routes = await asyncio.to_thread(lambda: [pin_destination(route) for route in routes])
                 engines = None
-                if _operator_submission and _operator_submission.member_engines:
+                if engine_names:
                     from wairu.sessions.swarm_darwin import DRAFT_CHECK_FEEDBACK, admit_darwin_binding
 
-                    if guarded or compaction or not worker_checkpoint:
+                    if guarded or not worker_checkpoint:
                         raise ValueError("Darwin workers require separate recorded phase history and direct model routes")
                     binding = admit_darwin_binding(self.dispatcher._llmcore, self._worker_darwin_config, self.runtime)
-                    engines = [binding if name == "darwin" else None for name in _operator_submission.member_engines]
+                    engines = [binding if name == "darwin" else None for name in engine_names]
                     for ordinal, engine in enumerate(engines, 1):
                         if engine is not None and str(ordinal) in fresh_draft_checks:
                             if not getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False):
@@ -3025,7 +3028,7 @@ class LocalSwarm:
                     tower_context=worker_context(tower_plan, ordinal),
                     capture=None if ordinal in memories else self.worker_capture,
                     owner_memory=memories.get(ordinal),
-                    compaction=worker_compaction,
+                    compaction=None if member_engines and member_engines[ordinal - 1] else worker_compaction,
                     required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),
                     finding_policy=(member_required_findings[ordinal - 1] if member_required_findings is not None else None),
                     nested_reviewers=nested_reviewers,

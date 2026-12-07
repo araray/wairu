@@ -244,7 +244,7 @@ class RecordedWorker:
             != (self.route.record() if self.route else None)
             or admission.get("pool_binding") != manifest.get("pool_binding")
             or admission.get("worktree_binding") != manifest.get("worktree_binding")
-            or manifest.get("worker_compaction") != self.compaction
+            or (None if self.engine else manifest.get("worker_compaction")) != self.compaction
             or manifest.get("nested_reviewers") != self.nested_reviewers
             or manifest.get("nested_depth") != self.nested_depth
             or manifest.get("nested_compaction") != self.nested_compaction

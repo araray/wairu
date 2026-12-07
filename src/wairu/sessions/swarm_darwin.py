@@ -223,7 +223,7 @@ def validate_member_engines(opened, worktrees, routes):
             not worktrees or not worktrees[ordinal - 1] or not routes
             or not isinstance(route := routes[ordinal - 1], MemberRoute)
             or not pinned_route(route) or not route.destination_revision
-            or not opened.get("worker_checkpoint") or opened.get("budget_id") or opened.get("worker_compaction")
+            or not opened.get("worker_checkpoint") or opened.get("budget_id")
         ):
             raise ValueError("Darwin needs its own recorded phase history and a direct worktree route")
         if "draft_check_feedback" in engine and not opened.get("fresh_draft_checks", {}).get(str(ordinal)):

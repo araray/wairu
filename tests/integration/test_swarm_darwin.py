@@ -165,6 +165,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert writer["engine_policy"]["compact_context"] is skip_successful_reflection
         assert writer["engine_policy"]["post_edit_evidence_paths"] == (8 if skip_successful_reflection else 0)
         assert writer["engine_policy"]["max_calls_per_reply"] == (4 if skip_successful_reflection else 1)
+        assert roster["worker_compaction"] == "literal"
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
         transcript = writer["result"]["transcript"]
@@ -176,6 +177,10 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             event for stream in journal.streams(str(workspace), "swarm-turn")
             for event in journal.replay(str(workspace), "swarm-turn", stream["id"])
         ]
+        openings = {event["body"]["worker"]["member"]: event["body"]
+                    for event in events if event["kind"] == "turn.opened"}
+        assert openings[1]["compaction"]["rolling_threshold_tokens"] == 24_000
+        assert "compaction" not in openings[2]
         recovered = [event["body"] for event in events if event["kind"] == "tool.result"
                      and event["body"]["result"]["tool_name"] == "patch_file"]
         assert len(recovered) == 1 and recovered[0]["result"].get("recovery") == (

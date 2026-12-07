@@ -199,7 +199,9 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
         if (
             row["id"] != worker.turn_id(iteration) or opening.get("llmcore_session_id") != worker.session
             or opening.get("budget_id") != worker.budget or binding != worker.turn_identity(iteration, worktree)
-            or opening.get("compaction") != (manifest.get("worker_compaction") or {}).get("policy")
+            or opening.get("compaction") != (
+                None if worker.engine else (manifest.get("worker_compaction") or {}).get("policy")
+            )
         ):
             raise ValueError("Worker turn differs from its recorded identity")
         trace_inputs = worker_input_origin(
@@ -271,7 +273,8 @@ def replay_worker_turn(worker, iteration, manifest, generation):
             manifest.get("worker_checkpoint") and manifest.get("steering") == 1
         ),
         peer_effects=manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS,
-        compaction=manifest.get("worker_compaction"), nested_reviewers=manifest.get("nested_reviewers"),
+        compaction=None if worker.engine else manifest.get("worker_compaction"),
+        nested_reviewers=manifest.get("nested_reviewers"),
         nested_depth=manifest.get("nested_depth"), nested_parent=parent if "root_batch" in parent else None,
         role_reader_tools=tuple(role["reader_tools"]) if role and "reader_tools" in role else None,
     ).turn(iteration)
