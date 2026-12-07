@@ -225,7 +225,7 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         raise ValueError("Named workers require a swarm preset")
     items, prompts, instructions = _review_inputs(
         args.get("description"), args.get("prompt_template"), args.get("items", []), args.get("resume_agent_ids", {}),
-        minimum=minimum_fresh,
+        minimum=minimum_fresh, worktrees=args.get("member_worktrees"),
     )
     if "member_required_reads" in args:
         validate_required_reads(args["member_required_reads"], len(items), commits=args.get("review_commits"))

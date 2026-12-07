@@ -1902,6 +1902,10 @@ Press **F2**, select a worker, then **F8** to see its expanded assignment
 before launch. Use **F2** to choose routes and roles in the draft, or supply
 per-position options in a direct launch.
 
+To compare implementations of the same brief with `wairu swarm run`, repeat
+the task and give each matching position its own managed `--worktree`. Set
+`--member-engine` per position to compare Lite and Darwin on the same route.
+
 For a reusable roster, save a manifest as `reviews.json` using configured
 routes and workspace paths. A manifest can contain a single assignment.
 

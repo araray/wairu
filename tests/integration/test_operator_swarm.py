@@ -2697,6 +2697,24 @@ def test_comparison_submission_rejects_ambiguous_or_excessive_assignments(change
         validate_submission(request)
 
 
+def test_operator_swarm_allows_identical_tasks_with_separate_writable_worktrees():
+    from wairu.sessions.swarm_submissions import validate_submission
+
+    request = {"description": "Compare engines", "prompt_template": "{{item}}",
+               "items": ["Repair the fixture", "Repair the fixture", "Review a separate fixture"]}
+    first, second = "a" * 32, "b" * 32
+    assignments = [first, second, None]
+    result = validate_submission({**request, "member_worktrees": assignments})
+    assert result["items"] == request["items"]
+    assert result["member_worktrees"] == assignments
+
+    with pytest.raises(ValueError, match="expanded worker prompts must be distinct"):
+        validate_submission(request)
+    for invalid in ([first, None, None], [first, first, None], [first, "unknown", None]):
+        with pytest.raises(ValueError, match="expanded worker prompts must be distinct"):
+            validate_submission({**request, "member_worktrees": invalid})
+
+
 def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_path):
     pytest.importorskip("openai")
     pytest.importorskip("semantiscan.indexing.passages")

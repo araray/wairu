@@ -159,7 +159,8 @@ _SWARM_DESCRIPTION = (
 
 
 def expand_swarm_prompts(
-    description: str, prompt_template: str, items: list[str], *, minimum: int = 2
+    description: str, prompt_template: str, items: list[str], *, minimum: int = 2,
+    worktrees: list[str | None] | None = None,
 ) -> list[str]:
     """Validate the whole new-member batch before admitting its first worker."""
     if not isinstance(description, str) or not description.strip():
@@ -171,12 +172,23 @@ def expand_swarm_prompts(
     if any(not isinstance(item, str) or not item.strip() for item in items):
         raise ValueError("each item must be a nonempty string")
     prompts = [prompt_template.replace(ITEM, item) for item in items]
-    if len({prompt.strip() for prompt in prompts}) != len(prompts):
-        raise ValueError("expanded worker prompts must be distinct")
+    normalized = [prompt.strip() for prompt in prompts]
+    counts = Counter(normalized)
+    if len(counts) != len(prompts):
+        error = "expanded worker prompts must be distinct unless the repeated assignments have separate managed worktrees"
+        if not isinstance(worktrees, list) or len(worktrees) != len(prompts):
+            raise ValueError(error)
+        repeated = [
+            assignment for prompt, assignment in zip(normalized, worktrees, strict=True) if counts[prompt] > 1
+        ]
+        if any(not isinstance(assignment, str) or not ASSIGNMENT_ID.fullmatch(assignment) for assignment in repeated):
+            raise ValueError(error)
+        if len(set(repeated)) != len(repeated):
+            raise ValueError(error)
     return prompts
 
 
-def _review_inputs(description, template, items, resume_agent_ids, *, minimum=2):
+def _review_inputs(description, template, items, resume_agent_ids, *, minimum=2, worktrees=None):
     items = [] if items is _OMITTED else items
     raw = {} if resume_agent_ids is _OMITTED else resume_agent_ids
     if not isinstance(description, str) or not description.strip():
@@ -196,7 +208,7 @@ def _review_inputs(description, template, items, resume_agent_ids, *, minimum=2)
         instructions[ref] = prompt
     if items or not instructions:
         prompts = expand_swarm_prompts(
-            description, template, items, minimum=1 if instructions else minimum
+            description, template, items, minimum=1 if instructions else minimum, worktrees=worktrees,
         )
     else:
         if template is not None and (not isinstance(template, str) or ITEM not in template):
@@ -1410,6 +1422,7 @@ class LocalSwarm:
             items, prompts, requests = _review_inputs(
                 description, prompt_template, items, resume_agent_ids,
                 minimum=1 if solo_allowed else 2,
+                worktrees=member_worktrees if _operator_submission is not None else None,
             )
             if member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
                 from wairu.sessions.swarm_evidence import validate_required_reads
