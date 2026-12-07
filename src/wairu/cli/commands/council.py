@@ -477,6 +477,7 @@ def _format_watch_record(record):
 def watch(
     council_id: str,
     once: bool = typer.Option(False, "--once", help="Read one snapshot and return."),
+    until_quorum: bool = typer.Option(False, "--until-quorum", help="Return when the current round reaches quorum or stops."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON Lines for snapshots and trace activity."),
     recorded_captures: bool = typer.Option(
         False, "--recorded-captures", help="Follow provider and context metadata in registered private captures.",
@@ -490,7 +491,7 @@ def watch(
 
     try:
         watch_council(default_journal(), str(Path.cwd().resolve()), council_id, emit,
-                      once=once, recorded_captures=recorded_captures)
+                      once=once, recorded_captures=recorded_captures, until_quorum=until_quorum)
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
     except (OSError, ValueError, sqlite3.Error) as exc:

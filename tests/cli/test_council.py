@@ -2106,6 +2106,89 @@ def test_council_freezes_configured_diversity_across_owner_review(tmp_path, monk
     assert invalid.exit_code == 2 and "integer from 1 to 3" in invalid.output and not provider.calls
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", [False, True])
+async def test_watch_returns_when_required_ballot_locks_quorum_while_other_seat_runs(tmp_path, monkeypatch, pause):
+    from wairu.cli.commands.council import pause_options
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions.council import Seat, deliberate
+    from wairu.sessions.council_watch import council_watch_snapshot
+    from wairu.sessions.journal import JournalWriter, default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    critic, tail = asyncio.Event(), asyncio.Event()
+    outcomes = {}
+    for route in ("p:a", "q:b", "r:c", "p:d", "q:e"):
+        adapter, model = route.split(":")
+        outcomes[route] = outcomes[f"{route}#{adapter}"] = ("B" if model == "e" else "A", model)
+
+    class StaggeredProvider(Provider):
+        async def chat_with_usage(self, brief, *, target, **kwargs):
+            route = target.partition("#")[0]
+            if route == "p:d":
+                await critic.wait()
+            if route == "q:e":
+                await tail.wait()
+            return await super().chat_with_usage(brief, target=target, **kwargs)
+
+    llm = StaggeredProvider(outcomes)
+    specs = ["reader=p:a", "audit=q:b", "implementation=r:c", "critic=p:d", "tail=q:e"]
+    seats = [Seat.from_spec(spec) for spec in specs]
+    workspace = str(tmp_path.resolve())
+    journal = default_journal()
+    with journal.transaction(write=True):
+        pass
+    writer = JournalWriter(journal, workspace, "local-cli", "council")
+
+    async def run():
+        with writer.claim():
+            return await deliberate(llm, bundled_runtime(), seats, "Private question", ["A", "B"], 30, 1, None, writer,
+                                    quorum={"minimum_votes": 3, "required_seats": ["critic"]}, max_parallel=5)
+
+    task = asyncio.create_task(run())
+    try:
+        async with asyncio.timeout(10):
+            while not journal.streams(workspace, "council"):
+                await asyncio.sleep(.02)
+            while True:
+                view = await asyncio.to_thread(council_watch_snapshot, journal, workspace, writer.id)
+                if sum(row["state"] == "returned" for row in view["seats"]) == 3:
+                    break
+                await asyncio.sleep(.02)
+        assert "quorum_reached" not in view
+        assert view["state"] == "running"
+        critic.set()
+        watch = await asyncio.wait_for(asyncio.to_thread(
+            CliRunner().invoke, app, ["council", "watch", writer.id, "--until-quorum", "--json"],
+        ), 12)
+        assert watch.exit_code == 0 and not task.done(), watch.output
+        latest = json.loads(watch.stdout.splitlines()[-1])
+        quorum = latest["quorum_reached"]
+        assert latest["state"] == "running" and latest["seats"][-1]["state"] == "in_progress"
+        assert quorum["option"] == 1 and quorum["pending_seats"] == [5]
+        assert quorum["supporting_votes"] == 4 and quorum["minimum_votes"] == 3
+        assert quorum["at_sequence"] == max(quorum["vote_receipts"]) and len(quorum["vote_receipts"]) == 4
+        assert "Private question" not in watch.output and '"critic"' not in watch.output
+        if pause:
+            await pause_options(council_id=writer.id, number=1, revision=1, seal=0)
+            stopped = council_watch_snapshot(journal, workspace, writer.id)
+            assert stopped["state"] == "paused" and "quorum_reached" not in stopped
+        tail.set()
+        memo = await asyncio.wait_for(task, 8)
+        closed = council_watch_snapshot(journal, workspace, writer.id)
+        if pause:
+            assert memo["status"] == "paused" and closed["state"] == "paused" and "quorum_reached" not in closed
+        else:
+            assert memo["recommendation"] == "A" and memo["votes"] == {"A": 4, "B": 1}
+            assert closed["state"] == "closed" and closed["quorum_reached"] == {**quorum, "pending_seats": []}
+    finally:
+        critic.set()
+        tail.set()
+        if not task.done():
+            await asyncio.wait_for(task, 10)
+
+
 @pytest.mark.parametrize("record", [False, True])
 def test_council_trace_discloses_only_host_metadata_and_optional_journal_cursors(tmp_path, monkeypatch, record):
     from wairu.sessions.journal import default_journal

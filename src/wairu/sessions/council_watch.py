@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
 from time import sleep
 
 from wairu.host.job_access import plain_output
-from wairu.sessions.council_decision import active_seats, terminal_seal
+from wairu.sessions.council_decision import active_seats, quorum_diversity, terminal_seal, voting_support
 from wairu.sessions.council_memo import COMPLETION_ISSUES
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
@@ -100,6 +101,75 @@ def council_watch_snapshot(journal, workspace, council_id):
     return read_council_watch(journal, workspace, uuid.UUID(council_id).hex)[0]
 
 
+def _active_quorum(opened, events, timeline, number, revision):
+    """Find the first receipt prefix that proves an ordinary, fixed-roster recommendation."""
+    if not opened.get("options") or any(key in opened for key in ("decision_method", "consultation", "poll")):
+        return None
+    eligible = {}
+    for event in events:
+        kind, sequence = event["kind"], event["seq"]
+        if kind not in {"seat.returned", "seat.carried"}:
+            continue
+        item = timeline.entries[sequence]
+        if (item.get("round"), item.get("brief_revision")) != (number, revision) or "ordinal" not in item:
+            continue
+        proof = "start_sequence" if kind == "seat.returned" else "source_seal_sequence"
+        if proof in item:
+            row = event["body"]["record"]
+            eligible[row["seat"]] = (sequence, row)
+
+    quorum = opened.get("quorum") or {}
+    majority = len(timeline.roster) // 2 + 1
+    minimum = quorum.get("minimum_votes", majority)
+    required = quorum.get("required_seats", [])
+    min_routes, min_models = quorum_diversity(quorum)
+    options = {text: position for position, text in enumerate(opened["options"], 1)}
+    votes = defaultdict(list)
+    for sequence, row in sorted(eligible.values()):
+        if row["status"] != "voted" or (choice := row["ballot"]["choice"]) not in options:
+            continue
+        support = votes[choice]
+        support.append((sequence, row))
+        if len(support) < max(minimum, majority):
+            continue
+        counts = voting_support([vote for _, vote in support], minimum, required, quorum=quorum)
+        if counts["failed_checks"]:
+            continue
+        return {
+            "option": options[choice], "at_sequence": sequence,
+            "vote_receipts": [cursor for cursor, _ in support],
+            "supporting_votes": counts["votes"], "minimum_votes": minimum,
+            "distinct_routes": counts["distinct_routes"], "minimum_serving_routes": min_routes,
+            "distinct_model_identities": counts["distinct_model_identities"], "minimum_model_identities": min_models,
+            "pending_seats": [ordinal for name, ordinal in timeline.roster.items() if name not in eligible],
+        }
+    return None
+
+
+def _watch_quorum(opened, rows, timeline, review, state, number, revision):
+    if state == "paused" or any(key in opened for key in ("decision_method", "consultation", "poll")):
+        return None
+    if state in {"running", "idle"}:
+        return _active_quorum(opened, review.eligible_events() if review else rows, timeline, number, revision)
+    if state == "closed" and rows[-1]["body"].get("recommendation") is None:
+        return None
+    for index in range(len(rows) - 1, 0, -1):
+        event = rows[index]
+        if event["kind"] != "round.sealed":
+            continue
+        seal = timeline.entries[event["seq"]]
+        if (seal.get("round"), seal.get("brief_revision")) != (number, revision):
+            continue
+        prefix = rows[:index]
+        eligible = CouncilReview(review.council_id, prefix).eligible_events() if review else prefix
+        quorum = _active_quorum(opened, eligible, timeline, number, revision)
+        if decision := event["body"].get("decision"):
+            if quorum and decision.get("recommendation") != opened["options"][quorum["option"] - 1]:
+                return None
+        return quorum
+    return None
+
+
 def read_council_watch(journal, workspace, stream):
     """Read one snapshot together with the receipt projection used to link its traces."""
     with journal.transaction() as db:
@@ -137,6 +207,8 @@ def read_council_watch(journal, workspace, stream):
     seats = [{"ordinal": ordinal, **activity.get(("seat", ordinal), pending)} for ordinal in ordinals]
     snapshot = {"council_id": stream, "state": state, "coordinator_active": active, "round": number,
                 "brief_revision": revision, "through_seq": rows[-1]["seq"], "seats": seats}
+    if quorum := _watch_quorum(opened, rows, timeline, review, state, number, revision):
+        snapshot["quorum_reached"] = quorum
     if state == "paused":
         snapshot["pause_sequence"] = review.pause["seq"]
     elif state in {"sealed", "awaiting_owner"}:
@@ -148,7 +220,7 @@ def read_council_watch(journal, workspace, stream):
     return snapshot, timeline.entries
 
 
-def watch_council(journal, workspace, council_id, emit, *, once=False, recorded_captures=False):
+def watch_council(journal, workspace, council_id, emit, *, once=False, recorded_captures=False, until_quorum=False):
     stream = uuid.UUID(council_id).hex
     traces = CouncilTraceWatch(journal, workspace, stream) if recorded_captures else None
     previous = None
@@ -162,6 +234,14 @@ def watch_council(journal, workspace, council_id, emit, *, once=False, recorded_
             emit(snapshot)
         if traces:
             traces.publish(entries, emit)
+        if until_quorum:
+            boundary_changed = previous is not None and any(
+                previous[key] != snapshot[key] for key in ("round", "brief_revision")
+            )
+            if ("quorum_reached" in snapshot or boundary_changed
+                    or snapshot["state"] in {"idle", "paused", "sealed", "awaiting_owner", "closed"}):
+                return
+        if traces:
             newly_closed = not once and snapshot["state"] == "closed" and (
                 previous is None or previous["state"] != "closed"
             )
@@ -178,6 +258,10 @@ def format_council_watch(snapshot):
     coordinator = "coordinator active" if snapshot["coordinator_active"] else "coordinator idle"
     lines = [f"Council {snapshot['council_id']} · round {snapshot['round']} · brief {snapshot['brief_revision']}"
              f" · {snapshot['state'].replace('_', ' ')} · {coordinator} · through #{snapshot['through_seq']}"]
+    if quorum := snapshot.get("quorum_reached"):
+        phase = "round open" if snapshot["state"] in {"running", "idle"} else "round sealed"
+        lines.append(f"Option {quorum['option']} reached quorum at #{quorum['at_sequence']}"
+                     f" · {quorum['supporting_votes']} supporting votes · {phase}")
     participants = [(f"Seat {row['ordinal']}", row) for row in snapshot["seats"]]
     if "facilitator" in snapshot:
         participants.insert(0, ("Facilitator", snapshot["facilitator"]))

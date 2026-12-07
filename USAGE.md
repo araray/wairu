@@ -4943,6 +4943,7 @@ from the same workspace in another terminal.
 wairu council watch COUNCIL_ID
 wairu council watch COUNCIL_ID --json
 wairu council watch COUNCIL_ID --once --json
+wairu council watch COUNCIL_ID --until-quorum
 wairu council watch COUNCIL_ID --recorded-captures
 ```
 
@@ -4962,10 +4963,17 @@ closed before it was granted a slot.
 `council timeline COUNCIL_ID --tree` shows whether failed streams returned
 HTTP headers with no observed chunks or emitted reasoning before answer text.
 
+When saved ballots reach quorum, `watch` reports the winning option's
+number and the receipt that established it. Wairu uses the full roster,
+required seats and recorded diversity minima. `--until-quorum` returns
+at that checkpoint or when the observed round stops. The Council keeps
+collecting votes and dissent for its final memo. The checkpoint covers
+the current round and brief revision.
+
 `--json` emits a line when the snapshot changes. The CLI keeps following during
 an owner pause or coordinator exit and stops when the council closes or you
 press Ctrl-C. `/council watch COUNCIL_ID` reads one snapshot in AVUI and the
-classic REPL. The monitor uses roster ordinals and omits the brief, options,
+classic REPL. The monitor uses ordinals for seats and options and omits the brief, option text,
 evidence, seat names, and ballot contents. Use the private timeline below for
 history across rounds or attempts.
 
