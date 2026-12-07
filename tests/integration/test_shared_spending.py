@@ -2780,7 +2780,9 @@ def test_pooled_council_counts_serving_models_and_keeps_dissent(pinned_routes):
         if model in {"left-fixture", "right-fixture"} or (
             model == "moderator-fixture" and brief.get("source_round") == 2
         ):
-            return 429, "rate_limit", {"Retry-After": "10"}
+            # Keep the fallback routes pinned through the three-round trial
+            # even when the fixture runs alongside other suites.
+            return 429, "rate_limit", {"Retry-After": "600"}
         return None
 
     async def respond(payload, message):
