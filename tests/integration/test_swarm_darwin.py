@@ -149,7 +149,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")["assignment"]
         command("swarm", "run", "--task", "Inspect only the origin", "--task", "Update and verify assigned.txt",
                 "--worktree", f"2={assignment}", "--member-engine", "2=darwin", "--model", f"deepseek:{fixture.MODEL}",
-                cut=True)
+                "--require-edit", "2", cut=True)
         assert (checkout / "assigned.txt").read_text() == ("state=pending\n" if boundary == "model" else "state=done\n")
         assert model.phases == (final_phase if boundary == "final" else patch_phase)
         [batch] = command("swarm", "list")
@@ -160,6 +160,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "2")
         reader, writer = roster["members"]
         assert reader["state"] == writer["state"] == "completed", writer
+        assert writer["required_edit"] is True and "required_edit" not in reader
         assert reader["engine"] == "lite" and writer["engine"] == "darwin"
         assert writer["engine_policy"]["compact_context"] is skip_successful_reflection
         assert writer["engine_policy"]["post_edit_evidence_paths"] == (8 if skip_successful_reflection else 0)
@@ -354,7 +355,7 @@ main()
 """
 
 
-@pytest.mark.parametrize("boundary", ["after-first", "second-post-image", "failed-read", "invalid-args"])
+@pytest.mark.parametrize("boundary", ["after-first", "second-post-image", "failed-read", "invalid-args", "reverted"])
 def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boundary):
     from llmcore.agents.cognitive.hosted_replay import HostedReplay
 
@@ -373,6 +374,7 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
     wrapper.chmod(0o700)
     failure = boundary == "failed-read"
     invalid = boundary == "invalid-args"
+    reverted = boundary == "reverted"
     interrupted = boundary in {"after-first", "second-post-image"}
     expected = byte_revision(b"pending\n")
     counter = tmp_path / "verifier-calls"
@@ -408,6 +410,9 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
                                   "edits": [{"old": "pending", "new": middle}]})
                 second = {"path": "second.txt", "expected_revision": byte_revision(f"{middle}\n".encode()),
                           "old_string": middle, "new_string": "done"}
+                if reverted:
+                    second.update(path="first.txt", expected_revision=byte_revision(b"done\n"),
+                                  old_string="done", new_string="pending")
                 if invalid:
                     second.pop("new_string")
                 return [
@@ -418,6 +423,13 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
                 ]
             if phase == 3 and failure:
                 return "Evaluation: The source read failed.\nProgress: 10%\nStep_Completed: no"
+            if failure and phase == 5:
+                assert "Complete the requested first file edit" in text
+                return ("follow-patch", "patch_file", {
+                    "path": "first.txt", "old_string": "pending", "new_string": "done", "expected_revision": expected,
+                })
+            if failure and phase == 6:
+                return "Verified the first file edit. GOAL_COMPLETE"
             [history] = [json.loads(line) for line in text.splitlines() if line.startswith('{"recent_iterations"')]
             calls = history["recent_iterations"][-1]["tool_result"]["calls"]
             assert [item["provider_call_id"] for item in calls] == [
@@ -427,7 +439,7 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
                 ["failed", "not_dispatched", "not_dispatched", "not_dispatched"] if failure else ["succeeded"] * 4
             )
             if not failure:
-                assert "1|done" in calls[3]["content"]
+                assert ("1|pending" if reverted else "1|done") in calls[3]["content"]
                 if boundary == "after-first":
                     assert '"draft_check"' in calls[2]["content"] and '"passed"' in calls[2]["content"]
             return "Final Answer: The observed batch outcomes are recorded. GOAL_COMPLETE"
@@ -455,7 +467,7 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
         checked = ("--draft-check", "1=candidate") if boundary == "after-first" else ()
         result = command("swarm", "run", "--task", "Exercise the ordered assigned files",
                          "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}",
-                         "--member-engine", "1=darwin", *checked, cut=interrupted)
+                         "--member-engine", "1=darwin", "--require-edit", "1", *checked, cut=interrupted)
         if interrupted:
             assert len(writer.requests) == 2 and not counter.exists()
             assert (checkout / "first.txt").read_text() == "done\n"
@@ -474,12 +486,16 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             assert member["result"]["worktree_writes"] == 0
             assert (checkout / "first.txt").read_text() == (checkout / "second.txt").read_text() == "pending\n"
             return
-        assert member["state"] == "completed", member
+        assert member["state"] == ("failed" if failure or reverted else "completed"), member
+        assert member["required_edit"] is True
+        if failure or reverted:
+            assert "The assignment required an edit" in member["result"]["error"]
+            assert member["result"]["transcript"] and member["result"]["worktree_checkpoint"]
         assert member["engine_policy"]["max_calls_per_reply"] == 4
         assert member["result"]["worktree_writes"] == (0 if failure else 2)
         assert len(writer.requests) == (4 if failure else 3)
         for name in ("first.txt", "second.txt"):
-            assert (checkout / name).read_text() == ("pending\n" if failure else "done\n")
+            assert (checkout / name).read_text() == ("pending\n" if failure or reverted else "done\n")
             assert (origin / name).read_text() == "pending\n"
         if checked:
             assert member["engine_policy"]["history_limits"] == {"iterations": 2}
@@ -506,4 +522,10 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
         if failure:
             assert [event["outcome"] for event in calls] == ["failed", "not_dispatched", "not_dispatched", "not_dispatched"]
             assert all(event["darwin_blocked_by"].endswith("/tool/2/1") for event in calls[1:])
+            repaired = command("swarm", "follow", member["agent_id"], "Complete the requested first file edit",
+                               "--require-edit")
+            [successor] = repaired["members"]
+            assert successor["state"] == "completed" and successor["agent_id"] == member["agent_id"]
+            assert successor["result"]["worktree_writes"] == 1
+            assert (checkout / "first.txt").read_text() == "done\n"
         assert not writer.failures

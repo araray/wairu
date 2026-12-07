@@ -125,12 +125,17 @@ from wairu.sessions.swarm_submissions import (
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
-    count_worktree_writes,
     ASSIGNMENT_ID,
+    FRESH_EDIT_GUIDANCE,
+    FRESH_EDIT_MISSING,
+    MISSING_REQUIRED_EDIT,
     REQUIRED_EDIT_MISSING,
     WorkerCheckout,
     bind_goal_handoff,
+    count_worktree_writes,
     member_worktrees,
+    required_edit_baseline,
+    required_edit_members,
     worker_settlement,
 )
 from wairu.sessions.verified_goals import GoalConversationBusy, GoalRevisionChanged
@@ -1191,7 +1196,7 @@ class LocalSwarm:
                 draft = (verifications or {}).get(str(position), {}).get("draft_failure")
                 checkpoint = worker_settlement(
                     binding, result, draft_failure=draft, allow_incomplete=operator,
-                    require_edit=operator and manifest.get("operator_submission", {}).get("require_edit") is True,
+                    edit_baseline=required_edit_baseline(manifest, ordinal, binding) if operator else None,
                 )
                 writers[position] = (binding, checkpoint, manifest, "incomplete_draft" in result)
             service = result.get("last_service") or {}
@@ -1242,7 +1247,7 @@ class LocalSwarm:
         return sources, routes, items, packets, writers
 
     async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store, *, target=None,
-                                    goal_handoff=None, goal_baseline=None, operator_sources=None):
+                                    goal_handoff=None, goal_baseline=None, operator_sources=None, required_edits=()):
         from wairu.subagents import subagent_system_prompt
 
         if not (self.guarded_streams or worker_store):
@@ -1274,7 +1279,14 @@ class LocalSwarm:
                 )
             elif assignment is not None:
                 bindings[ordinal - 1] = await asyncio.to_thread(manager.bind_worker, assignment, target=target)
-        checkouts = {ordinal: WorkerCheckout(manager, binding, baseline=goal_baseline)
+        baselines = {}
+        for ordinal in required_edits:
+            binding = bindings[ordinal - 1]
+            baselines[str(ordinal)] = await asyncio.to_thread(manager.worker_checkpoint, binding)
+            if binding != await asyncio.to_thread(manager.bind_worker, binding["assignment"], target=target):
+                raise ValueError("The required writer's clean baseline changed during admission")
+        checkouts = {ordinal: WorkerCheckout(manager, binding, baseline=goal_baseline,
+                                              edit_baseline=baselines.get(str(ordinal)))
                      for ordinal, binding in enumerate(bindings, 1) if binding}
         for ordinal, checkout in checkouts.items():
             checkout.require_tool_scope(catalog, ordinal)
@@ -1290,6 +1302,7 @@ class LocalSwarm:
             "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
             **({"goal_worktree_handoff": goal_handoff} if goal_handoff else {}),
             **({"goal_worktree_baseline": goal_baseline} if goal_baseline else {}),
+            **({"required_edit_baselines": baselines, "required_edit_guidance": FRESH_EDIT_GUIDANCE} if baselines else {}),
             "worktree_binding": contract_digest({"members": bindings, "catalog": catalog, "system": system}),
         }
 
@@ -1619,10 +1632,14 @@ class LocalSwarm:
                     routes = prior_routes + (routes or [None] * len(items))
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
-                require_edit = bool(_operator_submission and _operator_submission.require_edit)
-                if require_edit:
+                operator_marker = _operator_submission.record() if _operator_submission else {}
+                required_edits = required_edit_members({"operator_submission": operator_marker})
+                if operator_marker.get("require_edit") is True:
                     prompts[0] += ("\n\nThe owner requires a real change to an owned file in this follow-up. "
                                    "Check the current file and use a native edit tool before reporting delivery.")
+                else:
+                    for ordinal in required_edits:
+                        prompts[ordinal - 1] += FRESH_EDIT_GUIDANCE
                 if (_operator_submission
                         and (_operator_submission.source_pins is not None or _operator_submission.destinations is not None)
                         and continued_source_pins(sources) != (_operator_submission.source_pins or [])):
@@ -1662,6 +1679,7 @@ class LocalSwarm:
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
                         target=target, goal_handoff=_goal_handoff, goal_baseline=_goal_baseline,
                         operator_sources=sources if _operator_submission and not tower_launch else None,
+                        required_edits=operator_marker.get("member_required_edits", ()),
                     )
                 fresh_draft_checks = (board_draft_bindings(worktree_manifest.get("member_worktrees", ()), self.board_draft_checks)
                                       if spec_board else {})
@@ -1999,7 +2017,7 @@ class LocalSwarm:
                     verifications=verifications,
                     fresh_draft_checks=fresh_draft_checks,
                     continued_draft_checks=continued_draft_checks,
-                    require_edit=require_edit,
+                    required_edits=required_edits,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2223,7 +2241,10 @@ class LocalSwarm:
                     for ordinal, binding in selected_bindings:
                         if binding["assignment"] not in self.worktree_grants:
                             raise ValueError("Reattach the original worktree grant before resuming")
-                        checkout = WorkerCheckout(manager, binding, baseline=manifest.get("goal_worktree_baseline"))
+                        checkout = WorkerCheckout(
+                            manager, binding, baseline=manifest.get("goal_worktree_baseline"),
+                            edit_baseline=manifest.get("required_edit_baselines", {}).get(str(ordinal)),
+                        )
                         origin = roster["members"][ordinal - 1].get("stream_origin", 1)
                         await asyncio.to_thread(
                             checkout.check_before_dispatch, receipt.workspace, receipt.parent, receipt.id, ordinal, origin,
@@ -2425,7 +2446,7 @@ class LocalSwarm:
                     verifications=bound_verifications(manifest.get("operator_submission", {})),
                     fresh_draft_checks=manifest.get("fresh_draft_checks"),
                     continued_draft_checks=manifest.get("continued_draft_checks"),
-                    require_edit=manifest.get("operator_submission", {}).get("require_edit") is True,
+                    required_edits=required_edit_members(manifest),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2761,7 +2782,7 @@ class LocalSwarm:
         verifications: dict | None = None,
         fresh_draft_checks: dict | None = None,
         continued_draft_checks: dict | None = None,
-        require_edit: bool = False,
+        required_edits: tuple[int, ...] = (),
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -2797,6 +2818,7 @@ class LocalSwarm:
 
         async def member_event(position, result):
             ordinal = ordinals[position - 1]
+            require_edit = ordinal in required_edits
             draft_check = draft_checks.get(ordinal)
             worker = recorded_workers[position - 1] if recorded_workers else None
             darwin_archive = (
@@ -2861,10 +2883,11 @@ class LocalSwarm:
                 try:
                     checkpoint = None
                     if require_edit:
+                        baseline = checkout.edit_baseline or checkout.binding["checkpoint"]
                         checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
-                        if checkpoint == checkout.binding["checkpoint"]:
+                        if checkpoint == baseline:
                             result.ok = False
-                            result.error = REQUIRED_EDIT_MISSING
+                            result.error = FRESH_EDIT_MISSING if checkout.edit_baseline else REQUIRED_EDIT_MISSING
                             result.worktree_checkpoint = checkpoint
                         elif not result.worktree_writes:
                             raise ValueError("The writer's checkout changed without a recorded edit")
@@ -2874,6 +2897,8 @@ class LocalSwarm:
                         checkpoint, verification = await asyncio.to_thread(
                             verified_checkpoint, checkout, receipt, ordinal, stream_origins[ordinal], draft_check,
                         )
+                        if require_edit and checkpoint == baseline:
+                            raise ValueError("The check covers the unchanged baseline")
                         result.worktree_checkpoint = checkpoint
                         result.verified_draft = verification
                     elif result.ok:
@@ -2891,7 +2916,7 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
             if (draft_check and result and not result.ok and result.transcript and not result.recovery_state
                     and not result.incomplete_draft
-                    and not result.cancelled and not result.timed_out and result.error != REQUIRED_EDIT_MISSING):
+                    and not result.cancelled and not result.timed_out and result.error not in MISSING_REQUIRED_EDIT):
                 from wairu.sessions.swarm_draft_checks import seal_failed_draft, verified_checkpoint
 
                 try:

@@ -32,7 +32,7 @@ from wairu.sessions.swarm_routes import (
     split_worker_route,
 )
 from wairu.sessions.swarm_source import reviewed_commits, valid_review_commits
-from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
+from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees, validate_required_edit_baselines
 from wairu.sessions.worktree_verifiers import valid_check_name, valid_failure_pin, valid_profile_draft_pin
 
 _FIELDS = {
@@ -40,7 +40,7 @@ _FIELDS = {
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
     "member_engines",
-    "member_timeout_seconds", "require_edit",
+    "member_timeout_seconds", "require_edit", "member_required_edits",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
@@ -142,6 +142,23 @@ def worktree_options(count: int, options: list[str]) -> list[str | None]:
 
 def draft_check_options(count: int, options: list[str]) -> list[str | None]:
     return _positioned_options(count, options, "draft check", "--draft-check POSITION=CHECK", valid_check_name)
+
+
+def required_edit_options(options):
+    if any(not re.fullmatch(r"[1-9][0-9]{0,2}", value) for value in options):
+        raise ValueError("Use --require-edit POSITION with a one-based fresh writer position.")
+    return [int(value) for value in options]
+
+
+def _required_edit_positions(positions, worktrees):
+    if (
+        not isinstance(positions, list) or not positions or not worktrees
+        or any(type(position) is not int or not 1 <= position <= len(worktrees) or not worktrees[position - 1]
+               for position in positions)
+        or len(set(positions)) != len(positions)
+    ):
+        raise ValueError("Required edit positions must select distinct fresh managed worktree writers")
+    return sorted(positions)
 
 
 def engine_options(count: int, options: list[str]) -> list[str | None]:
@@ -285,6 +302,12 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("require_edit needs one continued writable assignment")
         if not args["require_edit"]:
             args.pop("require_edit")
+    if "member_required_edits" in args:
+        if instructions:
+            raise ValueError("Required edit positions need fresh assignments. Use swarm follow --require-edit for a follow-up.")
+        args["member_required_edits"] = _required_edit_positions(
+            args["member_required_edits"], args.get("member_worktrees"),
+        )
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if compare and per_member == "member_models":
             continue
@@ -355,6 +378,7 @@ class OperatorSubmission:
     check_base: bool = False
     spec_board: dict | None = None
     require_edit: bool = False
+    member_required_edits: tuple[int, ...] = ()
     member_engines: list[str | None] | None = None
 
     @property
@@ -414,7 +438,8 @@ class OperatorSubmission:
                    member_verifications=member_verifications, review_commits=review_commits,
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
                    check_base=args.get("check_base") is True, spec_board=spec_board,
-                   require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"))
+                   require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"),
+                   member_required_edits=tuple(args.get("member_required_edits", ())))
 
     def record(self):
         if self.tower_plan is not None:
@@ -428,6 +453,8 @@ class OperatorSubmission:
             options["spec_board"] = self.spec_board
         if self.require_edit:
             options["require_edit"] = True
+        if self.member_required_edits:
+            options["member_required_edits"] = list(self.member_required_edits)
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
@@ -525,7 +552,8 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "continued_draft_checks"}:
+        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
+                          "continued_draft_checks", "required_edit_baselines", "required_edit_guidance"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
@@ -537,7 +565,7 @@ def operator_admission(body, workspace):
         from wairu.sessions.tower_missions import validate_launch
 
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
-                          "fresh_draft_checks", "continued_draft_checks"}:
+                          "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -545,7 +573,7 @@ def operator_admission(body, workspace):
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
             or marker.keys() - {"source_pins", "key_destination", "requires_reads", "requires_findings", "verification",
                                 "recheck", "draft_failure",
-                                "member_verifications", "spec_board", "require_edit"} !=
+                                "member_verifications", "spec_board", "require_edit", "member_required_edits"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
@@ -587,6 +615,18 @@ def operator_admission(body, workspace):
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1
                 or not bindings[0] or "checkpoint" not in bindings[0] or len(continuation_records(body)) != 1):
             raise ValueError("A required edit needs one admitted continued writer")
+    if "member_required_edits" in marker or body.keys() & {"required_edit_baselines", "required_edit_guidance"}:
+        if marker["version"] != 4 or "require_edit" in marker or continuation_records(body):
+            raise ValueError("Required edit positions need fresh managed worktree writers")
+        bindings = member_worktrees(body)
+        positions = _required_edit_positions(marker.get("member_required_edits"), bindings)
+        if positions != marker["member_required_edits"]:
+            raise ValueError("Required edit positions are out of order")
+        validate_required_edit_baselines(body.get("required_edit_baselines"), positions, bindings)
+        if "required_edit_guidance" in body and (
+            not isinstance(guidance := body["required_edit_guidance"], str) or not guidance.strip() or len(guidance) > 4096
+        ):
+            raise ValueError("Invalid saved required edit guidance")
     if "recheck" in marker and (marker["recheck"] is not True or "verification" not in marker):
         raise ValueError("Invalid writer recheck admission")
     if "verification" in marker:

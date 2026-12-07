@@ -30,7 +30,7 @@ from wairu.sessions.swarm_retry import (
     needs_replay_authority,
     retry_candidate,
 )
-from wairu.sessions.swarm_worktrees import REQUIRED_EDIT_MISSING
+from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
 from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
 
 SWARM_VIEW = "wairu.swarm.view.v1"
@@ -296,6 +296,8 @@ def _summary(record: dict, *, include_output=True) -> str:
             lines.append(f"Continuation head {checkpoint['head']}")
         if result.get("worktree_checkpoint"):
             lines.append("Worktree sealed for a follow-up")
+        if record.get("required_edit"):
+            lines.append("Delivery requires a recorded worktree edit")
         if (writes := result.get("worktree_writes")) is not None:
             lines.append(f"Confirmed worktree write operations · {writes}")
         if review:
@@ -468,7 +470,7 @@ def worker_result_text(result: dict) -> str:
         sections.append(f"Draft check {verdict['check']} passed at {verdict['draft_commit'][:12]}. "
                         "Follow this writer to continue the incomplete assignment.")
     if error := result.get("error"):
-        if error == REQUIRED_EDIT_MISSING:
+        if error in MISSING_REQUIRED_EDIT:
             sections.insert(0, f"Delivery incomplete\n{error}. Follow the saved writer to continue.")
         else:
             sections.append(f"Error\n{error}")

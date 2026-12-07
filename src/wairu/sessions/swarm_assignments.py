@@ -83,14 +83,19 @@ def recorded_worker_prompt(opened, item, ordinal):
             raise ValueError("The swarm admission has no saved prompt for this worker.")
         return prompts[ordinal - 1]
     template = opened.get("prompt_template")
-    if template is None:
-        return item
-    from wairu.plugins.swarm import ITEM
+    prompt = item
+    if template is not None:
+        from wairu.plugins.swarm import ITEM
 
-    if not isinstance(template, str) or ITEM not in template:
-        raise ValueError("The swarm admission has an invalid worker template.")
-    goal = (opened.get("parent_effect") or {}).get("goal")
-    return template.replace(ITEM, item, 1 if goal else -1)
+        if not isinstance(template, str) or ITEM not in template:
+            raise ValueError("The swarm admission has an invalid worker template.")
+        goal = (opened.get("parent_effect") or {}).get("goal")
+        prompt = template.replace(ITEM, item, 1 if goal else -1)
+    if str(ordinal) in opened.get("required_edit_baselines", {}):
+        from wairu.sessions.swarm_worktrees import LEGACY_FRESH_EDIT_GUIDANCE
+
+        prompt += opened.get("required_edit_guidance", LEGACY_FRESH_EDIT_GUIDANCE)
+    return prompt
 
 
 @dataclass(frozen=True)

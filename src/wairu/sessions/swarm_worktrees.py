@@ -38,6 +38,16 @@ WORKTREE_SEARCHES = frozenset({"glob", "grep"})
 WORKTREE_EDITS = frozenset({"patch_file", "edit_file"})
 WORKTREE_TOOLS = WORKTREE_READS | WORKTREE_SEARCHES | WORKTREE_EDITS | {"read_file_ranges"}
 REQUIRED_EDIT_MISSING = "The follow-up required an edit, but the worktree matches its admitted checkout"
+FRESH_EDIT_MISSING = "The assignment required an edit, but the worktree matches its admitted checkout"
+MISSING_REQUIRED_EDIT = (REQUIRED_EDIT_MISSING, FRESH_EDIT_MISSING)
+LEGACY_FRESH_EDIT_GUIDANCE = (
+    "\n\nThe owner requires a real change to an owned file. Make the requested change with a native edit tool "
+    "and verify the resulting draft before reporting delivery."
+)
+FRESH_EDIT_GUIDANCE = (
+    "\n\nDelivery requires a successful native edit and a changed draft. Preserve the assignment's scope and "
+    "any instructions to leave files unchanged. If no authorized change applies, report an incomplete delivery."
+)
 
 
 def assigned_worktrees(db) -> set[str]:
@@ -57,7 +67,37 @@ def _valid_checkpoint(checkpoint):
     )
 
 
-def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=False, require_edit=False):
+def required_edit_members(opened):
+    marker = opened.get("operator_submission", {})
+    return (1,) if marker.get("require_edit") is True else tuple(marker.get("member_required_edits", ()))
+
+
+def required_edit_baseline(opened, ordinal, binding):
+    if ordinal in required_edit_members(opened):
+        return opened.get("required_edit_baselines", {}).get(str(ordinal), binding.get("checkpoint"))
+    return None
+
+
+def validate_required_edit_baselines(baselines, positions, bindings):
+    if (
+        not isinstance(baselines, dict) or set(baselines) != {str(ordinal) for ordinal in positions}
+        or any(not _valid_checkpoint(checkpoint := baselines[str(ordinal)])
+               or checkpoint["head"] != bindings[ordinal - 1]["base"] for ordinal in positions)
+    ):
+        raise ValueError("A fresh required edit needs its admitted worktree baseline")
+
+
+def validate_required_edit_result(opened, ordinal, binding, result):
+    baseline = required_edit_baseline(opened, ordinal, binding)
+    if result.get("error") in MISSING_REQUIRED_EDIT:
+        if baseline is None:
+            raise ValueError("An unchanged required edit needs an admitted writer baseline")
+    elif baseline is None or (not result["ok"] and "worktree_checkpoint" not in result):
+        return
+    worker_settlement(binding, result, edit_baseline=baseline)
+
+
+def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=False, edit_baseline=None):
     checkpoint = result.get("worktree_checkpoint")
     expected_outcome = True
     incomplete = result.get("incomplete_draft")
@@ -80,12 +120,12 @@ def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=F
                 or (not result["worktree_writes"] and incomplete["checkpoint"] != binding.get("checkpoint"))):
             raise ValueError("The writer's checked, incomplete draft is available only for continuation")
         checkpoint, expected_outcome = incomplete["checkpoint"], False
-    elif require_edit:
-        if result.get("error") == REQUIRED_EDIT_MISSING:
-            if checkpoint != binding.get("checkpoint") or result.get("verified_draft"):
+    elif edit_baseline is not None:
+        if result.get("error") in MISSING_REQUIRED_EDIT:
+            if checkpoint != edit_baseline or result.get("verified_draft"):
                 raise ValueError("The unchanged writer checkpoint differs from the admitted checkout")
             expected_outcome = False
-        elif checkpoint == binding.get("checkpoint") or not result.get("worktree_writes"):
+        elif checkpoint == edit_baseline or type(writes := result.get("worktree_writes")) is not int or writes < 1:
             raise ValueError("The required writer edit is missing from the settled result")
     head = binding.get("checkpoint", {}).get("head", binding["base"])
     if (result.get("ok") is not expected_outcome or result.get("cancelled") or result.get("recovery_state")
@@ -218,7 +258,7 @@ def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False)
     result = json.loads(settled["body"])["result"]
     checkpoint = worker_settlement(
         previous, result, draft_failure=draft_failure, allow_incomplete=allow_incomplete,
-        require_edit=allow_incomplete and manifest.get("operator_submission", {}).get("require_edit") is True,
+        edit_baseline=required_edit_baseline(manifest, prior_member, previous) if allow_incomplete else None,
     )
     return previous, checkpoint, manifest, "incomplete_draft" in result
 
@@ -328,10 +368,11 @@ def worktree_progress(journal, bindings):
 class WorkerCheckout:
     """Resolve tools within the original assignment without changing process cwd."""
 
-    def __init__(self, worktrees, binding, *, baseline=None):
+    def __init__(self, worktrees, binding, *, baseline=None, edit_baseline=None):
         self.worktrees = worktrees
         self.binding = binding
         self.baseline = baseline
+        self.edit_baseline = edit_baseline
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
 
@@ -355,7 +396,7 @@ class WorkerCheckout:
 
     def check_before_dispatch(self, workspace, parent, batch, member, origin):
         self.worktrees.check_worker_checkout(self.binding)
-        checkpoint = self.baseline or self.binding.get("checkpoint")
+        checkpoint = self.baseline or self.edit_baseline or self.binding.get("checkpoint")
         if checkpoint is None:
             return
         with self.worktrees.journal.transaction() as db:

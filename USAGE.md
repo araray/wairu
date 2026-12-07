@@ -9712,6 +9712,14 @@ worker transcript. Preview the exact checkout with `wairu swarm commit BATCH 2`.
 Add `--draft-check 2=CHECK` to require the assignment's named verifier before
 delivery. Use `--check-base` to include a check of the starting revision.
 
+Add `--require-edit 2` to `wairu swarm run` or `/swarm launch` when
+member 2 must edit its managed worktree. Repeat the flag for each required
+writer, or set `"member_required_edits": [2]` in a JSON manifest. Wairu
+requires a successful native edit and a changed checkout. A report with
+the original contents becomes an incomplete delivery, with the saved
+checkout available for `swarm follow`. Pair the flag with
+`--draft-check 2=CHECK` when delivery also depends on a passing verifier.
+
 Run `wairu swarm run --manifest reviews.json` or `/swarm launch --manifest
 reviews.json` in the owner terminal. Use `wairu swarm resume BATCH --generation
 N --member M` to recover the writer's original assignment. After it settles

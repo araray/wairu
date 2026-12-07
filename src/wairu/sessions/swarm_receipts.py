@@ -68,7 +68,9 @@ from wairu.sessions.swarm_submissions import admitted_draft_check, bound_verific
 from wairu.sessions.swarm_wake import admit_wake, public_wake_ancestry, require_wake_ancestry
 from wairu.sessions.swarm_worktrees import (
     member_worktrees,
+    required_edit_members,
     reserve_worktrees,
+    validate_required_edit_result,
     worker_settlement,
     worktree_progress,
 )
@@ -140,18 +142,20 @@ class SwarmReceipts(JournalWriter):
             if kind == "member.result":
                 verify_member_read_result(db, self, body)
                 result = body["result"]
+                opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
+                manifest = json.loads(opening["body"])
+                ordinal = body["ordinal"]
+                bindings = member_worktrees(manifest)
+                binding = bindings[ordinal - 1] if bindings else None
+                validate_required_edit_result(manifest, ordinal, binding, result)
                 checked = "verified_draft" in result or "incomplete_draft" in result
                 if checked or result.get("failed_draft"):
                     from wairu.sessions.swarm_draft_checks import (
                         inherited_incomplete_draft_in, passing_draft_in, read_failed_draft_in,
                     )
 
-                    opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
-                    manifest = json.loads(opening["body"])
-                    ordinal = body["ordinal"]
                     if not (pin := admitted_draft_check(manifest, ordinal)):
                         raise ValueError("A draft verdict requires an admitted writer check")
-                    binding = member_worktrees(manifest)[ordinal - 1]
                     if checked:
                         incomplete = "incomplete_draft" in result
                         checkpoint = worker_settlement(binding, result, allow_incomplete=incomplete)
@@ -733,6 +737,7 @@ def read_swarm(
         for i, item in enumerate(opened["items"], 1)
     ]
     requirements = opened.get("member_required_reads")
+    required_edits = required_edit_members(opened)
     links = successors(journal, batch, workspace)
     sources = continuation_records(opened)
     profiles = manifest_worker_profiles(opened, routes, packets, len(sources))
@@ -765,6 +770,8 @@ def read_swarm(
                 member["draft_failure_feedback"] = seal["failure"]
         if requirements and requirements[pos - 1]:
             member["required_reads"] = requirements[pos - 1]
+        if pos in required_edits:
+            member["required_edit"] = True
         if profiles and profiles[pos - 1]:
             member["worker_profile"] = profiles[pos - 1]
         if str(pos) in opened.get("member_memory", {}):
@@ -876,13 +883,13 @@ def read_swarm(
                     or result["ok"] != findings_pass(finding_report)
                 ):
                     raise ValueError("The saved result differs from the member's required findings")
-                require_edit = opened.get("operator_submission", {}).get("require_edit") is True
-                if require_edit and result["ok"] and not result.get("worktree_checkpoint"):
-                    raise ValueError("A successful required edit lacks a settled worktree")
+                binding = worktrees[body["ordinal"] - 1] if worktrees else None
+                validate_required_edit_result(opened, body["ordinal"], binding, result)
                 if "worktree_checkpoint" in result:
-                    if not worktrees or not worktrees[body["ordinal"] - 1]:
+                    if not binding:
                         raise ValueError("A read-only member cannot settle a worktree")
-                    worker_settlement(worktrees[body["ordinal"] - 1], result, require_edit=require_edit)
+                    if body["ordinal"] not in required_edits:
+                        worker_settlement(binding, result)
                 if "verified_draft" in result:
                     from wairu.sessions.swarm_draft_checks import valid_verified_draft
 

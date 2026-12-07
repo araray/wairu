@@ -109,6 +109,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
             names = {tool["function"]["name"] for tool in body.get("tools") or []}
             if any("Review the origin" in user for user in users):
                 assert "patch_file" not in names
+                assert not any("Delivery requires a successful native edit" in user for user in users)
                 if pair := fixture.native_feedback(messages, "outside"):
                     assert "original" not in pair[-1][1]
                     return "Read-only reviewer verified. GOAL_COMPLETE"
@@ -123,6 +124,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
                     assert "writer output" in pair[-1][1]
                     return "Confirmed the original checkout. GOAL_COMPLETE"
                 return "follow-read", "read_file_lines", {"path": "source.txt"}
+            assert any("Delivery requires a successful native edit" in user for user in users)
             if pair := fixture.native_feedback(messages, "edit"):
                 assert "post_image_observed" in pair[-1][1]
                 return "Edited the isolated checkout. GOAL_COMPLETE"
@@ -153,13 +155,13 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
             "description": "Operator review", "prompt_template": "{{item}}",
             "items": ["Review the origin", "Edit your assigned source"],
             "model": f"deepseek:{fixture.MODEL}", "member_worktrees": [None, assignment],
-            "member_roles": [None, coder],
+            "member_roles": [None, coder], "member_required_edits": [2],
         }))
         run = ["swarm", "run", "--request-id", uuid.uuid4().hex]
         forms = {"manifest": ["--manifest", str(manifest)],
                  "typed": ["--task", "Review the origin", "--task", "Edit your assigned source",
                            "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"2={assignment}",
-                           "--member-role", f"2={coder}"]}
+                           "--member-role", f"2={coder}", "--require-edit", "2"]}
         settings = config.read_text()
         config.write_text(settings.replace(
             f'allowed_dirs=[{json.dumps(str(tmp_path))}]', f'allowed_dirs=[{json.dumps(str(origin))}]',
@@ -181,6 +183,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
         reader, writer = roster["members"]
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
+        assert writer["required_edit"] is True and "required_edit" not in reader
         assert writer["role"]["id"] == coder and writer["role"]["worktree_assignment"] == assignment
         requests = len(script.requests)
         equivalent = forms["manifest" if launch_form == "typed" else "typed"]

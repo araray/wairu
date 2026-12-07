@@ -138,7 +138,7 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
         token_regex,
         worker_completion,
     )
-    from wairu.sessions.swarm_worktrees import REQUIRED_EDIT_MISSING
+    from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
     from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS, stalled_tool_response
 
     session_id = result.get("session_id")
@@ -159,9 +159,9 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     text = (final.content or "").strip()
     stall = result.get("error")
     saved = result.get("transcript")
-    failed_delivery = result.get("failed_draft") or result.get("incomplete_draft") or stall == REQUIRED_EDIT_MISSING
+    failed_delivery = result.get("failed_draft") or result.get("incomplete_draft") or stall in MISSING_REQUIRED_EDIT
     cutoff = result.get("output_truncated") is True
-    if not result["ok"] and (cutoff or isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS):
+    if not result["ok"] and (cutoff or (isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS)):
         if output_pin is not None:
             from llmcore.sessions.input_pin import SessionInputPin
 

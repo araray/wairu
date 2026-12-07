@@ -56,6 +56,7 @@ from wairu.sessions.swarm_submissions import (
     engine_options,
     fresh_routes,
     operator_manifest,
+    required_edit_options,
     operator_swarm,
     read_manifest,
     read_submission,
@@ -266,6 +267,7 @@ def _submit_operator(
         args.pop("member_engines", None)
         args.pop("check_base", None)
         args.pop("require_edit", None)
+        args.pop("member_required_edits", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -342,6 +344,8 @@ def run_swarm(
                                        help="Give a numbered --task or --item an existing managed worktree."),
     draft_check: list[str] = typer.Option([], "--draft-check", metavar="POSITION=CHECK",
                                           help="Run a pinned verifier check after edits by the selected fresh writer."),
+    require_edit: list[str] = typer.Option([], "--require-edit", metavar="POSITION",
+                                           help="Require a native edit and changed draft from this fresh writer. Repeat for others."),
     check_base: bool = typer.Option(False, "--check-base",
                                     help="Run each selected draft check before its fresh writer's first model request."),
     role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for explicit or Git review assignments."),
@@ -389,6 +393,8 @@ def run_swarm(
             raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments or explicit --item values.")
         if draft_check and not worktree:
             raise ValueError("Use --draft-check POSITION=CHECK with a fresh --worktree assignment.")
+        if require_edit and not worktree:
+            raise ValueError("Use --require-edit POSITION with a fresh --worktree assignment.")
         if check_base and not draft_check:
             raise ValueError("Use --check-base with --draft-check POSITION=CHECK.")
         if member_role and (not (task or item) or compare_models or preset is not None or role is not None):
@@ -464,6 +470,8 @@ def run_swarm(
                 args["member_worktrees"] = worktree_options(len(tasks), worktree)
             if draft_check:
                 args["member_draft_checks"] = draft_check_options(len(tasks), draft_check)
+            if require_edit:
+                args["member_required_edits"] = required_edit_options(require_edit)
             if member_engine:
                 args["member_engines"] = engine_options(len(tasks), member_engine)
             if check_base:
