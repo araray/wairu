@@ -206,7 +206,7 @@ def verify_buffered_feedback(worker, calls, results):
         raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {path!r}")
 
 
-def verify_worktree_feedback(checkout, calls, results):
+def verify_worktree_feedback(checkout, calls, results, *, ordered=False):
     """Validate the last recorded file image per path before resending a round."""
     from wairu.plugins.builtin.files import READ_FILE_RANGES
     from wairu.plugins.patch_files import PATCH_FILES, inspect_patch_files
@@ -216,16 +216,20 @@ def verify_worktree_feedback(checkout, calls, results):
     def inspect_path(path, *, write):
         return checkout.resolve(path, [], write=write, inspect_entry=True)
 
-    latest = {}
+    latest, latest_patches = {}, {}
     for call, result in zip(calls, results, strict=True):
         name, page = call["name"], result.get("result")
         if name == PATCH_FILES and result["success"]:
             rows = page["files"]
-            manifest = [{key: value for key, value in row.items() if key != "state"} for row in rows]
-            if inspect_patch_files(manifest, None, inspect_path) != rows:
-                raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
+            if not ordered:
+                manifest = [{key: value for key, value in row.items() if key != "state"} for row in rows]
+                if inspect_patch_files(manifest, None, inspect_path) != rows:
+                    raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
             for row in rows:
-                latest.pop(inspect_path(row["path"], write=True), None)
+                path = inspect_path(row["path"], write=True)
+                latest.pop(path, None)
+                if ordered:
+                    latest_patches[path] = row
             continue
         if (name not in WORKTREE_TOOLS and name != INDEX_READER) or not result["success"]:
             continue
@@ -280,8 +284,15 @@ def verify_worktree_feedback(checkout, calls, results):
             if str(resolved) != page.get("path") or not page.get("revision"):
                 raise ValueError
             latest[resolved] = page["revision"]
+            if name in WORKTREE_EDITS:
+                latest_patches.pop(resolved, None)
         except (KeyError, OSError, TypeError, ValueError) as exc:
             raise UnsettledTurn("worker_source_changed", "The recorded worktree effect no longer matches its path") from exc
+    if latest_patches:
+        rows = list(latest_patches.values())
+        manifest = [{key: value for key, value in row.items() if key != "state"} for row in rows]
+        if inspect_patch_files(manifest, None, inspect_path) != rows:
+            raise UnsettledTurn("worker_source_changed", "The latest patch file states changed before feedback")
     for path, revision in latest.items():
         try:
             unchanged = path.is_file() if revision is None else file_revision(path) == revision

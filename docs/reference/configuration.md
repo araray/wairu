@@ -92,6 +92,14 @@ worker continues after it completes the plan until it returns a final
 report or reaches its limit. Resume uses the policies recorded at the
 original launch.
 
+`max_calls_per_reply` defaults to four for a fresh managed Darwin writer.
+Set it to one to select the singleton protocol. The limit is pinned in the
+roster with `max_tool_attempts`, which counts all admitted positions, including
+positions skipped after an earlier failure. Before dispatch Wairu validates
+every proposal against the offered schema. Each dispatched call keeps its
+individual receipt and approvals. `swarm timeline` shows the batch size and
+any positions that never ran.
+
 The default `compact_context=true` sends the native schemas once and
 keeps one copy of a tool result when the observation repeats it. Distinct
 observations and expected outcomes remain in context. Set it to `false`

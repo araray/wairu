@@ -318,11 +318,14 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     findings = {}
     draft_source = admitted_draft_check(manifest, worker.member)
     phases = {}
+    skipped = {}
 
     def bound_rows():
         for row in rows:
             if worker.engine is not None and row["kind"] in {"attempt.started", "attempt.settled"}:
                 phases[row["seq"]] = row["body"]
+            if row["kind"] == "tool.result" and (blocker := row["body"].get("darwin_blocked_by")):
+                skipped[row["seq"]] = blocker
             if row["kind"] == "attempt.started":
                 observed[row["seq"]] = _request_admission(starts, worker, row["body"])
                 if row["body"].get("guarded_input"):
@@ -364,6 +367,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
     for sequence, body in phases.items():
         entries[sequence]["darwin_phase"] = body["darwin_input"]["operation"]
+        if len(body.get("calls", ())) > 1:
+            entries[sequence]["darwin_native_calls"] = len(body["calls"])
         if group := body.get("darwin_read_group"):
             entries[sequence]["darwin_read_group"] = {
                 "calls": len(group), "ranges": sum(len(call["arguments"]["ranges"]) for call in group),
@@ -377,6 +382,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         if body.get("darwin_provider_recovered") is True:
             entries[sequence]["original_attempt_sequence"] = body["attempt_sequence"]
             entries[sequence]["provider_reply_recovered"] = True
+    for sequence, blocker in skipped.items():
+        entries[sequence].update(outcome="not_dispatched", darwin_blocked_by=blocker)
     if manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads"):
         from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
 

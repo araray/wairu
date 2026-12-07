@@ -3094,6 +3094,9 @@ class CodingReceipts(JournalWriter):
         if self._on_receipt is not None:
             self._on_receipt(self.id, kind, body, sequence)
 
+    def native_patch_proposals(self, step, call_id):
+        return self.steps.get(step, {}).get("calls", ())
+
     def check_native_file_effect(self, body):
         step, call_id, proof = body.get("step"), body["call_id"], body["proof"]
         key = self.call_key(step, call_id)
@@ -3103,6 +3106,7 @@ class CodingReceipts(JournalWriter):
             raise ValueError("The pending file effect has no exact approval")
         if "patch_files" in proof:
             patch = proof["patch_files"]
+            calls = self.native_patch_proposals(step, call_id)
             if (self.opened.get("editor_edit_handoff") or set(proof) != {"patch_files"} or not valid_patch_proof(patch)
                     or not self.allows_patch_targets(patch["files"]) or approval.get("files") != patch["files"]
                     or len(calls) != 1 or calls[0]["id"] != call_id or calls[0]["name"] != PATCH_FILES

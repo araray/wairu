@@ -399,6 +399,7 @@ warn_usd = 0.0
 max_iterations = 6
 max_model_attempts = 14
 max_tool_attempts = 6
+max_calls_per_reply = 4
 planning_mode = "first"
 reflection_mode = "on_failure"
 require_final_answer = true

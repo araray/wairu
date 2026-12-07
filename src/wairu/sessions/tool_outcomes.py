@@ -202,6 +202,7 @@ OUTPUT_LIMIT_REDRAFT = (
 OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is incomplete."
 TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
 TOOL_ERROR_CODES = frozenset({
+    "batch_predecessor_failed",
     "invalid_args", "unknown_tool", "denied", "approval_expired", "stale_target", "unavailable", "timeout", "execution_failed",
     "outcome_unknown", DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
     "preview_unavailable", "preview_too_large",

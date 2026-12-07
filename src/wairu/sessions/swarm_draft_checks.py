@@ -372,7 +372,7 @@ def with_draft_check(turn, step, calls, results, *, historical=False):
     from wairu.sessions.swarm_reads import verify_worktree_feedback
 
     if not historical:
-        verify_worktree_feedback(turn.worker.checkout, calls, results)
+        verify_worktree_feedback(turn.worker.checkout, calls, results, ordered=turn.worker.engine is not None)
     try:
         check = _check_round(turn, step, [results[index]["call_id"] for index in edited], historical=historical)
     except (OSError, ValueError) as exc:

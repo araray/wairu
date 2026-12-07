@@ -749,6 +749,7 @@ def read_swarm(
                     "reflection_mode": descriptor.get("reflection_mode", "on_action"),
                     "require_final_answer": descriptor.get("require_final_answer", False),
                     "compact_context": descriptor.get("compact_context", False),
+                    "max_calls_per_reply": descriptor["native_calls_per_reply"],
                     "post_edit_evidence_paths": engine.get("post_edit_evidence", {}).get("max_paths", 0),
                 }
             else:

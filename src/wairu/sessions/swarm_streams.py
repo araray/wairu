@@ -25,7 +25,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
-from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_darwin_close
+from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
 from wairu.sessions.swarm_inbox import (
     QueuedInstructionWithdrawn,
     _cross_peer_fields,
@@ -328,6 +328,12 @@ class RecordedWorkerTurn(CodingReceipts):
         checkout = self.worker.checkout
         return checkout is not None and all(checkout.owns(Path(file["path"])) for file in files)
 
+    def native_patch_proposals(self, step, call_id):
+        calls = super().native_patch_proposals(step, call_id)
+        if self.worker.engine is not None and len(calls) > 1:
+            return [call for call in calls if call["id"] == call_id]
+        return calls
+
     def __init__(self, worker: RecordedWorker, iteration: int) -> None:
         self.worker = worker
         self.iteration = iteration
@@ -362,6 +368,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 return
             if any(key in body for key in ("darwin_input", "darwin_reply", "darwin_edit_evidence", "darwin_read_group")):
                 raise ValueError("Darwin phases require a recorded engine binding")
+        if kind in {"approval.requested", "approval.decided", "effect.started", "tool.result"}:
+            if self.worker.engine is not None:
+                validate_batch_event(self, kind, body)
+            elif "darwin_blocked_by" in body:
+                raise ValueError("Darwin skips require a recorded native batch")
         if kind == "turn.opened":
             if (
                 body.get("version") != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)

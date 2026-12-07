@@ -16,6 +16,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
+from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.usage import (
     UsageRoute,
@@ -25,6 +26,7 @@ from wairu.sessions.usage import (
 )
 
 _PROTOCOL = "llmcore.hosted-darwin-tools.v2"
+_BATCH_PROTOCOL = "llmcore.hosted-darwin-tools.v3"
 _PHASES = frozenset({"cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"})
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
@@ -48,8 +50,10 @@ def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {"post_edit_evidence", "draft_check_feedback"} != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
+    batch_limit = descriptor.get("native_calls_per_reply") if isinstance(descriptor, dict) else None
     if (
-        not isinstance(descriptor, dict) or descriptor.get("protocol") != _PROTOCOL
+        type(batch_limit) is not int or batch_limit < 1
+        or descriptor.get("protocol") != (_BATCH_PROTOCOL if batch_limit > 1 else _PROTOCOL)
         or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
@@ -85,6 +89,11 @@ def admit_darwin_binding(client, config, runtime=None):
             raise ValueError(f"Set wairu.swarm_darwin.{setting} to true or false")
         if value:
             policy[setting] = True
+    batch_limit = config.get("max_calls_per_reply", 1)
+    if type(batch_limit) is not int or batch_limit < 1:
+        raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
+    if batch_limit > 1:
+        policy["max_calls_per_reply"] = batch_limit
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
@@ -130,8 +139,50 @@ def phase_identity(request):
     }
 
 
-def phase_call(receipts, step, call):
-    return {"id": f"{receipts.id}/tool/{step + 1}", "name": call.name, "arguments": call.arguments}
+def phase_calls(receipts, step, calls):
+    prefix = f"{receipts.id}/tool/{step + 1}"
+    return [
+        {"id": f"{prefix}/{position}" if len(calls) > 1 else prefix, "name": call.name, "arguments": call.arguments}
+        for position, call in enumerate(calls, 1)
+    ]
+
+
+def _batch_blocker(receipts, step, call_id):
+    for call in receipts.steps[step]["calls"]:
+        if call["id"] == call_id:
+            return None
+        saved = receipts.results.get(receipts.call_key(step, call["id"]))
+        if saved is None:
+            raise ValueError("Darwin effects must settle in provider order")
+        if not tool_outcome_ok(call["name"], saved["result"]):
+            return call["id"]
+    raise ValueError("The Darwin effect was not admitted")
+
+
+def skipped_batch_result(call, blocker):
+    return {
+        "darwin_blocked_by": blocker, "executed": False, "pending": None,
+        "result": {
+            "tool_name": call["name"], "call_id": call["id"], "success": False, "result": None,
+            "error_code": "batch_predecessor_failed", "error": "An earlier call in the native tool batch failed.",
+        },
+    }
+
+
+def validate_batch_event(receipts, kind, body):
+    step = body.get("step")
+    calls = receipts.steps.get(step, {}).get("calls", ())
+    if len(calls) <= 1 and "darwin_blocked_by" not in body:
+        return
+    call_id = body["result"]["call_id"] if kind == "tool.result" else body["call_id"]
+    call = next((item for item in calls if item["id"] == call_id), None)
+    if call is None or len(calls) <= 1:
+        raise ValueError("The Darwin batch event lacks an admitted call")
+    blocker = _batch_blocker(receipts, step, call_id)
+    if blocker is None and "darwin_blocked_by" not in body:
+        return
+    if kind != "tool.result" or blocker is None or body != {"step": step, **skipped_batch_result(call, blocker)}:
+        raise ValueError("A blocked Darwin batch position cannot authorize or execute an effect")
 
 
 def _phase_session(turn, step):
@@ -207,7 +258,7 @@ def project_phase(receipts, kind, body, sequence=None):
             receipts.blocked = None
         return
     phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
-    proposals = [phase_call(receipts, step, call) for call in phase.tool_calls]
+    proposals = phase_calls(receipts, step, phase.tool_calls)
     if "darwin_read_group" in body:
         combined = combine_range_calls(body["darwin_read_group"])
         if combined is None or contract_digest({"calls": [combined]}) != contract_digest({
@@ -217,9 +268,12 @@ def project_phase(receipts, kind, body, sequence=None):
     if (
         receipts.inflight != step or not prior or identity != prior["darwin_input"] or "darwin_edit_evidence" in body
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
-        or body["text"] != phase.text or body["calls"] != proposals or len(proposals) > 1
-        or (proposals and (phase.operation != "cognitive.think" or proposals[0]["name"] not in _TOOLS))
-        or (proposals and sum(bool(row["calls"]) for row in receipts.steps.values()) >= binding["max_tool_attempts"])
+        or body["text"] != phase.text or body["calls"] != proposals
+        or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
+        or len({call.id for call in phase.tool_calls}) != len(proposals)
+        or (proposals and (phase.operation != "cognitive.think" or any(call["name"] not in _TOOLS for call in proposals)))
+        or (proposals and sum(len(row["calls"]) for row in receipts.steps.values()) + len(proposals)
+            > binding["max_tool_attempts"])
         or not isinstance(usage := body.get("worker_usage"), dict) or set(usage) != set(receipts._USAGE_FIELDS)
         or any(value is not None and type(value) not in (str, int) for value in usage.values())
         or (usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0) != (phase.prompt_tokens, phase.completion_tokens)
@@ -259,7 +313,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, *, recovering)
     from llmcore.sessions import SessionInputPin
 
     from wairu.sessions.coding_archive import read_bound_saved_completion
-    from wairu.sessions.tool_dispatch import extract_tool_calls
+    from wairu.sessions.tool_dispatch import _validate_coding_group, extract_tool_calls
     from wairu.sessions.turn_usage import capture_model_usage
 
     client = dispatcher._llmcore
@@ -315,6 +369,13 @@ async def _complete_phase(dispatcher, receipts, request, attempt, *, recovering)
     calls = extract_tool_calls({"message": {"tool_calls": reply.assistant.tool_calls}}, strict=True)
     if await dispatcher._moderate_model_output(reply.assistant.content, calls):
         raise AdviceModelRefused("policy_blocked")
+    if len(calls) > 1 and receipts.worker.engine["descriptor"]["native_calls_per_reply"] > 1:
+        try:
+            _validate_coding_group(
+                calls, {tool.name: tool.parameters for tool in request.tools}, schema_limits=True, schema_fields=True,
+            )
+        except ValueError:
+            raise AdviceModelRefused("invalid_tool_arguments") from None
     model_usage = capture_model_usage(reply)
     usage = receipts.usage_record(reply.usage, model_usage)
     priced = UsageRoute.observed(usage["adapter_provider"], usage["model"], usage["configured_instance"])
@@ -326,7 +387,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, *, recovering)
             if priced and prompt_count is not None and completion_count is not None else None
         ),
     }
-    if len(calls) > 1 and (combined := combine_range_calls(calls)):
+    if (receipts.worker.engine["descriptor"]["native_calls_per_reply"] == 1
+            and len(calls) > 1 and (combined := combine_range_calls(calls))):
         if request.operation != "cognitive.think" or combined["name"] not in {tool.name for tool in request.tools}:
             raise AdviceModelRefused("unadmitted_tool_call")
         fields["darwin_read_group"] = calls
@@ -365,6 +427,8 @@ async def run_darwin_worker(dispatcher, receipts):
         key: descriptor[key] for key in ("reflection_mode", "require_final_answer", "compact_context")
         if key in descriptor
     }
+    if descriptor["native_calls_per_reply"] > 1:
+        policy["max_calls_per_reply"] = descriptor["native_calls_per_reply"]
     try:
         current = dispatcher._llmcore.describe_hosted_tool_engine("darwin", replayable=True, **policy)
     except (AttributeError, TypeError) as exc:
@@ -433,7 +497,7 @@ async def run_darwin_worker(dispatcher, receipts):
         await receipts.add(
             "attempt.settled", str(step), step=step, darwin_input=phase_identity(phase),
             darwin_reply=phase.model_dump(mode="json"), attempt_sequence=receipts.provider_attempt["sequence"],
-            text=phase.text, calls=[phase_call(receipts, step, call) for call in phase.tool_calls],
+            text=phase.text, calls=phase_calls(receipts, step, phase.tool_calls),
             **({"darwin_provider_recovered": True} if recovered_phase else {}), **phase_usage,
         )
         dispatcher._record_usage(
@@ -441,48 +505,83 @@ async def run_darwin_worker(dispatcher, receipts):
             estimated_cost=phase_usage["worker_estimated_cost_usd"], trace_usage=not recovered_phase,
         )
 
-    async def effect(request):
-        nonlocal verifier_failure
-        await asyncio.to_thread(worker.check_worktree_input)
+    def matches_request(request):
         step = int(request.model_request_id.rsplit("/", 1)[1]) - 1
-        proposals = receipts.steps[step]["calls"]
-        original = HostedPhaseReceipt.model_validate_json(json.dumps(receipts.steps[step]["darwin_reply"]))
-        [native] = original.tool_calls
-        if (
-            proposals != [request.call.model_dump(mode="json")] or native.id != request.provider_call_id
-            or receipts.steps[step]["darwin_input"]["request_id"] != request.model_request_id
-        ):
-            raise HostedToolDeferred("effect_unconfirmed")
-        result = await dispatcher._recorded_call(
-            receipts, step, proposals[0], entries,
-            await dispatcher._moderate_model_output(original.text, proposals), advertised_names=names,
-            tools_executed=executed, pending_approvals=[],
-        )
-        if binding.get("draft_check_feedback") == DRAFT_CHECK_FEEDBACK:
-            from wairu.sessions.swarm_draft_checks import with_draft_check
+        saved = receipts.steps[step]
+        proposals = saved["calls"]
+        for native, proposal in zip(saved["darwin_reply"]["tool_calls"], proposals, strict=True):
+            if (request.call.model_dump(mode="json") == proposal and native["id"] == request.provider_call_id
+                    and saved["darwin_input"]["request_id"] == request.model_request_id):
+                return step, proposal
+        raise HostedToolDeferred("effect_unconfirmed")
 
-            historical = step + 1 < len(receipts.steps) or receipts.inflight is not None
-            try:
-                [result] = await asyncio.to_thread(
-                    with_draft_check, receipts, step, proposals, [result], historical=historical,
-                )
-            except StopBeforeDispatch:
-                raise asyncio.CancelledError(MEMBER_STOP) from None
-            except UnsettledTurn as exc:
-                verifier_failure = exc
-                raise HostedToolDeferred("effect_unconfirmed") from None
-        # The journal restores object keys in canonical order. Feed the same
-        # bytes to Darwin before and after a restart.
+    def feedback(call, result, *, batch=False):
+        # The journal restores object keys in canonical order.
         ordered = json.loads(json.dumps(result, sort_keys=True, allow_nan=False))
         return ToolResult(
-            tool_call_id=request.call.id, content=format_tool_result_content(ordered, include_error_code=True),
-            is_error=result.get("success") is not True,
+            tool_call_id=call["id"], content=format_tool_result_content(ordered, include_error_code=True),
+            is_error=not tool_outcome_ok(call["name"], result) if batch else result.get("success") is not True,
         )
+
+    async def checked_feedback(step, calls, results):
+        nonlocal verifier_failure
+        from wairu.sessions.swarm_draft_checks import with_draft_check
+
+        historical = step + 1 < len(receipts.steps) or receipts.inflight is not None
+        try:
+            return await asyncio.to_thread(with_draft_check, receipts, step, calls, results, historical=historical)
+        except StopBeforeDispatch:
+            raise asyncio.CancelledError(MEMBER_STOP) from None
+        except UnsettledTurn as exc:
+            verifier_failure = exc
+            raise HostedToolDeferred("effect_unconfirmed") from None
+
+    checked = binding.get("draft_check_feedback") == DRAFT_CHECK_FEEDBACK
+
+    async def effect(request):
+        step, proposal = matches_request(request)
+        proposals = receipts.steps[step]["calls"]
+        batched = len(proposals) > 1
+        if batched and _batch_blocker(receipts, step, proposal["id"]) is not None:
+            raise HostedToolDeferred("effect_unconfirmed")
+        await asyncio.to_thread(worker.check_worktree_input)
+        result = await dispatcher._recorded_call(
+            receipts, step, proposal, entries,
+            await dispatcher._moderate_model_output(receipts.steps[step]["text"], [proposal]), advertised_names=names,
+            tools_executed=executed, pending_approvals=[],
+        )
+        if checked and not batched:
+            [result] = await checked_feedback(step, proposals, [result])
+        return feedback(proposal, result, batch=batched)
+
+    async def record_skipped(request, blocker):
+        step, proposal = matches_request(request)
+        result = skipped_batch_result(proposal, blocker)
+        if saved := receipts.results.get(receipts.call_key(step, proposal["id"])):
+            if saved != {"step": step, **result}:
+                raise ValueError("A recovered skipped call differs from its blocked batch position")
+        else:
+            validate_batch_event(receipts, "tool.result", {"step": step, **result})
+            await receipts.add_call("tool.result", step, proposal["id"], **result)
+
+    async def finish_batch(requests, outcomes):
+        step, _ = matches_request(requests[0])
+        proposals = receipts.steps[step]["calls"]
+        sources = [receipts.results[receipts.call_key(step, proposal["id"])]["result"] for proposal in proposals]
+        results = await checked_feedback(step, proposals, sources)
+        return tuple(
+            feedback(proposal, result, batch=True) if outcome is not None else None
+            for proposal, result, outcome in zip(proposals, results, outcomes, strict=True)
+        )
+
+    replay = HostedReplay(save, prior, effect)
+    if descriptor["native_calls_per_reply"] > 1:
+        replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
 
     result = await dispatcher._llmcore.run_hosted_tool_engine(
         "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=receipts.opened["prompt"],
         context=receipts.opened["system_prompt"], provider=route.instance or route.provider, model=route.model,
-        tools=tools, request_model=dispatch, request_tool=effect, replay=HostedReplay(save, prior, effect), **policy,
+        tools=tools, request_model=dispatch, request_tool=effect, replay=replay, **policy,
     )
     if verifier_failure is not None:
         raise verifier_failure

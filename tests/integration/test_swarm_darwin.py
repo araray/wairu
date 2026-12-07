@@ -119,7 +119,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         config = Path(flags[1])
         full_context = (
             '\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\n'
-            'compact_context=false\npost_edit_evidence_paths=0\n'
+            'compact_context=false\npost_edit_evidence_paths=0\nmax_calls_per_reply=1\n'
         )
         evidence_context = '\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\n'
         if custom_guidance:
@@ -163,6 +163,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert reader["engine"] == "lite" and writer["engine"] == "darwin"
         assert writer["engine_policy"]["compact_context"] is skip_successful_reflection
         assert writer["engine_policy"]["post_edit_evidence_paths"] == (8 if skip_successful_reflection else 0)
+        assert writer["engine_policy"]["max_calls_per_reply"] == (4 if skip_successful_reflection else 1)
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
         transcript = writer["result"]["transcript"]
@@ -327,3 +328,163 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         checks = [event["draft_check"] for event in timeline["worker_events"] if "draft_check" in event]
         assert [check["state"] for check in checks] == ["failed", "passed"]
         assert checks[-1] == result["verified_draft"]
+
+
+_CUT_NATIVE_BATCH = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+
+async def cut(self, kind, key, **options):
+    boundary = os.environ["DARWIN_BATCH_CUT"]
+    if kind == "tool.result" and options["result"]["success"]:
+        call = options["result"]["call_id"]
+        if boundary == "after-first" and call.endswith("/tool/2/2"):
+            await original(self, kind, key, **options)
+            os.kill(os.getpid(), signal.SIGKILL)
+        if boundary == "second-post-image" and call.endswith("/tool/2/3"):
+            os.kill(os.getpid(), signal.SIGKILL)
+    return await original(self, kind, key, **options)
+
+RecordedWorkerTurn.add = cut
+main()
+"""
+
+
+@pytest.mark.parametrize("boundary", ["after-first", "second-post-image", "failed-read", "invalid-args"])
+def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boundary):
+    from llmcore.agents.cognitive.hosted_replay import HostedReplay
+
+    if not hasattr(HostedReplay, "record_skipped"):
+        pytest.skip("requires the hosted native batch contract")
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    for name in ("first.txt", "second.txt"):
+        (origin / name).write_text("pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    entry = Path(sys.executable).with_name("wairu")
+    wrapper = tmp_path / "cut-native-batch"
+    wrapper.write_text(f"#!{sys.executable}\n" + _CUT_NATIVE_BATCH)
+    wrapper.chmod(0o700)
+    failure = boundary == "failed-read"
+    invalid = boundary == "invalid-args"
+    interrupted = boundary in {"after-first", "second-post-image"}
+    expected = byte_revision(b"pending\n")
+    counter = tmp_path / "verifier-calls"
+    profile = tmp_path / "verifier.toml"
+    verifier = (
+        "from pathlib import Path\n"
+        f"with Path({str(counter)!r}).open('a') as log:\n    log.write('checked\\n')\n"
+        "assert Path('first.txt').read_text() == Path('second.txt').read_text() == 'done\\n'\n"
+    )
+    profile.write_text(
+        'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\nargv='
+        + json.dumps([sys.executable, "-B", "-c", verifier]) + "\n"
+    )
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if phase == 1:
+                return "Plan:\n1. Read, edit, and verify the two files.\nReasoning:\nPrivate plan."
+            if phase == 2:
+                assert {entry["function"]["name"] for entry in wire["tools"]} >= {"read_file_lines", "patch_files", "patch_file"}
+                edits = [{"path": "first.txt", "expected_revision": expected,
+                          "edits": [{"old": "pending", "new": "done"}]}]
+                middle = "pending"
+                if boundary == "after-first":
+                    middle = "intermediate"
+                    edits.append({"path": "second.txt", "expected_revision": expected,
+                                  "edits": [{"old": "pending", "new": middle}]})
+                second = {"path": "second.txt", "expected_revision": byte_revision(f"{middle}\n".encode()),
+                          "old_string": middle, "new_string": "done"}
+                if invalid:
+                    second.pop("new_string")
+                return [
+                    ("read-first", "read_file_lines", {"path": "missing.txt" if failure else "first.txt"}),
+                    ("patch-first", "patch_files", {"files": edits}),
+                    ("patch-second", "patch_file", second),
+                    ("read-second", "read_file_lines", {"path": "second.txt"}),
+                ]
+            if phase == 3 and failure:
+                return "Evaluation: The source read failed.\nProgress: 10%\nStep_Completed: no"
+            [history] = [json.loads(line) for line in text.splitlines() if line.startswith('{"recent_iterations"')]
+            calls = history["recent_iterations"][-1]["tool_result"]["calls"]
+            assert [item["provider_call_id"] for item in calls] == [
+                "read-first", "patch-first", "patch-second", "read-second",
+            ]
+            assert [item["status"] for item in calls] == (
+                ["failed", "not_dispatched", "not_dispatched", "not_dispatched"] if failure else ["succeeded"] * 4
+            )
+            if not failure:
+                assert "1|done" in calls[3]["content"]
+                if boundary == "after-first":
+                    assert '"draft_check"' in calls[2]["content"] and '"passed"' in calls[2]["content"]
+            return "Final Answer: The observed batch outcomes are recorded. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["DARWIN_BATCH_CUT"] = boundary
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+
+        def command(*args, cut=False):
+            code, expired, stdout, stderr = fixture.invoke(
+                wrapper if cut else entry, [*flags[:2], *args], env, origin, 90,
+            )
+            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            assert not writer.failures, writer.failures
+            return None if cut else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "first.txt",
+                             "--owns", "second.txt", "--verifier-profile", str(profile))["assignment"]
+        checked = ("--draft-check", "1=candidate") if boundary == "after-first" else ()
+        result = command("swarm", "run", "--task", "Exercise the ordered assigned files",
+                         "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}",
+                         "--member-engine", "1=darwin", *checked, cut=interrupted)
+        if interrupted:
+            assert len(writer.requests) == 2 and not counter.exists()
+            assert (checkout / "first.txt").read_text() == "done\n"
+            assert (checkout / "second.txt").read_text() == ("intermediate\n" if boundary == "after-first" else "done\n")
+            [prior] = command("swarm", "list")
+            # A new profile policy cannot shrink an already admitted batch.
+            with config.open("a") as stream:
+                stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\n")
+            result = command("swarm", "resume", prior["id"], "--generation", "1", "--retry-unknown", "--member", "1")
+        [member] = result["members"]
+        if invalid:
+            assert member["state"] == "failed" and member["result"]["recovery_state"] == "invalid_tool_arguments"
+            assert len(writer.requests) == 2 and not counter.exists()
+            assert member["result"]["worktree_writes"] == 0
+            assert (checkout / "first.txt").read_text() == (checkout / "second.txt").read_text() == "pending\n"
+            return
+        assert member["state"] == "completed", member
+        assert member["engine_policy"]["max_calls_per_reply"] == 4
+        assert member["result"]["worktree_writes"] == (0 if failure else 2)
+        assert len(writer.requests) == (4 if failure else 3)
+        for name in ("first.txt", "second.txt"):
+            assert (checkout / name).read_text() == ("pending\n" if failure else "done\n")
+            assert (origin / name).read_text() == "pending\n"
+        if checked:
+            assert counter.read_text().splitlines() == ["checked"]
+            assert member["result"]["verified_draft"]["state"] == "passed"
+        timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
+        calls = [event for event in timeline["worker_events"] if event["kind"] == "tool.result"]
+        assert [event["tool"] for event in calls] == ["read_file_lines", "patch_files", "patch_file", "read_file_lines"]
+        assert [event["darwin_native_calls"] for event in timeline["worker_events"] if "darwin_native_calls" in event] == [4]
+        if failure:
+            assert [event["outcome"] for event in calls] == ["failed", "not_dispatched", "not_dispatched", "not_dispatched"]
+            assert all(event["darwin_blocked_by"].endswith("/tool/2/1") for event in calls[1:])
+        assert not writer.failures
