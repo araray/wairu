@@ -1004,6 +1004,7 @@ class SubagentRunner:
                         read_evidence=receipts.closed.get("read_evidence"),
                         finding_evidence=receipts.closed.get("finding_evidence"),
                         draft_repair=repair,
+                        darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                     ), receipts.closed["output_pin"], policy)
             if repair_input is not None and not receipts.effects:
                 await asyncio.to_thread(require_repair_checkpoint, self._recorded_worker, repair_input)
@@ -1051,7 +1052,7 @@ class SubagentRunner:
                     result.read_evidence = evidence
                 if self._recorded_worker.finding_policy is not None and complete and evidence and evidence["verified"]:
                     result.finding_evidence = await asyncio.to_thread(receipts.finding_evidence, result.response_text)
-                if (receipts.allows_draft_repair() and iteration + 1 < iteration_limit
+                if (not result.darwin_host_handoff and receipts.allows_draft_repair() and iteration + 1 < iteration_limit
                         and (complete or self._recorded_worker.engine is not None)):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
@@ -1059,6 +1060,7 @@ class SubagentRunner:
                                    **({"output_truncated": True} if result.output_truncated else {}),
                                    **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"finding_evidence": result.finding_evidence} if result.finding_evidence else {}),
+                                   **({"darwin_host_handoff": True} if result.darwin_host_handoff else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))

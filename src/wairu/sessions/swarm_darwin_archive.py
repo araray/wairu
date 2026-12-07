@@ -63,6 +63,7 @@ def _public_rows(worker, iterations, prefix=()):
 
     with worker.journal.transaction() as db:
         db.execute("BEGIN")
+        host_repair = None
         for iteration in range(iterations):
             turn = worker.turn(iteration)
             turn.load_in(db)
@@ -81,7 +82,8 @@ def _public_rows(worker, iterations, prefix=()):
                     row(message.role, message.content, **fields)
             elif rows[0]["content"] != system:
                 raise ValueError("Darwin worker instruction changed between turns")
-            row("user", turn.opened["prompt"])
+            row("user", turn.opened["prompt"], **({"metadata": {"draft_repair": host_repair}} if host_repair else {}))
+            host_repair = None
             for step, reply in turn.steps.items():
                 if steering := turn._step_inputs.get(step):
                     actual, instructions = turn._read_input(db, step, steering)
@@ -105,6 +107,9 @@ def _public_rows(worker, iterations, prefix=()):
                     canonical = json.loads(json.dumps(saved, sort_keys=True, allow_nan=False))
                     row("tool", format_tool_result_content(canonical, include_error_code=True),
                         tool_call_id=call_id, metadata={"result_sequence": turn.result_sequences[key]})
+            if turn.closed.get("darwin_host_handoff"):
+                host_repair = turn.closed["draft_repair"]
+                continue
             final = turn.steps[len(turn.steps) - 1]["worker_usage"]
             row("assistant", turn.closed["response"], metadata={
                 **{key: final[key] for key in ("provider", "configured_instance", "model")},

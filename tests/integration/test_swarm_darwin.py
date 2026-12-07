@@ -471,7 +471,7 @@ def append(self, **options):
 async def add(self, kind, key, **options):
     await original_add(self, kind, key, **options)
     boundary = os.environ["DARWIN_DRAFT_CUT"]
-    if boundary == "tool-limit-auto-repair" and kind == "turn.closed" and "draft_repair" in options:
+    if boundary in {"tool-limit-auto-repair", "tool-limit-host-handoff"} and kind == "turn.closed" and "draft_repair" in options:
         os.kill(os.getpid(), signal.SIGKILL)
     expected = {"recover-failed": 2, "recover-passed": 3}.get(boundary)
     if (expected is not None and kind == "attempt.started"
@@ -493,8 +493,16 @@ main()
 
 
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
-                                     "recover-failed", "recover-passed", "tool-limit-auto-repair"])
+                                     "recover-failed", "recover-passed", "tool-limit-auto-repair", "tool-limit-host-handoff"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
+    host_handoff = boundary == "tool-limit-host-handoff"
+    if host_handoff:
+        import inspect
+
+        from llmcore.api import LLMCore
+
+        if "allow_host_handoff" not in inspect.signature(LLMCore.describe_hosted_tool_engine).parameters:
+            pytest.skip("requires hosted Darwin handoff capability")
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
@@ -516,7 +524,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     wrapper.write_text(f"#!{sys.executable}\n" + _CUT_DRAFT_WRITER)
     wrapper.chmod(0o700)
     limited = boundary.startswith("tool-limit")
-    auto_repair = boundary == "tool-limit-auto-repair"
+    auto_repair = host_handoff or boundary == "tool-limit-auto-repair"
     failed_check = auto_repair or boundary == "tool-limit-failed-check"
 
     class Writer:
@@ -527,6 +535,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         def answer(self, wire):
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             phase = len(self.requests)
+            if host_handoff and phase >= 5:
+                phase += 1  # The host used the failed check instead of requesting phase five's synthesis.
             if auto_repair and phase >= 6:
                 assert "Deliver the verified source" in text
                 assert "The selected verifier still fails" in text and "Expected the text verified." in text
@@ -629,6 +639,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 stream.write("\n[wairu.swarm_darwin]\n"
                              f"max_tool_attempts={3 if failed_check else 4}\nrepeated_read_excerpt_chars=5\n"
                              f"max_draft_repair_turns={int(auto_repair)}\n"
+                             f"skip_failed_draft_synthesis={json.dumps(host_handoff)}\n"
                              "redirect_read_probe_bytes=0\n")
 
         def command(*args, cut=False, expected_exit=0):
@@ -729,7 +740,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         if limited:
             config.write_text(config.read_text().replace(
                 "repeated_read_excerpt_chars=5", "repeated_read_excerpt_chars=0\nfinalize_on_tool_limit=false",
-            ).replace("max_draft_repair_turns=1", "max_draft_repair_turns=0"))
+            ).replace("max_draft_repair_turns=1", "max_draft_repair_turns=0")
+                .replace("skip_failed_draft_synthesis=true", "skip_failed_draft_synthesis=false"))
         roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "1",
                          expected_exit=1 if failed_check and not auto_repair else 0)
         [member] = roster["members"]
@@ -739,11 +751,15 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             assert member["engine_policy"]["max_draft_repair_turns"] == 1
             assert result["worktree_writes"] == 2 and result["verified_draft"]["state"] == "passed"
             assert counter.read_text().splitlines() == ["original", "incomplete", "verified"]
-            assert len(writer.requests) == 9 and (checkout / "source.txt").read_text() == "verified\n"
+            assert len(writer.requests) == (8 if host_handoff else 9)
+            assert (checkout / "source.txt").read_text() == "verified\n"
             timeline = command("swarm", "timeline", batch["id"], "--member", "1")
-            [repair] = [event["draft_repair"] for event in timeline["worker_events"] if "draft_repair" in event]
+            [handoff] = [event for event in timeline["worker_events"] if "draft_repair" in event]
+            repair = handoff["draft_repair"]
             [failed, passed] = [event["draft_check"] for event in timeline["worker_events"] if "draft_check" in event]
             assert repair["run"] == failed["run"] and repair["state"] == "failed"
+            assert handoff.get("darwin_host_handoff", False) is host_handoff
+            assert any(event.get("darwin_tool_limit") for event in timeline["worker_events"]) is not host_handoff
             assert passed == result["verified_draft"]
             assert (origin / "source.txt").read_text() == "original\n"
             return

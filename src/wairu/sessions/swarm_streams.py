@@ -455,6 +455,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "turn.closed":
             if self.worker.engine is not None:
                 validate_darwin_close(self, body)
+            elif "darwin_host_handoff" in body:
+                raise ValueError("A hosted handoff requires a Darwin worker")
             report = body.get("finding_evidence")
             should_check = (self.worker.finding_policy is not None and not body.get("tool_stop")
                             and not body.get("output_truncated") and body.get("read_evidence", {}).get("verified")
@@ -633,6 +635,12 @@ class RecordedWorkerTurn(CodingReceipts):
                 before_insert(db)
             if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
+            if kind == "turn.closed" and body.get("darwin_host_handoff"):
+                from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin
+
+                repair = draft_repair_for_turn(self, db=db)
+                if repair is None or body["draft_repair"] != draft_repair_pin(repair):
+                    raise JournalConflict("The checked Darwin draft changed before the handoff")
             if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
                 raise JournalConflict("Required read evidence changed before worker settlement")
             if (kind == "turn.closed" and "finding_evidence" in body

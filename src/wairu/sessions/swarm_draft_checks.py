@@ -225,8 +225,12 @@ def latest_draft_for_turn_in(db, turn, *, run=None):
             "edit_receipt": turn.result_sequences[key]}, admitted
 
 
-def draft_repair_for_turn(turn):
-    repair = latest_draft_for_turn(turn)
+def draft_repair_for_turn(turn, *, db=None):
+    if db is None:
+        repair = latest_draft_for_turn(turn)
+    else:
+        saved = latest_draft_for_turn_in(db, turn)
+        repair = saved[0] if saved is not None else None
     if repair and repair["evidence"]["state"] == "failed" and repair["evidence"]["diagnostics"]["exit_code"]:
         return repair
     return None

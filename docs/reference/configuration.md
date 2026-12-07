@@ -116,6 +116,12 @@ within `max_iterations_per_child`. Set it to zero to disable automatic
 repair on new assignments. The latest failed draft stays available for
 an explicit `swarm follow WORKER INSTRUCTION --verification RUN --recheck`.
 
+With `skip_failed_draft_synthesis=true`, a compatible llmcore build lets
+Wairu start that repair directly when the last tool group has settled.
+The roster pins this policy and the timeline records the handoff. A passing
+draft still proceeds through the ordinary report. Set the option to
+`false` to request a model report before a failed-draft repair.
+
 `max_proposal_repairs` defaults to three corrections across a fresh
 Darwin worker turn. If a tool proposal fails validation, Wairu rejects
 the entire group before dispatch and returns a diagnostic based on the

@@ -47,7 +47,7 @@ _CONTEXT_COUNTS = frozenset({
 _HISTORY_LIMITS = frozenset({"iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars"})
 _DESCRIPTOR_OPTIONS = (
     "reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs",
-    "compact_observation_actions", "finalize_on_tool_limit",
+    "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
 )
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
@@ -126,6 +126,9 @@ def read_darwin_binding(binding):
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
         or ("finalize_on_tool_limit" in descriptor and descriptor["finalize_on_tool_limit"] is not True)
+        or ("allow_host_handoff" in descriptor and (
+            descriptor["allow_host_handoff"] is not True or descriptor.get("finalize_on_tool_limit") is not True
+        ))
         or ("compact_context" in descriptor and descriptor["compact_context"] is not True)
         or ("compact_observation_actions" in descriptor and (
             descriptor["compact_observation_actions"] is not True or descriptor.get("compact_context") is not True
@@ -234,6 +237,12 @@ def admit_darwin_binding(client, config, runtime=None):
     draft_repair_turns = config.get("max_draft_repair_turns", 0)
     if type(draft_repair_turns) is not int or draft_repair_turns < 0:
         raise ValueError("Set wairu.swarm_darwin.max_draft_repair_turns to a nonnegative integer")
+    skip_failed_synthesis = config.get("skip_failed_draft_synthesis", False)
+    if type(skip_failed_synthesis) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.skip_failed_draft_synthesis to true or false")
+    if (skip_failed_synthesis and draft_repair_turns and policy.get("finalize_on_tool_limit")
+            and "allow_host_handoff" in inspect.signature(describe).parameters):
+        policy["allow_host_handoff"] = True
     if repairs:
         policy["max_proposal_repairs"] = repairs
     edit_reserve = config.get("reserve_edit_tool_positions", 0)
@@ -736,8 +745,19 @@ def project_phase(receipts, kind, body, sequence=None):
 
 
 def validate_darwin_close(receipts, body):
-    latest = receipts.steps.get(len(receipts.steps) - 1, {})
+    step = len(receipts.steps) - 1
+    latest = receipts.steps.get(step, {})
     phase = latest.get("darwin_input", {}).get("operation")
+    if "darwin_host_handoff" in body:
+        binding = receipts.worker.engine
+        calls = latest.get("calls", ())
+        if (body["darwin_host_handoff"] is not True or not binding["descriptor"].get("allow_host_handoff")
+                or not receipts.allows_draft_repair() or not body.get("draft_repair") or body["response"] != ""
+                or receipts.inflight is not None or phase != "cognitive.think" or not calls
+                or _remaining_tool_positions(receipts, binding) != 0
+                or any(receipts.call_key(step, call["id"]) not in receipts.results for call in calls)):
+            raise ValueError("Darwin handoff requires a settled tool limit and an admitted draft repair")
+        return
     text = latest.get("text", "")
     if phase == "cognitive.think":
         marker = "Final Answer:"
@@ -1004,6 +1024,20 @@ async def run_darwin_worker(dispatcher, receipts):
 
     recovered_phase = False
     verifier_failure = None
+    handoff_repair = None
+
+    async def request_handoff(limit):
+        nonlocal handoff_repair
+        if not receipts.allows_draft_repair() or receipts.inflight is not None:
+            return False
+        from wairu.sessions.swarm_draft_checks import draft_repair_for_turn
+
+        latest = receipts.steps[len(receipts.steps) - 1]
+        if (latest["darwin_input"]["request_id"] != limit.model_request_id
+                or tuple(call["id"] for call in latest["calls"]) != limit.effect_ids):
+            raise ValueError("The hosted handoff differs from the last settled native proposal")
+        handoff_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
+        return handoff_repair is not None
 
     def select_tool_names(ordinal, _, offered):
         if _reserved_edit_decision(receipts, binding, ordinal - 1, "cognitive.think"):
@@ -1198,10 +1232,13 @@ async def run_darwin_worker(dispatcher, receipts):
         "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
         context=context, provider=route.instance or route.provider, model=route.model,
         tools=tools, request_model=dispatch, request_tool=effect, replay=replay,
-        **({"select_tool_names": select_tool_names} if scope_edits else {}), **policy,
+        **({"select_tool_names": select_tool_names} if scope_edits else {}),
+        **({"request_handoff": request_handoff} if descriptor.get("allow_host_handoff") else {}), **policy,
     )
     if verifier_failure is not None:
         raise verifier_failure
+    if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
+        return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
     if result.status != "returned":
         raise UnsettledTurn(result.status, "The Darwin worker stopped at its last recorded operation")
     return ToolTurnResult(response_text=result.response, tools_executed=executed)
