@@ -559,6 +559,7 @@ def test_darwin_swarm_closes_a_stream_that_only_sends_keepalives(tmp_path):
 
     def respond(request, wire):
         assert wire["stream"] is True
+        assert wire["max_tokens"] == 1234
         request.send_response(200)
         request.send_header("Content-Type", "text/event-stream")
         request.end_headers()
@@ -570,7 +571,7 @@ def test_darwin_swarm_closes_a_stream_that_only_sends_keepalives(tmp_path):
                 release.wait(0.15)
 
     with guarded_coding(
-        tmp_path, "vllm", "qwen4", settings="stream_idle_seconds=2\n", respond=respond,
+        tmp_path, "vllm", "qwen4", settings="stream_idle_seconds=2\nmax_output_tokens=1234\n", respond=respond,
     ) as harness:
         profile = harness.config.read_text().replace(
             "[wairu.protocol]", 'timeout=30\ntransport="httpx"\nfallback_context_length=32768\n[wairu.protocol]',

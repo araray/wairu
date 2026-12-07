@@ -3386,17 +3386,9 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "This llmcore client cannot pin the selected model and effort")
             route_options = route_request(self._llmcore, provider, model, effort, listed_effort=listed_effort)
             output_instance, output_model = provider, model
-        if output_limit is not None:
-            supported = self._llmcore.get_provider(output_instance).get_supported_parameters(output_model)
-            option = next((key for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
-                           if key in supported), None)
-            if option is None:
-                raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
-            route_options[option] = output_limit
-        if receipts and (reserve := receipts.opened.get("response_token_reserve")) is not None:
-            if not self._supports_chat_field("response_token_reserve"):
-                raise UnsettledTurn("contract_changed", "The client cannot restore the recorded response-token reserve")
-            route_options["response_token_reserve"] = reserve
+        route_options.update(self.recorded_output_options(
+            output_limit, output_instance, output_model, receipts.opened.get("response_token_reserve") if receipts else None,
+        ))
         if response_schema and not response_repair_instruction:
             raise ValueError("Structured output requires a correction instruction")
         if receipts and (
@@ -8416,6 +8408,22 @@ class ToolDispatcher:
         return _accepts_kwarg(self._llmcore.chat, field) and (
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
+
+    def recorded_output_options(self, output_limit, instance, model, reserve) -> dict[str, Any]:
+        """Restore the launch's output limit and context reserve for its pinned route."""
+        options: dict[str, Any] = {}
+        if output_limit is not None:
+            supported = self._llmcore.get_provider(instance).get_supported_parameters(model)
+            option = next((key for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                           if key in supported), None)
+            if option is None:
+                raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
+            options[option] = output_limit
+        if reserve is not None:
+            if not self._supports_chat_field("response_token_reserve"):
+                raise UnsettledTurn("contract_changed", "The client cannot restore the recorded response-token reserve")
+            options["response_token_reserve"] = reserve
+        return options
 
     def worker_response_token_reserve(self, output_limit, protocol):
         """Choose the request reserve before a new worker turn is recorded."""

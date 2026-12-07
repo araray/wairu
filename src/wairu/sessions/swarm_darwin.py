@@ -779,11 +779,12 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
         if await dispatcher._moderate_input(prompt):
             raise AdviceModelRefused("policy_blocked")
         schedule = dispatcher._request_schedule
-        options = {}
+        options = dispatcher.recorded_output_options(
+            receipts.opened.get("max_output_tokens"), route.instance or route.provider, route.model,
+            receipts.opened.get("response_token_reserve"),
+        )
         if completion["stream"]:
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
-        if output_cap := receipts.opened.get("max_output_tokens"):
-            options["max_output_tokens"] = output_cap
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
                 trace.enter_context(recorder.bind_context_sequences(
