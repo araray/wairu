@@ -1203,6 +1203,19 @@ If the resend also loses its response, inspect the new cursor before deciding ag
 An older reply or a session change without matching completion evidence stops
 with `history_changed` and leaves the session intact.
 
+On a recorded headless Lite turn using vLLM's direct HTTPX transport, you can
+set a different read timeout for the authorized request while reusing the
+saved route, input and tool results. Use the `through_seq` from `turn recovery`.
+
+```bash
+wairu --resume-turn TURN_ID --retry-provider-at THROUGH_SEQ --retry-read-timeout 120 --allowed-tools read_file_lines --output-format jsonl
+```
+
+This also works with the latest cursor of an authorized retry that is waiting
+to start. `model.started` and pending recovery show `http_read_timeout` in
+seconds. Set Wairu's separate model progress deadline with
+`[wairu.protocol].stream_idle_seconds` in the Wairu profile. [HTTPX read timeout](https://www.python-httpx.org/advanced/timeouts/)
+
 For recorded headless Lite turns there is an opt-in automatic version of the
 same resend. Set:
 

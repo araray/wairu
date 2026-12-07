@@ -145,6 +145,7 @@ from wairu.sessions.tool_dispatch import (
     ToolTurnResult,
     coding_loop_from_config,
     native_tool_feedback_supported,
+    supports_retry_read_timeout,
     tool_outcome_ok,
     tool_role_mode_from_config,
 )
@@ -254,6 +255,7 @@ def print_command(
     allow_questions: bool = False,
     key_from_dotenv: tuple[Path, str] | None = None,
     retry_provider_at: int | None = None,
+    retry_read_timeout: int | None = None,
     spec_workflow_scope: dict | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
@@ -365,6 +367,9 @@ def print_command(
         return EXIT_FATAL
     if retry_provider_at is not None and resume_turn is None:
         print("Error: --retry-provider-at requires --resume-turn", file=sys.stderr)
+        return EXIT_FATAL
+    if retry_read_timeout is not None and retry_provider_at is None:
+        print("Error: --retry-read-timeout requires --retry-provider-at", file=sys.stderr)
         return EXIT_FATAL
     if budget is not None and (not record_turn or image):
         print("Error: --budget requires a new recorded text-only coding turn", file=sys.stderr)
@@ -896,7 +901,7 @@ def print_command(
                             "contract_changed",
                             "Resume with the original configuration, route and approval policy",
                         )
-                    if retry_provider_at is not None:
+                    if retry_provider_at is not None and retry_read_timeout is None:
                         try:
                             asyncio.run(receipts.authorize_coordinated_provider_retry(retry_provider_at))
                         except ValueError as exc:
@@ -908,7 +913,8 @@ def print_command(
                             else:
                                 print(f"Error: {exc}", file=sys.stderr)
                             return EXIT_FATAL
-                    receipts.check_pending(allow_saved_completion=True)
+                    if retry_read_timeout is None:
+                        receipts.check_pending(allow_saved_completion=True)
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:
@@ -1033,6 +1039,7 @@ def print_command(
                 mcp_sources=mcp_sources,
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
+                **({"retry_timeout": (retry_provider_at, retry_read_timeout)} if retry_read_timeout is not None else {}),
                 **({"council_preset": council_preset, "council_budget": council_budget or budget, "council_opening": council_opening,
                     "council_settings": wairu_config.get("council", {}),
                     "coordination_settings": wairu_config.get("coordination", {})} if council_preset is not None else {}),
@@ -1251,6 +1258,7 @@ async def _run_headless(
     council_opening: dict | None = None,
     council_settings: dict | None = None,
     coordination_settings: dict | None = None,
+    retry_timeout: tuple[int, int] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -1366,6 +1374,15 @@ async def _run_headless(
                     **opening, "headless_route_profile_version": opening["version"], "version": HEADLESS_ROUTE_TURN_VERSION,
                     "headless_route": route, "binding": binding,
                 }
+        if retry_timeout is not None:
+            cursor, read_timeout = retry_timeout
+            if not supports_retry_read_timeout(llmcore, provider):
+                raise UnsettledTurn("provider_retry_refused", "The saved route cannot override its HTTP read timeout")
+            try:
+                await receipts.authorize_coordinated_provider_retry(cursor, http_read_timeout=read_timeout)
+            except ValueError as exc:
+                raise UnsettledTurn("provider_retry_refused", str(exc)) from None
+            receipts.check_pending(allow_saved_completion=True)
         if council_preset is not None:
             from wairu.cli.commands.print_council import prepare_print_council
 

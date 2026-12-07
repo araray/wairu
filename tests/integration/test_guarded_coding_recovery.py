@@ -546,6 +546,113 @@ def test_headless_progress_preserves_a_typed_read_timeout_after_headers(tmp_path
         assert not any(row["type"] == "model.settled" for row in rows)
 
 
+@pytest.mark.parametrize("already_authorized", [False, True])
+def test_vllm_retry_extends_read_timeout_for_only_the_pinned_feedback(tmp_path, already_authorized):
+    import inspect
+
+    from llmcore.api import LLMCore
+
+    from benchmarks import replacement
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    if "http_read_timeout" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore request-scoped read timeout")
+
+    def respond(request, wire):
+        assert wire["stream"] is True
+        feedback = [message for message in wire["messages"] if message["role"] == "tool"]
+        if feedback:
+            assert len(feedback) == 1 and "answer = 0" in feedback[0]["content"]
+            answer = "The recovered file read shows answer = 0."
+        else:
+            answer = ("read", "read_file_lines", {"path": "fixture.py", "offset": 1, "limit": 1})
+        mime, body = replacement.completion(wire, answer)
+        encoded = body.encode()
+        request.send_response(200)
+        request.send_header("Content-Type", mime)
+        request.send_header("Content-Length", str(len(encoded)))
+        request.end_headers()
+        if feedback:
+            request.wfile.flush()
+            time.sleep(1.6)
+        with suppress(BrokenPipeError, ConnectionResetError):
+            request.wfile.write(encoded)
+
+    with guarded_coding(tmp_path, "vllm", "qwen4", settings="stream_tools=true\n", respond=respond) as harness:
+        profile = harness.config.read_text().replace(
+            "[wairu.protocol]", 'timeout=1\ntransport="httpx"\nfallback_context_length=32768\n[wairu.protocol]',
+        )
+        harness.config.write_text(profile)
+        common = ["--engine", "lite", "--provider", "vllm", "--model", "qwen4",
+                  "--allowed-tools", "read_file_lines", "--output-format", "jsonl"]
+
+        def run(*args):
+            process = subprocess.run([*harness.exe, *common, *args], cwd=tmp_path, env=harness.env,
+                                     capture_output=True, text=True, timeout=30)
+            return process, [json.loads(line) for line in process.stdout.splitlines()]
+
+        first, journal_rows = run("--record-turn", "-p", "Read the fixture and report its answer.")
+        assert first.returncode != 0, first.stderr
+        [read] = [row for row in journal_rows if row["type"] == "tool.settled"]
+        assert read["name"] == "read_file_lines" and read["ok"] and len(harness.calls) == 2
+        turn = read["turn_id"]
+        saved = harness.cli("turn", "show", turn)
+        assert saved["provider_retry_eligible"] and saved["unsettled_model_step"] == 1
+        if already_authorized:
+            harness.cli("turn", "retry-provider", turn, "--at", str(saved["through_seq"]))
+            saved = harness.cli("turn", "show", turn)
+        def retry(at):
+            return ["--resume-turn", turn, "--retry-provider-at", str(at), "--retry-read-timeout", "8"]
+
+        harness.config.write_text(profile.replace('/v1"', '/different/v1"'))
+        rejected, refused = run(*retry(saved["through_seq"]))
+        assert rejected.returncode != 0 and len(harness.calls) == 2
+        assert refused[-1]["state"] == "contract_changed"
+        harness.config.write_text(profile)
+
+        cursor = harness.cli("turn", "show", turn)["through_seq"]
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        if already_authorized:
+            scheduler = RouteScheduler(journal, str(tmp_path))
+            holder = JournalWriter(journal, str(tmp_path), "peer", "swarm")
+            capture = tmp_path / "queued.jsonl"
+            with holder.claim(), capture.open("wb") as output:
+                scheduler.set_route_limit("vllm", "qwen4", 1)
+                scheduler.start_generation(holder.id, 1)
+                slot = scheduler.bind(holder.id, 1, 1, time.time() + 40)
+                assert scheduler.poll("occupied", slot, "vllm", "qwen4") == 0
+                with subprocess.Popen([*harness.exe, *common, *retry(cursor)], cwd=tmp_path, env=harness.env,
+                                      stdout=output, stderr=subprocess.PIPE) as queued:
+                    try:
+                        deadline = time.monotonic() + 25
+                        while b'"activity":"waiting_for_route"' not in capture.read_bytes():
+                            assert queued.poll() is None and time.monotonic() < deadline
+                            time.sleep(.025)
+                        assert len(harness.calls) == 2
+                    finally:
+                        if queued.poll() is None:
+                            queued.kill()
+                        queued.communicate(timeout=10)
+                        scheduler.finish("occupied", "completed")
+            recovered, rows = run("--resume-turn", turn)
+        else:
+            recovered, rows = run(*retry(cursor))
+        assert recovered.returncode == 0, recovered.stderr
+        assert len(harness.calls) == 3 and harness.calls[1] == harness.calls[2]
+        [live] = [row for row in rows if row["type"] == "model.started" and not row["replayed"]]
+        assert live["step"] == 1 and live["http_read_timeout"] == 8
+        assert all(row["replayed"] for row in rows if row["type"] == "tool.settled")
+        assert rows[-1]["result"]["response"] == "The recovered file read shows answer = 0."
+        events = journal.events(str(tmp_path), "coding", turn)
+        [authorization] = [event for event in events if event["kind"] == (
+            "attempt.retry_transport" if already_authorized else "attempt.owner_retry"
+        )]
+        assert authorization["body"]["http_read_timeout"] == 8
+        capacity_retry = [event["body"]["http_read_timeout"] for event in events if event["kind"] == "attempt.capacity_retry"]
+        assert capacity_retry == ([8] if already_authorized else [])
+
+
 @pytest.mark.parametrize("capacity", ["account", "route"])
 def test_recorded_avui_stream_and_headless_turns_share_one_slot(tmp_path, monkeypatch, capacity):
     pytest.importorskip("avui")

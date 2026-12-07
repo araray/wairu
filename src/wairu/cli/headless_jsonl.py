@@ -488,6 +488,7 @@ class CodingFrames:
             self._request_starts[body["step"]] = at
             self.emit("model.started", step=body["step"], **origin, **_context_links(body),
                       **self._tool_stall.synthesis(body["step"]),
+                      **({"http_read_timeout": body["http_read_timeout"]} if "http_read_timeout" in body else {}),
                       **({"steering_count": len(body["steering"])} if body.get("steering") else {}),
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
         elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, *ROLLING_SKIP_EVENTS):

@@ -445,6 +445,18 @@ def supports_request_guidance(client) -> bool:
     )
 
 
+def supports_retry_read_timeout(client, instance) -> bool:
+    from llmcore.exceptions import ConfigError
+
+    if not instance or not all(_accepts_kwarg(getattr(client, name, None), "http_read_timeout")
+                               for name in ("chat", "chat_with_usage")):
+        return False
+    try:
+        return getattr(client.get_provider(instance), "supports_chat_read_timeout", False) is True
+    except (ConfigError, ValueError):
+        return False
+
+
 def _usage_method(client):
     # A dynamic attribute alone cannot establish a dispatch capability.
     if inspect.getattr_static(client, "chat_with_usage", None) is None:
@@ -5174,6 +5186,11 @@ class ToolDispatcher:
             replay_pin = self._provider_replay_pin(receipts, step, attempt_text, runtime_digest, prepared_options, initial)
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
+            read_timeout = (owner_retry or {}).get("http_read_timeout")
+            if read_timeout is not None and not supports_retry_read_timeout(
+                self._llmcore, prepared_options.get("provider") or self._provider,
+            ):
+                raise UnsettledTurn("provider_retry_refused", "The saved route cannot override its HTTP read timeout")
             capacity = self._recorded_capacity if completion and replay_pin else None
             throttle = None
             if (
@@ -5258,6 +5275,7 @@ class ToolDispatcher:
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
                     **({"peer_input": peer_input} if peer_input is not None else {}),
                     **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
+                    **({"http_read_timeout": read_timeout} if read_timeout is not None else {}),
                     **({"steering": steering} if steering is not None else {}),
                     **({"participant_input": participant_input} if participant_input is not None else {}),
                     **({"review_notices": reviews} if reviews is not None else {}),
@@ -5334,9 +5352,14 @@ class ToolDispatcher:
                     )
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext(), accounting:
                         async with live, record_provider_outcomes(receipts, step, receipts.tail):
+                            dispatch_options = prepared_options
+                            if read_timeout is not None:
+                                dispatch_options = {**prepared_options, "route_options": {
+                                    **(prepared_options.get("route_options") or {}), "http_read_timeout": read_timeout,
+                                }}
                             answer = await self._chat(
                                 attempt_text, system_prompt,
-                                **prepared_options,
+                                **dispatch_options,
                                 **({"completion_key": completion["key"]} if completion else {}),
                                 **({"recorded_transport": transport} if transport is not None else {}),
                                 **({"single_attempt": True} if owner_retry or streaming or throttle else {}),

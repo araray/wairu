@@ -331,6 +331,10 @@ def main_callback(
         None, "--retry-provider-at", min=1, metavar="CURSOR",
         help="With --resume-turn, authorize one provider resend at the reviewed journal cursor.",
     ),
+    retry_read_timeout: int | None = typer.Option(
+        None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
+        help="Override the provider read timeout for this authorized resend on a supported route.",
+    ),
     continue_session: bool = typer.Option(
         False, "--continue", help="Reopen the latest recorded conversation in this workspace.",
     ),
@@ -508,6 +512,8 @@ def main_callback(
         raise typer.BadParameter("--swarm-retry requires --resume-turn.")
     if retry_provider_at is not None and resume_turn is None:
         raise typer.BadParameter("--retry-provider-at requires --resume-turn.")
+    if retry_read_timeout is not None and retry_provider_at is None:
+        raise typer.BadParameter("--retry-read-timeout requires --retry-provider-at.")
     if preview_context and (print_prompt is None or resume_turn is not None or trace_file is not None):
         raise typer.BadParameter("Use --preview-context with a new --print prompt, without --trace-file.")
     if context_text and not preview_context:
@@ -592,6 +598,7 @@ def main_callback(
                 **({"batch_reads_default": True} if ctx.obj.get("next_profile") else {}),
                 **({"resume_turn": resume_turn} if resume_turn is not None else {}),
                 **({"retry_provider_at": retry_provider_at} if retry_provider_at is not None else {}),
+                **({"retry_read_timeout": retry_read_timeout} if retry_read_timeout is not None else {}),
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
                 config=config,

@@ -1472,6 +1472,9 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The model step did not bind the authorized retry")
             if not retry and "owner_retry_sequence" in body:
                 raise ValueError("Missing provider retry authorization")
+            if (body.get("http_read_timeout") != (retry or {}).get("http_read_timeout")
+                    or ("http_read_timeout" in body and not self._supports_retry_timeout(body["http_read_timeout"]))):
+                raise ValueError("The provider retry did not bind its authorized read timeout")
             initial = body.get("initial_input")
             if initial is not None:
                 if (
@@ -1535,6 +1538,15 @@ class CodingReceipts(JournalWriter):
             self.inflight = body["step"]
             self.provider_attempt = {**body, "sequence": sequence}
             self.pending_provider_retry = None
+        elif kind == "attempt.retry_transport":
+            retry = self.pending_provider_retry
+            if (not retry or retry.get("source") is not None or "http_read_timeout" in retry
+                    or body.get("retry_sequence") != retry["sequence"] or body.get("observed_sequence") != sequence - 1
+                    or not self._supports_retry_timeout(body.get("http_read_timeout"))):
+                raise ValueError("Invalid read timeout for the pending provider retry")
+            retry = {**retry, "http_read_timeout": body["http_read_timeout"]}
+            self.provider_retries[retry["observed_sequence"]] = retry
+            self.pending_provider_retry = retry
         elif kind in {"attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.throttled_retry", "attempt.idle_retry"}:
             attempt = self.provider_attempt or {}
             if (
@@ -1542,6 +1554,8 @@ class CodingReceipts(JournalWriter):
                 or body["attempt_sequence"] != attempt["sequence"]
                 or body["replay_pin"] != attempt["replay_pin"]
                 or body["observed_sequence"] != sequence - 1
+                or ("http_read_timeout" in body and (kind not in ("attempt.owner_retry", "attempt.capacity_retry")
+                    or not self._supports_retry_timeout(body["http_read_timeout"])))
                 # attempt.idle_retry relies on the shared scope predicate plus
                 # the common retry fields above; no duplicate idle condition.
                 or (kind == "attempt.idle_retry" and not self.idle_retry_scope(
@@ -1549,7 +1563,8 @@ class CodingReceipts(JournalWriter):
                     replay_pin=body["replay_pin"], observed_sequence=body["observed_sequence"],
                     cursor=sequence - 1,
                 ))
-                or (kind == "attempt.capacity_retry" and not attempt.get("capacity_queue"))
+                or (kind == "attempt.capacity_retry" and (not attempt.get("capacity_queue")
+                    or attempt.get("http_read_timeout") != body.get("http_read_timeout")))
                 or (kind == "attempt.undispatched_retry" and (
                     self.category != "coding" or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
                 ))
@@ -4056,12 +4071,33 @@ class CodingReceipts(JournalWriter):
             )
         return None
 
-    async def authorize_coordinated_provider_retry(self, observed_sequence: int) -> dict[str, Any]:
+    def _supports_retry_timeout(self, value) -> bool:
+        return (
+            self.category == "coding" and not self.interactive and not self.budget_id and not self.pool_name
+            and type(value) is int and 0 < value <= 2**31 - 1
+        )
+
+    async def authorize_coordinated_provider_retry(
+        self, observed_sequence: int, *, http_read_timeout: int | None = None,
+    ) -> dict[str, Any]:
         """Authorize one resend after loading the turn under a held coordinator lease."""
         parent = self.opened.get("parent_session", "")
         if self.parent and self.parent != parent:
             raise ValueError("This turn belongs to a different interactive session")
         self.parent = parent
+        if http_read_timeout is not None:
+            if not self._supports_retry_timeout(http_read_timeout):
+                raise ValueError("A read-timeout override requires an unguarded headless coding turn and positive seconds")
+            pending = self.pending_provider_retry
+            if pending and pending.get("source") is None and observed_sequence == self.tail:
+                if "http_read_timeout" not in pending:
+                    await self.add(
+                        "attempt.retry_transport", str(pending["sequence"]), retry_sequence=pending["sequence"],
+                        observed_sequence=observed_sequence, http_read_timeout=http_read_timeout,
+                    )
+                elif pending["http_read_timeout"] != http_read_timeout:
+                    raise ValueError("The pending retry already has a different read timeout")
+                return _public_provider_retry(self.pending_provider_retry)
         if observed_sequence not in self.provider_retries:
             if self.tail != observed_sequence:
                 raise JournalConflict("Turn changed. Inspect its current through_seq.")
@@ -4078,7 +4114,11 @@ class CodingReceipts(JournalWriter):
                 "attempt.owner_retry", str(observed_sequence), step=self.inflight,
                 attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
                 observed_sequence=observed_sequence, before_insert=check_pending_reply,
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
             )
+        if (http_read_timeout is not None
+                and self.provider_retries[observed_sequence].get("http_read_timeout") != http_read_timeout):
+            raise ValueError("Inspect the current retry cursor before setting its read timeout")
         return _public_provider_retry(self.provider_retries[observed_sequence])
 
     def idle_retry_used(self) -> bool:
@@ -4207,6 +4247,8 @@ class CodingReceipts(JournalWriter):
         await self.add(
             kind, str(self.tail), step=self.inflight, attempt_sequence=attempt["sequence"],
             replay_pin=attempt["replay_pin"], observed_sequence=self.tail, before_insert=verify_no_send,
+            **({"http_read_timeout": attempt["http_read_timeout"]}
+               if source == "capacity_queue" and "http_read_timeout" in attempt else {}),
         )
 
     def provider_recovery_status(self, db=None) -> dict[str, Any]:
@@ -4217,6 +4259,7 @@ class CodingReceipts(JournalWriter):
                 recovery = {"state": "authorized", "step": retry["step"], "attempt_sequence": retry["attempt_sequence"],
                             "authorization_sequence": retry["sequence"], "retry_eligible": False,
                             **({"source": retry["source"]} if "source" in retry else {}),
+                            **({"http_read_timeout": retry["http_read_timeout"]} if "http_read_timeout" in retry else {}),
                             **({"held_attempt": retry["held_attempt"]} if "held_attempt" in retry else {}),
                             **({"retry_at_ms": retry["retry_at_ms"]} if retry.get("source") == "rate_limit" else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
@@ -4224,7 +4267,9 @@ class CodingReceipts(JournalWriter):
                 state = {"capacity_queue": "capacity_queued", "spend_ledger": "unadmitted"}.get(source, "unsettled")
                 recovery = {"state": state, "step": self.inflight,
                             "attempt_sequence": self.provider_attempt["sequence"],
-                            "retry_eligible": self.provider_retry_eligible and source is None}
+                            "retry_eligible": self.provider_retry_eligible and source is None,
+                            **({"http_read_timeout": self.provider_attempt["http_read_timeout"]}
+                               if "http_read_timeout" in self.provider_attempt else {})}
         return {"turn_id": self.id, "through_seq": self.tail, "recovery": recovery}
 
     def attempt_key(self, step: int) -> str:
