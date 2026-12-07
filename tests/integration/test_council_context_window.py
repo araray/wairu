@@ -138,6 +138,7 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     assert [row["context_rejection"] for row in reopened["seats"]] == councils
     watch = json.loads(cli("watch", council_id, "--once", "--json"))
     assert [row["context_rejection"] for row in watch["seats"]] == councils
+    assert all(row.get("provider_failure", {}).get("kind") != "context_limit" for row in watch["seats"])
     memo = cli("memo", council_id)
     assert memo.count("generation skipped") == 2 and "private upstream detail" not in memo
     assert ("model discovery failed" in memo) == (discovery == "unavailable")

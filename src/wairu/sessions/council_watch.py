@@ -88,7 +88,9 @@ def _participant_activity(entries, providers, times, number, revision, active):
         saved = providers.get(row.get("start_sequence"))
         if summary := entry.get("provider_diagnostics") or saved:
             row.update(provider_activity_fields(summary))
-            if failure := summary.get("failure"):
+            failure = summary.get("failure")
+            local_refusal = row.get("context_rejection", {}).get("window_evidence")
+            if failure and (failure["kind"] != "context_limit" or not local_refusal):
                 row["provider_failure"] = failure
             if saved is not None and summary is not saved and summary["routes"] and saved["routes"]:
                 route = dict(saved["routes"][-1])
