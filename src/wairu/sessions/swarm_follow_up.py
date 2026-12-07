@@ -110,12 +110,12 @@ class ScopedFollowUp:
             raise ValueError("This conversation no longer grants the original reviewer scope")
 
 
-def follow_arguments(worker, instruction, *, require_edit=False, engine=None):
+def follow_arguments(worker, instruction, *, require_edit=False, engine=None, member_timeout=None):
     return validate_submission({
         "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
         **({"require_edit": True} if require_edit else {}),
         **({"resume_engines": {worker: engine}} if engine is not None else {}),
-    })
+    }, member_timeout=member_timeout)
 
 
 def _require_source(pin, expected):

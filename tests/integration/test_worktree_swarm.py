@@ -1471,7 +1471,8 @@ main()
             assert code == 2 and not expired and b"stale" in error and len(script.requests) == 3, (output, error)
             latest = run(*verify, "--head", head, "--round-id", round_id, status=1)
             script.selection = latest["checks"][0]["run"]
-            command = (*follow, "--verification", script.selection, "--request-id", uuid.uuid4().hex)
+            timeout = ("--member-timeout", "135") if surface == "cli" else ()
+            command = (*follow, "--verification", script.selection, *timeout, "--request-id", uuid.uuid4().hex)
             if surface.startswith("recheck-"):
                 command = ("swarm", "follow", agent, "Repair the failed check", "--recheck", *command[4:])
             if surface == "recheck-recovery" or continue_repair:
@@ -1594,6 +1595,12 @@ main()
         assert secret not in json.dumps(fixed) and "The committed text should be verified" not in json.dumps(fixed)
         timeline = run("swarm", "timeline", fixed["batch_id"], "--member", "1")
         assert timeline["batch_events"][0]["verification_feedback"] == fixed["verification_feedback"]
+        if surface == "cli":
+            assert fixed["member_timeout_seconds"] == timeline["batch_events"][0]["member_timeout_seconds"] == 135
+            assert "different swarm submission" in run(
+                *follow, "--verification", script.selection, "--member-timeout", "136",
+                "--request-id", command[-1], status=2,
+            )
         assert secret not in json.dumps(timeline) and "The committed text should be verified" not in json.dumps(timeline)
         if recheck:
             events = [entry for entry in timeline["worker_events"] if "draft_check" in entry]

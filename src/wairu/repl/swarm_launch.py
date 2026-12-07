@@ -207,8 +207,10 @@ def _request_id(value):
 
 
 def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
+    from wairu.sessions.swarm_member_limits import parse_member_timeout
+
     usage = ('Use /swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
-             '[--verification RUN_ID [--recheck]] [--request-id UUID].')
+             '[--verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID].')
     fields = shlex.split(arguments)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     if not fields or fields[0] == "--before":
@@ -223,19 +225,23 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
     options = {}
     arguments = iter(fields[2:])
     for option in arguments:
-        if option in options or option not in {"--verification", "--request-id", "--recheck", "--require-edit", "--engine"}:
+        if option in options or option not in {
+            "--verification", "--request-id", "--recheck", "--require-edit", "--engine", "--member-timeout",
+        }:
             raise ValueError(usage)
         value = True if option in {"--recheck", "--require-edit"} else next(arguments, None)
         if value is None or (isinstance(value, str) and value.startswith("--")):
             raise ValueError(usage)
         options[option] = value
     request = _request_id(options.get("--request-id"))
+    timeout = options.get("--member-timeout")
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
                                              credential_session=credential_session,
                                              verification=options.get("--verification"),
                                              recheck=options.get("--recheck", False),
                                              require_edit=options.get("--require-edit", False),
-                                             engine=options.get("--engine")))
+                                             engine=options.get("--engine"),
+                                             member_timeout=parse_member_timeout(timeout) if timeout is not None else None))
 
 
 def _format_saved_reviewers(page):

@@ -502,6 +502,8 @@ def follow_worker(
     ),
     require_edit: bool = typer.Option(False, "--require-edit", help="Require a recorded edit and a changed writer checkout."),
     engine: str | None = typer.Option(None, "--engine", help="Choose lite or retain the original darwin worker."),
+    member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
+                                               help="Maximum running time for this follow-up."),
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
     trace_http_bodies: _WorkerTraceBodies = None,
@@ -509,7 +511,7 @@ def follow_worker(
     """Give a saved operator worker a new assignment under its original grant."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine)
+        args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine, member_timeout=member_timeout)
         budget, submission = bind_operator_follow(
             journal, workspace, args, request_id, verification=verification, recheck=recheck,
         )
