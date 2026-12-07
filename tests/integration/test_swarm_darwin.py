@@ -13,6 +13,7 @@ import pytest
 from benchmarks import replacement as fixture
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_darwin import _supports_reserved_edit_scope
 
 _CUT_WORKER = """
 import asyncio
@@ -68,6 +69,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     skip_successful_reflection = reflection == "on_failure"
     custom_guidance = skip_successful_reflection and boundary == "effect"
     steer = boundary == "steered-model"
+    scoped = boundary == "final" and _supports_reserved_edit_scope()
     show_budget = steer and hasattr(HostedToolModelRequest, "budget")
     instruction = "Owner adjustment for the next phase. Verify the assigned file after the edit."
     patch_phase = 3 if skip_successful_reflection else 4
@@ -127,7 +129,11 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             if not skip_successful_reflection and self.phases in (3, 5, 7):
                 assert not tools
                 return "Evaluation: Private fixture reflection.\nProgress: 20%\nStep_Completed: no"
-            assert {"read_file_lines", "patch_file"} <= tools
+            if scoped and self.phases == patch_phase:
+                assert tools == {"edit_file", "patch_file", "patch_files"}
+                assert "Verified numbered source for this edit decision." in text
+            else:
+                assert {"read_file_lines", "patch_file"} <= tools
             compact_catalog = "Admitted tooling:\nUse the native function schemas attached to this request."
             assert (compact_catalog in text) is skip_successful_reflection
             has_write = skip_successful_reflection and self.phases > patch_phase
@@ -167,6 +173,10 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             'compact_context=false\npost_edit_evidence_paths=0\nmax_calls_per_reply=1\nshow_tool_budget=false\n'
         )
         evidence_context = f'\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\nshow_tool_budget={str(steer).lower()}\n'
+        if scoped:
+            evidence_context += (
+                "scope_reserved_edit_decisions=true\nreserve_edit_tool_positions=5\nedit_correction_excerpt_chars=200\n"
+            )
         if custom_guidance:
             overlay = tmp_path / "prompt-overlay"
             spell = overlay / "spells" / "edit-evidence.spell.md"
@@ -268,6 +278,10 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         recovered_phase = {"model": [phases[3]["sequence"]], "final": [phases[-1]["sequence"]]}
         expected_recovered = [phases[patch_phase - 1]["sequence"]] if steer else recovered_phase.get(boundary, [])
         assert [event["original_attempt_sequence"] for event in resumed] == expected_recovered
+        if scoped:
+            [reserved] = [phase for phase in phases if "darwin_reserved_edit_tools" in phase]
+            assert reserved["step"] == patch_phase - 1
+            assert reserved["darwin_edit_correction_source"]["rows"] == 1
         if steer:
             delivery = read_message(journal, str(workspace), roster["session_id"], batch["id"], sequence=queued["sequence"])
             assert delivery["delivery"] == {
@@ -302,15 +316,21 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
 
 
 @pytest.mark.parametrize("mode", [
-    "inspection-allowance", "narrowed-correction", "current-page", "stale-page", "over-limit",
+    "inspection-allowance", "narrowed-correction", "current-page", "stale-page", "over-limit", "prescoped-page",
 ])
 def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path, mode):
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
 
     narrow = mode != "inspection-allowance"
-    excerpt_chars = {"current-page": 200, "stale-page": 200, "over-limit": 3}.get(mode, 0)
+    prescoped = mode == "prescoped-page"
+    expect_page = mode in {"current-page", "prescoped-page"}
+    excerpt_chars = 200 if expect_page or mode == "stale-page" else 3 if mode == "over-limit" else 0
+    write_phase = 3 if prescoped else 4
+    final_phase = write_phase + (1 if narrow else 2)
     if narrow and "allowed_tools" not in HostedProposalRejection.model_fields:
         pytest.skip("requires the hosted correction tool subset")
+    if prescoped and not _supports_reserved_edit_scope():
+        pytest.skip("requires per-request hosted tool selection")
     entry = Path(sys.executable).with_name("wairu")
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -332,7 +352,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
             if phase == 2 and narrow:
                 assert "positions available for inspections before the required edit: 1" in text
                 return "read", "read_file_lines", {"path": "assigned.txt"}
-            if phase == 3 and narrow:
+            if phase == 3 and narrow and not prescoped:
                 assert "positions available for inspections before the required edit: 0" in text
                 if mode == "stale-page":
                     (checkout / "assigned.txt").write_text("external update\n")
@@ -340,17 +360,21 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
             if phase == 2:
                 assert "positions available for inspections before the required edit: 2" in text
                 return [(f"unneeded-{i}", "glob", {"pattern": "*"}) for i in range(3)]
-            if phase == 3:
+            if phase == 3 and not prescoped:
                 assert "before any call executed" in text
                 assert "Only 2 tool positions are available for inspections before the required edit" in text
                 return "read", "read_file_lines", {"path": "assigned.txt"}
-            if phase == 4:
+            if phase == write_phase:
                 if narrow:
-                    assert "Only 0 tool positions are available for inspections before the required edit" in text
+                    if prescoped:
+                        assert "positions available for inspections before the required edit: 0" in text
+                        assert "The preceding native tool proposal was rejected" not in text
+                    else:
+                        assert "Only 0 tool positions are available for inspections before the required edit" in text
                     assert {tool["function"]["name"] for tool in wire["tools"]} == {"patch_file", "edit_file", "patch_files"}
-                    marker = "Verified numbered source for this edit correction."
-                    assert (marker in text) is (mode == "current-page")
-                    if mode == "current-page":
+                    marker = "Verified numbered source for this edit decision."
+                    assert (marker in text) is expect_page
+                    if expect_page:
                         page = json.loads(text.split(marker, 1)[1].splitlines()[1])
                         assert page["path"] == "assigned.txt"
                         assert page["first_line"] == 1
@@ -367,7 +391,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
             if phase == 5 and not narrow:
                 assert "positions available for inspections before the required edit" not in text
                 return "verify", "read_file_lines", {"path": "assigned.txt"}
-            assert phase == (5 if narrow else 6) and not wire.get("tools")
+            assert phase == final_phase and not wire.get("tools")
             return "Final Answer: The verified file contains done. GOAL_COMPLETE"
 
     model = Writer()
@@ -378,6 +402,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
             stream.write(f"\n[wairu.swarm_darwin]\nmax_tool_attempts={2 if narrow else 3}\nreserve_edit_tool_positions=1\n")
             stream.write(f"edit_correction_excerpt_chars={excerpt_chars}\n")
+            stream.write(f"scope_reserved_edit_decisions={json.dumps(prescoped)}\n")
 
         def command(*args):
             code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 75)
@@ -392,19 +417,24 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         timeline = command("swarm", "timeline", report["batch_id"], "--member", "1")
 
     assert (checkout / "assigned.txt").read_text() == "done\n"
-    assert len(model.requests) == (5 if narrow else 6) and not model.failures
+    assert len(model.requests) == final_phase and not model.failures
     events = timeline["worker_events"]
     assert [event["tool"] for event in events if event["kind"] == "tool.result"] == [
         "read_file_lines", "patch_file", *([] if narrow else ["read_file_lines"]),
     ]
-    [rejected] = [event for event in events if event.get("darwin_proposal_rejection")]
-    assert rejected["darwin_proposal_rejection"]["status"] == "tool_attempt_limit"
-    assert rejected["darwin_proposal_rejection"].get("allowed_tools", []) == (
-        ["edit_file", "patch_file", "patch_files"] if narrow else []
-    )
-    assert rejected["proposed_tools"] == 0
+    rejected = [event for event in events if event.get("darwin_proposal_rejection")]
+    scopes = [event["darwin_reserved_edit_tools"] for event in events if "darwin_reserved_edit_tools" in event]
+    editors = ["edit_file", "patch_file", "patch_files"]
+    if prescoped:
+        assert not rejected and scopes == [editors]
+    else:
+        [attempt] = rejected
+        assert not scopes
+        assert attempt["darwin_proposal_rejection"]["status"] == "tool_attempt_limit"
+        assert attempt["darwin_proposal_rejection"].get("allowed_tools", []) == (editors if narrow else [])
+        assert attempt["proposed_tools"] == 0
     packets = [event["darwin_edit_correction_source"] for event in events if "darwin_edit_correction_source" in event]
-    if mode == "current-page":
+    if expect_page:
         [packet] = packets
         read = next(event for event in events if event.get("tool") == "read_file_lines")
         assert packet["receipt"] == read["sequence"]

@@ -411,6 +411,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["darwin_redirect_context"] = context
         if source := body.get("darwin_edit_correction_source"):
             entry["darwin_edit_correction_source"] = source
+        if tools := body.get("darwin_reserved_edit_tools"):
+            entry["darwin_reserved_edit_tools"] = tools
         if group := body.get("darwin_read_group"):
             entry["darwin_read_group"] = {
                 "calls": len(group), "ranges": sum(len(call["arguments"]["ranges"]) for call in group),
@@ -956,8 +958,10 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Redirected unchanged read group · {len(redirected)} retained pages"
     if source := entry.get("darwin_edit_correction_source"):
         details += ("\n" if details else "") + (
-            f"  Edit correction source · read #{source['receipt']} · {source['rows']} numbered rows"
+            f"  Edit source · read #{source['receipt']} · {source['rows']} numbered rows"
         )
+    if tools := entry.get("darwin_reserved_edit_tools"):
+        details += ("\n" if details else "") + "  Reserved edit tools · " + ", ".join(tools)
     if context := entry.get("darwin_context"):
         details += ("\n" if details else "") + (
             f"  Input · system {context['system_bytes']:,} B · user {context['user_bytes']:,} B · "

@@ -370,6 +370,7 @@ class RecordedWorkerTurn(CodingReceipts):
                                            "darwin_read_group", "darwin_context", "darwin_repair_of", "darwin_proposal_issue",
                                            "darwin_revision_context", "darwin_tool_limit", "darwin_read_redirect",
                                            "darwin_redirect_context", "darwin_edit_correction_source",
+                                           "darwin_reserved_edit_tools",
                                            "darwin_steered_prompt_sha256")):
                 raise ValueError("Darwin phases require a recorded engine binding")
         if kind in {"approval.requested", "approval.decided", "effect.started", "tool.result"}:

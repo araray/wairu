@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 from contextlib import ExitStack, aclosing
@@ -101,11 +102,17 @@ def _valid_edit_correction_evidence(policy):
     )
 
 
+def _supports_reserved_edit_scope():
+    from llmcore.agents.cognitive.hosted_tools import run_hosted_darwin_tools
+
+    return "select_tool_names" in inspect.signature(run_hosted_darwin_tools).parameters
+
+
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
-        "edit_correction_evidence",
+        "edit_correction_evidence", "scope_reserved_edit_decisions",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -151,8 +158,11 @@ def read_darwin_binding(binding):
         or ("narrow_edit_corrections" in binding and (
             binding["narrow_edit_corrections"] is not True or "edit_tool_reserve" not in binding
         ))
+        or ("scope_reserved_edit_decisions" in binding and (
+            binding["scope_reserved_edit_decisions"] is not True or "edit_tool_reserve" not in binding
+        ))
         or ("edit_correction_evidence" in binding and (
-            not binding.get("narrow_edit_corrections")
+            not (binding.get("narrow_edit_corrections") or binding.get("scope_reserved_edit_decisions"))
             or not _valid_edit_correction_evidence(binding["edit_correction_evidence"])
         ))
     ):
@@ -226,6 +236,9 @@ def admit_darwin_binding(client, config, runtime=None):
     narrow = config.get("narrow_edit_corrections", False)
     if type(narrow) is not bool:
         raise ValueError("Set wairu.swarm_darwin.narrow_edit_corrections to true or false")
+    scope_edits = config.get("scope_reserved_edit_decisions", False)
+    if type(scope_edits) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.scope_reserved_edit_decisions to true or false")
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
     if (
@@ -264,7 +277,11 @@ def admit_darwin_binding(client, config, runtime=None):
         reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
         if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
             reserve["narrow_edit_corrections"] = True
-    edit_evidence = edit_excerpt_chars and reserve.get("narrow_edit_corrections")
+        if scope_edits:
+            if not _supports_reserved_edit_scope():
+                raise ValueError("The installed llmcore cannot scope Darwin's reserved edit decisions")
+            reserve["scope_reserved_edit_decisions"] = True
+    edit_evidence = edit_excerpt_chars and (reserve.get("narrow_edit_corrections") or reserve.get("scope_reserved_edit_decisions"))
     if evidence_paths or revision_paths or read_redirect or show_tool_budget or edit_evidence:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
@@ -359,17 +376,27 @@ def valid_darwin_budget(budget):
             and all(type(value) is int and value >= 0 for value in budget.values()))
 
 
-def _remaining_tool_positions(receipts, binding):
-    return binding["max_tool_attempts"] - sum(len(row["calls"]) for row in receipts.steps.values())
+def _remaining_tool_positions(receipts, binding, *, before=None):
+    consumed = sum(len(row["calls"]) for step, row in receipts.steps.items() if before is None or step < before)
+    return binding["max_tool_attempts"] - consumed
 
 
-def _unreserved_tool_positions(receipts, binding):
+def _unreserved_tool_positions(receipts, binding, *, before=None):
     if not binding.get("apply_edit_tool_reserve") or any(
-        row["executed"] and (name := row["result"]["tool_name"]) in _WRITE_TOOLS and tool_outcome_ok(name, row["result"])
+        (before is None or row["step"] < before) and row["executed"]
+        and (name := row["result"]["tool_name"]) in _WRITE_TOOLS and tool_outcome_ok(name, row["result"])
         for row in receipts.results.values()
     ):
         return None
-    return max(0, _remaining_tool_positions(receipts, binding) - binding["edit_tool_reserve"])
+    return max(0, _remaining_tool_positions(receipts, binding, before=before) - binding["edit_tool_reserve"])
+
+
+def _reserved_edit_decision(receipts, binding, step, operation):
+    return (
+        bool(binding.get("scope_reserved_edit_decisions")) and operation == "cognitive.think"
+        and _remaining_tool_positions(receipts, binding, before=step) > 0
+        and _unreserved_tool_positions(receipts, binding, before=step) == 0
+    )
 
 
 def _exceeds_unreserved(calls, allowance):
@@ -591,8 +618,17 @@ def project_phase(receipts, kind, body, sequence=None):
         )
         revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
         redirected = _redirect_record(_redirect_context(receipts, step))
+        scoped = _reserved_edit_decision(receipts, binding, step, identity["operation"])
+        editors = body.get("darwin_reserved_edit_tools")
+        if scoped != ("darwin_reserved_edit_tools" in body) or (scoped and (
+            not isinstance(editors, list) or not editors
+            or any(not isinstance(name, str) or name not in _WRITE_TOOLS for name in editors)
+            or len(set(editors)) != len(editors)
+            or not isinstance(context := body.get("darwin_context"), dict) or context.get("tool_count") != len(editors)
+        )):
+            raise ValueError("Darwin tool catalog differs from the reserved edit authority")
         if "darwin_edit_correction_source" in body:
-            page = edit_correction_page(receipts, step, binding.get("edit_correction_evidence"))
+            page = edit_correction_page(receipts, step, binding.get("edit_correction_evidence"), scoped=scoped)
             if page is None or body["darwin_edit_correction_source"] != _edit_correction_record(page):
                 raise ValueError("Darwin edit correction source differs from the recorded numbered page")
         tool_limit = _tool_limit_finalization(receipts, binding, identity["operation"])
@@ -656,13 +692,16 @@ def project_phase(receipts, kind, body, sequence=None):
         or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
         or any(key in body for key in (
             "darwin_edit_evidence", "darwin_context", "darwin_revision_context", "darwin_tool_limit",
-            "darwin_edit_correction_source", "darwin_redirect_context", "darwin_budget", "guarded_input",
+            "darwin_edit_correction_source", "darwin_reserved_edit_tools", "darwin_redirect_context",
+            "darwin_budget", "guarded_input",
             "darwin_steered_prompt_sha256",
         ))
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
         or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
         or _exceeds_unreserved(proposals, unreserved)
+        or ("darwin_reserved_edit_tools" in prior
+            and any(call["name"] not in prior["darwin_reserved_edit_tools"] for call in proposals))
         or len({call.id for call in phase.tool_calls}) != len(proposals)
         or (proposals and (phase.operation != "cognitive.think" or any(call["name"] not in _TOOLS for call in proposals)))
         or (proposals and sum(len(row["calls"]) for row in receipts.steps.values()) + len(proposals)
@@ -897,6 +936,9 @@ async def run_darwin_worker(dispatcher, receipts):
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
     if binding.get("narrow_edit_corrections") and "allowed_tools" not in HostedProposalRejection.model_fields:
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen narrowed Darwin corrections")
+    scope_edits = binding.get("scope_reserved_edit_decisions")
+    if scope_edits and not _supports_reserved_edit_scope():
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen scoped Darwin edit decisions")
     policy = {
         key: descriptor[key] for key in _DESCRIPTOR_OPTIONS
         if key in descriptor
@@ -915,6 +957,8 @@ async def run_darwin_worker(dispatcher, receipts):
         td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)
     ])
     names = {tool.name for tool in tools}
+    if scope_edits and binding.get("apply_edit_tool_reserve") and not names & _WRITE_TOOLS:
+        raise UnsettledTurn("tool_denied", "The required Darwin edit has no authorized editor")
     hooks = dispatcher._hooks
     redirect_readers = {}
     if binding.get("read_redirect") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
@@ -934,10 +978,16 @@ async def run_darwin_worker(dispatcher, receipts):
     recovered_phase = False
     verifier_failure = None
 
+    def select_tool_names(ordinal, _, offered):
+        if _reserved_edit_decision(receipts, binding, ordinal - 1, "cognitive.think"):
+            return tuple(name for name in offered if name in _WRITE_TOOLS)
+        return offered
+
     async def dispatch(request):
         nonlocal phase_usage, recovered_phase
         step = request.ordinal - 1
         identity = phase_identity(request)
+        scoped = _reserved_edit_decision(receipts, binding, step, request.operation)
         budget = _decision_budget(receipts, binding, request.operation)
         if budget is not None:
             allowance = getattr(request, "budget", None)
@@ -975,7 +1025,8 @@ async def run_darwin_worker(dispatcher, receipts):
             edit_page = None
             if binding.get("edit_correction_evidence") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
                 edit_page = await asyncio.to_thread(
-                    edit_correction_page, receipts, step, binding["edit_correction_evidence"], verify_now=True,
+                    edit_correction_page, receipts, step, binding["edit_correction_evidence"],
+                    verify_now=True, scoped=scoped,
                 )
             unreserved = _unreserved_tool_positions(receipts, binding) if request.tools else None
             original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page)
@@ -998,6 +1049,7 @@ async def run_darwin_worker(dispatcher, receipts):
                         **({"darwin_edit_evidence": evidence} if evidence else {}),
                         **({"darwin_revision_context": revisions} if revisions else {}),
                         **({"darwin_edit_correction_source": _edit_correction_record(edit_page)} if edit_page else {}),
+                        **({"darwin_reserved_edit_tools": [tool.name for tool in request.tools]} if scoped else {}),
                         **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
                         **({"darwin_budget": budget} if budget is not None else {}),
                         **({"darwin_redirect_context": _redirect_record(redirected)} if redirected else {}),
@@ -1118,7 +1170,8 @@ async def run_darwin_worker(dispatcher, receipts):
     result = await dispatcher._llmcore.run_hosted_tool_engine(
         "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
         context=context, provider=route.instance or route.provider, model=route.model,
-        tools=tools, request_model=dispatch, request_tool=effect, replay=replay, **policy,
+        tools=tools, request_model=dispatch, request_tool=effect, replay=replay,
+        **({"select_tool_names": select_tool_names} if scope_edits else {}), **policy,
     )
     if verifier_failure is not None:
         raise verifier_failure

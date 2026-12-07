@@ -182,10 +182,10 @@ def redirect_pages(receipts, step, references, limit):
     return result
 
 
-def edit_correction_page(receipts, step, policy, *, verify_now=False):
-    """Reuse one complete, owned numbered page on a reserved edit correction."""
+def edit_correction_page(receipts, step, policy, *, verify_now=False, scoped=False):
+    """Reuse one complete, owned numbered page on a reserved edit decision."""
     rejected = receipts.steps.get(step - 1, {}).get("darwin_reply", {}).get("proposal_rejection") or {}
-    if not policy or not rejected.get("allowed_tools"):
+    if not policy or (not scoped and not rejected.get("allowed_tools")):
         return None
     checkout = receipts.worker.checkout
     candidates = sorted(_saved_pages(receipts, step, True).values(), key=lambda item: item[0], reverse=True)
