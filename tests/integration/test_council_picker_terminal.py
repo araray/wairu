@@ -1519,13 +1519,22 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
         command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
         command(reader, "reader", f"/participants memory approve {space} {candidate}@1", b"accepted")
         command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
+        latest = ConversationParticipants(journal, str(tmp_path), "reader").snapshot()
+        private_reply = list(latest.outcomes.values())[-1]
+        command(reader, "reader", f"/participants memory propose {space} {private_reply['request_id']}", b"proposed")
+        with journal.transaction() as db:
+            derived, = db.execute("SELECT lesson FROM semantiscan_persona_lessons WHERE state='proposed' AND revision=1 "
+                                  "AND lesson<>?", (candidate,)).fetchone()
+        command(reader, "reader", f"/participants memory approve {space} {derived}@1", b"accepted")
+        command(reader, "reader", f"/participants memory withdraw {space} {candidate}@2", b"withdrawn")
+        command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
         reader.send(b"/quit\r")
         assert reader.process.wait(timeout=10) == 0
 
     wires = [wire["messages"][-1]["content"] for _, wire in council_http.calls]
-    proposal, first, ordinary, second, withdrawn, pending, approved = wires
+    proposal, first, ordinary, second, withdrawn, pending, approved, derived_blocked = wires
     assert ordinary == withdrawn == query
-    assert proposal == pending == candidate_query
+    assert proposal == pending == derived_blocked == candidate_query
     [before] = json.loads(first)["private_owner_taught_lessons"]
     [after] = json.loads(second)["private_owner_taught_lessons"]
     assert before == {"id": lesson, "revision": 1, "text": original}
@@ -1534,10 +1543,10 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
     assert adopted == {"id": candidate, "revision": 2, "text": reply["text"], "origin": "persona_reply"}
     history = ConversationParticipants(journal, str(tmp_path), "reader").snapshot()
     private = [row for row in history.outcomes.values() if row["audience"] == "owner"]
-    assert [row["status"] for row in private] == ["returned"] * 5
-    assert [[item["revision"] for item in row["memory_admitted"]] for row in private] == [[1], [2], [], [], [2]]
+    assert [row["status"] for row in private] == ["returned"] * 6
+    assert [[item["revision"] for item in row["memory_admitted"]] for row in private] == [[1], [2], [], [], [2], []]
     settled = council_http.cli("budget", "show", budget, "--attempts", "--by-workload")
-    assert settled["workloads"]["participant"]["attempts"] == 7 and settled["held"] == 0
+    assert settled["workloads"]["participant"]["attempts"] == 8 and settled["held"] == 0
 
 
 def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):

@@ -268,6 +268,8 @@ def _memory_lesson_line(row):
     line = f"{row.id}@{row.revision} · {row.state}"
     if source := getattr(row, "source", None):
         line += f" · persona reply {source.reply_id} lines {source.first_line}–{source.last_line}"
+        if getattr(source, "audience", "conversation") == "owner":
+            line += f" · private · {len(source.lesson_pins)} source lessons"
     return line + (f" · {row.text}" if row.text else "")
 
 

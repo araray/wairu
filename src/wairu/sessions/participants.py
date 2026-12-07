@@ -45,6 +45,7 @@ def validate_participant_question(member, question):
 class ParticipantState:
     tail: int = 0
     members: dict = field(default_factory=dict)
+    invitations: dict = field(default_factory=dict)
     closed: set = field(default_factory=set)
     requests: dict = field(default_factory=dict)
     outcomes: dict = field(default_factory=dict)
@@ -86,6 +87,7 @@ class ConversationParticipants:
             body = event["body"]
             if event["kind"] == "participant.invited":
                 state.members[body["alias"]] = body
+                state.invitations[body["membership_id"]] = body
             elif event["kind"] == "participant.left":
                 state.closed.add(body["membership_id"])
             elif event["kind"] == "participant.asked":

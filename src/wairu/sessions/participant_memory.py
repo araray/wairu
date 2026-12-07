@@ -57,10 +57,25 @@ def propose_participant_lesson(db, participants, space, reply_id, *, operation, 
     memory = owner_participant_memory(db, participants.workspace, space)
     if not hasattr(memory, "propose"):
         raise ValueError("Install a Semantiscan build with persona proposal review.")
-    reply = participants._read(db).outcomes.get(reply_id)
-    if (not reply or reply["status"] != "returned" or reply["audience"] != "conversation"
+    state = participants._read(db)
+    reply = state.outcomes.get(reply_id)
+    if (not reply or reply["status"] != "returned" or reply["audience"] not in {"conversation", "owner"}
             or reply["persona"]["id"] != memory.scope.persona or reply["persona"]["origin"] != memory.scope.catalog):
-        raise ValueError("Choose a conversation-visible reply from this persona and conversation.")
+        raise ValueError("Choose a saved reply from this persona and conversation.")
+    private = {}
+    if reply["audience"] == "owner":
+        invitation = state.invitations.get(reply["membership_id"], {})
+        request = state.requests.get(reply_id, {})
+        admitted = state.memory_admissions.get(reply_id, [])
+        if (invitation.get("memory_space") != space or request.get("audience") != "owner"
+                or request.get("membership_id") != reply["membership_id"]
+                or request.get("memory_selection") != admitted or reply.get("memory_admitted") != admitted):
+            raise ValueError("Choose a private reply admitted from the same persona memory space.")
+        from semantiscan.memory import persona as producer
+
+        if not hasattr(producer, "PersonaLessonPin"):
+            raise ValueError("Install a Semantiscan build with private reply lesson provenance.")
+        private = {"audience": "owner", "lesson_pins": admitted}
     rows = reply["text"].splitlines(keepends=True)
     first, last = lines or (1, len(rows))
     if not 1 <= first <= last <= len(rows):
@@ -69,4 +84,4 @@ def propose_participant_lesson(db, participants, space, reply_id, *, operation, 
     if len(text.encode()) > max_bytes or redact_known_secrets(text) != text:
         raise ValueError(f"Choose at most {max_bytes} UTF-8 bytes of reply text without credentials.")
     return memory.propose(operation=operation, text=text, conversation=participants.conversation,
-                          reply_id=reply_id, reply_sha256=contract_digest(reply), first_line=first, last_line=last)
+                          reply_id=reply_id, reply_sha256=contract_digest(reply), first_line=first, last_line=last, **private)

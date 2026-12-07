@@ -353,6 +353,7 @@ def test_persona_proposal_uses_only_the_selected_visible_reply_and_owner_space(t
     with journal.transaction(write=True) as db:
         space = create_participant_memory(db, workspace, identity)
         wrong_space = create_participant_memory(db, workspace, {**identity, "origin": "catalog-b"})
+        different_space = create_participant_memory(db, workspace, identity)
     visible = first.invite("reviewer", identity, seat, "budget", "Advice.", limits)
     hidden = first.invite("private", identity, seat, "budget", "Advice.", limits, memory_space=space)
     source = first.finish(visible, first.start(visible, "Suggest a lesson."),
@@ -360,12 +361,44 @@ def test_persona_proposal_uses_only_the_selected_visible_reply_and_owner_space(t
     private = first.finish(hidden, first.start(hidden, "Suggest a lesson."),
                            {"status": "returned", "response": "Private generated advice."})
     with journal.transaction(write=True) as db:
-        for host, target, reply in ((other, space, source), (first, wrong_space, source), (first, space, private)):
-            with pytest.raises(ValueError, match="conversation-visible reply"):
+        for host, target, reply in ((other, space, source), (first, wrong_space, source)):
+            with pytest.raises(ValueError, match="saved reply from this persona"):
                 propose_participant_lesson(db, host, target, reply["request_id"], operation="invalid", max_bytes=160)
+        with pytest.raises(ValueError, match="same persona memory space"):
+            propose_participant_lesson(db, first, different_space, private["request_id"], operation="invalid", max_bytes=160)
         with pytest.raises(ValueError, match="outside the saved reply"):
             propose_participant_lesson(db, first, space, source["request_id"], operation="invalid", lines=(4, 4), max_bytes=160)
         staged = propose_participant_lesson(db, first, space, source["request_id"], operation="valid", lines=(2, 2), max_bytes=160)
         assert staged.text == "Keep acceptance receipts.\n"
         assert staged.source.reply_sha256 == contract_digest(source)
         assert owner_participant_memory(db, workspace, space).rank("acceptance receipts", limit=2, max_bytes=160) == []
+
+
+def test_private_proposal_uses_the_original_invitation_and_admitted_lessons(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    host = ConversationParticipants(journal, workspace, "trial")
+    identity = {"id": "reviewer", "origin": "catalog", "revision": 1}
+    seat = Seat.from_spec("reviewer=fixture:model")
+    limits = {"max_members": 2, "ttl_seconds": 60, "calls": 2, "question_chars": 80, "response_chars": 160,
+              "memory_top_k": 2, "memory_max_bytes": 200}
+    with journal.transaction(write=True) as db:
+        space = create_participant_memory(db, workspace, identity)
+        other = create_participant_memory(db, workspace, identity)
+        memory = owner_participant_memory(db, workspace, space)
+        original = memory.change("teach", operation="teach", text="Keep the dry-run receipt.")
+    first = host.invite("reviewer", identity, seat, "budget", "Advice.", limits, memory_space=space)
+    call = host.start(first, "Which dry-run receipt is required?")
+    with journal.transaction(write=True) as db:
+        host.permit(db, first, call)
+    reply = host.finish(first, call, {"status": "returned", "response": "Archive the revised cleanup report."})
+    host.leave("reviewer")
+    host.invite("reviewer", identity, seat, "budget", "Advice.", limits, memory_space=other)
+    with journal.transaction(write=True) as db:
+        pending = propose_participant_lesson(db, host, space, reply["request_id"], operation="proposal", max_bytes=180)
+        assert pending.source.audience == "owner"
+        assert [pin.record() for pin in pending.source.lesson_pins] == [original.receipt()]
+        memory = owner_participant_memory(db, workspace, space)
+        memory.change("withdraw", operation="withdraw", lesson=original.id, expected_revision=1)
+        with pytest.raises(ValueError, match="changed before dispatch"):
+            memory.change("approve", operation="approve", lesson=pending.id, expected_revision=1)

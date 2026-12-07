@@ -6550,8 +6550,9 @@ at the end of `withdraw`) to retry a write under the same identity. Set
 `[wairu.coordination.participants]` to tune recall and lesson limits.
 Persona memory requires a Semantiscan build with persona support.
 
-To review a lesson suggested by the persona, choose a saved,
-conversation-visible reply from that persona in the current conversation.
+To review a lesson suggested by the persona, choose a saved reply from
+that persona in the current conversation. For a private reply, use
+the same memory space that the original invitation used.
 You can stage the whole saved reply or select a one-based line range.
 Use `/participants history` to find the reply ID. Review the proposal
 with `/participants memory list` and use its exact revision to decide.
@@ -6567,6 +6568,11 @@ Approval makes the next revision eligible for private recall. Use
 record. The proposal and each decision accept a final `--op ID`
 for retry. An owner can decide a pending proposal in a later session
 within the same workspace.
+
+Lessons derived from private replies retain the exact source revisions
+admitted to the reply, including inherited sources. Correcting, expiring,
+or withdrawing any source prevents future recall of the derived lesson.
+The owner can still inspect the original proposal and its decision.
 
 #### Recall lessons in a private Council
 
