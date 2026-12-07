@@ -38,6 +38,7 @@ from wairu.sessions.swarm_peer_wakes import (
 )
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
+from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
     SAVED_DRAFT_CHECK,
@@ -99,6 +100,7 @@ class SwarmReceipts(JournalWriter):
             packets = manifest_roles(body)
             worktrees = member_worktrees(body)
             routes = manifest_routes(body)
+            validate_member_engines(body, worktrees, routes)
             continued = len(continuation_records(body))
             profiles = manifest_worker_profiles(body, routes, packets, continued)
             validate_member_memory(body, profiles, packets, continued=continued, workspace=self.workspace)
@@ -724,6 +726,7 @@ def read_swarm(
         raise ValueError("Worker pools require guarded streaming")
     packets = manifest_roles(opened)
     worktrees = member_worktrees(opened)
+    validate_member_engines(opened, worktrees, routes)
     worktree_evidence = worktree_progress(journal, worktrees) if worktrees else {}
     members = [
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
@@ -737,6 +740,8 @@ def read_swarm(
     verifications = (operator or {}).get("member_verifications", {})
     for member in members:
         pos = member["ordinal"]
+        if "member_engines" in opened:
+            member["engine"] = "darwin" if member_engine(opened, pos) is not None else "lite"
         if draft_check := admitted_draft_check(opened, pos):
             member["draft_check"] = draft_check
         if check := verifications.get(str(pos)):

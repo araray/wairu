@@ -39,6 +39,7 @@ _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
+    "member_engines",
     "member_timeout_seconds", "require_edit",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
 }
@@ -143,6 +144,11 @@ def draft_check_options(count: int, options: list[str]) -> list[str | None]:
     return _positioned_options(count, options, "draft check", "--draft-check POSITION=CHECK", valid_check_name)
 
 
+def engine_options(count: int, options: list[str]) -> list[str | None]:
+    return _positioned_options(count, options, "engine", "--member-engine POSITION=lite|darwin",
+                               lambda name: name in ("lite", "darwin"))
+
+
 def role_options(count: int, options: list[str]) -> list[str | None]:
     """Map one-based fresh assignment positions to Grimoire review roles."""
     return _positioned_options(count, options, "role", "--member-role POSITION=ROLE_ID", str.strip)
@@ -242,6 +248,21 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             args.pop("member_worktrees")
         elif "preset" in args:
             raise ValueError("Use explicit model and role fields for a writable swarm")
+    if "member_engines" in args:
+        engines = args["member_engines"]
+        if (
+            not isinstance(engines, list) or len(engines) != len(items)
+            or any(engine not in (None, "lite", "darwin") for engine in engines)
+            or instructions or compare or "preset" in args
+        ):
+            raise ValueError("Choose lite or darwin for each fresh assignment in member_engines")
+        worktrees = args.get("member_worktrees") or [None] * len(items)
+        if any(engine == "darwin" and assignment is None for engine, assignment in zip(engines, worktrees, strict=True)):
+            raise ValueError("Select a managed worktree for each Darwin worker")
+        if "darwin" in engines:
+            args["member_engines"] = [engine if engine == "darwin" else None for engine in engines]
+        else:
+            args.pop("member_engines")
     if "review_commits" in args and (
         not valid_review_commits(args["review_commits"]) or not items or instructions or "member_worktrees" in args
     ):
@@ -334,6 +355,7 @@ class OperatorSubmission:
     check_base: bool = False
     spec_board: dict | None = None
     require_edit: bool = False
+    member_engines: list[str | None] | None = None
 
     @property
     def verification_run(self):
@@ -392,7 +414,7 @@ class OperatorSubmission:
                    member_verifications=member_verifications, review_commits=review_commits,
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
                    check_base=args.get("check_base") is True, spec_board=spec_board,
-                   require_edit=args.get("require_edit") is True)
+                   require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"))
 
     def record(self):
         if self.tower_plan is not None:
@@ -800,7 +822,8 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     if not tower_survey_only and not scoped:
         raise ValueError("There are no granted readers in this workspace")
     swarm = LocalSwarm(dispatcher, workers, journal=journal, runtime=runtime,
-                       worker_compaction_config=settings.get("swarm_compaction", {}), worker_capture=worker_capture)
+                       worker_compaction_config=settings.get("swarm_compaction", {}), worker_capture=worker_capture,
+                       worker_darwin_config=settings.get("swarm_darwin", {}))
     await asyncio.to_thread(swarm.set_enabled, True, budget_id=budget, routes=routes, roles=roles,
                             guarded_streams=budget is not None, worker_preset=worker_preset, worktree_grants=worktrees,
                             allow_peers=allow_peers, code_index=code_index)

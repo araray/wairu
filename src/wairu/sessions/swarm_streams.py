@@ -25,6 +25,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_darwin_close
 from wairu.sessions.swarm_inbox import (
     QueuedInstructionWithdrawn,
     _cross_peer_fields,
@@ -117,6 +118,7 @@ class RecordedWorker:
     draft_check: dict | None = None
     continued_draft_check: bool = False
     owner_memory: dict | None = None
+    engine: dict | None = None
 
     @property
     def review_depth(self) -> int:
@@ -147,6 +149,7 @@ class RecordedWorker:
             **({"task_board": self.task_board} if self.task_board is not None else {}),
             **({"tower_context": contract_digest(self.tower_context)} if self.tower_context else {}),
             **({"transport": OPERATOR_WORKER_STREAM} if self.native_stream else {}),
+            **({"engine": self.engine} if self.engine is not None else {}),
         }
 
     def owner(self, generation: int) -> str:
@@ -202,6 +205,8 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        if self.engine != member_engine(manifest, self.member):
+            raise ValueError("The worker's engine differs from admission")
         if self.owner_memory is not None or "member_memory" in manifest:
             from wairu.sessions.swarm_memory import member_memory
 
@@ -349,6 +354,14 @@ class RecordedWorkerTurn(CodingReceipts):
     def _apply(self, kind, body, sequence):
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
+        if kind in {"attempt.started", "attempt.settled", "attempt.reconciled"}:
+            if self.worker.engine is not None:
+                if kind == "attempt.reconciled":
+                    raise ValueError("Darwin reconciles the original phase before settling it")
+                project_phase(self, kind, body, sequence)
+                return
+            if "darwin_input" in body or "darwin_reply" in body:
+                raise ValueError("Darwin phases require a recorded engine binding")
         if kind == "turn.opened":
             if (
                 body.get("version") != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
@@ -424,6 +437,8 @@ class RecordedWorkerTurn(CodingReceipts):
         ):
             raise ValueError("Invalid required read evidence in the worker turn")
         if kind == "turn.closed":
+            if self.worker.engine is not None:
+                validate_darwin_close(self, body)
             report = body.get("finding_evidence")
             should_check = (self.worker.finding_policy is not None and not body.get("tool_stop")
                             and not body.get("output_truncated") and body.get("read_evidence", {}).get("verified")
@@ -541,9 +556,13 @@ class RecordedWorkerTurn(CodingReceipts):
                 context["history_handoff"] = pin
         await self.add(
             "turn.opened", "", version=self._receipt_version(),
-            repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
             host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
-            tool_limit_synthesis=CONTINUABLE_WORKER_SYNTHESIS_POLICY if can_continue else WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+            **({
+                "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY,
+                "tool_limit_synthesis": (
+                    CONTINUABLE_WORKER_SYNTHESIS_POLICY if can_continue else WORKER_TOOL_LIMIT_SYNTHESIS_POLICY
+                ),
+            } if self.worker.engine is None else {}),
             **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),
@@ -576,6 +595,11 @@ class RecordedWorkerTurn(CodingReceipts):
             body["worker_generation"] = self.worker.generation
             if phase := self.synthesis_phase(body["step"]):
                 body["worker_synthesis"] = phase
+        if self.worker.engine is not None:
+            if kind in {"attempt.started", "attempt.settled"}:
+                project_phase(self, kind, body)
+            elif kind == "turn.closed":
+                validate_darwin_close(self, body)
 
         def authorize(db):
             self.worker.require_current(db)

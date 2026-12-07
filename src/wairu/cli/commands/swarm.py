@@ -53,6 +53,7 @@ from wairu.sessions.swarm_submissions import (
     check_inline_template,
     continuation_routes,
     draft_check_options,
+    engine_options,
     fresh_routes,
     operator_manifest,
     operator_swarm,
@@ -245,6 +246,8 @@ def _submit_operator(
             budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget)
         else:
             submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+    if submission.member_engines and budget is not None:
+        raise ValueError("Darwin worktree workers do not yet support shared spending guards.")
     if expected_submission is not None and submission.sha256 != expected_submission:
         raise ValueError("The swarm manifest changed after launch. Submit the current manifest with a new request ID.")
     if operator_manifest(journal, workspace, submission.batch, submission=submission):
@@ -260,6 +263,7 @@ def _submit_operator(
         args.pop("resume_verifications", None)
         args.pop("review_commits", None)
         args.pop("member_draft_checks", None)
+        args.pop("member_engines", None)
         args.pop("check_base", None)
         args.pop("require_edit", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
@@ -343,6 +347,8 @@ def run_swarm(
     role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for explicit or Git review assignments."),
     member_role: list[str] = typer.Option([], "--member-role", metavar="POSITION=ROLE_ID",
                                           help="Give a numbered --task or --item a Grimoire review role."),
+    member_engine: list[str] = typer.Option([], "--member-engine", metavar="POSITION=ENGINE",
+                                            help="Choose lite or darwin for a numbered fresh worktree worker."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
@@ -387,6 +393,8 @@ def run_swarm(
             raise ValueError("Use --check-base with --draft-check POSITION=CHECK.")
         if member_role and (not (task or item) or compare_models or preset is not None or role is not None):
             raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task or --item assignments and individual roles.")
+        if member_engine and (not (task or item) or compare_models or preset is not None):
+            raise ValueError("Use --member-engine POSITION=ENGINE with fresh --task or --item assignments.")
         if not (changes is not None or task or item) and (model or role is not None or compare_models):
             raise ValueError("Use --model, --role and --compare-models with an inline assignment or --changes.")
         submission = None
@@ -456,6 +464,8 @@ def run_swarm(
                 args["member_worktrees"] = worktree_options(len(tasks), worktree)
             if draft_check:
                 args["member_draft_checks"] = draft_check_options(len(tasks), draft_check)
+            if member_engine:
+                args["member_engines"] = engine_options(len(tasks), member_engine)
             if check_base:
                 args["check_base"] = True
             args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout, stream=stream)

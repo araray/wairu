@@ -1017,12 +1017,18 @@ class SubagentRunner:
                 if recorder and prefix:
                     recorder.select_worker_history(prefix)
                 with dispatcher.capture(recorder) if recorder else nullcontext():
-                    await receipts.admit_pool()
-                    if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
-                        await receipts.retry_unanswered()
-                    result = await dispatcher.run_turn(
-                        prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
-                    )
+                    if self._recorded_worker.engine is not None:
+                        from wairu.sessions.swarm_darwin import run_darwin_worker
+
+                        dispatcher.usage_tally.begin_turn()
+                        result = await run_darwin_worker(dispatcher, receipts)
+                    else:
+                        await receipts.admit_pool()
+                        if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
+                            await receipts.retry_unanswered()
+                        result = await dispatcher.run_turn(
+                            prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
+                        )
                     if receipts.context_retry:
                         from wairu.sessions.reactive_compaction import publish_recovered_handoff
 

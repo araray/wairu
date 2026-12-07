@@ -1,0 +1,374 @@
+"""Project hosted Darwin phases onto the recorded worker's effect broker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from contextlib import ExitStack, aclosing
+from dataclasses import asdict
+from uuid import NAMESPACE_URL, uuid5
+
+from wairu.sessions.batch_patch import PATCH_FILES
+from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_routes import MemberRoute, pinned_route
+from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
+from wairu.sessions.turn_usage import valid_model_usage
+from wairu.sessions.usage import (
+    UsageRoute,
+    WorkerSpendStopped,
+    estimate_route_cost,
+    nonnegative_usd,
+)
+
+_PROTOCOL = "llmcore.hosted-darwin-tools.v2"
+_PHASES = frozenset({"cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"})
+_LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
+_TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
+
+
+def read_darwin_binding(binding):
+    if not isinstance(binding, dict) or set(binding) != {"descriptor", "planning_mode", *_LIMITS}:
+        raise ValueError("Invalid recorded Darwin worker binding")
+    descriptor = binding["descriptor"]
+    if (
+        not isinstance(descriptor, dict) or descriptor.get("protocol") != _PROTOCOL
+        or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
+        or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
+        or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
+    ):
+        raise ValueError("Invalid recorded Darwin worker binding")
+    return binding
+
+
+def member_engine(opened, ordinal):
+    if "member_engines" not in opened:
+        return None
+    bindings = opened["member_engines"]
+    if not isinstance(bindings, list) or len(bindings) != len(opened["items"]):
+        raise ValueError("Engine bindings require an entry for every worker")
+    value = bindings[ordinal - 1]
+    return read_darwin_binding(value) if value is not None else None
+
+
+def admit_darwin_binding(client, config):
+    describe = getattr(client, "describe_hosted_tool_engine", None)
+    if not callable(describe) or not getattr(client, "supports_saved_buffered_tool_results", False):
+        raise ValueError("Darwin workers require llmcore hosted replay and saved native responses")
+    try:
+        descriptor = describe("darwin", replayable=True)
+    except TypeError as exc:
+        raise ValueError("The installed llmcore cannot replay hosted Darwin phases") from exc
+    return read_darwin_binding({
+        **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
+        "descriptor": descriptor,
+    })
+
+
+def validate_member_engines(opened, worktrees, routes):
+    if "member_engines" not in opened:
+        return
+    for ordinal in range(1, len(opened["items"]) + 1):
+        if member_engine(opened, ordinal) is None:
+            continue
+        if (
+            not worktrees or not worktrees[ordinal - 1] or not routes
+            or not isinstance(route := routes[ordinal - 1], MemberRoute)
+            or not pinned_route(route) or not route.destination_revision
+            or not opened.get("worker_checkpoint") or opened.get("budget_id") or opened.get("worker_compaction")
+        ):
+            raise ValueError("Darwin needs its own recorded phase history and a direct worktree route")
+
+
+def phase_identity(request):
+    return {
+        "request_id": request.request_id,
+        "operation": request.operation,
+        "input_sha256": request.input_sha256,
+    }
+
+
+def phase_call(receipts, step, call):
+    return {"id": f"{receipts.id}/tool/{step + 1}", "name": call.name, "arguments": call.arguments}
+
+
+def _phase_session(turn, step):
+    return uuid5(NAMESPACE_URL, f"wairu:darwin-phase:{turn}:{step}").hex
+
+
+def project_phase(receipts, kind, body, sequence=None):
+    """Validate both the append candidate and the reconstructed journal row."""
+    from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt
+
+    step, identity = body["step"], body["darwin_input"]
+    binding = read_darwin_binding(receipts.worker.engine)
+    prior = receipts.provider_attempt
+    if (
+        not receipts.opened or receipts.closed or type(step) is not int or step != len(receipts.steps)
+        or step >= binding["max_model_attempts"]
+        or not isinstance(identity, dict) or set(identity) != {"request_id", "operation", "input_sha256"}
+        or identity["request_id"] != f"{receipts.id}/model/{step + 1}" or identity["operation"] not in _PHASES
+        or not isinstance(identity["input_sha256"], str) or not re.fullmatch("[a-f0-9]{64}", identity["input_sha256"])
+    ):
+        raise ValueError("Darwin phase does not match its recorded worker turn")
+    if kind == "attempt.started":
+        completion = body.get("completion", {})
+        if (
+            receipts.inflight is not None or not all(
+                receipts.call_key(step - 1, proposal["id"]) in receipts.results
+                for proposal in receipts.steps.get(step - 1, {}).get("calls", ())
+            )
+            or type(body.get("worker_generation")) is not int
+            or not receipts.worker.origin <= body["worker_generation"] <= receipts.worker.generation
+            or set(completion) != {"key", "session", "store", "stream", "runtime"}
+            or completion["key"] != _phase_session(receipts.id, step)
+            or not isinstance(completion["session"], dict) or completion["session"].get("session_id") != completion["key"]
+            or completion["session"].get("digest") is not None
+            or type(completion["stream"]) is not bool or not isinstance(completion["store"], str)
+            or completion["runtime"] != contract_digest(receipts.worker.route.record())
+        ):
+            raise ValueError("Darwin cannot open a phase before the previous operation settles")
+        if sequence is not None:
+            receipts.inflight = step
+            receipts.provider_attempt = {**body, "sequence": sequence}
+            receipts.blocked = None
+        return
+    phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
+    proposals = [phase_call(receipts, step, call) for call in phase.tool_calls]
+    if (
+        receipts.inflight != step or not prior or identity != prior["darwin_input"]
+        or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
+        or body["text"] != phase.text or body["calls"] != proposals or len(proposals) > 1
+        or (proposals and (phase.operation != "cognitive.think" or proposals[0]["name"] not in _TOOLS))
+        or (proposals and sum(bool(row["calls"]) for row in receipts.steps.values()) >= binding["max_tool_attempts"])
+        or not isinstance(usage := body.get("worker_usage"), dict) or set(usage) != set(receipts._USAGE_FIELDS)
+        or any(value is not None and type(value) not in (str, int) for value in usage.values())
+        or (usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0) != (phase.prompt_tokens, phase.completion_tokens)
+        or (usage["adapter_provider"], usage["configured_instance"], usage["model"]) != (
+            receipts.worker.route.provider, receipts.worker.route.instance, receipts.worker.route.model,
+        )
+        or not valid_model_usage(body.get("model_usage"))
+        or (body["worker_estimated_cost_usd"] is not None and nonnegative_usd(body["worker_estimated_cost_usd"]) is None)
+        or ("darwin_provider_recovered" in body and body["darwin_provider_recovered"] is not True)
+    ):
+        raise ValueError("Darwin reply differs from its admitted model phase")
+    if sequence is not None:
+        receipts.steps[step] = body
+        receipts.step_sequences[step] = sequence
+        receipts.inflight = None
+        receipts.blocked = None
+
+
+def validate_darwin_close(receipts, body):
+    latest = receipts.steps.get(len(receipts.steps) - 1, {})
+    phase = latest.get("darwin_input", {}).get("operation")
+    text = latest.get("text", "")
+    if phase == "cognitive.think":
+        marker = "Final Answer:"
+        text = text[len(marker):].strip() if text.startswith(marker) else ""
+    if (
+        receipts.inflight is not None or phase not in {"cognitive.think", "cognitive.finalize"}
+        or latest.get("calls") or not text or body["response"] != text
+    ):
+        raise ValueError("Darwin worker closure requires its settled final answer")
+
+
+async def _complete_phase(dispatcher, receipts, request, attempt, *, recovering):
+    from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+    from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
+    from llmcore.models import ToolCall
+    from llmcore.sessions import SessionInputPin
+
+    from wairu.sessions.coding_archive import read_bound_saved_completion
+    from wairu.sessions.tool_dispatch import extract_tool_calls
+    from wairu.sessions.turn_usage import capture_model_usage
+
+    client = dispatcher._llmcore
+    route = receipts.worker.route
+    completion = attempt["completion"]
+    session = completion["key"]
+    dispatcher._require_worker_destination(route)
+    if not recovering:
+        ordered = list(request.messages)
+        if not ordered or ordered[-1].role != "user":
+            raise AdviceModelRefused("engine_prompt_unsupported")
+        prompt = ordered.pop().content
+        system = "\n\n".join(message.content for message in ordered if message.role == "system")
+        inputs = [message for message in ordered if message.role != "system"]
+        if await dispatcher._moderate_input(prompt):
+            raise AdviceModelRefused("policy_blocked")
+        schedule = dispatcher._request_schedule
+        options = {}
+        if completion["stream"]:
+            options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
+        if output_cap := receipts.opened.get("max_output_tokens"):
+            options["max_output_tokens"] = output_cap
+        with ExitStack() as trace:
+            if recorder := dispatcher._recorder:
+                trace.enter_context(recorder.bind_context_sequences(
+                    None, None, model_start=(attempt["step"], attempt["sequence"]),
+                ))
+                trace.enter_context(recorder.attempt(
+                    len(request.tools), len(inputs), 0, darwin_phase=request.operation.removeprefix("cognitive."),
+                ))
+            observation = dispatcher._provider_trace_options(client.chat, {"tools": request.tools})
+            request_result = await client.chat(
+                prompt, system_message=system, extra_messages=inputs, session_id=session,
+                session_input_pin=SessionInputPin(**completion["session"]), completion_key=completion["key"],
+                tools=list(request.tools) or None, retain_tool_requests=bool(request.tools),
+                enable_rag=False, stream=completion["stream"], **route.request_options(), **options, **observation,
+            )
+            if completion["stream"]:
+                async with aclosing(request_result):
+                    async for _ in request_result:
+                        pass
+    reply = await read_bound_saved_completion(client, completion, session)
+    if reply is None:
+        raise AdviceModelRefused("provider_outcome_unknown")
+    dispatcher._verify_worker_reply(route, reply.usage)
+    if reply.stream_finish_reason == "length" or getattr(reply.usage, "finish_reason", None) == "length":
+        raise AdviceModelRefused("output_limit")
+    if reply.assistant.metadata.get("llmcore_tool_proposal_rejection"):
+        raise AdviceModelRefused("invalid_model_reply")
+    calls = extract_tool_calls({"message": {"tool_calls": reply.assistant.tool_calls}}, strict=True)
+    if await dispatcher._moderate_model_output(reply.assistant.content, calls):
+        raise AdviceModelRefused("policy_blocked")
+    model_usage = capture_model_usage(reply)
+    usage = receipts.usage_record(reply.usage, model_usage)
+    priced = UsageRoute.observed(usage["adapter_provider"], usage["model"], usage["configured_instance"])
+    prompt_count, completion_count = usage["prompt_tokens"], usage["completion_tokens"]
+    fields = {
+        "worker_usage": usage, "model_usage": model_usage,
+        "worker_estimated_cost_usd": (
+            estimate_route_cost(client, priced, prompt_count, completion_count)
+            if priced and prompt_count is not None and completion_count is not None else None
+        ),
+    }
+    return HostedToolModelReply(
+        reply.assistant.content, prompt_count or 0, completion_count or 0,
+        tuple(ToolCall.model_validate(call) for call in calls),
+    ), fields
+
+
+async def run_darwin_worker(dispatcher, receipts):
+    """Run admitted phases through a host-owned transport and recorded tools."""
+    from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+    from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedReplay
+    from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred
+    from llmcore.models import ToolResult
+    from llmcore.usage import ChatUsage
+
+    from wairu.sessions.coding_archive import storage_binding
+    from wairu.sessions.tool_dispatch import (
+        ToolTurnResult,
+        convert_tools_to_llmcore,
+        format_tool_result_content,
+    )
+
+    worker = receipts.worker
+    binding = read_darwin_binding(worker.engine)
+    route = worker.route
+    if (
+        not isinstance(route, MemberRoute) or not pinned_route(route) or not route.destination_revision
+        or not worker.checkout or worker.guarded or worker.compaction
+    ):
+        raise UnsettledTurn("contract_changed", "Darwin requires a direct recorded worktree route with its own phase history")
+    describe = dispatcher._llmcore.describe_hosted_tool_engine
+    if describe("darwin", replayable=True) != binding["descriptor"]:
+        raise UnsettledTurn("engine_changed", "The admitted Darwin prompts changed")
+
+    entries = dispatcher._aggregate_tools(local_only=True)
+    tools = convert_tools_to_llmcore([
+        td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)
+    ])
+    names = {tool.name for tool in tools}
+    prior = tuple(
+        HostedPhaseReceipt.model_validate_json(json.dumps(row["darwin_reply"], allow_nan=False))
+        for row in receipts.steps.values()
+    )
+    executed = []
+    phase_usage = {}
+    await dispatcher.restore_worker_usage(receipts)
+
+    recovered_phase = False
+
+    async def dispatch(request):
+        nonlocal phase_usage, recovered_phase
+        step = request.ordinal - 1
+        identity = phase_identity(request)
+        attempt = receipts.provider_attempt
+        if receipts.inflight is not None:
+            if receipts.inflight != step or attempt["darwin_input"] != identity:
+                raise AdviceModelRefused("replay_changed")
+            # The transport may adopt its original durable provider reply. It
+            # must not resend when the last dispatch cannot be reconciled.
+            recovering = True
+        else:
+            recovering = False
+            if dispatcher._worker_spend is not None:
+                try:
+                    dispatcher._worker_spend.require_next_request()
+                except WorkerSpendStopped as exc:
+                    raise AdviceModelRefused(str(exc).partition(":")[0]) from None
+            client = dispatcher._llmcore
+            session = _phase_session(receipts.id, step)
+            pin = asdict(await client.get_session_input_pin(session))
+            completion = {
+                "key": session, "session": pin, "store": storage_binding(client),
+                "runtime": contract_digest(route.record()), "stream": dispatcher._request_schedule is not None,
+            }
+            await receipts.add("attempt.started", str(step), step=step, darwin_input=identity, completion=completion)
+            attempt = receipts.provider_attempt
+        try:
+            reply, phase_usage = await _complete_phase(dispatcher, receipts, request, attempt, recovering=recovering)
+        except UnsettledTurn as exc:
+            raise AdviceModelRefused(exc.state) from None
+        recovered_phase = recovering
+        return reply
+
+    async def save(phase):
+        step = len(receipts.steps)
+        await receipts.add(
+            "attempt.settled", str(step), step=step, darwin_input=phase_identity(phase),
+            darwin_reply=phase.model_dump(mode="json"), attempt_sequence=receipts.provider_attempt["sequence"],
+            text=phase.text, calls=[phase_call(receipts, step, call) for call in phase.tool_calls],
+            **({"darwin_provider_recovered": True} if recovered_phase else {}), **phase_usage,
+        )
+        dispatcher._record_usage(
+            ChatUsage(**phase_usage["worker_usage"]), sample=phase_usage["model_usage"],
+            estimated_cost=phase_usage["worker_estimated_cost_usd"], trace_usage=not recovered_phase,
+        )
+
+    async def effect(request):
+        await asyncio.to_thread(worker.check_worktree_input)
+        step = int(request.model_request_id.rsplit("/", 1)[1]) - 1
+        proposals = receipts.steps[step]["calls"]
+        original = HostedPhaseReceipt.model_validate_json(json.dumps(receipts.steps[step]["darwin_reply"]))
+        [native] = original.tool_calls
+        if (
+            proposals != [request.call.model_dump(mode="json")] or native.id != request.provider_call_id
+            or receipts.steps[step]["darwin_input"]["request_id"] != request.model_request_id
+        ):
+            raise HostedToolDeferred("effect_unconfirmed")
+        result = await dispatcher._recorded_call(
+            receipts, step, proposals[0], entries,
+            await dispatcher._moderate_model_output(original.text, proposals), advertised_names=names,
+            tools_executed=executed, pending_approvals=[],
+        )
+        # The journal restores object keys in canonical order. Feed the same
+        # bytes to Darwin before and after a restart.
+        ordered = json.loads(json.dumps(result, sort_keys=True, allow_nan=False))
+        return ToolResult(
+            tool_call_id=request.call.id, content=format_tool_result_content(ordered, include_error_code=True),
+            is_error=result.get("success") is not True,
+        )
+
+    result = await dispatcher._llmcore.run_hosted_tool_engine(
+        "darwin", **binding, run_id=receipts.id, question=receipts.opened["prompt"],
+        context=receipts.opened["system_prompt"], provider=route.instance or route.provider, model=route.model,
+        tools=tools, request_model=dispatch, request_tool=effect, replay=HostedReplay(save, prior, effect),
+    )
+    if result.status != "returned":
+        raise UnsettledTurn(result.status, "The Darwin worker stopped at its last recorded operation")
+    return ToolTurnResult(response_text=result.response, tools_executed=executed)

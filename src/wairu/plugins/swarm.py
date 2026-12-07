@@ -213,6 +213,7 @@ class LocalSwarm:
         runtime=None,
         worker_capture=None,
         worker_compaction_config=None,
+        worker_darwin_config=None,
         spec_config=None,
         worktree_catalog_digest=None,
         on_batch_receipt=None,
@@ -223,6 +224,7 @@ class LocalSwarm:
         self._on_batch_receipt = on_batch_receipt
         self._on_worker_receipt = on_worker_receipt
         self._worker_compaction_config = worker_compaction_config or {}
+        self._worker_darwin_config = worker_darwin_config or {}
         self._spec_config = spec_config or {}
         self._worktree_catalog_digest = worktree_catalog_digest
         self.worker_compaction = None
@@ -1789,6 +1791,14 @@ class LocalSwarm:
                         return replace(route, destination_revision=preview.revision)
 
                     routes = await asyncio.to_thread(lambda: [pin_destination(route) for route in routes])
+                engines = None
+                if _operator_submission and _operator_submission.member_engines:
+                    from wairu.sessions.swarm_darwin import admit_darwin_binding
+
+                    if guarded or compaction or not worker_checkpoint:
+                        raise ValueError("Darwin workers require separate recorded phase history and direct model routes")
+                    binding = admit_darwin_binding(self.dispatcher._llmcore, self._worker_darwin_config)
+                    engines = [binding if name == "darwin" else None for name in _operator_submission.member_engines]
                 pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None
                 if fork:
@@ -1876,6 +1886,7 @@ class LocalSwarm:
                 launch_manifest = {
                     **role_manifest, **preset_admission,
                     **({"member_memory": member_memory_pins} if member_memory_pins else {}),
+                    **({"member_engines": engines} if engines else {}),
                 }
                 await receipt.record(
                     "open",
@@ -1961,6 +1972,7 @@ class LocalSwarm:
                     native_stream=native_stream,
                     scoped_replay=scoped_replay,
                     worker_compaction=compaction,
+                    member_engines=engines,
                     member_required_reads=required_reads,
                     member_required_findings=member_required_findings,
                     nested_reviewers=nested.get("nested_reviewers"),
@@ -2392,6 +2404,7 @@ class LocalSwarm:
                     native_stream=native_stream,
                     scoped_replay=manifest.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE,
                     worker_compaction=manifest.get("worker_compaction"),
+                    member_engines=manifest.get("member_engines"),
                     member_required_reads=manifest.get("member_required_reads"),
                     member_required_findings=manifest.get("member_required_findings"),
                     nested_reviewers=manifest.get("nested_reviewers"),
@@ -2719,6 +2732,7 @@ class LocalSwarm:
         native_stream: bool = False,
         scoped_replay: bool = False,
         worker_compaction=None,
+        member_engines: list[dict | None] | None = None,
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
         nested_reviewers: int | None = None,
@@ -2936,6 +2950,7 @@ class LocalSwarm:
                     native_stream=native_stream,
                     draft_check=draft_checks.get(ordinal),
                     continued_draft_check=ordinal in continued_checks,
+                    engine=member_engines[ordinal - 1] if member_engines else None,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

@@ -154,6 +154,7 @@ def _batch_timeline(rows, size, batch):
 
 def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures, *, turn_id=None, before_event=None):
     """Resolve worker streams against their original admitted batch positions."""
+    from wairu.sessions.swarm_darwin import member_engine
     from wairu.sessions.tower_surveys import worker_context
 
     size = len(manifest["items"])
@@ -189,6 +190,7 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
             required_reads=tuple(manifest["member_required_reads"][ordinal - 1]) if "member_required_reads" in manifest else (),
             finding_policy=member_finding_policy(manifest, ordinal),
             native_stream=manifest.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
+            engine=member_engine(manifest, ordinal),
         )
         worktree = worktrees[ordinal - 1]
         if (
@@ -315,9 +317,12 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     draft_repairs = {}
     findings = {}
     draft_source = admitted_draft_check(manifest, worker.member)
+    phases = {}
 
     def bound_rows():
         for row in rows:
+            if worker.engine is not None and row["kind"] in {"attempt.started", "attempt.settled"}:
+                phases[row["seq"]] = row["body"]
             if row["kind"] == "attempt.started":
                 observed[row["seq"]] = _request_admission(starts, worker, row["body"])
                 if row["body"].get("guarded_input"):
@@ -357,6 +362,11 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             yield row
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
+    for sequence, body in phases.items():
+        entries[sequence]["darwin_phase"] = body["darwin_input"]["operation"]
+        if body.get("darwin_provider_recovered") is True:
+            entries[sequence]["original_attempt_sequence"] = body["attempt_sequence"]
+            entries[sequence]["provider_reply_recovered"] = True
     if manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads"):
         from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
 

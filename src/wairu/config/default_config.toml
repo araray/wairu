@@ -395,6 +395,12 @@ warn_usd = 0.0
 # summary_route = "review-deepseek:deepseek-chat"
 # summary_budget = "<workspace-budget-id>"
 
+[wairu.swarm_darwin]
+max_iterations = 6
+max_model_attempts = 14
+max_tool_attempts = 6
+planning_mode = "first"
+
 [wairu.council]
 # Maximum voting requests in flight within a concurrent round.
 max_parallel = 3

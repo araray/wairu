@@ -103,6 +103,12 @@ def validate_message_id(message_id):
 def _operator_target(db, journal, batch, member, generation, admission):
     _active(db, batch, member, generation, admission)
     require_nested_message_target(db, journal, batch)
+    opened = db.execute(
+        "SELECT json_extract(body,'$.member_engines') FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'",
+        (batch,),
+    ).fetchone()
+    if opened and opened[0] is not None and json.loads(opened[0])[member - 1] is not None:
+        raise ValueError("Darwin workers use their pinned phase inputs. Stop or resume the worker from its saved phase.")
 
 
 def _store_operator_message(db, journal, batch, member, generation, message_id, text, admission, *, before_insert=None):
