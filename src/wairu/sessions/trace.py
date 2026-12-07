@@ -111,6 +111,8 @@ _COUNCIL_KINDS = frozenset(
         "seat.carried",
         "seat.started",
         "seat.returned",
+        "seat.phase_started",
+        "seat.phase_returned",
         "facilitator.started",
         "facilitator.returned",
         "round.sealed",
@@ -120,6 +122,7 @@ _COUNCIL_KINDS = frozenset(
 _COUNCIL_STATUSES = frozenset(
     {
         "voted",
+        "returned",
         "abstained",
         "failed",
         "timed_out",
@@ -130,6 +133,11 @@ _COUNCIL_STATUSES = frozenset(
         "budget_unconfirmed",
         "invalid_ballot",
         "invalid_findings",
+        "engine_changed",
+        "engine_incomplete",
+        "host_dispatch_failed",
+        "model_attempt_limit",
+        "paused",
         "consulted",
         "partial",
         "invalid_challenges",
@@ -167,6 +175,15 @@ _KINDS = frozenset(
         "effect.unconfirmed",
     }
 )
+
+
+def _council_phase_fields(row):
+    from wairu.sessions.council_engine import DARWIN_COUNCIL_PHASES
+
+    phase, call = row.get("phase"), row.get("model_call")
+    if not isinstance(phase, str) or phase not in DARWIN_COUNCIL_PHASES or type(call) is not int or call < 1:
+        raise ValueError("Invalid Council model phase")
+    return {"phase": phase, "model_call": call}
 
 
 def _worker_scope(value):
@@ -803,6 +820,8 @@ class TraceRecorder:
         completion_tokens=None,
         journal_seq=None,
         late_at=None,
+        model_call=None,
+        phase=None,
     ) -> None:
         """Queue only fixed vocabulary and numerical measurements from the host."""
         if not self.council_id or kind not in _COUNCIL_KINDS:
@@ -821,7 +840,9 @@ class TraceRecorder:
         }
         if status in _COUNCIL_STATUSES:
             fields["status"] = status
-        if kind in {"seat.returned", "facilitator.returned"}:
+        if kind in {"seat.phase_started", "seat.phase_returned"}:
+            fields.update(_council_phase_fields({"model_call": model_call, "phase": phase}))
+        if kind in {"seat.returned", "seat.phase_returned", "facilitator.returned"}:
             fields["prompt_tokens"] = prompt_tokens if type(prompt_tokens) is int else None
             fields["completion_tokens"] = (
                 completion_tokens if type(completion_tokens) is int else None
@@ -957,6 +978,8 @@ class TraceProjection:
             for field in ("brief_revision", "attempt"):
                 if field in row and (type(row[field]) is not int or row[field] < 1):
                     raise ValueError("Invalid council revision or attempt")
+            if kind in {"seat.phase_started", "seat.phase_returned"}:
+                _council_phase_fields(row)
             if "status" in row:
                 if not isinstance(row["status"], str) or row["status"] not in _COUNCIL_STATUSES:
                     raise ValueError("Invalid council trace outcome")
@@ -1086,12 +1109,14 @@ class TraceProjection:
             "facilitator.started",
             "facilitator.returned",
         }:
+            from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS
+
             round_number, ordinal = row.get("round"), row.get("ordinal")
             role, event = kind.split(".")
             elapsed = row.get("elapsed_ns")
             if (
                 type(round_number) is not int
-                or not 1 <= round_number <= 3
+                or not 1 <= round_number <= MAX_COUNCIL_ROUNDS
                 or type(elapsed) is not int
                 or elapsed < 0
                 or (role == "seat" and (type(ordinal) is not int or ordinal < 1))

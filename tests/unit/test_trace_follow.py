@@ -158,6 +158,18 @@ def test_projection_joins_late_http_and_keeps_earlier_transport_evidence():
     assert [sample["byte_count"] for sample in latest_exchange["samples"]] == [10, 20]
 
 
+def test_council_trace_reopens_the_last_supported_round(tmp_path):
+    from wairu.sessions.council_decision import MAX_COUNCIL_ROUNDS
+
+    path = tmp_path / "council.jsonl"
+    capture = TraceRecorder(path, council_id="b" * 32)
+    capture.council_event("seat.started", number=MAX_COUNCIL_ROUNDS, ordinal=1)
+    capture.council_event("seat.returned", number=MAX_COUNCIL_ROUNDS, ordinal=1, status="voted")
+    capture.close(0)
+    [participant] = inspect_trace(path)["participants"]
+    assert participant["round"] == MAX_COUNCIL_ROUNDS and participant["outcome"] == "voted"
+
+
 async def test_council_watch_drains_one_extent_and_rejects_a_wrong_receipt_and_replaced_capture(tmp_path, monkeypatch):
     from wairu.sessions.council_watch import watch_council
     from wairu.sessions.journal import JournalWriter, SessionJournal

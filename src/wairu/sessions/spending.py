@@ -578,6 +578,13 @@ class BudgetLedger:
             "settled": turn.settled, "held": turn.held, "holds": turn.holds,
         }
 
+    def has_unconfirmed(self, budget, owner):
+        with self.journal.transaction() as db:
+            return db.execute(
+                "SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown') LIMIT 1",
+                (budget, owner),
+            ).fetchone() is not None
+
     def coding_usage(self, parent: str) -> dict | None:
         """Read coding attempts joined to the opening of this conversation's guarded turns."""
         totals, turns, budgets = _SpendTotals(), set(), {}
@@ -1066,6 +1073,9 @@ class BudgetGuard:
         if isinstance(exc, SpendUnconfirmed):
             return "budget_unconfirmed"
         return "budget_denied" if isinstance(exc, SpendError) else None
+
+    async def has_unconfirmed(self):
+        return bool(self.admissions) and await asyncio.to_thread(self.ledger.has_unconfirmed, self.budget, self.owner)
 
     async def admit(self, attempt, quote):
         if quote.output_limit > self.output_limit:

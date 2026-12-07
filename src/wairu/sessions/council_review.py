@@ -266,7 +266,7 @@ class CouncilReview:
             method = opened["decision_method"]
             roster = opened.get("roster_preview", {})
             rounds = method_rounds(method, len(opened.get("pinned_seats", ())), bool(opened.get("pinned_facilitator")))
-            calls = [row["calls"] for row in roster.get("seats", ()) if row["role"] == "voter"]
+            calls = [row.get("ballots", row["calls"]) for row in roster.get("seats", ()) if row["role"] == "voter"]
             if (
                 not self.ordered or not self.live or opened.get("order") != "fixed" or opened.get("knowledge")
                 or opened.get("pause_between_rounds") is not False or opened.get("round_limit") != rounds
@@ -619,10 +619,11 @@ class CouncilReview:
 
     @property
     def automatic(self) -> bool:
+        hosted = any(seat.get("engine") == "darwin" for seat in self.opened.get("pinned_seats", ()))
         return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
             (self.pooled or self.managed_openrouter or self.ordered or self.require_citations
              or "evidence_requests" in self.opened or "blind_swarm" in self.opened
-             or "quorum" in self.opened or "private_council" in self.opened)
+             or "quorum" in self.opened or "private_council" in self.opened or hosted)
             and not self.opened["pause_between_rounds"]
         )
 

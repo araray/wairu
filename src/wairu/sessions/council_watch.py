@@ -53,6 +53,14 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 or (entry.get("round"), entry.get("brief_revision")) != (number, revision)):
             continue
         sequence = entry["sequence"]
+        if "phase" in entry:
+            if current := participants.get((role, ordinal)):
+                state = "in_progress" if active else "unconfirmed"
+                current["model_phase"] = {"phase": entry["phase"], "model_call": entry["model_call"],
+                                          "outcome": entry.get("outcome", state)}
+                if kind == "seat.phase_started" and (observed := providers.get(sequence)):
+                    current.update(provider_activity_fields(observed))
+            continue
         row = {"state": "pending", "sequence": sequence}
         if kind.endswith(".started"):
             row["state"] = "in_progress" if active else "unconfirmed"
@@ -181,6 +189,9 @@ def format_council_watch(snapshot):
             details.append(f"reused after pause #{row['pause_sequence']}")
         if "attempt" in row:
             details.append(f"attempt {row['attempt']}")
+        if phase := row.get("model_phase"):
+            outcome = phase["outcome"].replace("_", " ")
+            details.append(f"model call {phase['model_call']} · {phase['phase']} · {outcome}")
         if "sequence" in row:
             details.append(f"journal #{row['sequence']}")
         if slot := row.get("route_slot"):

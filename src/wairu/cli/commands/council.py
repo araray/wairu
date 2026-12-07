@@ -1232,7 +1232,7 @@ async def consult_options(
             selected = resolve_preset(section, preset)
         seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
     else:
-        seats = parse_seats(seat, minimum=1 if decision_method is not None else 2)
+        seats = parse_seats(seat, minimum=1 if decision_method is not None else 2, settings=council_config)
         if decision_method is not None:
             fixed_rounds = method_rounds(decision_method, len(seats), facilitator is not None)
             if rounds is not None and rounds != fixed_rounds:
@@ -1440,6 +1440,7 @@ async def consult_options(
     parent = (
         review_owner(session)
         if evidence_requests or require_citations or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
+        or any(item.engine == "darwin" for item in seats)
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if private_call:
@@ -2292,7 +2293,7 @@ def run(
     ),
     seat_role: list[str] = typer.Option([], "--seat-role", help="Bind NAME=ROLE_ID or NAME=persona:ID, with optional @SHA256."),
     seat: list[str] = typer.Option(
-        [], "--seat", help="Repeat NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each seat.",
+        [], "--seat", help="Repeat NAME=PROVIDER:MODEL[?effort=LEVEL&engine=darwin] or NAME=pool:NAME.",
     ),
     minimum_votes: int | None = typer.Option(None, "--min-votes", min=1, help="Minimum votes for an explicit roster."),
     required_seat: list[str] = typer.Option([], "--require-seat", help="Repeat for each seat required to agree."),
@@ -2544,6 +2545,8 @@ def format_memo(report: dict) -> str:
                     lines.append(f"Transport · guarded text stream · budget {body['budget_id']}")
             elif kind == "seat.started":
                 pending[("seat", body["round"], body["seat"])] = (body["seat"], event["seq"])
+            elif kind == "seat.phase_returned":
+                lines.append(f"Round {body['round']} · {body['seat']} · {body['phase']} · {body['status']}")
             elif kind == "owner.retry_authorized":
                 for item in body["requests"]:
                     pending.pop((item["role"], body["round"], item["seat"] or ""), None)
@@ -2685,6 +2688,8 @@ def format_memo(report: dict) -> str:
             ballot = row.get("ballot")
             vote = ballot["choice"] if ballot and ballot["choice"] is not None else row["status"]
             lines.append(f"{row['seat']} ({row['requested']}) · {vote}")
+            if row.get("engine") == "darwin":
+                lines.append(f"  Engine · Darwin · {len(row.get('engine_phases', ()))} completed call(s)")
             lines.extend(f"  {line}" for line in provider_diagnostic_lines(row.get("provider_diagnostics")))
             lines.extend(_serving_route_lines(row))
             if row.get("role_id"):

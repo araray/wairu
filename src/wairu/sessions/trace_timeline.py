@@ -261,7 +261,7 @@ def _journal_timeline(journal, workspace, stream, category, needed):
                 council.accept(tail, kind, body)
             for sequence, summary in provider_outcomes_for_turn_in(db, stream, council=True).items():
                 entry = council.entries.get(sequence)
-                if (entry and entry["kind"] in ("seat.started", "facilitator.started")
+                if (entry and entry["kind"] in ("seat.started", "seat.phase_started", "facilitator.started")
                         and entry.get("round") == summary["step"] + 1 and "return_sequence" not in entry):
                     entry["provider_diagnostics"] = provider_summary(summary)
         return council.entries, {}, tail, workflow
@@ -1038,7 +1038,9 @@ def format_timeline_entry(entry):
     for ballot in entry.get("peer_ballots", ()):
         state = ballot["state"].replace("_", " ")
         lines.append(f"  Earlier seat {ballot['ordinal']} · {state} · journal #{ballot['return_sequence']}")
-    if entry["kind"] in ("seat.started", "facilitator.started") and "return_sequence" not in entry:
+    if "phase" in entry:
+        lines.append(f"  Model call {entry['model_call']} · {entry['phase']}")
+    if entry["kind"] in ("seat.started", "seat.phase_started", "facilitator.started") and "return_sequence" not in entry:
         lines.append("  Council result unconfirmed")
     for key, label in (("authorized_starts", "Authorized starts"), ("sealed_seat_sequences", "Sealed seat receipts")):
         if entry.get(key):

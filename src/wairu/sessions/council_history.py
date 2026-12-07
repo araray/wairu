@@ -1,7 +1,7 @@
 """Find recorded decisions and their conversation owners without a provider client."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -100,6 +100,12 @@ def read_recorded_council_roster(journal, workspace: str, source: dict | str, *,
         if quorum is not None:
             quorum = council_quorum(quorum, [seat.name for seat in seats])
         pinned = [Seat.from_record(row) for row in data.get("pinned_seats", ())]
+        engines = {seat.name: seat for seat in pinned if seat.engine == "darwin"}
+        for index, seat in enumerate(seats):
+            if binding := engines.get(seat.name):
+                if binding.target != seat.target:
+                    raise ValueError("Recorded Council engine was pinned to a different route")
+                seats[index] = replace(seat, engine=binding.engine, engine_limits=binding.engine_limits)
         destinations = council_preview_destinations(preview)
         destinations.update((seat.name, pins) for seat in pinned if (pins := seat.destination_bindings()))
         if row := data.get("pinned_facilitator"):

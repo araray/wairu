@@ -246,8 +246,13 @@ def _follow_record(row, projection):
             }
     if projection.council_id and kind.startswith("provider."):
         frame["participant"] = row["participant"]
-    elif projection.council_id and "status" in row:
-        frame["status"] = row["status"]
+        if "phase_sequence" in row:
+            frame["phase_sequence"] = row["phase_sequence"]
+    elif projection.council_id:
+        if "status" in row:
+            frame["status"] = row["status"]
+        if kind in {"seat.phase_started", "seat.phase_returned"}:
+            frame.update(phase=row["phase"], model_call=row["model_call"])
     return frame
 
 

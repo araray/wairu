@@ -728,16 +728,17 @@ def prepared_request_change(summary, previous):
 def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
     if not _has_outcomes(db):
         return {}
-    kinds = ("seat.started", "facilitator.started") if council else ("attempt.started", None)
+    kinds = ("seat.started", "seat.phase_started", "facilitator.started") if council else ("attempt.started", None, None)
     return {
         row["attempt_seq"]: result
         for row in db.execute("""
             SELECT o.*,
                    CASE a.kind WHEN 'seat.started' THEN json_extract(a.body,'$.round') - 1
+                               WHEN 'seat.phase_started' THEN json_extract(a.body,'$.round') - 1
                                WHEN 'facilitator.started' THEN json_extract(a.body,'$.for_round') - 1
                                ELSE json_extract(a.body,'$.step') END AS step
             FROM coding_provider_outcomes o JOIN events a ON a.stream=o.turn_id AND a.seq=o.attempt_seq
-            WHERE o.turn_id=? AND a.kind IN (?,?)
+            WHERE o.turn_id=? AND a.kind IN (?,?,?)
         """, (turn_id, *kinds))
         if (result := _read_outcome(row, row["attempt_seq"], row["step"])) is not None
     }

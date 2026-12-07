@@ -45,6 +45,7 @@ from wairu.sessions.council_decision import (
     validate_method_inputs,
     voting_support,
 )
+from wairu.sessions.council_engine import darwin_ballot
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
     CITATION_COUNCIL_VERSION,
@@ -80,6 +81,7 @@ from wairu.sessions.council_sources import (
 )
 from wairu.sessions.council_usage import CouncilUsageObservation, council_budget_snapshot, council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
+from wairu.sessions.participant_engine import participant_engine
 from wairu.sessions.provider_failure import provider_failure_metadata
 from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
 from wairu.sessions.spending import (
@@ -93,6 +95,26 @@ from wairu.sessions.workflow_council_binding import (
     WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent,
 )
 from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA, focused_review_view, reviewer_prompts_digest
+
+_DARWIN_OPTIONS = {"iterations": "darwin_max_iterations", "attempts": "darwin_max_model_attempts",
+                   "planning": "darwin_planning_mode"}
+
+
+def _darwin_limits(settings=None):
+    values = dict(settings or {})
+    missing = set(_DARWIN_OPTIONS.values()) - values.keys()
+    if missing:
+        from wairu.config import load_default_config
+
+        default = load_default_config()["wairu"]["council"]
+        values.update({key: default[key] for key in missing})
+    if any(type(values[key]) is not int or values[key] < 1 for key in (
+        "darwin_max_iterations", "darwin_max_model_attempts",
+    )):
+        raise ValueError("Darwin Council iterations and attempts must be positive integers")
+    if values["darwin_planning_mode"] not in ("always", "first", "complex_only", "on_failure"):
+        raise ValueError("Choose Darwin planning mode always, first, complex_only or on_failure")
+    return values
 
 
 @dataclass(frozen=True)
@@ -108,8 +130,25 @@ class Seat:
     effort: str | None = None
     listed_effort: bool = False
     openrouter_quote: dict | None = None
+    engine: str = "lite"
+    engine_limits: dict | None = None
+    engine_descriptor: dict | None = None
 
     def __post_init__(self):
+        if self.engine not in ("lite", "darwin"):
+            raise ValueError("Choose lite or darwin for a Council seat engine")
+        if self.engine == "darwin":
+            if self.pool_name or self.openrouter_quote:
+                raise ValueError("Darwin Council seats require a single direct route without a managed provider quote")
+            if self.engine_limits is not None and (
+                not isinstance(self.engine_limits, dict) or self.engine_limits.keys() - _DARWIN_OPTIONS.values()
+            ):
+                raise ValueError("Invalid Darwin Council limits")
+            object.__setattr__(self, "engine_limits", _darwin_limits(self.engine_limits))
+            if self.engine_descriptor is not None and not isinstance(self.engine_descriptor, dict):
+                raise ValueError("Invalid Darwin Council engine descriptor")
+        elif self.engine_limits is not None or self.engine_descriptor is not None:
+            raise ValueError("Darwin limits and descriptors require a Darwin Council seat")
         if self.effort is not None and (self.pool_name or self.effort not in EFFORTS):
             raise ValueError("Reasoning effort requires a direct council route and a supported level")
         if type(self.listed_effort) is not bool or (self.listed_effort and not (self.effort and self.instance and self.adapter)):
@@ -124,11 +163,22 @@ class Seat:
 
     @property
     def target(self) -> str:
-        return self.route_spec.replace("/", ":", 1)
+        return (f"pool:{self.pool_name}" if self.pool_name else
+                worker_grant(self.provider, self.model, self.effort).replace("/", ":", 1))
 
     @property
     def route_spec(self) -> str:
-        return f"pool:{self.pool_name}" if self.pool_name else worker_grant(self.provider, self.model, self.effort)
+        if self.pool_name:
+            return f"pool:{self.pool_name}"
+        route = worker_grant(self.provider, self.model, self.effort)
+        if self.engine == "darwin":
+            parameters = "&".join(f"{option}={self.engine_limits[key]}" for option, key in _DARWIN_OPTIONS.items())
+            route += ("&" if self.effort else "?") + f"engine=darwin&{parameters}"
+        return route
+
+    @property
+    def model_calls(self) -> int:
+        return 1 + self.engine_limits["darwin_max_model_attempts"] if self.engine == "darwin" else 1
 
     def request_options(self) -> dict:
         if self.pool:
@@ -158,6 +208,9 @@ class Seat:
             record.pop("listed_effort")
         if self.openrouter_quote is None:
             record.pop("openrouter_quote")
+        if self.engine == "lite":
+            for name in ("engine", "engine_limits", "engine_descriptor"):
+                record.pop(name)
         return record
 
     @classmethod
@@ -176,6 +229,12 @@ class Seat:
     ) -> Seat:
         from llmcore.exceptions import ConfigError
 
+        descriptor = self.engine_descriptor
+        if self.engine == "darwin":
+            available = participant_engine(llm, self.engine)
+            if descriptor is not None and descriptor != available:
+                raise ValueError(f"Darwin engine changed since Council seat {self.name!r} was admitted")
+            descriptor = available
         if self.pool_name:
             if (
                 not guarded_stream or output_limit is None
@@ -217,14 +276,14 @@ class Seat:
                 or self.openrouter_quote["output_limit"] != output_limit):
                 raise ValueError("Managed OpenRouter requires its configured instance and quoted output limit")
             revision = checked_destination(llm, resolved.spec())
+        elif self.engine == "darwin" or bind_destinations:
+            revision = checked_destination(llm, resolved.spec())
         elif bind_destinations is None:
             # A mixed unbudgeted roster can still use adapters without revisions.
             destination = llm.preview_chat_destination(resolved.spec())
             revision = destination.revision if destination.status == "resolved" else None
-        elif bind_destinations:
-            revision = checked_destination(llm, resolved.spec())
         return replace(self, instance=resolved.instance, adapter=resolved.provider, destination_revision=revision,
-                       listed_effort=listed_effort)
+                       listed_effort=listed_effort, engine_descriptor=descriptor)
 
     def destination_bindings(self) -> dict[str, str]:
         if self.pool:
@@ -239,18 +298,32 @@ class Seat:
         return self.adapter, self.model
 
     @classmethod
-    def from_spec(cls, spec: str) -> Seat:
+    def from_spec(cls, spec: str, *, settings=None) -> Seat:
         name, _, route = spec.partition("=")
         if re.fullmatch(r"[\w.-]+", name) and route:
             if pool := pool_grant(route):
                 return cls(name, None, None, pool_name=pool)
-            try:
-                provider, model, effort = split_worker_route(canonical_worker_route(route))
-            except ValueError:
-                pass
-            else:
-                return cls(name, provider, model, effort=effort)
-        raise ValueError("Use NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each council seat.")
+            base, sep, query = route.partition("?")
+            params = {}
+            for field in query.split("&") if sep else ():
+                key, equals, value = field.partition("=")
+                if not equals or not value or key in params or key not in {"effort", "engine", *_DARWIN_OPTIONS}:
+                    raise ValueError(f"Invalid Council seat parameter {field!r}")
+                params[key] = value
+            effort = params.pop("effort", None)
+            engine = params.pop("engine", "lite")
+            provider, model, _ = split_worker_route(canonical_worker_route(base))
+            limits = None
+            if engine == "darwin":
+                limits = {key: settings[key] for key in _DARWIN_OPTIONS.values() if settings and key in settings}
+                for key, value in params.items():
+                    if key != "planning" and not re.fullmatch(r"[0-9]+", value):
+                        raise ValueError(f"Council seat {key} must be a positive integer")
+                    limits[_DARWIN_OPTIONS[key]] = value if key == "planning" else int(value)
+            elif params:
+                raise ValueError("Council seat iterations, attempts and planning require engine=darwin")
+            return cls(name, provider, model, effort=effort, engine=engine, engine_limits=limits)
+        raise ValueError("Use NAME=PROVIDER:MODEL[?engine=darwin] or NAME=pool:NAME for each Council seat")
 
 
 _LEGACY_OUTPUT_TOKENS = 1200
@@ -474,8 +547,8 @@ async def prepare_managed_council(llm, seats, facilitator, budget_limit, *, requ
     return quotes[:-1], quotes[-1], output_limit
 
 
-def parse_seats(specs: list[str], *, minimum: int = 2) -> list[Seat]:
-    seats = [Seat.from_spec(spec) for spec in specs]
+def parse_seats(specs: list[str], *, minimum: int = 2, settings=None) -> list[Seat]:
+    seats = [Seat.from_spec(spec, settings=settings) for spec in specs]
     if len(seats) < minimum or len({s.name for s in seats}) != len(seats):
         if minimum == 1:
             raise ValueError("Choose at least one uniquely named seat.")
@@ -530,6 +603,13 @@ def council_knowledge(value: str, order: str) -> str:
     return value
 
 
+def _require_engine_admission(seats, facilitator, budget_id):
+    if facilitator and facilitator.engine != "lite":
+        raise ValueError("The Council facilitator uses the Lite engine. Select Darwin on a voting seat.")
+    if any(seat.engine == "darwin" for seat in seats) and not budget_id:
+        raise ValueError("Darwin Council seats require a workspace budget and a recorded run")
+
+
 def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
@@ -542,6 +622,7 @@ def council_roster(
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
 
+    _require_engine_admission(seats, facilitator, budget_id)
     ordered = council_order(order, facilitator, rounds) != "concurrent"
     latest = council_knowledge(knowledge, order) == "latest"
     pin = partial(Seat.pin, llm=llm, output_limit=output_limit if budget_id else None, guarded_stream=guarded_stream,
@@ -601,7 +682,8 @@ def council_roster(
         rows.append({
             **seat.record(),
             "role": role,
-            "calls": count,
+            "calls": count * seat.model_calls,
+            **({"ballots": count} if seat.engine == "darwin" else {}),
             "attempt_ceiling_nusd": quote.ceiling_nusd if quote else None,
             "tariff_sha256": quote.price_revision if quote else None,
             "tariff_provider": quote.provider if quote else None,
@@ -959,7 +1041,7 @@ async def _ask(
         _record_provider_failure(record, exc, observed_failure=True, timeout_scope=scope)
         if getattr(guard, "openrouter_completion_staged", False):
             return {**record, "status": "accounting_pending"}
-        if guard and (guarded_stream or seat.openrouter_quote) and guard.admissions:
+        if guard and await guard.has_unconfirmed():
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
     except Exception as exc:
@@ -985,6 +1067,8 @@ async def _ask(
                 status = "schedule_release_failed" if exc.during_release else "schedule_denied"
                 return {**record, "status": status}
         _record_provider_failure(record, exc, observed_failure=True)
+        if guard and await guard.has_unconfirmed():
+            return {**record, "status": "budget_unconfirmed", "error_type": type(exc).__name__}
         return {**record, "status": "failed", "error_type": type(exc).__name__}
 
     if isinstance(answer, dict):
@@ -1398,6 +1482,10 @@ async def deliberate(
         raise ValueError("Owner review requires recording and at least two rounds")
     if facilitator and rounds < 2:
         raise ValueError("A facilitator needs at least two council rounds")
+    _require_engine_admission(seats, facilitator, budget_id)
+    uses_darwin = any(seat.engine == "darwin" for seat in seats)
+    if uses_darwin and writer is None:
+        raise ValueError("Darwin Council seats require --record or a recorded parent session")
     pooled = any(seat.pool_name for seat in seats) or bool(facilitator and facilitator.pool_name)
     if pooled and not (previous or (guarded_stream and budget_id and writer)):
         raise ValueError("Council pools require --budget, --guarded-stream and a journal")
@@ -1460,14 +1548,14 @@ async def deliberate(
         evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
-        or (git_revisions and writer is not None) or private_call is not None
+        or (git_revisions and writer is not None) or private_call is not None or uses_darwin
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (
             previous.pooled or previous.managed_openrouter or previous.ordered
             or evidence_requests or require_citations or blind_swarm is not None or quorum is not None or git_revisions
-            or private_call is not None
+            or private_call is not None or uses_darwin
         )
         else review_between_rounds
     )
@@ -1609,7 +1697,8 @@ async def deliberate(
                     raise ValueError("Configured Council route limits require llmcore buffered request scheduling")
                 scheduler = candidate
         if expected_roster is not None or (
-            (managed or guarded_stream or ordered or has_effort or quorum or require_citations) and previous is None
+            (managed or guarded_stream or ordered or has_effort or quorum or require_citations or uses_darwin)
+            and previous is None
         ):
             try:
                 live_efforts = await council_effort_catalogs(llm, seats, facilitator)
@@ -1898,7 +1987,7 @@ async def deliberate(
             if private_call and kind == "council.opened":
                 before_insert = partial(private_call.require_opening, writer=writer, budget=budget_id, source_packet=source_packet)
                 body = private_call.with_owner_resume({**body, "private_council": private_call.effect})
-            elif private_call and kind in {"seat.started", "facilitator.started"}:
+            elif private_call and kind in {"seat.started", "seat.phase_started", "facilitator.started"}:
                 before_insert = partial(private_call.require_current, workspace=writer.workspace)
                 body = private_call.with_owner_resume(body)
             if private_call and kind == "council.closed":
@@ -1907,11 +1996,11 @@ async def deliberate(
                 async with publication:
                     while True:
                         if pause_seq is not None and kind in {
-                            "seat.started", "seat.carried", "facilitator.started", "round.sealed",
+                            "seat.started", "seat.phase_started", "seat.carried", "facilitator.started", "round.sealed",
                         }:
                             return False
                         stored = body
-                        if pause_seq is not None and kind in {"seat.returned", "facilitator.returned"}:
+                        if pause_seq is not None and kind in {"seat.returned", "seat.phase_returned", "facilitator.returned"}:
                             stored = {**body, "late_at": pause_seq}
                         tail = writer.tail
                         try:
@@ -1963,6 +2052,8 @@ async def deliberate(
                 completion_tokens=usage.get("completion_tokens"),
                 journal_seq=sequence,
                 late_at=body.get("late_at"),
+                model_call=body.get("model_call"),
+                phase=body.get("phase"),
             )
         return sequence if sequence is not None else True
 
@@ -2033,7 +2124,7 @@ async def deliberate(
                         "pinned_facilitator": facilitator.record() if facilitator else None,
                         **({"pause_between_rounds": pause_between_rounds}
                            if managed or pooled or ordered or evidence_requests or require_citations
-                           or blind_swarm is not None or quorum or git_revisions or private_call else {}),
+                           or blind_swarm is not None or quorum or git_revisions or private_call or uses_darwin else {}),
                     }
                     if owner_review
                     else {}
@@ -2096,11 +2187,11 @@ async def deliberate(
             )
         return None
 
-    async def guard_for(owner: str, *, admission_check=None) -> BudgetGuard | None:
+    async def guard_for(owner: str, *, admission_check=None, attempt_limit=None) -> BudgetGuard | None:
         if budget_id:
             return await asyncio.to_thread(
                 ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}",
-                output_limit=budget_limit,
+                output_limit=budget_limit, attempt_limit=attempt_limit,
                 check_admission=admission_check or (check_council_admission if managed and live else None),
             )
         return None
@@ -2133,6 +2224,7 @@ async def deliberate(
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
+            hosted = seat.engine == "darwin"
             pins = []
             memory_changed = False
             if memory:
@@ -2163,8 +2255,16 @@ async def deliberate(
                     memory_changed = True
                     raise
 
+            def admit_darwin(db):
+                if live:
+                    check_council_admission(db)
+                if private_call:
+                    private_call.require_current(db, writer.workspace)
+
             guard = await guard_for(
-                f"round/{number}/seat/{seat.name}{suffix}", admission_check=admit_memory if memory else None,
+                f"round/{number}/seat/{seat.name}{suffix}",
+                admission_check=admit_memory if memory else admit_darwin if hosted else None,
+                attempt_limit=seat.model_calls if hosted else None,
             )
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             admitted = {key: source_packet["entries"][key] for key in source_ids} if source_packet else None
@@ -2174,7 +2274,8 @@ async def deliberate(
                 "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
                 **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
                 **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
-                **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote else {}),
+                **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote or hosted else {}),
+                **({"engine": "darwin", "engine_sha256": contract_digest(seat.engine_descriptor)} if hosted else {}),
                 **({"source_entries": source_ids} if source_packet else {}),
                 **({"memory_selection": pins} if memory else {}),
             }
@@ -2209,18 +2310,32 @@ async def deliberate(
                 if memory_changed:
                     reply = {"requested": seat.target, "resolved": None, "usage": None, "status": "memory_changed"}
                 else:
-                    reply = await _ask(
-                        llm, seat, brief, seat_system, seat_seconds, guard, trace=None if memory else trace,
-                        guarded_stream=guarded_stream,
-                        output_limit=output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy=generation_policy,
-                        schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
-                        provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
-                                          if writer else None),
-                        started_at=started if writer else None,
-                        response_format=response_format,
-                        trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
-                                     "attempt": attempt, "seat": ordinals[seat.name]},
-                    )
+                    schedule = schedule_for(ordinals[seat.name])
+
+                    async def request(prompt, instructions, source, schema):
+                        start_kind = "seat.phase_started" if hosted else "seat.started"
+                        return await _ask(
+                            llm, seat, prompt, instructions, seat_seconds, guard, trace=None if memory else trace,
+                            guarded_stream=guarded_stream, output_limit=output_limit or _LEGACY_OUTPUT_TOKENS,
+                            generation_policy=generation_policy, schedule=schedule,
+                            trace_inputs=None if hosted else trace_inputs,
+                            provider_capture=(record_provider_outcomes(writer, number - 1, source, start_kind=start_kind)
+                                              if writer else None),
+                            started_at=source if writer else None, response_format=schema,
+                            trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
+                                         "attempt": attempt, "seat": ordinals[seat.name],
+                                         **({"phase_sequence": source} if hosted else {})},
+                        )
+
+                    async def phase_event(kind, body):
+                        return await publish(
+                            f"phase:{number}:{seat.name}:{body['model_call']}:{kind}", f"seat.phase_{kind}",
+                            {**body, "round": number, "seat": seat.name, "started_seq": started},
+                        )
+
+                    reply = (await darwin_ballot(llm, seat, question, brief, seat_system, seat_seconds,
+                                                 guard, request, phase_event, response_format) if hosted else
+                             await request(brief, seat_system, started, response_format))
                 if memory_changed:
                     reply = {**reply, "status": "memory_changed"}
                 elif memory and reply["status"] == "returned" and not guard.admissions:

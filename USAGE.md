@@ -5865,6 +5865,25 @@ the roster again before starting the council.
 Wairu checks the configuration before and after each unbudgeted ballot.
 Budgeted ballots check the destination at dispatch through llmcore.
 
+For a deliberative seat, open its **Engine** menu and choose **Darwin**, or
+use `--seat 'verifier=lan-qwen4:qwen4?engine=darwin'`. Lite remains the
+default and sends one ballot request. A Darwin seat prepares advice from
+its own role and evidence, then submits a ballot through the same Council
+validator. Structured ballots apply to that final request. The roster
+preview shows the maximum provider calls before you launch.
+
+Darwin seats use a pinned direct destination, a recorded Council, and a
+workspace budget. A CLI run supplies `--record --budget ID`. Configure the
+profile defaults under `[wairu.council]` with `darwin_max_iterations`,
+`darwin_max_model_attempts`, and `darwin_planning_mode`. A seat or preset can
+override them with `?engine=darwin&iterations=2&attempts=3&planning=first`.
+The attempt ceiling across the complete seat includes one additional slot
+for the final ballot. The seat timeout covers all phases together. Council
+records each phase's route, outcome, and usage. If an interrupted seat has
+an unconfirmed outcome, inspect its cursor with `wairu council show` and
+use the existing retry authorization to rerun that seat. Settled siblings
+retain their votes.
+
 Set **Voting order** to **fixed** to send requests one at a time. Select a seat
 and use **Move seat earlier** or **Move seat later** to change its position.
 The CLI equivalent is `--order fixed`, where the order of `--seat` flags is the

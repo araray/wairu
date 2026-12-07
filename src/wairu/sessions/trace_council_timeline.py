@@ -15,6 +15,8 @@ COUNCIL_LABELS = {
     "owner.retry_authorized": "Owner authorized retry",
     "seat.started": "Seat request started",
     "seat.returned": "Seat result recorded",
+    "seat.phase_started": "Seat model phase started",
+    "seat.phase_returned": "Seat model phase returned",
     "seat.carried": "Seat carried from prior seal",
     "facilitator.started": "Facilitator request started",
     "facilitator.returned": "Facilitator result recorded",
@@ -23,6 +25,7 @@ COUNCIL_LABELS = {
 }
 _PARTICIPANTS = {"seat.started", "seat.returned", "seat.carried", "facilitator.started", "facilitator.returned"}
 _STARTS = {"seat.started", "facilitator.started"}
+_PHASE_EVENTS = {"seat.phase_started", "seat.phase_returned"}
 _ACTIONS = {"pass", "continue", "redirect", "refresh", "end"}
 _MARK_FIELDS = ("round", "brief_revision", "attempt", "ordinal", "status", "late_at")
 
@@ -30,7 +33,7 @@ _MARK_FIELDS = ("round", "brief_revision", "attempt", "ordinal", "status", "late
 def council_mark(row):
     if row["kind"] not in _COUNCIL_KINDS:
         return None
-    return {key: row[key] for key in ("kind", "journal_seq", *_MARK_FIELDS) if key in row}
+    return {key: row[key] for key in ("kind", "journal_seq", *_MARK_FIELDS, "phase", "model_call") if key in row}
 
 
 def _positive(value):
@@ -38,8 +41,9 @@ def _positive(value):
 
 
 def _scope(row):
-    return (row.get("round"), row.get("brief_revision"), row.get("participant"),
-            row.get("ordinal", row.get("seat")), row.get("attempt"))
+    scope = (row.get("round"), row.get("brief_revision"), row.get("participant"),
+             row.get("ordinal", row.get("seat")), row.get("attempt"))
+    return (*scope, row["phase_sequence"]) if "phase_sequence" in row else scope
 
 
 def council_route_scope(route):
@@ -51,6 +55,7 @@ class CouncilTimeline:
         self.entries = {}
         self.roster = {}
         self.starts = {}
+        self.phase_starts = {}
         self.managed_seats = set()
         self.managed_facilitator = False
         self.results = {}
@@ -82,6 +87,20 @@ class CouncilTimeline:
                 entry[key] = value
         if kind in _PARTICIPANTS:
             self._participant(entry, body)
+        elif kind in _PHASE_EVENTS:
+            entry.update(participant="seat", ordinal=self.roster.get(body["seat"]),
+                         attempt=body.get("attempt", 1), phase=body["phase"], model_call=body["model_call"])
+            key = (body["started_seq"], body["model_call"])
+            if kind == "seat.phase_started":
+                entry["phase_sequence"] = sequence
+                self.phase_starts[key] = entry
+            elif start := self.phase_starts.get(key):
+                entry["start_sequence"] = start["sequence"]
+                start["return_sequence"] = sequence
+            if body.get("status") in _COUNCIL_STATUSES:
+                entry["outcome"] = body["status"]
+            if "late_at" in body:
+                entry["late_at"] = body["late_at"]
         elif kind in {"owner.decided", "owner.paused", "owner.pause_resolved", "owner.retry_authorized", "council.closed"}:
             self._control(entry, body)
         elif kind == "round.sealed":
@@ -291,4 +310,6 @@ def verify_council_mark(entry, mark):
     if mark["kind"] in _PARTICIPANTS:
         if "round" not in mark or "participant" not in entry or (entry["participant"] == "seat" and "ordinal" not in mark):
             raise ValueError("Council participant link requires a round and slot")
-    return _scope(entry) if mark["kind"] in _STARTS else None
+    if mark["kind"] in _PHASE_EVENTS and any(mark.get(key) != entry.get(key) for key in ("phase", "model_call")):
+        raise ValueError("Council model phase differs from the capture")
+    return _scope(entry) if mark["kind"] in _STARTS | {"seat.phase_started"} else None

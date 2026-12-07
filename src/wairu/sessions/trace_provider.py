@@ -88,6 +88,10 @@ def validate_scope(row):
             if not _integer(row.get("seat"), 1):
                 raise ValueError("Invalid provider trace seat")
             fields["seat"] = row["seat"]
+            if "phase_sequence" in row:
+                if not _integer(row["phase_sequence"], 1):
+                    raise ValueError("Invalid Council phase sequence")
+                fields["phase_sequence"] = row["phase_sequence"]
     return fields
 
 

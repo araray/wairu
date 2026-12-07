@@ -59,7 +59,7 @@ class CouncilPreset:
             "schema": "wairu.council.preset.v1", "name": self.name,
             "facilitator": None, **self.settings(),
         }
-        calls = len(self.seats) * self.rounds + (self.rounds - 1 if self.facilitator else 0)
+        calls = sum(seat.model_calls for seat in self.seats) * self.rounds + (self.rounds - 1 if self.facilitator else 0)
         return {**contract, "sha256": contract_digest(contract), "max_model_calls": calls}
 
 
@@ -203,7 +203,7 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
         raise ValueError("Preset seats must be ordered NAME=PROVIDER/MODEL or NAME=pool:NAME strings")
     if type(rounds) is not int or not 1 <= rounds <= MAX_COUNCIL_ROUNDS:
         raise ValueError(f"A council preset runs 1 to {MAX_COUNCIL_ROUNDS} rounds")
-    seats = tuple(parse_seats(specs))
+    seats = tuple(parse_seats(specs, settings=section))
     facilitator = None
     if "facilitator" in entry:
         value = entry["facilitator"]
@@ -212,6 +212,8 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
                 "A preset facilitator needs a provider/model route and at least two rounds"
             )
         facilitator = Seat.from_spec("facilitator=" + value)
+        if facilitator.engine != "lite":
+            raise ValueError("The Council facilitator uses the Lite engine. Select Darwin on a voting seat.")
     roles = entry.get("roles", {})
     if not isinstance(roles, dict) or not all(isinstance(v, str) for v in roles.values()):
         raise ValueError("Preset roles must map voting seat names to qualified Grimoire role IDs")

@@ -398,6 +398,10 @@ warn_usd = 0.0
 [wairu.council]
 # Maximum voting requests in flight within a concurrent round.
 max_parallel = 3
+# Advisory Darwin cycle limits per voting seat. A final ballot uses one more call.
+darwin_max_iterations = 3
+darwin_max_model_attempts = 5
+darwin_planning_mode = "complex_only"
 # Per call, shared by every seat and facilitator. Override on `council run`.
 max_output_tokens = 15000
 count_reasoning_tokens = false

@@ -4,7 +4,7 @@ from wairu.sessions.trace_catalog import recorded_council_captures
 from wairu.sessions.trace_council_timeline import council_mark, council_route_scope, verify_council_mark
 from wairu.sessions.trace_follow import TraceMetadataFollower
 
-_STARTS = {"seat.started", "facilitator.started"}
+_STARTS = {"seat.started", "seat.phase_started", "facilitator.started"}
 _CAPTURE_LIMIT = 16
 
 

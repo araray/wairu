@@ -6,6 +6,7 @@ import asyncio
 import json
 import shlex
 import sqlite3
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -284,7 +285,7 @@ class CouncilPicker:
     def custom(self):
         self.selected = None
         choices = [
-            (f"{s.name} · {s.target}", partial(self.edit_seat, i))
+            (f"{s.name} · {s.target}" + (" · Darwin" if s.engine == "darwin" else ""), partial(self.edit_seat, i))
             for i, s in enumerate(self.seats)
         ]
         choices.append(("Add voting seat", partial(self.instances, False)))
@@ -420,6 +421,21 @@ class CouncilPicker:
     def edit_seat(self, index):
         seat = self.seats[index]
 
+        def select_engine(engine):
+            if engine == "lite":
+                self.seats[index] = replace(seat, engine="lite", engine_limits=None, engine_descriptor=None)
+            elif engine != seat.engine:
+                route = seat.route_spec + ("&" if seat.effort else "?") + "engine=darwin"
+                self.seats[index] = Seat.from_spec(f"{seat.name}={route}", settings=self.section)
+            self.edit_seat(index)
+
+        def engines():
+            self.menu(f"Engine for {seat.name}", [
+                ("Lite · direct ballot", partial(select_engine, "lite")),
+                ("Darwin · deliberate, then vote", partial(select_engine, "darwin")),
+                ("Back", partial(self.edit_seat, index)),
+            ])
+
         def remove():
             self.roles.pop(seat.name, None)
             self.required_seats.discard(seat.name)
@@ -448,6 +464,7 @@ class CouncilPicker:
                 ),
                 *moves,
                 ("Remove seat", remove),
+                *([(f"Engine · {seat.engine.capitalize()}", engines)] if not seat.pool_name else []),
                 ("Back", self.custom),
             ],
         )
@@ -650,7 +667,10 @@ class CouncilPicker:
             if index is None:
                 self.seats.append(seat)
             else:
-                previous = self.seats[index].name
+                current = self.seats[index]
+                previous = current.name
+                if current.engine == "darwin":
+                    seat = replace(seat, engine=current.engine, engine_limits=current.engine_limits)
                 self.saved_seat_routes.pop(previous, None)
                 if previous != name and previous in self.roles:
                     self.roles[name] = self.roles.pop(previous)
@@ -1322,6 +1342,8 @@ class CouncilPicker:
                 )
                 if canonical and canonical != row["model"]:
                     lines.append(f"  Billed model · {canonical}")
+                if row.get("engine") == "darwin":
+                    lines.append(f"  Engine · Darwin · {row['ballots']} ballot(s) · up to {row['calls']} model calls")
             ceiling = report["one_attempt_total_nusd"]
             lines.extend(
                 [
