@@ -90,13 +90,13 @@ def worker_compaction_policy(settings):
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
-def default_worker_compaction_policy(client, *, worktree_follow=False):
+def default_worker_compaction_policy(client, *, worktree=False):
     from wairu.sessions.coding_handoff import supports_handoff
 
     if not supports_handoff(client):
         return None
     settings = {"auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS}
-    if worktree_follow:
+    if worktree:
         settings["rolling_threshold_tokens"] = DEFAULT_WORKTREE_ROLLING_TOKENS
         settings["worktree_continuation_page_bytes"] = DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
     return worker_compaction_policy(settings)

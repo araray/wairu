@@ -829,11 +829,12 @@ main()
 
 @pytest.mark.parametrize("case", [
     "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
-    "incomplete", "required-edit",
+    "incomplete", "required-edit", "no-auto-context",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_compaction import DEFAULT_WORKTREE_ROLLING_TOKENS
     from wairu.sessions.swarm_follow_up import writer_failure_choices
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_view import worker_result_ref
@@ -1015,7 +1016,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 '[providers.deepseek]\n', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\n',
             ).replace('thinking="disabled"\n', ''))
         config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
-                          f"\n[wairu.subagents]\nmax_iterations_per_child={limit}\n")
+                          f"\n[wairu.subagents]\nmax_iterations_per_child={limit}\n"
+                          + ('\n[wairu.swarm_compaction]\nauto=false\n' if case == "no-auto-context" else ""))
         cli = Path(sys.executable).with_name("wairu")
 
         def run(*args, status=0):
@@ -1161,6 +1163,13 @@ main()
                           "--retry-unknown")
         else:
             started = run(*request)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [opened] = journal.events(str(origin), "swarm", started["batch_id"], limit=1)
+        if case == "no-auto-context":
+            assert "worker_compaction" not in opened["body"]
+        else:
+            policy = opened["body"]["worker_compaction"]["policy"]
+            assert policy["auto"] == "literal" and policy["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
         [member] = started["members"]
         assert member["draft_check"]["check"] == "candidate"
         assert member["draft_check"]["base"] == base
@@ -1918,7 +1927,8 @@ def test_mixed_swarm_routes_failed_checks_to_their_own_writers(tmp_path, monkeyp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
-def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path):
+@pytest.mark.parametrize("default_policy", [False, True], ids=["configured", "default"])
+def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path, default_policy):
     from benchmarks import replacement as fixture
 
     from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
@@ -1929,7 +1939,8 @@ def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path):
     anchor = "    parámetro = 'old value'"
     source = "header\n" + "line of code\n" * 19 + anchor + "\n" + "another line\n" * 19
     (origin / "owned.txt").write_text(source)
-    reference = "Long read-only reference " * 250 + "UNOWNED_MIDDLE" + " reference footer" * 250
+    repeats = 5500 if default_policy else 250
+    reference = "Long read-only reference " * repeats + "UNOWNED_MIDDLE" + " reference footer" * 250
     (origin / "reference.txt").write_text(reference + "\n")
     (origin / "marker.txt").write_text("A small current read\n")
     fixture.git(origin, "init", "-q", "-b", "main")
@@ -1991,8 +2002,10 @@ main()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
-        config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
-                          '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_tokens=1300\n')
+        settings = f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+        if not default_policy:
+            settings += '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_tokens=1300\n'
+        config.write_text(config.read_text() + settings)
         cli = Path(sys.executable).with_name("wairu")
         code, expired, output, error = fixture.invoke(
             cli, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", "owned.txt"],
@@ -2013,6 +2026,8 @@ main()
         [cut] = [row for row in before if row["kind"] == WORKER_COMPACTION_EVENT and row["body"]["step"] == 3]
         assert cut["body"]["exact_read_pages"] == 1
         assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
+        if default_policy:
+            assert cut["body"]["after_tokens"] < cut["body"]["watermark_tokens"] < cut["body"]["before_tokens"]
         code, expired, output, error = fixture.invoke(
             cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
             env, origin, 45,
@@ -2020,6 +2035,14 @@ main()
         assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
         assert json.loads(output)["state"] == "completed" and len(script.requests) == 5
         assert script.handoff == cut["body"]["text"]
+        after = list(journal.replay(str(origin), "swarm-turn", turn["id"]))
+        [refresh] = [row["body"] for row in after if row["kind"] == WORKER_COMPACTION_EVENT and row["body"]["step"] == 4]
+        [saved_page] = [json.loads(line) for line in script.handoff.split("\n")
+                        if line.startswith("{") and '"numbered_read"' in line]
+        assert refresh["retired_read_sources"] == [saved_page["source"]]
+        assert refresh["exact_read_pages"] == 0
+        if default_policy:
+            assert refresh["before_tokens"] < refresh["watermark_tokens"]
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, anchor.replace("old", "new"))
         assert (origin / "owned.txt").read_text() == source
         code, expired, output, error = fixture.invoke(
@@ -2028,6 +2051,7 @@ main()
         assert code == 0 and not expired, error
         timeline = json.loads(output)["worker_events"]
         assert next(row for row in timeline if row["sequence"] == cut["seq"])["exact_read_pages"] == 1
+        assert sum(row.get("retired_read_count", 0) for row in timeline) == 1
         assert anchor not in output.decode()
 
 

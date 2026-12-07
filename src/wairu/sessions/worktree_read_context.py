@@ -46,6 +46,17 @@ def active_worktree_read_pages(checkout, messages, covered_ids):
     return {source: page for (source, _), page in _active_pages(checkout, messages, covered_ids).items()}
 
 
+def quoted_worktree_reads(text):
+    """Return source occurrences advertised as exact editable evidence."""
+    sources = set()
+    for line in text.split("\n"):
+        if line.startswith("{"):
+            quote = _object(line)
+            if ("numbered_read" in quote or "numbered_read_from" in quote) and isinstance(source := quote.get("source"), str):
+                sources.add(source)
+    return sources
+
+
 def _batch_observations(payload):
     from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
 

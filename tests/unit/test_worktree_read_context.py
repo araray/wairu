@@ -480,12 +480,12 @@ async def test_rolling_writer_archives_a_full_opening_handoff(tmp_path):
     assert valid_rolling_cut({**cut, "step": 3, "store": "a" * 64}, policy, None, worker=True)
 
 
-def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_followups(monkeypatch):
+def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_writers(monkeypatch):
     monkeypatch.setattr("wairu.sessions.coding_handoff.supports_handoff", lambda client: True)
     client = object()
     assert "rolling_threshold_tokens" not in default_worker_compaction_policy(client)
     assert "worktree_continuation_page_bytes" not in default_worker_compaction_policy(client)
-    policy = default_worker_compaction_policy(client, worktree_follow=True)
+    policy = default_worker_compaction_policy(client, worktree=True)
     assert validate_worker_compaction_policy(policy)["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
     assert policy["worktree_continuation_page_bytes"] == DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
     assert policy["worktree_continuation_evidence"] == SHARED_BATCH_CURSOR_HISTORY

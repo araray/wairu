@@ -143,10 +143,14 @@ def describe_rolling_compaction(decision):
         parts.append(f"{len(saved)} saved shell commands")
     if rows := decision.get("required_read_rows"):
         parts.append(f"{rows:,} retained required rows")
+    if retired := decision.get("retired_read_sources"):
+        parts.append(f"{len(retired)} retired source quotes")
     return " · ".join(parts)
 
 
-def _reduces_pressure(before, after, watermarks):
+def _reduces_pressure(before, after, watermarks, *, refresh=False):
+    if refresh:
+        return all(after[unit] <= max(before[unit], bound - 1) for unit, bound in watermarks.items())
     exceeded = False
     for unit, watermark in watermarks.items():
         if before[unit] >= watermark:
@@ -205,6 +209,18 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         fields.add("exact_read_pages")
         if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
             return False
+    refresh = "retired_read_sources" in body
+    if refresh:
+        from wairu.sessions.worktree_read_context import quoted_worktree_reads
+
+        retired = body["retired_read_sources"]
+        if (not worker or not policy.get("preserve_worktree_reads") or not previous
+                or not isinstance(retired, list) or not retired or not all(isinstance(source, str) for source in retired)
+                or retired != sorted(set(retired)) or not isinstance(body.get("text"), str)
+                or len(body["text"].encode()) > 65_536
+                or not set(retired) <= quoted_worktree_reads(previous["text"]) - quoted_worktree_reads(body["text"])):
+            return False
+        fields.add("retired_read_sources")
     if saved_text_reads_enabled(policy):
         fields.add("saved_text_reads")
     if not worker and saved_commands_enabled(policy):
@@ -225,8 +241,8 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
         all(type(value) is int and 0 < value < 2**53 for value in (*before.values(), *after.values()))
         and all(type(body[f"watermark_{unit}"]) is int and body[f"watermark_{unit}"] == bound
                 for unit, bound in watermarks.items())
-        and _reduces_pressure(before, after, watermarks)
-        and isinstance(ids, list) and len(old) < len(ids)
+        and _reduces_pressure(before, after, watermarks, refresh=refresh)
+        and isinstance(ids, list) and (len(old) < len(ids) or (refresh and old == ids))
         and body.get("exact_read_pages", 0) <= len(ids)
         and all(isinstance(ident, str) and ident for ident in ids) and len(set(ids)) == len(ids)
         and ids[:len(old)] == old
@@ -438,11 +454,22 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         shorter_ids = [message.id for message in shorter]
         if len(shorter_ids) > len(old) and shorter_ids[:len(old)] == old:
             emergency_cut = shorter, shorter_ids
+    extras = options.get("extra_messages") or ()
+    retired_reads = []
+    if checkout is not None and current and current.get("exact_read_pages"):
+        from wairu.sessions.worktree_read_context import active_worktree_read_pages, quoted_worktree_reads
+
+        prior_quotes = quoted_worktree_reads(current["text"])
+        active_pages = await asyncio.to_thread(
+            active_worktree_read_pages, checkout, [*messages[:-1], *extras], prior_quotes,
+        )
+        retired_reads = sorted(prior_quotes - active_pages.keys())
+        if retired_reads and not eligible:
+            covered, ids, eligible = messages[active.start:active.end], old, True
     if not eligible and emergency_cut is None and not diagnose_skip:
         return None
     projected = _project_replay(messages, prior_range, active)
     # The assistant declaration in extras repeats the last saved assistant message.
-    extras = options.get("extra_messages") or ()
     feedback = extras if opening else extras[1:]
     guidance = options.get("request_guidance")
     before_guidance = _assignment_guidance(guidance, task) if (current or {}).get("retain_assignment") else guidance
@@ -478,7 +505,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         if emergency_cut is not None and before["tokens"] >= prompt_limit:
             covered, ids = emergency_cut
             eligible = True
-    if reactive_step is None and not any(before[unit] >= bound for unit, bound in watermarks.items()):
+    if reactive_step is None and not retired_reads and not any(before[unit] >= bound for unit, bound in watermarks.items()):
         return None
     observation = {**{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
                    **{f"before_{unit}": count for unit, count in before.items()},
@@ -576,6 +603,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     cut["retain_assignment"] = retain_assignment
                 if pages is not None:
                     cut["exact_read_pages"] = sum("numbered_read" in row for row in excerpts)
+                if retired_reads:
+                    cut["retired_read_sources"] = retired_reads
                 if "required_read_excerpt_bytes" in policy:
                     from wairu.sessions.swarm_evidence import required_excerpt_size
 
@@ -595,7 +624,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             except (ValueError, ContextError):
                 continue
             after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
-            reduced = after["tokens"] < before["tokens"] if reactive_step is not None else _reduces_pressure(before, after, watermarks)
+            reduced = (after["tokens"] < before["tokens"] if reactive_step is not None else
+                       _reduces_pressure(before, after, watermarks, refresh=bool(retired_reads)))
             if reduced:
                 decision = {**cut, "outcome": "compacted", **observation,
                             **{f"after_{unit}": count for unit, count in after.items()}}
@@ -608,7 +638,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             declined = "no_reduction"
         return fallback, declined
 
-    decision, declined = await attempt(False)
+    decision, declined = await attempt(False, refresh_prefix=bool(retired_reads))
     remaining_pressure = decision["after_tokens"] if decision else before["tokens"]
     if worker and prompt_limit is not None and remaining_pressure >= prompt_limit:
         # An inherited handoff can take most of a slot after several worker

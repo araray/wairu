@@ -90,6 +90,7 @@ def context_pressure_fields(body):
            if _count(value := body.get(key))},
         **({"saved_text_read_count": len(reads)} if isinstance(reads := body.get("saved_text_reads"), list) else {}),
         **({"saved_command_count": len(commands)} if isinstance(commands := body.get("saved_commands"), list) else {}),
+        **({"retired_read_count": len(retired)} if isinstance(retired := body.get("retired_read_sources"), list) else {}),
     }
 
 
