@@ -639,6 +639,62 @@ def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_
                 member["dispatch_state"] = SAVED_DRAFT_CHECK
 
 
+def _mark_pending_guarded_replies(journal, workspace, batch, opened, members, routes, source_count):
+    candidates = [member for member in members if member["state"] == "failed" and not member.get("stop_requested_at")]
+    if not candidates:
+        return
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        for member in candidates:
+            result = member["result"]
+            iterations = result.get("iterations")
+            origin = member.get("stream_origin")
+            if origin is None or type(iterations) is not int or iterations < 1:
+                continue
+            ordinal = member["ordinal"]
+            route = routes[ordinal - 1] if routes else None
+            worker = RecordedWorker(
+                journal, workspace, opened["session_id"], batch, ordinal, member.get("generation", 1), origin,
+                opened["budget_id"], route, forked=bool(opened.get("fork")) or ordinal <= source_count,
+            )
+            if result.get("session_id") != worker.session:
+                continue
+            attempt = db.execute(
+                """SELECT started.seq, started.body FROM streams s
+                   JOIN events tail ON tail.stream=s.id AND tail.seq=s.tail
+                   JOIN events started ON started.stream=s.id AND started.seq=(
+                       SELECT max(seq) FROM events WHERE stream=s.id AND kind='attempt.started'
+                   )
+                   WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+                     AND tail.kind='recovery.blocked'
+                     AND json_extract(tail.body,'$.state') IN ('budget_unconfirmed','provider_outcome_unknown')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM events WHERE stream=s.id AND seq>started.seq
+                           AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry',
+                                        'attempt.undispatched_retry','attempt.context_rejected')
+                     )""",
+                (worker.turn_id(iterations - 1), workspace, worker.parent),
+            ).fetchone()
+            if attempt is None:
+                continue
+            body = json.loads(attempt["body"])
+            key = (body.get("completion") or {}).get("key")
+            generation, step = body.get("worker_generation"), body.get("step")
+            if not isinstance(key, str) or not key or type(generation) is not int or not worker.origin <= generation <= worker.generation:
+                continue
+            if type(step) is not int or step < 0:
+                continue
+            charge_ids = route.attempt_ids(key) if isinstance(route, CodingPool) else [key]
+            placeholders = ",".join("?" for _ in charge_ids)
+            charged = db.execute(
+                f"""SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown','settled')
+                    AND attempt IN ({placeholders}) LIMIT 1""",
+                (worker.budget, worker.owner(generation), *charge_ids),
+            ).fetchone()
+            if charged:
+                member["pending_guarded_reply"] = {"generation": generation, "attempt_sequence": attempt["seq"], "step": step}
+
+
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:
     marker = body.get("guarded_peer_effects")
     has_peers = bool(body.get("peer_messages") or body.get("peer_group"))
@@ -967,6 +1023,8 @@ def read_swarm(
         _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction)
         if operator:
             _mark_saved_draft_checks(journal, workspace, batch, opened, members, len(sources))
+    if transport and opened.get("budget_id"):
+        _mark_pending_guarded_replies(journal, workspace, batch, opened, members, routes, len(sources))
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
         accepts_messages = state == "open"

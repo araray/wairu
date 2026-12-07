@@ -364,6 +364,27 @@ async def test_owner_roster_combines_resumes_with_fresh_restarts_for_stale_reade
     restart.assert_called_once_with(inspector, 2, 9, [1], False, [1])
 
 
+async def test_guarded_pending_reply_keeps_avui_retry_in_lookup_mode(tmp_path):
+    stage_retry = Mock()
+    inspector = SwarmInspector(SessionJournal(tmp_path), "workspace", "batch", close=lambda _: None,
+                               stage_retry=stage_retry)
+    roster = {"description": "Review", "state": "partial", "generation": 2, "through_seq": 9,
+              "retry_available": True, "members": [
+                  {"id": "batch/1", "ordinal": 1, "item": "Pending", "state": "failed",
+                   "pending_guarded_reply": {"generation": 1, "attempt_sequence": 2, "step": 0}, "result": {}},
+              ]}
+    view = project_swarm_view("batch", roster)
+    assert "Guarded provider reply unconfirmed" in view["nodes"][1]["detail"]
+    assert "Add --retry-unknown" in view["nodes"][1]["detail"]
+    inspector.show(roster)
+    assert inspector.graph.tree_view.move_cursor(1)
+    inspector.retry(inspector.graph.selected_node, None)
+    await asyncio.sleep(0)
+    stage_retry.assert_called_once_with(inspector, 2, 9, [1], False, [])
+    sealed = project_swarm_view("batch", {**roster, "coding_result_sealed": True})
+    assert not sealed["retryable"] and "--retry-unknown" not in sealed["nodes"][1]["detail"]
+
+
 async def test_mixed_recovery_migrates_the_existing_checkpoint_fence(tmp_path):
     from wairu.sessions.swarm_retry import MIXED_CHECKPOINT_RESUME, parse_retry_options, resumed_fresh_members
 

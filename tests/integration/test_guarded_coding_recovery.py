@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import selectors
+import shlex
 import subprocess
 import sys
 import threading
@@ -594,11 +595,24 @@ def test_guarded_swarm_records_a_sdk_disconnect_before_headers(tmp_path):
         charges = cli("budget", "show", budget, "--attempts")["attempts"]
         assert sorted(row["state"] for row in charges) == ["settled", "unknown"]
         batch = result["batch_id"]
-        recovered = cli("swarm", "resume", batch, "--generation", "1", "--member", "1", expected=1)
+        recovery = cli("swarm", "recovery", batch)
+        [blocked, sibling] = recovery["workers"]
+        assert blocked["pending_guarded_reply"] == {"generation": 1, "attempt_sequence": attempt["sequence"], "step": 0}
+        assert sibling["action"] is None and "pending_guarded_reply" not in sibling
+        lookup, authorized = recovery["choices"]
+        assert lookup["members"] == authorized["members"] == [1]
+        assert not lookup["retry_unknown"] and authorized["retry_unknown"]
+        assert len(harness.calls) == 2 and not recovery["blockers"]
+        recovered = cli(*shlex.split(lookup["command"])[1:], expected=1)
         assert len(harness.calls) == 2
         assert [row["state"] for row in recovered["members"]] == ["failed", "completed"]
-        retried = cli("swarm", "resume", batch, "--generation", str(recovered["generation"]), "--member", "1",
-                      "--retry-unknown")
+        cli(*shlex.split(authorized["command"])[1:], expected=2, error="Stale generation 1")
+        assert len(harness.calls) == 2
+        second_report = cli("swarm", "recovery", batch, "--member", "1")
+        assert second_report["workers"][0]["pending_guarded_reply"] == blocked["pending_guarded_reply"]
+        _, authorize_fresh = second_report["choices"]
+        assert authorize_fresh["retry_unknown"] and second_report["generation"] == recovered["generation"]
+        retried = cli(*shlex.split(authorize_fresh["command"])[1:])
         assert len(harness.calls) == 3
         assert [row["state"] for row in retried["members"]] == ["completed", "completed"]
         original = next(wire for wire in harness.calls if "Disconnect this review" in json.dumps(wire))
@@ -606,6 +620,8 @@ def test_guarded_swarm_records_a_sdk_disconnect_before_headers(tmp_path):
         final_charges = cli("budget", "show", budget, "--attempts")["attempts"]
         assert final_charges[:len(charges)] == charges
         assert sorted(row["state"] for row in final_charges) == ["settled", "settled", "unknown"]
+        done = cli("swarm", "recovery", batch)
+        assert not done["choices"] and all("pending_guarded_reply" not in row for row in done["workers"])
 
 
 @pytest.mark.parametrize("already_authorized", [False, True])

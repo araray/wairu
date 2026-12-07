@@ -1764,6 +1764,13 @@ journal cursor. `wairu swarm recovery BATCH_ID` returns the same report as JSON.
 Add `--text` for the terminal view. Inspect the report again after running a
 recovery command, since the new generation changes the roster.
 
+When a guarded worker has a spending record and an unconfirmed reply,
+the report offers two commands for that worker. Ordinary resume checks for
+the saved reply. The command with `--retry-unknown` explicitly authorizes
+another provider request and a possible charge. In the AVUI roster, the
+ordinary retry shortcut keeps the lookup behavior. Open `/recovery` in
+the roster composer to review the available commands.
+
 To retry the original assignment in its parent session and working directory, enter `/swarm on`
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
 and failed members under the original reader, route and budget settings.
