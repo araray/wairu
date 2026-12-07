@@ -9564,12 +9564,19 @@ version = 1
 name = "unit"
 argv = ["/usr/bin/python3", "-m", "pytest", "-q"]
 timeout_seconds = 120
+diagnostic_head_bytes = 1024
 
 [[checks]]
 name = "build"
 argv = ["/usr/bin/make", "build"]
 timeout_seconds = 180
 ```
+
+Wairu keeps the start and end of long verifier output so the model can
+see both the first error and the final summary. Each stream gets up to
+2,048 UTF-8 bytes. Set `diagnostic_head_bytes` on a named check to change
+how many bytes are reserved for the opening. It defaults to `1024`.
+Use `0` to give the entire allowance to the end of the stream.
 
 For a Swarm writer, set `diagnostic_source_bytes` on a named check to
 attach exact source around a reported failure. The default is `0`

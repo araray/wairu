@@ -19,10 +19,12 @@ from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
 from wairu.sessions.worktree_verifiers import (
+    DIAGNOSTIC_STREAM_FIELDS,
     format_verifier_counters,
     require_draft_verifier,
     valid_check_name,
     valid_verifier_counters,
+    valid_verifier_diagnostic_streams,
     verifier_output,
 )
 from wairu.sessions.worktrees import _OID, _check_committed_content, _exact_oid, _git
@@ -31,10 +33,9 @@ _CATEGORY = "swarm-draft-check"
 _BASE_STEP = -1
 _EDITS = WORKTREE_EDITS | {PATCH_FILES}
 _STATES = frozenset({"passed", "failed", "timed_out", "snapshot_changed", "unavailable", "unconfirmed"})
-_STREAMS = ("stdout", "stderr")
 _DIAGNOSTIC_FIELDS = {
     "state", "exit_code", "counters", "report_error", "source_excerpts",
-    *_STREAMS, *(f"{name}_truncated" for name in _STREAMS),
+    *DIAGNOSTIC_STREAM_FIELDS,
 }
 
 
@@ -110,10 +111,7 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
                         or ("report_error" in diagnostics and (
                             diagnostics["report_error"] not in ("missing", "invalid") or "counters" in diagnostics
                         ))
-                        or any(not isinstance(diagnostics[name], str) or len(diagnostics[name].encode()) > 2048
-                               for name in _STREAMS if name in diagnostics)
-                        or any(diagnostics[f"{name}_truncated"] is not True or name not in diagnostics
-                               for name in _STREAMS if f"{name}_truncated" in diagnostics)):
+                        or not valid_verifier_diagnostic_streams(diagnostics)):
                     raise ValueError("Invalid saved draft check diagnostics")
                 check["diagnostics"] = diagnostics
             return check
@@ -482,7 +480,7 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
                 body={**request, "checkpoint": checkpoint, "head": head, "worker_generation": worker.generation},
                 before_insert=authorize,
             )
-        options = {"report": run["report"]} if "report" in run else {}
+        options = {key: run[key] for key in ("report", "diagnostic_head_bytes") if key in run}
         if run.get("diagnostic_source_bytes") and edits:
             def failure_source(checked_root, result):
                 return collect_diagnostic_source(checkout, checked_root, verifier_output(result), run, edits)

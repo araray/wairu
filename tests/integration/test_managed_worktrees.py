@@ -20,6 +20,7 @@ from wairu.sessions import worktrees
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 from wairu.sessions.swarm_view import _summary
 from wairu.sessions.swarm_worktrees import WorkerCheckout, reserve_worktrees, worktree_progress
+from wairu.sessions.worktree_verifiers import verifier_output
 from wairu.sessions.worktrees import Worktrees
 
 
@@ -669,7 +670,7 @@ def test_verifier_runs_from_pinned_clean_snapshot_and_gates_publication(workspac
         assert evidence["state"] == "passed"
         assert evidence["checks"] == [{"run": passed["run"], "state": "passed", "seq": passed["seq"]}]
     assert passed["argv"] == list(argv)
-    assert passed["stdout"].startswith("verifier marker") and "truncated at" in passed["stdout"]
+    assert passed["stdout"].startswith("verifier marker") and "chars omitted" in passed["stdout"]
     assert command("verification", aid, passed["run"]) == passed
     assert "stdout" not in command("show", aid)["verifications"][0]
     assert not (path / "test-cache").exists() and not (origin / "test-cache").exists()
@@ -827,6 +828,55 @@ def two_check_profile(tmp_path):
         entries.append(f"[[checks]]\nname = {json.dumps(name)}\nargv = {json.dumps(argv)}\ntimeout_seconds = 5")
     path.write_text("version = 1\n" + "\n".join(entries))
     return path, counter
+
+
+@pytest.mark.parametrize("head_bytes", [None, 0, 381])
+def test_profile_verifier_preserves_bounded_diagnostics(workspace, tmp_path, head_bytes):
+    origin, journal = workspace
+    marker = "NameError: missing declaration"
+    summary = "1 failed, 11 passed\n"
+    secret = "sk-fixture-verifier-secret-12345678"
+    counter = tmp_path / "executions"
+    code = (
+        "import sys\nwith open(sys.argv[1], 'a') as log:\n    log.write('x')\n"
+        f"print({marker!r}); print('é' * 20000); print({summary.strip()!r}); "
+        f"print('α' * 20000, file=sys.stderr); print({f'Bearer {secret}'!r}, file=sys.stderr); "
+        "raise SystemExit(9)"
+    )
+    profile = tmp_path / "diagnostics.toml"
+    profile.write_text(
+        "version = 1\n[[checks]]\nname = 'boundary'\ntimeout_seconds = 10\n"
+        f"argv = {json.dumps([sys.executable, '-B', '-c', code, str(counter)])}\n"
+        + (f"diagnostic_head_bytes = {head_bytes}\n" if head_bytes is not None else ""),
+    )
+    path = tmp_path / "candidate"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
+    aid, base = assignment["assignment"], assignment["base"]
+    profile.unlink()
+    head = write_commit(path, "left.txt", "candidate\n")
+    manager = Worktrees(journal, origin)
+    round_ = manager.verify_profile(aid, base, head)
+    assert manager.verify_profile(aid, base, head) == round_
+    assert counter.read_bytes() == b"x"
+    [check] = round_["checks"]
+    run = command("verification", aid, check["run"])
+    preview = verifier_output(run)
+    assert preview["state"] == "failed" and preview["exit_code"] == 9
+    assert run.get("diagnostic_head_bytes") == head_bytes
+    assert run["stdout"].startswith(marker) and run["stdout"].endswith(summary)
+    assert (marker in preview["stdout"]) is (head_bytes != 0)
+    assert preview["stdout"].endswith(summary)
+    if head_bytes:
+        opening, _, _ = preview["stdout"].partition("\n... (middle omitted) ...\n")
+        assert head_bytes - 1 <= len(opening.encode()) <= head_bytes
+    assert "Bearer [REDACTED]" in preview["stderr"] and secret not in preview["stderr"]
+    for stream in ("stdout", "stderr"):
+        assert len(preview[stream].encode()) <= 2048 and preview[f"{stream}_truncated"] is True
+    earlier_run = {key: value for key, value in run.items() if key != "diagnostic_preview"}
+    earlier = verifier_output(earlier_run)
+    assert marker not in earlier["stdout"] and earlier["stdout"].endswith(summary)
+    if head_bytes == 0:
+        assert preview == earlier
 
 
 def test_frozen_verifier_profile_requires_one_complete_latest_round(workspace, tmp_path, monkeypatch):

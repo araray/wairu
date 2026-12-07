@@ -45,6 +45,7 @@ from wairu.sessions.worktree_retirement import (
     worktree_owner,
 )
 from wairu.sessions.worktree_verifiers import (
+    DEFAULT_DIAGNOSTIC_HEAD_BYTES,
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
     VERIFIER_FINISHED,
@@ -56,6 +57,7 @@ from wairu.sessions.worktree_verifiers import (
     profile_rounds,
     round_summary,
     validate_profile,
+    verifier_diagnostic_preview,
     verifier_environment,
     verifier_runs,
 )
@@ -1048,19 +1050,27 @@ class Worktrees:
                 self._verify(
                     assignment, base, head, check["argv"], check["timeout_seconds"], run,
                     profile_fields={"round": round_id, "profile_sha256": digest, "check": name},
-                    report=check.get("report"),
+                    report=check.get("report"), diagnostic_head_bytes=check.get("diagnostic_head_bytes"),
                 )
             return round_summary(profile, admission, verifier_runs(self._events(assignment)))
 
-    def _verify(self, assignment, base, head, argv, timeout, run, *, profile_fields=None, report=None):
+    def _verify(
+        self, assignment, base, head, argv, timeout, run, *,
+        profile_fields=None, report=None, diagnostic_head_bytes=None,
+    ):
         if not _ASSIGNMENT_ID.fullmatch(run):
             raise ValueError("A verifier run ID must be 32 lowercase hexadecimal characters")
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Verification requires the exact base and head object IDs")
         if not argv or not argv[0] or any("\x00" in arg for arg in argv) or not 1 <= timeout <= 3600:
             raise ValueError("Choose verifier arguments and a timeout of 1 to 3600 seconds")
+        options = {}
+        if report is not None:
+            options["report"] = report
+        if diagnostic_head_bytes is not None:
+            options["diagnostic_head_bytes"] = diagnostic_head_bytes
         request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout,
-                   **(profile_fields or {}), **({"report": report} if report else {})}
+                   **(profile_fields or {}), **options}
         lease_id = uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:verify:{self.workspace}:{assignment}:{run}")
         lease = JournalWriter(self.journal, self.workspace, "", _CATEGORY, lease_id.hex)
         with lease.claim():
@@ -1084,7 +1094,7 @@ class Worktrees:
                 admitted = self._append(
                     manifest, events[-1]["seq"], f"verify:{run}", VERIFIER_STARTED, request,
                 )
-            result = self._execute_verifier(head, argv, timeout, **({"report": report} if report else {}))
+            result = self._execute_verifier(head, argv, timeout, **options)
             with self.coordinator.claim(wait_seconds=10):
                 tail = self._events(assignment)[-1]["seq"]
                 seq = self._append(
@@ -1092,7 +1102,10 @@ class Worktrees:
                 )
         return {**request, "admitted_seq": admitted, "seq": seq, **result}
 
-    def _execute_verifier(self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None) -> dict[str, Any]:
+    def _execute_verifier(
+        self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None,
+        diagnostic_head_bytes=DEFAULT_DIAGNOSTIC_HEAD_BYTES,
+    ) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import run_local_command
 
         empty = {"returncode": None, "stdout": "", "stderr": "", "timed_out": False}
@@ -1116,10 +1129,12 @@ class Worktrees:
                     raise ValueError("The verifier could not get the exact tracked snapshot")
                 result = asyncio.run(run_local_command(
                     argv, timeout_seconds=timeout, output_limit=_VERIFIER_PREVIEW_LIMIT,
-                    cwd=checkout, env=env,
+                    output_excerpt=True, cwd=checkout, env=env,
                 ))
             except (OSError, ValueError) as exc:
-                return {**empty, "state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
+                result = {**empty, "state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
+                result["diagnostic_preview"] = verifier_diagnostic_preview(result, diagnostic_head_bytes)
+                return result
             try:
                 preserved = unchanged()
             except ValueError:
@@ -1131,6 +1146,7 @@ class Worktrees:
             else:
                 state = "passed" if preserved else "snapshot_changed"
             result["state"] = state
+            result["diagnostic_preview"] = verifier_diagnostic_preview(result, diagnostic_head_bytes)
             if preserved:
                 collect_verifier_counters(result, report_path)
                 if state == "failed" and failure_source is not None:

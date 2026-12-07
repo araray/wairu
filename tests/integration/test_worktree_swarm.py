@@ -1020,6 +1020,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     follow_failure = case in {"follow", "follow-required"}
     limit = 1 if follow_failure else 2
     diagnostic_source = follow_failure or case == "resume"
+    verbose_failure = case == "resume"
     location = "source.txt:1: expected verified"
     count = tmp_path / "check-count.txt"
     reading, release_read = threading.Event(), threading.Event()
@@ -1042,6 +1043,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
         "if not passing:\n"
         "    print('Expected the text verified.')\n"
         + (f"    print({location!r})\n" if diagnostic_source else "")
+        + ("    print('é' * 20_000)\n    print('1 failed, 4 passed')\n" if verbose_failure else "")
         + f"    print('authorization: Bearer {secret}', file=sys.stderr)\n"
         "    raise SystemExit(9)\n"
     )
@@ -1050,6 +1052,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n'
                        + ("diagnostic_source_bytes=512\n" if diagnostic_source else "")
+                       + ("diagnostic_head_bytes=383\n" if verbose_failure else "")
                        + ('report="counters-v1"\n' if check_base else ""))
 
     class Writer:
@@ -1104,7 +1107,16 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     return "Ten faults rejected. GOAL_COMPLETE"
                 self.failed = edit["draft_check"]
                 assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
-                assert self.failed["stdout"] == "Expected the text verified.\n" + (f"{location}\n" if diagnostic_source else "")
+                opening = "Expected the text verified.\n" + (f"{location}\n" if diagnostic_source else "")
+                if verbose_failure:
+                    assert self.failed["stdout"].startswith(opening)
+                    assert self.failed["stdout"].endswith("1 failed, 4 passed\n")
+                    head, _, _ = self.failed["stdout"].partition("\n... (middle omitted) ...\n")
+                    assert len(head.encode()) in (382, 383)
+                    assert len(self.failed["stdout"].encode()) <= 2048 and self.failed["stdout_truncated"] is True
+                    assert "[REDACTED]" in self.failed["stderr"] and secret not in self.failed["stderr"]
+                else:
+                    assert self.failed["stdout"] == opening
                 if diagnostic_source:
                     assert self.failed["source_excerpts"] == [{
                         "path": "source.txt", "revision": edit["revision"], "line": 1, "offset": 1, "lines": ["1|incomplete"],

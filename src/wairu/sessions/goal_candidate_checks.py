@@ -18,6 +18,7 @@ from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.verified_goals import GoalRevisionChanged, _goal_in, _require_plan
 from wairu.sessions.worktree_retirement import require_active_assignment
 from wairu.sessions.worktree_verifiers import (
+    DEFAULT_DIAGNOSTIC_HEAD_BYTES,
     GOAL_DIAGNOSTICS,
     collect_verifier_counters,
     counter_evidence,
@@ -191,7 +192,8 @@ async def _run_check(writer, goal, check, context):
             if remaining <= 0:
                 raise GoalDeadlineReached("The goal execution deadline elapsed before the verifier started")
             result = await run_local_command(check["argv"], timeout_seconds=min(timeout, remaining),
-                                             output_limit=_VERIFIER_PREVIEW_LIMIT, cwd=checkout, env=env)
+                                             output_limit=_VERIFIER_PREVIEW_LIMIT, output_excerpt=True,
+                                             cwd=checkout, env=env)
         except GoalDeadlineReached:
             result = {"state": "deadline_reached"}
         except (OSError, ValueError) as exc:
@@ -209,7 +211,9 @@ async def _run_check(writer, goal, check, context):
                     for stream in ("stdout", "stderr"):
                         text = diagnostic[stream].replace(str(checkout) + os.sep, "")
                         diagnostic[stream] = text.replace(directory, "[verifier directory]")
-                    result["worker_feedback"] = verifier_output(diagnostic)
+                    result["worker_feedback"] = verifier_output(
+                        diagnostic, head_bytes=check.get("diagnostic_head_bytes", DEFAULT_DIAGNOSTIC_HEAD_BYTES),
+                    )
         seq = await writer.record(f"finish/{name}", "candidate.check.finished", {**admission, **result})
     return result, seq
 
