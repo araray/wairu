@@ -115,8 +115,10 @@ class ConversationParticipants:
             expected_tail=state.tail, command=command, kind=kind, body=body,
         )
 
-    def invite(self, alias, persona, seat, budget, system, limits, *, memory_space=None):
+    def invite(self, alias, persona, seat, budget, system, limits, *, memory_space=None, engine="lite", engine_descriptor=None):
         alias = participant_alias(alias)
+        if engine not in ("lite", "darwin") or (engine == "darwin") != (engine_descriptor is not None):
+            raise ValueError("A Darwin participant needs its hosted engine descriptor.")
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
             now = self.clock()
@@ -127,8 +129,9 @@ class ConversationParticipants:
             membership = {
                 "version": 1, "membership_id": uuid4().hex, "alias": alias,
                 "persona": persona, "seat": seat.record(), "budget": budget, "system": system,
-                "engine": "lite", "audience": "conversation", "input_scope": "explicit_question",
+                "engine": engine, "audience": "conversation", "input_scope": "explicit_question",
                 "expires_at": now + limits["ttl_seconds"], "limits": limits,
+                **({"engine_descriptor": engine_descriptor} if engine_descriptor is not None else {}),
             }
             if memory_space is not None:
                 from wairu.sessions.participant_memory import bound_participant_memory
@@ -160,7 +163,8 @@ class ConversationParticipants:
             if state.calls[identity] >= member["limits"]["calls"]:
                 raise ValueError("This participant used its admitted request allowance.")
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
-                    "actor": "owner", "question": question, "audience": member["audience"]}
+                    "actor": "owner", "question": question, "audience": member["audience"],
+                    **({"engine": member["engine"]} if member.get("engine", "lite") != "lite" else {})}
             if discussion is not None:
                 from wairu.sessions.participant_discussion import bind_discussion_call
 
@@ -288,7 +292,7 @@ class ConversationParticipants:
                 "request_id": key, "actor": "persona", "membership_id": member["membership_id"],
                 "persona": member["persona"], "alias": member["alias"], "audience": call["audience"],
                 "status": status, "text": reply, "truncated": clipped,
-                **{key: call[key] for key in ("discussion_id", "discussion_round", "source_evidence_sha256") if key in call},
+                **{key: call[key] for key in ("discussion_id", "discussion_round", "source_evidence_sha256", "engine") if key in call},
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
@@ -310,6 +314,7 @@ class ConversationParticipants:
 
     async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None, discussion=None):
         require_guarded_chat(client)
+        darwin = member.get("engine", "lite") == "darwin"
         ledger = BudgetLedger(self.journal, self.workspace)
         await asyncio.to_thread(check_persona)
         call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn,
@@ -319,12 +324,22 @@ class ConversationParticipants:
             self.permit(db, member, call)
             check_persona()
 
+        def phase_event(kind, receipt):
+            with self.journal.transaction(write=True) as db:
+                state = self._read(db)
+                if state.requests.get(call["request_id"]) != call or call["request_id"] in state.outcomes:
+                    raise ValueError("The participant phase belongs to a closed request.")
+                if kind == "started":
+                    self._current(state, member)
+                self._append(db, state, f"phase/{call['request_id']}/{receipt['attempt']}/{kind}",
+                             f"participant.phase_{kind}", receipt)
+
+        limits = member["limits"]
         try:
             guard = await asyncio.to_thread(
                 ledger.bind, member["budget"], f"participant/{self.stream}/{call['request_id']}",
-                attempt_limit=1, check_admission=admit,
+                attempt_limit=limits["darwin_max_model_attempts"] if darwin else 1, check_admission=admit,
             )
-            limits = member["limits"]
             brief = await asyncio.to_thread(self._brief, call, member)
             system = member["system"]
             if discussion is not None:
@@ -336,13 +351,19 @@ class ConversationParticipants:
                 system += "\n\n" + DISCUSSION_INSTRUCTIONS
                 if call.get("source_evidence_sha256"):
                     system += "\n\n" + DISCUSSION_SOURCE_INSTRUCTIONS
-            record = await _ask(
-                client, Seat.from_record(member["seat"]), brief, system,
-                limits["timeout_seconds"], guard, output_limit=min(limits["output_tokens"], guard.output_limit),
-                generation_policy={key: limits[key] for key in (
+            seat = Seat.from_record(member["seat"])
+            options = {
+                "output_limit": min(limits["output_tokens"], guard.output_limit),
+                "generation_policy": {key: limits[key] for key in (
                     "context_preflight", "count_reasoning_tokens", "reasoning_tokens",
                 )},
-            )
+            }
+            if darwin:
+                from wairu.sessions.participant_engine import ask_darwin
+
+                record = await ask_darwin(client, member, call, seat, brief, system, guard, options, phase_event)
+            else:
+                record = await _ask(client, seat, brief, system, limits["timeout_seconds"], guard, **options)
             if record["status"] == "returned":
                 try:
                     await asyncio.to_thread(check_persona)

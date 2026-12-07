@@ -440,6 +440,10 @@ council_tool_source_ref = "HEAD"
 council_tool_source_bytes = 16384
 
 [wairu.coordination.participants]
+engine = "lite"
+darwin_max_iterations = 3
+darwin_max_model_attempts = 5
+darwin_planning_mode = "complex_only"
 max_members = 8
 calls = 12
 ttl_seconds = 7200

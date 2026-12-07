@@ -25,6 +25,7 @@ from wairu.sessions.participant_discussion import (
     run_discussion,
     stop_discussion,
 )
+from wairu.sessions.participant_engine import participant_engine
 from wairu.sessions.participant_guidance import (
     live_participant_guidance,
     prepare_participant_guidance,
@@ -35,7 +36,7 @@ from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
 _HELP = (
     "/participants list | personas | history [@NAME]\n"
-    "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
+    "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
     "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION | use --live [--with-sources] QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
@@ -65,7 +66,9 @@ def _limits(session):
     limits = {**defaults, **overrides}
     if any(type(value) is not type(defaults[key]) or (type(value) is int and value < 1)
            for key, value in limits.items()):
-        raise ValueError("Participant settings require positive integer limits and explicit booleans.")
+        raise ValueError("Participant settings have invalid types or limits.")
+    if limits["darwin_planning_mode"] not in {"always", "first", "complex_only", "on_failure"}:
+        raise ValueError("Set darwin_planning_mode to always, first, complex_only, or on_failure.")
     return limits
 
 
@@ -82,18 +85,22 @@ def _client(session):
 
 
 async def _invite(session, participants, arguments):
-    usage = "Use /participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]"
+    usage = "Use /participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]"
     try:
-        alias, selector, route_flag, route, budget_flag, budget, *memory = shlex.split(arguments)
+        alias, selector, route_flag, route, budget_flag, budget, *options = shlex.split(arguments)
     except ValueError:
         raise ValueError(usage) from None
-    if ((memory and (len(memory) != 2 or memory[0] != "--memory"))
+    flags = options[::2]
+    if (len(options) % 2 or len(flags) != len(set(flags)) or set(flags) - {"--memory", "--engine"}
             or (route_flag, budget_flag) != ("--route", "--budget")
             or not selector.startswith("persona:") or not ROLE_REFERENCE.fullmatch(selector)):
         raise ValueError(usage)
+    selections = dict(zip(flags, options[1::2], strict=True))
     alias = participant_alias(alias)
     client = _client(session)
     limits = _limits(session)
+    engine = selections.get("--engine", limits["engine"])
+    descriptor = await asyncio.to_thread(participant_engine, client, engine)
     runtime = _runtime(session)
     bound = await asyncio.to_thread(bind_coordination_role, runtime, runtime.grimoire, selector, "conversation")
     role = bound.descriptor
@@ -109,16 +116,21 @@ async def _invite(session, participants, arguments):
     seat = await asyncio.to_thread(seat.pin, client, limits["output_tokens"], bind_destinations=True)
     system = runtime.render_system("wairu/participants/advice") + "\n\n" + bound.instructions
     persona = persona_receipt(bound)["persona"]
-    space = memory[1] if memory else None
-    member = await asyncio.to_thread(participants.invite, alias, persona, seat, budget, system, limits, memory_space=space)
+    space = selections.get("--memory")
+    member = await asyncio.to_thread(
+        participants.invite, alias, persona, seat, budget, system, limits,
+        memory_space=space, engine=engine, engine_descriptor=descriptor,
+    )
     allowance = (f"Private owner advice · memory space {space}" if space else "Read-only conversation advice")
     return (f"Invited @{alias} · {persona['name']} · persona revision {persona['revision']}\n"
-            f"Model {seat.target} · Lite · budget {budget} · up to {limits['output_tokens']} tokens per reply\n"
+            f"Model {seat.target} · {engine.capitalize()} · budget {budget} · up to {limits['output_tokens']} tokens per model request\n"
             f"{allowance}. Ask @{member['alias']} QUESTION.")
 
 
 def _reply_text(result):
     label = f"@{result['alias']} · {result['persona']['name']} · persona revision {result['persona']['revision']}"
+    if "engine" in result:
+        label += f" · {result['engine'].capitalize()}"
     if result["audience"] == "owner":
         label += " · private"
     if result["status"] != "returned":
@@ -361,7 +373,7 @@ async def participants_command(session, arguments):
     if verb in {"", "list"} and not rest:
         return "\n".join(
             f"@{alias} · {member['persona']['name']} · revision {member['persona']['revision']} "
-            f"· {member['limits']['calls'] - state.calls[member['membership_id']]} calls left"
+            f"· {member.get('engine', 'lite').capitalize()} · {member['limits']['calls'] - state.calls[member['membership_id']]} calls left"
             + (f" · private memory {member['memory_space']}" if "memory_space" in member else "")
             for alias in sorted(state.members) if (member := state.active(alias, participants.clock()))
         ) or "No invited participants. Use /participants personas to list available personas."

@@ -6409,6 +6409,15 @@ and how many requests remain. The `[wairu.coordination.participants]`
 settings control membership lifetime, request count, deadlines and the
 limits for the question, reply and context preflight.
 
+Add `--engine darwin` to run a participant's advice through Darwin. A
+discussion can mix Darwin and Lite invitations. Each Darwin phase uses
+the invitation's pinned model route and budget. The participant receives
+the admitted brief, with workspace tools and ambient memory disabled.
+`/participants list` shows each invitation's engine. Under
+`[wairu.coordination.participants]`, set `engine` for the default and
+`darwin_planning_mode`, `darwin_max_iterations` and
+`darwin_max_model_attempts` for Darwin's bounds.
+
 To bring saved advice into the main assistant's next recorded Lite turn,
 select one or more reply IDs from `/participants history`.
 

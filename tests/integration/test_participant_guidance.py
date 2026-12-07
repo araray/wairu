@@ -17,7 +17,8 @@ from wairu.sessions.participants import ConversationParticipants
 from wairu.sessions.spending import BudgetLedger
 
 
-def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(tmp_path):
+@pytest.mark.parametrize("mixed_engines", [False, True])
+def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(tmp_path, mixed_engines):
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
@@ -46,6 +47,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             self.requests = []
             self.failures = []
             self.discussion = []
+            self.plans = []
             self.round_barriers = {number: threading.Barrier(len(replies)) for number in (1, 2)}
 
         def answer(self, body):
@@ -61,7 +63,17 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
                 assert "outside the grant" not in query and "Moved HEAD" not in query
                 assert {tool["function"]["name"] for tool in body["tools"]} == {"list_dir", "glob", "grep", "read_file_lines"}
                 return "Keep the old reader and verify one recovered exchange."
-            data = json.loads(query)
+            darwin = mixed_engines and not query.startswith("{")
+            if darwin:
+                assert not body.get("tools") and "outside the grant" not in query
+                start = query.index('{"owner_question"')
+                data, _ = json.JSONDecoder().raw_decode(query[start:])
+                assert data["speaker"] == "verifier"
+                if "This hosted run has no tools" not in body["messages"][0]["content"]:
+                    self.plans.append(data)
+                    return "Plan:\n1. Compare the granted receipt evidence."
+            else:
+                data = json.loads(query)
             alias, number = data["speaker"], data["round"]
             assert not body.get("tools") and data["owner_question"] == question
             assert data["source_evidence"]["commit"] == revision
@@ -82,7 +94,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
 
             def overlapping_answer():
                 self.round_barriers[number].wait(timeout=10)
-                return answer
+                return f"Final Answer: {answer}" if darwin else answer
 
             return overlapping_answer
 
@@ -115,14 +127,15 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             persona = catalog.publish_persona(PersonaDraft.model_validate({
                 "display_name": alias.title(), "modes": [{"purpose": "conversation", "role_id": f"reviews/{alias}", "output": ADVICE}],
             }), operation_id=alias)
-            invites.append(f"/participants invite {alias} persona:{persona.persona_id} --route vllm:qwen4 --budget {budget}\r".encode())
+            engine = " --engine darwin" if mixed_engines and alias == "verifier" else ""
+            invites.append(f"/participants invite {alias} persona:{persona.persona_id} --route vllm:qwen4 --budget {budget}{engine}\r".encode())
         config = Path(flags[1])
         profile = config.read_text().replace('default_provider="deepseek"', 'default_provider="vllm"').replace(
             "[providers.deepseek]", '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=32768',
         ).replace(f'default_model="{fixture.MODEL}"\nthinking="disabled"', 'default_model="qwen4"')
         config.write_text(profile + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
                           f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
-                          "\n[wairu.coordination.participants]\ndiscussion_max_parallel=2\n")
+                          "\n[wairu.coordination.participants]\ndiscussion_max_parallel=2\ndarwin_planning_mode=\"first\"\n")
 
         def use_replies():
             state = host.snapshot()
@@ -140,12 +153,24 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
              (b"Continuing with the ordinary conversation.", b"/quit --after-turn\r")],
             cwd=workspace, dimensions=(39, 132), line_input=False,
         )
-        assert not model.failures and len(model.requests) == 6
+        assert not model.failures and len(model.requests) == (8 if mixed_engines else 6)
         assert [c["round"] for c in model.discussion] == [1, 1, 2, 2]
         assert {c["speaker"] for c in model.discussion[:2]} == {c["speaker"] for c in model.discussion[2:]} == replies.keys()
         assert model.discussion[2]["previous_round"] == model.discussion[3]["previous_round"]
         state = host.snapshot()
         assert len(state.discussions) == 1 and len(state.outcomes) == 4
+        if mixed_engines:
+            assert state.members["maintainer"]["engine"] == "lite"
+            assert state.members["verifier"]["engine_descriptor"]["context"] == "supplied_only"
+            assert [entry["round"] for entry in model.plans] == [1, 2]
+            settled = [event["body"] for event in journal.replay(str(workspace), "conversation-participants", host.stream)
+                       if event["kind"] == "participant.phase_returned"]
+            assert [(row["phase"], row["status"]) for row in settled] == [
+                ("cognitive.plan", "returned"), ("cognitive.think", "returned"),
+            ] * 2
+            assert all(row["usage"]["total_tokens"] > 0 for row in settled)
+            attempts = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
+            assert len(attempts) == 6
         opening = next(iter(state.discussions.values()))
         assert opening["max_parallel"] == 2
         assert opening["source_evidence"] == model.discussion[0]["source_evidence"]
