@@ -6391,6 +6391,7 @@ select one or more reply IDs from `/participants history`.
 
 ```text
 /participants use REPLY_ID,ANOTHER_REPLY_ID Compare the two recommendations and verify the risky assumption.
+/participants use --with-sources REPLY_ID,ANOTHER_REPLY_ID Check the recommendations against their committed evidence.
 ```
 
 The assistant receives the replies with their persona attribution and can
@@ -6399,6 +6400,12 @@ receipts with that turn and supplies their text only while preparing its
 model requests. Enter a separate ordinary request when you want the assistant
 to make changes. Use `guidance_max_replies` and `guidance_max_bytes` under
 `[wairu.coordination.participants]` to adjust selection size.
+
+Use `--with-sources` when the selected advice came from a discussion
+with committed excerpts. Wairu attaches each original source packet once
+and links the replies to it. The excerpts and replies share the same
+byte allowance. `wairu turn show TURN_ID` lists the commits and admitted
+line ranges.
 
 For advice that arrives while the assistant is working, start a live read-only
 turn. In AVUI, send a saved reply or ask a persona to contribute while that

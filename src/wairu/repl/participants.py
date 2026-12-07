@@ -37,7 +37,7 @@ _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
-    "/participants use REPLY_ID[,REPLY_ID...] QUESTION | use --live QUESTION\n"
+    "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION | use --live QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
     "/participants discuss [--deliver] @NAME,@NAME ROUNDS [--cite PATH:FIRST-LAST] [--source-ref REF] QUESTION\n"
     "/participants discussions | discussion ID | resume-discussion ID | stop-discussion ID\n"
@@ -138,12 +138,15 @@ def _reply_text(result):
 
 async def participant_main_turn(session, arguments):
     fields = arguments.split(maxsplit=1)
-    if len(fields) != 2 or fields[1].startswith(("/", "!")):
-        raise ValueError("Use /participants use REPLY_ID[,REPLY_ID...] QUESTION.")
+    with_sources = fields[:1] == ["--with-sources"]
+    if with_sources and len(fields) == 2:
+        fields = fields[1].split(maxsplit=1)
+    if len(fields) != 2 or fields[1].startswith(("/", "!")) or (with_sources and fields[0] == "--live"):
+        raise ValueError("Use /participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION.")
     limits = _limits(session)
     allowance = {"max_replies": limits["guidance_max_replies"], "max_bytes": limits["guidance_max_bytes"]}
     guidance = (live_participant_guidance(**allowance) if fields[0] == "--live" else await asyncio.to_thread(
-        prepare_participant_guidance, _conversation(session), fields[0].split(","), **allowance,
+        prepare_participant_guidance, _conversation(session), fields[0].split(","), with_sources=with_sources, **allowance,
     ))
     return await session._chat(fields[1], participant_guidance=guidance)
 

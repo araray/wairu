@@ -17,6 +17,8 @@ from wairu.sessions.participant_guidance import (
     bind_participant_guidance,
     live_participant_guidance,
     prepare_participant_guidance,
+    render_participant_guidance,
+    validate_participant_guidance,
 )
 from wairu.sessions.participant_inbox import bind_participant_input, queued_participant_input
 from wairu.sessions.participant_memory import create_participant_memory, owner_participant_memory
@@ -44,6 +46,27 @@ def test_discussion_uses_the_same_bounded_prior_round_and_fences_a_stopped_speak
     first = host.finish(starter, original, {"status": "returned", "response": 'référence\n"' * 80})
     second_call = host.start(verifier, question, discussion=(opening["id"], 1))
     second = host.finish(verifier, second_call, {"status": "returned", "response": "Verify the old reader."})
+    reply_ids = [first["request_id"], second["request_id"]]
+    options = {"max_replies": 2, "max_bytes": 10_000}
+    assert "sources" not in prepare_participant_guidance(host, reply_ids, **options)
+    selected = prepare_participant_guidance(host, reply_ids, **options, with_sources=True)
+    digest = contract_digest(evidence)
+    assert selected["sources"] == {digest: evidence}
+    assert [row["source_evidence_sha256"] for row in selected["replies"]] == [digest, digest]
+    validate_participant_guidance(selected)
+    rendered = render_participant_guidance(selected)
+    assert rendered.count("Pinned source.") == 1
+    with pytest.raises(ValueError, match="byte allowance"):
+        prepare_participant_guidance(host, reply_ids, max_replies=2, max_bytes=len(rendered.encode()) - 1,
+                                     with_sources=True)
+    other = {**evidence, "commit": "b" * 40}
+    foreign = {**selected, "sources": {**selected["sources"], contract_digest(other): other}}
+    with pytest.raises(ValueError, match="selected reply"):
+        validate_participant_guidance(foreign)
+    with host.journal.transaction(write=True) as db:
+        bind_participant_guidance(db, host.journal, host.workspace, host.conversation, selected)
+        with pytest.raises(ValueError, match="changed"):
+            bind_participant_guidance(db, host.journal, host.workspace, host.conversation, foreign)
     with pytest.raises(ValueError, match="already has a recorded request"):
         host.start(starter, question, discussion=(opening["id"], 1))
 

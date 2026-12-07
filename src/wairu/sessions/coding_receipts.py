@@ -4444,9 +4444,14 @@ class CodingReceipts(JournalWriter):
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
             **({"participant_guidance": [
-                {key: row[key] for key in ("request_id", "alias", "membership_id", "sha256")}
+                {key: row[key] for key in ("request_id", "alias", "membership_id", "sha256", "source_evidence_sha256")
+                 if key in row}
                 for row in self.opened["participant_guidance"]["replies"]
             ]} if "participant_guidance" in self.opened else {}),
+            **({"participant_sources": [
+                {"sha256": digest, "commit": packet["commit"], "addresses": [row["address"] for row in packet["passages"]]}
+                for digest, packet in sources.items()
+            ]} if (sources := self.opened.get("participant_guidance", {}).get("sources")) else {}),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
                 "bindings": self.program_profile["bindings"] if self.program_profile else [],

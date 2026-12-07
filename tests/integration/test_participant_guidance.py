@@ -52,6 +52,9 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             query = body["messages"][-1]["content"]
             if "Compare the second-round advice." in query:
                 assert all(f"Refined {alias}" in query for alias in replies)
+                assert query.count(pinned_text.strip()) == 1
+                assert '"discussion_sources"' in query and revision in query
+                assert "outside the grant" not in query and "Moved HEAD" not in query
                 assert {tool["function"]["name"] for tool in body["tools"]} == {"list_dir", "glob", "grep", "read_file_lines"}
                 return "Keep the old reader and verify one recovered exchange."
             data = json.loads(query)
@@ -121,7 +124,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             state = host.snapshot()
             identifiers = [reply["request_id"] for reply in state.outcomes.values() if reply.get("discussion_round") == 2]
             assert len(identifiers) == 2
-            return f"/participants use {','.join(identifiers)} Compare the second-round advice.\r".encode()
+            return f"/participants use --with-sources {','.join(identifiers)} Compare the second-round advice.\r".encode()
 
         run_terminal_case(
             [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--tui-backend", "avui",
@@ -143,9 +146,18 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
         assert opening["source_evidence"] == model.discussion[0]["source_evidence"]
         assert all(call["source_evidence_sha256"] == contract_digest(opening["source_evidence"])
                    and "source_evidence" not in call for call in state.requests.values())
-        assert all(row["source_evidence_sha256"] == contract_digest(opening["source_evidence"])
+        digest = contract_digest(opening["source_evidence"])
+        assert all(row["source_evidence_sha256"] == digest
                    for row in state.outcomes.values())
         assert fixture.git(workspace, "rev-parse", "HEAD").strip() != revision
+        [record] = journal.streams(str(workspace), "coding")
+        main = CodingReceipts(journal, str(workspace), record["id"], parent="owner")
+        main.load()
+        assert main.closed and not main.effects
+        assert main.opened["participant_guidance"]["sources"] == {digest: opening["source_evidence"]}
+        assert main.status()["participant_sources"] == [
+            {"sha256": digest, "commit": revision, "addresses": ["storage contract.txt:2-2"]}
+        ]
         assert all(reply["actor"] == "persona" and reply["audience"] == "conversation" for reply in state.outcomes.values())
 
 
