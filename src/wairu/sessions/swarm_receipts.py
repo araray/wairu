@@ -74,6 +74,7 @@ from wairu.sessions.swarm_worktrees import (
     worker_settlement,
     worktree_progress,
 )
+from wairu.sessions.tool_outcomes import TOOL_REJECTED
 
 if TYPE_CHECKING:
     from wairu.subagents import SubagentResult
@@ -148,6 +149,10 @@ class SwarmReceipts(JournalWriter):
                 bindings = member_worktrees(manifest)
                 binding = bindings[ordinal - 1] if bindings else None
                 validate_required_edit_result(manifest, ordinal, binding, result)
+                if result.get("error") == TOOL_REJECTED and result.get("transcript"):
+                    from wairu.sessions.swarm_rejected_proposal import verify_rejected_member
+
+                    verify_rejected_member(db, self, body)
                 checked = "verified_draft" in result or "incomplete_draft" in result
                 if checked or result.get("failed_draft"):
                     from wairu.sessions.swarm_draft_checks import (
@@ -896,7 +901,7 @@ def read_swarm(
                     if not binding:
                         raise ValueError("A read-only member cannot settle a worktree")
                     if body["ordinal"] not in required_edits:
-                        worker_settlement(binding, result)
+                        worker_settlement(binding, result, allow_incomplete=result.get("error") == TOOL_REJECTED)
                 if "verified_draft" in result:
                     from wairu.sessions.swarm_draft_checks import valid_verified_draft
 

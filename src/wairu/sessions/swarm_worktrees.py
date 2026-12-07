@@ -11,6 +11,7 @@ from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_continuations import member_ref
+from wairu.sessions.tool_outcomes import TOOL_REJECTED
 from wairu.sessions.worktree_handoffs import handoff_progress
 from wairu.sessions.worktree_retirement import (
     RETIREMENT_EVENTS,
@@ -94,7 +95,11 @@ def validate_required_edit_result(opened, ordinal, binding, result):
             raise ValueError("An unchanged required edit needs an admitted writer baseline")
     elif baseline is None or (not result["ok"] and "worktree_checkpoint" not in result):
         return
-    worker_settlement(binding, result, edit_baseline=baseline)
+    worker_settlement(binding, result, edit_baseline=baseline, allow_incomplete=result.get("error") == TOOL_REJECTED)
+
+
+def requires_exact_continuation(result):
+    return "incomplete_draft" in result or result.get("error") == TOOL_REJECTED
 
 
 def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=False, edit_baseline=None):
@@ -120,6 +125,13 @@ def worker_settlement(binding, result, *, draft_failure=None, allow_incomplete=F
                 or (not result["worktree_writes"] and incomplete["checkpoint"] != binding.get("checkpoint"))):
             raise ValueError("The writer's checked, incomplete draft is available only for continuation")
         checkpoint, expected_outcome = incomplete["checkpoint"], False
+    elif result.get("error") == TOOL_REJECTED and allow_incomplete:
+        baseline = edit_baseline or binding.get("checkpoint")
+        if (type(writes := result.get("worktree_writes")) is not int or writes != 0
+                or result.get("verified_draft") or result.get("failed_draft")
+                or result.get("timed_out") or (baseline is not None and checkpoint != baseline)):
+            raise ValueError("The rejected writer's unchanged checkpoint differs from admission")
+        expected_outcome = False
     elif edit_baseline is not None:
         if result.get("error") in MISSING_REQUIRED_EDIT:
             if checkpoint != edit_baseline or result.get("verified_draft"):
@@ -260,7 +272,7 @@ def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False)
         previous, result, draft_failure=draft_failure, allow_incomplete=allow_incomplete,
         edit_baseline=required_edit_baseline(manifest, prior_member, previous) if allow_incomplete else None,
     )
-    return previous, checkpoint, manifest, "incomplete_draft" in result
+    return previous, checkpoint, manifest, requires_exact_continuation(result)
 
 
 def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):

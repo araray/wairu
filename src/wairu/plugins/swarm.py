@@ -136,6 +136,7 @@ from wairu.sessions.swarm_worktrees import (
     member_worktrees,
     required_edit_baseline,
     required_edit_members,
+    requires_exact_continuation,
     worker_settlement,
 )
 from wairu.sessions.verified_goals import GoalConversationBusy, GoalRevisionChanged
@@ -1198,7 +1199,7 @@ class LocalSwarm:
                     binding, result, draft_failure=draft, allow_incomplete=operator,
                     edit_baseline=required_edit_baseline(manifest, ordinal, binding) if operator else None,
                 )
-                writers[position] = (binding, checkpoint, manifest, "incomplete_draft" in result)
+                writers[position] = (binding, checkpoint, manifest, requires_exact_continuation(result))
             service = result.get("last_service") or {}
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
                 raise ValueError("Source worker has no confirmed configured serving instance")
@@ -1270,7 +1271,7 @@ class LocalSwarm:
                 source=operator_sources[ordinal - 1] if operator_sources and not incomplete else None,
             )
             if incomplete and continued_binding["checkpoint"] != previous:
-                raise ValueError("The checked, incomplete draft changed before the follow-up")
+                raise ValueError("The incomplete draft changed before the follow-up")
             bindings[ordinal - 1] = continued_binding
         for ordinal, assignment in enumerate(fresh, continued + 1):
             if goal_handoff:
@@ -2817,12 +2818,19 @@ class LocalSwarm:
             self.start_peer_wakes()
 
         async def member_event(position, result):
+            from wairu.sessions.tool_outcomes import TOOL_REJECTED
+
             ordinal = ordinals[position - 1]
             require_edit = ordinal in required_edits
             draft_check = draft_checks.get(ordinal)
             worker = recorded_workers[position - 1] if recorded_workers else None
             darwin_archive = (
                 worker is not None and worker.engine is not None
+                and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
+            )
+            rejected_archive = (
+                result and result.error == TOOL_REJECTED and worker is not None
+                and worker.engine is None and result.iterations > 0
                 and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
             )
             stop_at = None
@@ -2847,6 +2855,10 @@ class LocalSwarm:
                         from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
 
                         session_id = await publish_darwin_transcript(self.dispatcher._llmcore, worker, result)
+                    elif rejected_archive:
+                        from wairu.sessions.swarm_rejected_proposal import publish_rejected_transcript
+
+                        session_id = await publish_rejected_transcript(self.dispatcher._llmcore, worker, result)
                     result.transcript = await self.plugin.review_transcript(
                         {**result.to_dict(), "session_id": session_id}, output_pin=result.terminal_output_pin,
                     )
@@ -2931,6 +2943,22 @@ class LocalSwarm:
                         result.incomplete_draft = {"checkpoint": checkpoint, "verification": verification}
                 except (OSError, ValueError, sqlite3.Error, StopBeforeDispatch) as exc:
                     logging.getLogger(__name__).debug("No continuable checked draft: %s", exc)
+            if (checkout and rejected_archive and result.transcript and result.worktree_writes == 0
+                    and not result.failed_draft and not result.incomplete_draft
+                    and not result.recovery_state and not result.timed_out):
+                try:
+                    checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
+                    baseline = checkout.edit_baseline or checkout.baseline or checkout.binding.get("checkpoint")
+                    if baseline is None:
+                        if checkout.binding != await asyncio.to_thread(
+                            checkout.worktrees.bind_worker, checkout.binding["assignment"],
+                        ):
+                            raise ValueError("The rejected worker's clean checkout changed")
+                    elif checkpoint != baseline:
+                        raise ValueError("The rejected worker's checkout differs from its admitted baseline")
+                    result.worktree_checkpoint = checkpoint
+                except (OSError, ValueError) as exc:
+                    logging.getLogger(__name__).debug("No unchanged rejected writer checkout: %s", exc)
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
                 **({"deadline": stop_at} if stop_at is not None else {}),

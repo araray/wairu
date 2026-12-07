@@ -121,6 +121,39 @@ async def _review_session(client: Any, session_id: str):
         raise ValueError("Saved worker conversation is unavailable") from exc
 
 
+def _message_input(message, expected):
+    saved = message.model_dump(mode="json")
+    fields = {key: saved[key] for key in expected}
+    fields["timestamp"] = message.timestamp.isoformat()
+    if any(saved.get(key) and key not in expected for key in ("metadata", "tool_calls", "tool_call_id")):
+        raise ValueError("Worker transcript contains unexpected message metadata")
+    return fields
+
+
+async def publish_worker_transcript(client, ident, source, metadata, rows):
+    """Import a host-owned projection once and verify it on reopen."""
+    from llmcore.exceptions import LLMCoreError, SessionNotFoundError
+
+    try:
+        try:
+            session = await client.get_session(ident)
+        except SessionNotFoundError:
+            try:
+                await client.import_session({"messages": rows}, format="dict", destination_id=ident,
+                                            destination_metadata=metadata, new_name=source)
+            except ValueError:
+                # A concurrent publisher can win the reserved destination.
+                pass
+            session = await client.get_session(ident)
+    except LLMCoreError as exc:
+        raise ValueError("The recorded worker transcript is unavailable") from exc
+    if (session.metadata != metadata or session.context_items or len(session.messages) != len(rows)
+            or any(_message_input(saved, expected) != expected
+                   for saved, expected in zip(session.messages, rows, strict=True))):
+        raise ValueError("The saved worker transcript differs from the settled journal")
+    return ident
+
+
 def _worker_instruction(session: Any) -> str:
     systems = [m.content for m in session.messages if m.role == "system"]
     if len(systems) != 1 or not isinstance(systems[0], str) or not systems[0].strip():

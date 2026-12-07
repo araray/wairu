@@ -9734,6 +9734,14 @@ contents, the result shows an incomplete delivery and retains the
 unchanged checkout for another follow-up. A named draft check still
 needs to pass for a changed draft.
 
+When Lite stops after rejecting a tool proposal, a recorded worker can
+retain the host's diagnostic and its earlier tool results. If the
+writer's checkout is unchanged and its transcript was saved, use
+`swarm follow AGENT_ID "INSTRUCTION" --require-edit` to retry the
+assignment with the original tool grant. The rejected result stays
+failed and cannot be committed. For an older failed result whose
+transcript is missing, resume the original recorded batch first.
+
 Create a clean managed worktree for each writer and grant its ID in the lite
 REPL or AVUI session.
 

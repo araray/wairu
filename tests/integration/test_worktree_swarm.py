@@ -725,6 +725,108 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
+def test_rejected_swarm_writer_recovers_its_exact_checkout_and_can_be_followed(tmp_path):
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "source")
+    verifier = [sys.executable, "-B", "-c", "from pathlib import Path; assert Path('source.txt').read_text() == 'verified\\n'"]
+    profile = tmp_path / "checks.toml"
+    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\nargv={json.dumps(verifier)}\n')
+    entry = Path(sys.executable).with_name("wairu")
+    wrapper = tmp_path / "cut-rejected-writer"
+    wrapper.write_text(f"#!{sys.executable}\n" + """
+import os
+import signal
+from llmcore.api import LLMCore
+from wairu.cli.main import main
+
+original = LLMCore.import_session
+
+async def cut(self, *args, **kwargs):
+    result = await original(self, *args, **kwargs)
+    if kwargs.get("destination_metadata", {}).get("schema") == "wairu.swarm.rejected-proposal-transcript.v1":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+LLMCore.import_session = cut
+main()
+""")
+    wrapper.chmod(0o700)
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            step = len(self.requests)
+            if step == 1:
+                return "original-read", "read_file_lines", {"path": "source.txt"}
+            if step in (2, 3):
+                if step == 3:
+                    assert "new_string" in messages[-1]["content"]
+                return f"discarded-{step}", "patch_file", {"path": "source.txt", "wrong_arg": "never applied"}
+            if step == 4:
+                evidence = fixture.native_feedback(messages, "original-read")
+                assert evidence
+                assert any("Tool round rejected" in str(message.get("content")) for message in messages)
+                assert "discarded-" not in json.dumps(messages) and "never applied" not in json.dumps(messages)
+                assert "Finish the original edit" in messages[-1]["content"]
+                return "verified-edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "verified",
+                    "expected_revision": json.loads(evidence[-1][1])["revision"],
+                }
+            assert step == 5
+            edited = json.loads(fixture.native_feedback(messages, "verified-edit")[-1][1])
+            assert edited["draft_check"]["state"] == "passed"
+            return "The named check passed after the edit. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+
+        def command(*args, code=0, launch=entry):
+            actual, expired, stdout, stderr = fixture.invoke(launch, [*flags[:2], *args], env, origin, 90)
+            assert not expired and actual == code, (stdout + stderr).decode(errors="replace")
+            assert not writer.failures, writer.failures
+            return json.loads(stdout) if stdout else stderr.decode()
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
+                             "--verifier-profile", str(profile))["assignment"]
+        command("swarm", "run", "--task", "Edit source.txt", "--model", f"deepseek:{fixture.MODEL}",
+                "--worktree", f"1={assignment}", "--draft-check", "1=candidate", "--require-edit", "1",
+                launch=wrapper, code=-signal.SIGKILL)
+        [batch] = command("swarm", "list")
+        recovered = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown", code=1)
+        [failed] = recovered["members"]
+        result = failed["result"]
+        assert failed["state"] == "failed" and result["error"] == "invalid_tool_proposal"
+        assert result["transcript"]["session_id"] == result["session_id"] and result["worktree_writes"] == 0
+        assert result["worktree_checkpoint"] and "verified_draft" not in result
+        assert len(writer.requests) == 3 and (checkout / "source.txt").read_text() == "original\n"
+        command("swarm", "commit", batch["id"], "1", "--json", code=2)
+        (checkout / "source.txt").write_text("external\n")
+        command("swarm", "follow", failed["agent_id"], "Finish the original edit", "--require-edit", code=2)
+        assert len(writer.requests) == 3 and (checkout / "source.txt").read_text() == "external\n"
+        (checkout / "source.txt").write_text("original\n")
+        follow = command("swarm", "follow", failed["agent_id"], "Finish the original edit", "--require-edit")
+        [member] = follow["members"]
+        assert member["agent_id"] == failed["agent_id"] and member["state"] == "completed", member
+        assert member["result"]["verified_draft"]["state"] == "passed"
+        assert len(writer.requests) == 5
+        assert (checkout / "source.txt").read_text() == "verified\n"
+        assert (origin / "source.txt").read_text() == "original\n"
+
+
 @pytest.mark.parametrize("case", [
     "follow", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
     "incomplete", "required-edit",

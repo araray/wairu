@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_draft_checks import draft_check_at, draft_feedback
+from wairu.sessions.swarm_history import publish_worker_transcript
 
 _SCHEMA = "wairu.swarm.darwin-transcript.v1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -65,40 +66,11 @@ def _public_rows(worker, iterations):
     return rows, turns
 
 
-def _message_input(message, expected):
-    saved = message.model_dump(mode="json")
-    fields = {key: saved[key] for key in expected}
-    # JSON stores UTC as either +00:00 or Z. Compare the actual instant.
-    fields["timestamp"] = message.timestamp.isoformat()
-    if any(saved.get(key) and key not in expected for key in ("metadata", "tool_calls", "tool_call_id")):
-        raise ValueError("Darwin transcript contains unexpected message metadata")
-    return fields
-
-
 async def publish_darwin_transcript(client, worker, result):
     """Import once at a reserved ID and verify the original projection on reopen."""
-    from llmcore.exceptions import LLMCoreError, SessionNotFoundError
-
     rows, turns = await asyncio.to_thread(_public_rows, worker, result.iterations)
     if not rows:
         raise ValueError("Darwin transcript has no settled turns")
     ident = darwin_transcript_id(worker.session)
     metadata = {"schema": _SCHEMA, "source": worker.session, "turns": turns, "sha256": contract_digest({"rows": rows})}
-    try:
-        try:
-            session = await client.get_session(ident)
-        except SessionNotFoundError:
-            try:
-                await client.import_session({"messages": rows}, format="dict", destination_id=ident,
-                                            destination_metadata=metadata, new_name=worker.session)
-            except ValueError:
-                # A concurrent publisher can win the reserved destination.
-                pass
-            session = await client.get_session(ident)
-    except LLMCoreError as exc:
-        raise ValueError("The recorded Darwin transcript is unavailable") from exc
-    if (session.metadata != metadata or session.context_items or len(session.messages) != len(rows)
-            or any(_message_input(saved, expected) != expected
-                   for saved, expected in zip(session.messages, rows, strict=True))):
-        raise ValueError("The saved Darwin transcript differs from the settled journal")
-    return ident
+    return await publish_worker_transcript(client, ident, worker.session, metadata, rows)
