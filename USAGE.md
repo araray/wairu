@@ -6529,6 +6529,7 @@ ID from the create command and the lesson ID from teach or list.
 /participants memory teach SPACE_ID The migration rollback uses the archived schema.
 /participants memory list SPACE_ID
 /participants invite auditor persona:ID --route INSTANCE:MODEL --budget ID --memory SPACE_ID
+/participants memory preview @auditor Which schema does the migration rollback use?
 @auditor Which schema does the migration rollback use?
 /participants memory correct SPACE_ID LESSON_ID@1 The migration rollback uses the staging schema.
 /participants memory withdraw SPACE_ID LESSON_ID@2
@@ -6549,6 +6550,13 @@ at the end of `withdraw`) to retry a write under the same identity. Set
 `memory_top_k`, `memory_max_bytes`, and `memory_lesson_max_bytes` in
 `[wairu.coordination.participants]` to tune recall and lesson limits.
 Persona memory requires a Semantiscan build with persona support.
+
+The preview ranks lessons locally using the invitation's result and
+text-byte allowances. It shows the selected revision IDs, text-byte
+total, and reasons for omissions. Use the memory list to inspect lesson
+text. Preview makes zero provider requests and leaves the lesson space,
+conversation, and spending ledger unchanged. Wairu checks the current
+revisions again when you ask the persona.
 
 To review a lesson suggested by the persona, choose a saved reply from
 that persona in the current conversation. For a private reply, use

@@ -42,6 +42,26 @@ def recalled_lessons(db, workspace: str, member: dict, question: str):
     )
 
 
+def preview_participant_memory(db, participants, alias, question, *, detail_limit):
+    from wairu.sessions.participants import participant_alias, validate_participant_question
+
+    name = participant_alias(alias)
+    member = participants._read(db).active(name, participants.clock())
+    if member is None:
+        raise ValueError(f"@{name} has no active invitation.")
+    if "memory_space" not in member:
+        raise ValueError(f"@{name} has no private memory space.")
+    question = question.strip()
+    validate_participant_question(member, question)
+    memory = member_memory(db, participants.workspace, member)
+    if not hasattr(memory, "preview"):
+        raise ValueError("Install a Semantiscan build with persona recall previews.")
+    limits = member["limits"]
+    return member, memory.preview(
+        question, limit=limits["memory_top_k"], max_bytes=limits["memory_max_bytes"], detail_limit=detail_limit,
+    )
+
+
 def lesson_prompt_rows(lessons):
     """Label approved persona excerpts while keeping source coordinates local."""
     return [

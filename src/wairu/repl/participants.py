@@ -47,6 +47,7 @@ _HELP = (
 _MEMORY_HELP = (
     "/participants memory create persona:ID\n"
     "/participants memory list SPACE_ID\n"
+    "/participants memory preview @NAME QUESTION\n"
     "/participants memory teach SPACE_ID [--op ID] TEXT\n"
     "/participants memory propose SPACE_ID REPLY_ID [--lines FIRST:LAST] [--op ID]\n"
     "/participants memory approve SPACE_ID LESSON_ID@REV [--op ID]\n"
@@ -190,6 +191,7 @@ async def _memory_command(session, participants, arguments):
     from wairu.sessions.participant_memory import (
         create_participant_memory,
         owner_participant_memory,
+        preview_participant_memory,
         propose_participant_lesson,
     )
     from wairu.sessions.session_redaction import redact_known_secrets
@@ -198,6 +200,18 @@ async def _memory_command(session, participants, arguments):
     if verb in {"", "help", "--help"}:
         return _MEMORY_HELP
     journal, workspace = participants.journal, participants.workspace
+    if verb == "preview":
+        if not scope or not detail:
+            raise ValueError("Use /participants memory preview @NAME QUESTION.")
+        detail_limit = _limits(session)["history_entries"]
+
+        def preview():
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                return preview_participant_memory(db, participants, scope, detail, detail_limit=detail_limit)
+
+        member, report = await asyncio.to_thread(preview)
+        return _memory_preview_text(member, report)
     if verb == "create" and scope.startswith("persona:") and ROLE_REFERENCE.fullmatch(scope) and not detail:
         from grimoire.exceptions import GrimoireError
 
@@ -271,6 +285,19 @@ def _memory_lesson_line(row):
         if getattr(source, "audience", "conversation") == "owner":
             line += f" · private · {len(source.lesson_pins)} source lessons"
     return line + (f" · {row.text}" if row.text else "")
+
+
+def _memory_preview_text(member, report):
+    limits = member["limits"]
+    lines = [f"Memory preview for @{member['alias']} · {len(report.selected)} selected · "
+             f"{report.text_bytes:,}/{limits['memory_max_bytes']:,} text bytes · "
+             f"lesson limit {limits['memory_top_k']}"]
+    lines.extend(f"{lesson.id}@{lesson.revision} · selected" for lesson in report.selected)
+    if report.omitted:
+        counts = " · ".join(f"{count} {reason.replace('_', ' ')}" for reason, count in sorted(report.omitted.items()))
+        lines.append(f"Omitted · {counts}")
+        lines.extend(f"{row.id}@{row.revision} · {row.reason.replace('_', ' ')}" for row in report.omission_examples)
+    return "\n".join(lines)
 
 
 def _memory_proposal_options(detail):

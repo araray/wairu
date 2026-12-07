@@ -1510,14 +1510,20 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
         command(reader, "reader", f"/participants invite trained {invites} --memory {space}", b"Invited @trained")
         command(reader, "reader", f"/participants invite ordinary {invites}", b"Invited @ordinary")
         command(reader, "reader", "/participants list", b"private memory")
+        command(reader, "reader", f"/participants memory preview @trained {query}", f"{lesson}@1".encode())
+        assert len(council_http.calls) == 1
         command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
         command(reader, "reader", f"@ordinary {query}", b"Use incremental changes.")
         command(reader, "reader", f"/participants memory correct {space} {lesson}@1 {corrected}", b"accepted")
         command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
         command(reader, "reader", f"/participants memory withdraw {space} {lesson}@2", b"withdrawn")
         command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
+        command(reader, "reader", f"/participants memory preview @trained {candidate_query}", f"{candidate}@1".encode())
+        assert len(council_http.calls) == 5
         command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
         command(reader, "reader", f"/participants memory approve {space} {candidate}@1", b"accepted")
+        command(reader, "reader", f"/participants memory preview @trained {candidate_query}", b"1 selected")
+        assert len(council_http.calls) == 6
         command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
         latest = ConversationParticipants(journal, str(tmp_path), "reader").snapshot()
         private_reply = list(latest.outcomes.values())[-1]
@@ -1527,6 +1533,8 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
                                   "AND lesson<>?", (candidate,)).fetchone()
         command(reader, "reader", f"/participants memory approve {space} {derived}@1", b"accepted")
         command(reader, "reader", f"/participants memory withdraw {space} {candidate}@2", b"withdrawn")
+        command(reader, "reader", f"/participants memory preview @trained {candidate_query}", b"source changed")
+        assert len(council_http.calls) == 7
         command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
         reader.send(b"/quit\r")
         assert reader.process.wait(timeout=10) == 0
