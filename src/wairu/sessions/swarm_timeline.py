@@ -311,7 +311,7 @@ def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, out
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
-    from wairu.sessions.swarm_darwin import valid_darwin_context
+    from wairu.sessions.swarm_darwin import valid_darwin_budget, valid_darwin_context
     from wairu.sessions.swarm_draft_checks import (
         base_check_at,
         draft_check_at,
@@ -383,6 +383,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entry["darwin_phase"] = operation
         if entry["kind"] == "attempt.started" and valid_darwin_context(context := body.get("darwin_context"), operation):
             entry["darwin_context"] = context
+        if entry["kind"] == "attempt.started" and valid_darwin_budget(budget := body.get("darwin_budget")):
+            entry["darwin_budget"] = budget
         if entry["kind"] == "attempt.settled" and valid_model_usage(usage := body.get("model_usage")):
             entry["darwin_usage"] = {
                 "source": usage["source"],
@@ -941,6 +943,11 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Corrects model request {repair}"
     if entry.get("darwin_tool_limit"):
         details += ("\n" if details else "") + "  Native tool allowance exhausted · report from settled evidence"
+    if budget := entry.get("darwin_budget"):
+        details += ("\n" if details else "") + (
+            f"  Allowance at dispatch · {budget['tool_positions']} tool positions · "
+            f"{budget['later_model_requests']} later model requests"
+        )
     if redirected := entry.get("darwin_read_redirect"):
         details += ("\n" if details else "") + f"  Redirected unchanged read group · {len(redirected)} retained pages"
     if context := entry.get("darwin_context"):

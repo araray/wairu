@@ -49,6 +49,7 @@ main()
      ("steered-model", "on_failure")],
 )
 def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary, reflection):
+    from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
     from llmcore.api import LLMCore
 
     if not hasattr(LLMCore, "run_hosted_tool_engine"):
@@ -67,6 +68,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     skip_successful_reflection = reflection == "on_failure"
     custom_guidance = skip_successful_reflection and boundary == "effect"
     steer = boundary == "steered-model"
+    show_budget = steer and hasattr(HostedToolModelRequest, "budget")
     instruction = "Owner adjustment for the next phase. Verify the assigned file after the edit."
     patch_phase = 3 if skip_successful_reflection else 4
     verify_phase = 4 if skip_successful_reflection else 6
@@ -90,6 +92,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert "Verified public history from the previous assignment" in text
                 assert "Update and verify assigned.txt" in text and instruction in text and "state=done" in text
                 self.follow_phases += 1
+                if show_budget and tools:
+                    assert f"Native tool positions remaining: {8 - self.follow_phases}." in text
                 if self.follow_phases == 1:
                     assert not tools
                     return "Plan:\n1. Read the verified state.\n2. Add the marker.\nReasoning:\nKeep the prior edit."
@@ -109,6 +113,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             self.phases += 1
             if steer:
                 assert text.count(instruction) == (1 if self.phases == patch_phase else 0)
+            if show_budget and tools:
+                assert f"Native tool positions remaining: {8 - self.phases}." in text
+                assert f"Model requests remaining after this one: {14 - self.phases}." in text
             if self.phases == 1:
                 assert not tools
                 return "Plan:\n1. Read, patch, and verify the assignment.\nReasoning:\nPrivate fixture plan."
@@ -152,9 +159,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         config = Path(flags[1])
         full_context = (
             '\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\n'
-            'compact_context=false\npost_edit_evidence_paths=0\nmax_calls_per_reply=1\n'
+            'compact_context=false\npost_edit_evidence_paths=0\nmax_calls_per_reply=1\nshow_tool_budget=false\n'
         )
-        evidence_context = '\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\n'
+        evidence_context = f'\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\nshow_tool_budget={str(steer).lower()}\n'
         if custom_guidance:
             overlay = tmp_path / "prompt-overlay"
             spell = overlay / "spells" / "edit-evidence.spell.md"
@@ -246,6 +253,10 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert len(phases) == final_phase and [event["darwin_phase"] for event in phases[:2]] == [
             "cognitive.plan", "cognitive.think",
         ]
+        assert [event["darwin_budget"] for event in phases if "darwin_budget" in event] == (
+            [{"tool_positions": 8 - phase, "later_model_requests": 14 - phase} for phase in range(2, 6)]
+            if show_budget else []
+        )
         assert len([event for event in phases if event["darwin_phase"] == "cognitive.reflect"]) == (
             0 if skip_successful_reflection else 3
         )

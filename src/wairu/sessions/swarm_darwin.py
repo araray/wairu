@@ -49,6 +49,7 @@ _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
 _EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
 _REVISION_CONTEXT_SPELL = "wairu/subagents/revision_context"
 _READ_REDIRECT_SPELL = "wairu/subagents/read_redirect"
+_TOOL_BUDGET_SPELL = "wairu/subagents/tool_budget"
 DRAFT_CHECK_FEEDBACK = "native_v1"
 
 
@@ -88,7 +89,7 @@ def _valid_revision_context(policy):
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
-        "follow_history",
+        "follow_history", "tool_budget_guidance",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -123,6 +124,7 @@ def read_darwin_binding(binding):
         or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
         or ("phase_steering" in binding and binding["phase_steering"] is not True)
         or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
+        or ("tool_budget_guidance" in binding and not _valid_guidance(binding["tool_budget_guidance"]))
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
     return binding
@@ -151,12 +153,18 @@ def member_engine(opened, ordinal):
 
 
 def admit_darwin_binding(client, config, runtime=None):
+    from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
+
     describe = getattr(client, "describe_hosted_tool_engine", None)
     if not callable(describe) or not getattr(client, "supports_saved_buffered_tool_results", False):
         raise ValueError("Darwin workers require llmcore hosted replay and saved native responses")
     phase_steering = config.get("phase_steering", True)
     if type(phase_steering) is not bool:
         raise ValueError("Set wairu.swarm_darwin.phase_steering to true or false")
+    show_tool_budget = config.get("show_tool_budget", False)
+    if type(show_tool_budget) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.show_tool_budget to true or false")
+    show_tool_budget = show_tool_budget and hasattr(HostedToolModelRequest, "budget")
     reflection_mode = config.get("reflection_mode", "on_action")
     policy = {"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}
     for setting in ("require_final_answer", "compact_context", "finalize_on_tool_limit"):
@@ -205,10 +213,12 @@ def admit_darwin_binding(client, config, runtime=None):
         raise ValueError("The installed llmcore cannot bind this Darwin worker policy") from exc
     evidence = {}
     read_redirect = probe_bytes and excerpt_chars and repairs and read_redirect_rejection() is not None
-    if evidence_paths or revision_paths or read_redirect:
+    if evidence_paths or revision_paths or read_redirect or show_tool_budget:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
         runtime = runtime or bundled_runtime()
+        if show_tool_budget:
+            evidence["tool_budget_guidance"] = runtime.capture_spell(_TOOL_BUDGET_SPELL, system=True)
         if evidence_paths:
             guidance = runtime.capture_spell(_EDIT_EVIDENCE_SPELL, system=True)
             evidence["post_edit_evidence"] = {"max_paths": evidence_paths, "guidance": guidance}
@@ -275,7 +285,19 @@ def _tool_limit_finalization(receipts, binding, operation):
     )
 
 
-def _phase_input(request, evidence, revisions, binding, redirected):
+def _decision_budget(receipts, binding, operation):
+    if operation != "cognitive.think" or "tool_budget_guidance" not in binding:
+        return None
+    positions = binding["max_tool_attempts"] - sum(len(row["calls"]) for row in receipts.steps.values())
+    return {"tool_positions": positions, "later_model_requests": binding["max_model_attempts"] - len(receipts.steps) - 1}
+
+
+def valid_darwin_budget(budget):
+    return (isinstance(budget, dict) and budget.keys() == {"tool_positions", "later_model_requests"}
+            and all(type(value) is int and value >= 0 for value in budget.values()))
+
+
+def _phase_input(request, evidence, revisions, binding, redirected, budget):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
         from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
@@ -288,6 +310,12 @@ def _phase_input(request, evidence, revisions, binding, redirected):
     if redirected:
         prompt += "\n\nSaved numbered excerpts for this correction:\n" + json.dumps(
             redirected, sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+        )
+    if budget is not None:
+        prompt += (
+            f"\n\nNative tool positions remaining: {budget['tool_positions']}. "
+            f"Model requests remaining after this one: {budget['later_model_requests']}.\n"
+            + binding["tool_budget_guidance"]["text"]
         )
     system = "\n\n".join(message.content for message in messages if message.role == "system")
     if evidence:
@@ -471,6 +499,7 @@ def project_phase(receipts, kind, body, sequence=None):
         revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
         redirected = _redirect_record(_redirect_context(receipts, step))
         tool_limit = _tool_limit_finalization(receipts, binding, identity["operation"])
+        budget = _decision_budget(receipts, binding, identity["operation"])
         if (
             ("darwin_edit_evidence" in body) != (evidence is not None)
             or (evidence is not None and contract_digest(body["darwin_edit_evidence"]) != contract_digest(evidence))
@@ -479,6 +508,8 @@ def project_phase(receipts, kind, body, sequence=None):
             or (revisions is not None and contract_digest(body["darwin_revision_context"]) != contract_digest(revisions))
             or ("darwin_tool_limit" in body) != tool_limit
             or (tool_limit and body["darwin_tool_limit"] is not True)
+            or ("darwin_budget" in body) != (budget is not None)
+            or (budget is not None and (not valid_darwin_budget(body["darwin_budget"]) or body["darwin_budget"] != budget))
             or body.get("darwin_redirect_context") != redirected
             or ("darwin_redirect_context" in body) != (redirected is not None)
         ):
@@ -521,7 +552,7 @@ def project_phase(receipts, kind, body, sequence=None):
         or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
         or any(key in body for key in (
             "darwin_edit_evidence", "darwin_context", "darwin_revision_context", "darwin_tool_limit",
-            "darwin_redirect_context", "guarded_input", "darwin_steered_prompt_sha256",
+            "darwin_redirect_context", "darwin_budget", "guarded_input", "darwin_steered_prompt_sha256",
         ))
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
@@ -780,6 +811,11 @@ async def run_darwin_worker(dispatcher, receipts):
         nonlocal phase_usage, recovered_phase
         step = request.ordinal - 1
         identity = phase_identity(request)
+        budget = _decision_budget(receipts, binding, request.operation)
+        if budget is not None:
+            allowance = getattr(request, "budget", None)
+            if allowance is None or asdict(allowance) != budget:
+                raise AdviceModelRefused("engine_changed")
         attempt = receipts.provider_attempt
         phase_input = None
         if receipts.inflight is not None:
@@ -809,7 +845,7 @@ async def run_darwin_worker(dispatcher, receipts):
                 revision_context, receipts, step, request.operation, binding.get("revision_context"),
             )
             redirected = await asyncio.to_thread(_redirect_context, receipts, step)
-            original = _phase_input(request, evidence, revisions, binding, redirected)
+            original = _phase_input(request, evidence, revisions, binding, redirected, budget)
             repair_of = getattr(request, "repair_of", None)
             while True:
                 phase_input = original
@@ -829,6 +865,7 @@ async def run_darwin_worker(dispatcher, receipts):
                         **({"darwin_edit_evidence": evidence} if evidence else {}),
                         **({"darwin_revision_context": revisions} if revisions else {}),
                         **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
+                        **({"darwin_budget": budget} if budget is not None else {}),
                         **({"darwin_redirect_context": _redirect_record(redirected)} if redirected else {}),
                         **admission,
                     )
