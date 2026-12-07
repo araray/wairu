@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from wairu.sessions.council import _ballot_response_format, _fit_model_generation, _vote, council_generation_policy
+from wairu.sessions.council import (
+    _ballot_response_format, _fit_model_generation, _previous_citation_feedback, _vote, council_generation_policy,
+)
 from wairu.sessions.council_memo import _voter, format_citation_entry_corrections, format_citation_rejection
 from wairu.sessions.council_sources import WORKSPACE_SCHEMA, scoped_material, verify_quote_citation_bindings
 
@@ -279,6 +281,26 @@ def test_private_memo_reports_citation_rejection_without_model_supplied_data():
     assert format_citation_rejection(private) == "Citation 1 rejected. Use an entry ID from the supplied passages."
     assert "quoted secret" not in json.dumps(private) and "unknown-source" not in json.dumps(private)
     assert "citation_rejection" not in _voter(vote, {}, {}, {}, {}, None, shareable=True)
+
+
+@pytest.mark.parametrize(("packet_sha", "grants", "status", "expected"), [
+    ("pinned", ["page"], "returned", True),
+    ("changed", ["page"], "returned", False),
+    ("pinned", ["other"], "returned", False),
+    ("pinned", ["page"], "unconfirmed", False),
+])
+def test_previous_citation_feedback_requires_the_same_delivered_evidence(packet_sha, grants, status, expected):
+    packet = {"sha256": "pinned", "seats": {"reviewer": ["page"]}}
+    record = {
+        "seat": "reviewer", "status": "invalid_ballot", "completion_issue": "citation_required",
+        "source_delivery": {"status": status, "packet_sha256": packet_sha, "entries": grants},
+    }
+    feedback = _previous_citation_feedback(record, packet, 1)
+    if expected:
+        assert feedback["round"] == 1 and feedback["issue"] == "citation_required"
+        assert "verified rationale citation" in feedback["instruction"]
+    else:
+        assert feedback is None
 
 
 @pytest.mark.parametrize("finish,issue", [(None, "invalid_ballot_format"), ("length", "output_limit")])

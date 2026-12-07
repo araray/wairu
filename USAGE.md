@@ -5763,6 +5763,12 @@ Structured numbered ballots constrain each citation to a nonblank row in the
 named passage granted to that seat. Set `constrain_line_citations = false`
 under `[wairu.council]` for a decoder that needs the general line schema.
 
+When another round is already scheduled, a seat whose citation was rejected
+gets private correction guidance if its source grants still match. The
+guidance identifies the issue without quoting the rejected response.
+The previous ballot stays invalid. Set `include_prior_citation_feedback = false`
+under `[wairu.council]` or use `--no-prior-citation-feedback` for a single run.
+
 To let the primary assistant consult an existing preset during ordinary Lite
 chat, enter `/council tool on PRESET --budget ID`. Wairu previews and pins the
 roster before exposing `agent_council`. The assistant supplies a focused

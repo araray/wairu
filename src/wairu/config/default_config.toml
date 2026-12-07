@@ -471,6 +471,8 @@ correct_citation_entries = true
 prior_ballot_field_bytes = 0
 # Give voters the verified tally for the previous ballots they may see.
 include_prior_ballot_tally = true
+# Explain a rejected citation privately in that seat's next admitted round.
+include_prior_citation_feedback = true
 # Count an exact verified citation once when a seat repeats it.
 deduplicate_citations = true
 max_rounds = 50

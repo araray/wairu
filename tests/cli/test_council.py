@@ -504,6 +504,70 @@ def test_numbered_citations_keep_their_scope_after_owner_review(tmp_path, monkey
             assert citation["quote_sha256"] == hashlib.sha256(line.encode()).hexdigest()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_next_council_round_privately_explains_a_rejected_citation(tmp_path, monkeypatch, enabled):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = tmp_path / ".config" / "wairu" / "config.toml"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("[wairu.council]\ninclude_prior_citation_feedback = true\n")
+    (tmp_path / "first.txt").write_text("First checked fact\n")
+    (tmp_path / "second.txt").write_text("Second checked fact\n")
+    prompts = {"first": [], "second": []}
+    rejected = "This quotation was never granted."
+
+    def answer(brief, target):
+        instance, model = target.split("#")[0].split(":")
+        name = "first" if model == "a" else "second"
+        prompts[name].append(brief)
+        [passage] = brief["source_passages"]
+        fact = "First checked fact" if name == "first" else "Second checked fact"
+        quote = rejected if name == "first" and len(prompts[name]) == 1 else fact
+        ballot = {
+            "choice": "A", "rationale": "The granted evidence supports A.",
+            "strongest_objection": "The evidence has limited scope.", "verification": "Check the granted passage.",
+            "citations": [{"field": "rationale", "entry_id": passage["entry_id"], "quote": quote}],
+        }
+        return json.dumps(ballot), SimpleNamespace(
+            provider=instance, configured_instance=instance, model=model,
+            prompt_tokens=5, completion_tokens=5, total_tokens=10,
+        )
+
+    flags = ("--no-prior-citation-feedback",) if not enabled else ()
+    opened, provider = run_council(
+        tmp_path, monkeypatch, ["first=p/a", "second=q/b"], {"p:a#p": answer, "q:b#q": answer},
+        "--source-workspace", "--require-citations", "--review-between-rounds",
+        "--max-rounds", "2", "--cite", "first=first.txt:1-1", "--cite", "second=second.txt:1-1", *flags,
+    )
+    assert opened.exit_code == 0, opened.output
+    first_round = json.loads(opened.stdout)
+    assert first_round["generation_policy"].get("include_prior_citation_feedback", False) is enabled
+    assert first_round["rounds"][0]["seats"][0]["completion_issue"] == "invalid_citation"
+    assert len(provider.calls) == 2
+
+    profile.write_text("[wairu.council]\ninclude_prior_citation_feedback = false\n")
+    boundary = first_round["boundary"]
+    result = CliRunner().invoke(app, [
+        "council", "review", first_round["council_id"], "pass", "--seal", str(boundary["seal_seq"]),
+        "--revision", str(boundary["brief_revision"]),
+    ])
+    assert result.exit_code == 0, result.output
+    memo = json.loads(result.stdout)
+    assert len(provider.calls) == 4
+    assert [seat["status"] for seat in memo["seats"]] == ["voted", "voted"]
+    first, second = (prompts[name][1] for name in ("first", "second"))
+    assert "previous_citation_feedback" not in second
+    assert rejected not in json.dumps(first) and rejected not in json.dumps(second)
+    if enabled:
+        feedback = first["previous_citation_feedback"]
+        assert feedback["round"] == 1 and feedback["issue"] == "invalid_citation"
+        assert feedback["instruction"].startswith("Citation 1 rejected.")
+        assert memo["seats"][0]["previous_citation_feedback"] == feedback
+    else:
+        assert "previous_citation_feedback" not in first
+
+
 def test_twenty_seat_council_seals_and_reopens_five_rounds(tmp_path, monkeypatch):
     from wairu.sessions.council_history import read_recorded_council_roster
     from wairu.sessions.journal import default_journal
