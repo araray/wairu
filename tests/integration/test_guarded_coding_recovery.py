@@ -590,6 +590,74 @@ def test_headless_progress_preserves_a_typed_timeout_after_headers(tmp_path, pro
         assert not any(row["type"] == "model.settled" for row in rows)
 
 
+def test_direct_vllm_service_advisory_defers_new_dispatch_and_keeps_unknown_spend(tmp_path):
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.recorded_provider import read_turn_attempts
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    def respond(request, wire):
+        assert wire["stream"] is True
+        body = b'{"error":{"message":"Service temporarily unavailable"}}'
+        request.send_response(503)
+        request.send_header("Content-Type", "application/json")
+        request.send_header("Retry-After", "90")
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        request.wfile.write(body)
+
+    with guarded_coding(tmp_path, "vllm", "qwen4", settings="stream_tools=true\n", respond=respond) as harness:
+        instance = "local-fixture"
+        cards = tmp_path / "cards"
+        cards.mkdir()
+        (cards / "local-fixture.json").write_text(json.dumps({
+            "provider": instance, "model_id": "qwen4", "model_type": "chat",
+            "context": {"max_input_tokens": 32768, "max_output_tokens": 2048},
+            "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+        }))
+        config = harness.config.read_text().replace(
+            "[wairu.protocol]", 'transport="httpx"\nfallback_context_length=32768\n[wairu.protocol]',
+        ).replace('default_provider="vllm"', f'default_provider="{instance}"').replace("[providers.vllm]", f"[providers.{instance}]")
+        harness.config.write_text(config + f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n")
+        workspace = str(tmp_path)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        scheduler = RouteScheduler(journal, workspace)
+        scheduler.set_route_limit(instance, "qwen4", 4)
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        command = [*harness.exe, "--engine", "lite", "--budget", budget, "--record-turn", "--max-tool-rounds", "0",
+                   "--output-format", "jsonl", "-p"]
+        result = subprocess.run([*command, "Return the first answer."], cwd=tmp_path, env=harness.env,
+                                capture_output=True, text=True, timeout=25)
+        assert result.returncode != 0 and len(harness.calls) == 1, result.stderr
+        [turn] = journal.streams(workspace, "coding")
+        [request] = read_turn_attempts(journal, workspace, turn["id"], include_headless=True)["requests"]
+        assert request["provider_outcome"]["failure"] == {
+            "kind": "service_error", "status_code": 503, "retry_after_ms": 90_000,
+        }
+        with journal.transaction() as db:
+            cooled = db.execute("SELECT capacity,blocked_until,strikes FROM swarm_routes WHERE provider=?", (instance,)).fetchone()
+        assert cooled["capacity"] == 4 and cooled["strikes"] == 0 and cooled["blocked_until"] > time.time()
+
+        capture = tmp_path / "cooling.jsonl"
+        with capture.open("wb") as stdout, subprocess.Popen(
+            [*command, "Return the next answer."], cwd=tmp_path, env=harness.env, stdout=stdout, stderr=subprocess.PIPE,
+        ) as waiting:
+            try:
+                deadline = time.monotonic() + 15
+                while b'"waiting_for_route"' not in capture.read_bytes():
+                    assert waiting.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+                [second] = [row for row in journal.streams(workspace, "coding") if row["id"] != turn["id"]]
+                harness.cli("turn", "cancel", second["id"], "--at", str(second["tail"]))
+                assert waiting.wait(timeout=8) != 0
+            finally:
+                if waiting.poll() is None:
+                    waiting.kill()
+        assert len(harness.calls) == 1
+        spending = harness.cli("budget", "show", budget, "--attempts")
+        [charge] = spending["attempts"]
+        assert charge["state"] == "unknown" and spending["held"] == charge["ceiling"] > 0
+
+
 def test_darwin_swarm_closes_a_stream_that_only_sends_keepalives(tmp_path):
     from benchmarks import replacement as fixture
 

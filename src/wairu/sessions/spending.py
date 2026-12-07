@@ -285,15 +285,17 @@ def check_coding_throttle_hold(db, turn, attempt: str) -> None:
 async def guarded_turn_schedule(
     client: Any, receipts: CodingReceipts, route: MemberRoute | CodingPool,
 ) -> MemberSchedule | None:
-    """Queue grouped attempts while the recorded turn holds its existing lease."""
+    """Queue constrained attempts while the recorded turn holds its existing lease."""
     from wairu.sessions.coding_pool import CodingPool
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.swarm_scheduling import RouteScheduler, bind_turn_schedule
 
     scheduler = RouteScheduler(receipts.journal, receipts.workspace)
-    instances = {offer["instance"] for offer in route.offers} if isinstance(route, CodingPool) else {route.instance}
-    groups = await asyncio.to_thread(scheduler.capacities)
-    scheduled = any(instances.intersection(group["instances"]) for group in groups)
+    targets = (
+        [(offer["instance"], offer["model"]) for offer in route.offers]
+        if isinstance(route, CodingPool) else [(route.instance, route.model)]
+    )
+    scheduled = await asyncio.to_thread(lambda: any(scheduler.has_configured_limits(target) for target in targets))
     if scheduled:
         try:
             require_guarded_chat(client, stream=True, scheduled=True)

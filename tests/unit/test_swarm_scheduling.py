@@ -19,6 +19,7 @@ from wairu.sessions.swarm_control import (
     set_dispatch_hold,
 )
 from wairu.sessions.swarm_scheduling import (
+    POLL_SECONDS,
     RECOVERY_SECONDS,
     RouteScheduler,
     ScheduleDeadline,
@@ -114,7 +115,7 @@ def test_route_limit_does_not_clear_throttle_and_controls_probes(tmp_path):
     scheduler.finish("first", "throttled", 20)
     scheduler.set_route_limit(*route, 5)
     assert scheduler.route_limits()[0]["capacity"] == 2
-    assert scheduler.poll("cooling", owner, *route) == 20
+    assert scheduler.poll("cooling", owner, *route) == POLL_SECONDS
     now += 20
     assert scheduler.poll("cooling", owner, *route) == 0
     scheduler.finish("cooling", "completed")
@@ -405,7 +406,7 @@ def test_persisted_cooldown_and_gradual_successful_probes(tmp_path):
     restarted = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
     restarted.start_generation(batch, 2)
     member = restarted.bind(batch, 2, 2, 5000)
-    assert restarted.poll("later", member, "p", "m") == 90
+    assert restarted.poll("later", member, "p", "m") == POLL_SECONDS
     now = 1090
     assert restarted.poll("later", member, "p", "m") == 0
     restarted.finish("later", "completed")
@@ -426,13 +427,107 @@ def test_first_throttle_uses_the_explicit_delay_without_compounding_backoff(tmp_
     member = scheduler.bind(batch, 1, 1, 1100)
     assert scheduler.poll("first", member, "office", "model") == 0
     scheduler.finish("first", "throttled", 2)
-    assert scheduler.poll("retry", member, "office", "model") == 2
+    assert scheduler.poll("retry", member, "office", "model") == POLL_SECONDS
+    assert scheduler.snapshot(batch, 1)[0]["blocked_until"] == 1002
     assert scheduler.snapshot(batch, 1)[0]["capacity"] == 1
 
     now += 2
     assert scheduler.poll("retry", member, "office", "model") == 0
     scheduler.finish("retry", "throttled", 2)
-    assert scheduler.poll("sustained", member, "office", "model") == 6
+    assert scheduler.poll("sustained", member, "office", "model") == POLL_SECONDS
+    assert scheduler.snapshot(batch, 1)[0]["blocked_until"] == 1008
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [30, None, 0, float("inf")], ids=["advisory", "missing", "zero", "invalid"])
+async def test_service_advisory_cools_only_the_attempted_route(tmp_path, delay):
+    from llmcore.exceptions import ProviderError
+
+    now = 1000.0
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: now)
+    route = ("primary", "chat")
+    scheduler.set_capacity("group", 1, ["primary", "alternate"], account=True)
+    scheduler.set_route_limit(*route, 4)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    owner = scheduler.bind(batch, 1, 1, 1200)
+    error = ProviderError("primary", "temporarily unavailable, rate limit unknown", status_code=503,
+                          retry_after_seconds=delay)
+    with pytest.raises(ProviderError) as caught:
+        async with owner.slot(*route):
+            raise error
+    assert caught.value is error
+    cooling = delay == 30
+    assert owner.handles_retry_delay(error) == cooling
+    restarted = RouteScheduler(journal, "repo", clock=lambda: now)
+    [snapshot] = restarted.snapshot(batch, 1)
+    assert snapshot["blocked_until"] == (1030 if cooling else 0)
+    assert snapshot["capacity"] == 4 and snapshot["throttled"] == 0
+    assert "blocked_until" not in restarted.capacities()[0]
+    waiting = restarted.bind(batch, 1, 2, 1200)
+    assert restarted.poll("waiting", waiting, *route) == (POLL_SECONDS if cooling else 0)
+    if not cooling:
+        return
+    assert restarted.waits_on_capacity("waiting", waiting, *route)
+    assert restarted.poll("peer", waiting, "alternate", "chat") == 0
+    restarted.finish("peer", "completed")
+    now = 1030
+    assert not restarted.waits_on_capacity("waiting", waiting, *route)
+    assert restarted.poll("waiting", waiting, *route) == 0
+
+
+@pytest.mark.asyncio
+async def test_cooling_waiters_observe_member_stop_without_waiting_out_the_cooldown(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000.0)
+    route = ("primary", "chat")
+    batch = uuid.uuid4().hex
+    journal.append(workspace="repo", parent="owner", category="swarm", stream=batch, expected_tail=0,
+                   command="open", kind="batch.opened",
+                   body={"generation": 1, "member_control": 1, "items": ["first", "second"]})
+    scheduler.start_generation(batch, 1, dispatch_control=True)
+    first = scheduler.bind(batch, 1, 1, 2000)
+    waiter = scheduler.bind(batch, 1, 2, 2000)
+    assert scheduler.poll("busy", first, *route) == 0
+    scheduler.finish("busy", "unavailable", 300)
+    poll, read = scheduler.poll, scheduler.waits_on_capacity
+    writes = []
+    observed = threading.Event()
+    reads = 0
+
+    def track_poll(token, *args):
+        writes.append(token)
+        return poll(token, *args)
+
+    def track_read(token, *args):
+        nonlocal reads
+        blocked = read(token, *args)
+        if blocked:
+            reads += 1
+            if reads >= 3:
+                observed.set()
+        return blocked
+
+    monkeypatch.setattr(scheduler, "poll", track_poll)
+    monkeypatch.setattr(scheduler, "waits_on_capacity", track_read)
+
+    async def wait_for_route():
+        async with waiter.slot(*route):
+            pytest.fail("stopped ticket dispatched")
+
+    task = asyncio.create_task(wait_for_route())
+    try:
+        assert await asyncio.to_thread(observed.wait, 5)
+        assert len(writes) == 1
+        await asyncio.to_thread(request_member_stop, journal, "repo", batch, 2, 1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert waiter.ended_before_admission and len(writes) == 2
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def test_shared_capacity_queues_models_and_instances_in_arrival_order(tmp_path):
@@ -488,7 +583,7 @@ def test_shared_capacity_changes_drain_live_calls_and_skips_a_cooling_model(tmp_
     assert scheduler.set_capacity("account", 1, ["main"])["active"] == 2
     assert scheduler.poll("third", owner, "main", "pro") > 0
     scheduler.finish("first", "throttled", 90)
-    assert scheduler.poll("flash", owner, "main", "flash") == 90
+    assert scheduler.poll("flash", owner, "main", "flash") == POLL_SECONDS
     with journal.transaction() as db:
         current = scheduler.live_turn_capacity(db, batch)
         assert current["state"] == "queued" and current["cooldown"] == 90

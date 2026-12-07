@@ -45,6 +45,20 @@ def _supports_retry_interval(kind, status):
             or (kind in ("service_error", "routes_exhausted") and status == 503))
 
 
+def _retry_after_seconds(provider):
+    delay = getattr(provider, "retry_after_seconds", None)
+    return delay if type(delay) in (int, float) and 0 <= delay <= _MAX_RETRY_AFTER_SECONDS else None
+
+
+def service_retry_after(error):
+    """Accept a positive advisory from the provider that rejected this request."""
+    from llmcore.exceptions import ProviderError
+
+    if isinstance(error, ProviderError) and error.status_code == 503:
+        return _retry_after_seconds(error) or None
+    return None
+
+
 @cache
 def _http_error_types():
     clients = []
@@ -113,9 +127,8 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
             record["timeout_scope"] = scope
     if status is not None:
         record["status_code"] = status
-    retry_after = getattr(provider, "retry_after_seconds", None)
-    if (not quota and _supports_retry_interval(kind, status) and type(retry_after) in (int, float)
-            and 0 <= retry_after <= _MAX_RETRY_AFTER_SECONDS):
+    retry_after = _retry_after_seconds(provider)
+    if not quota and _supports_retry_interval(kind, status) and retry_after is not None:
         record["retry_after_ms"] = ceil(retry_after * 1_000)
     return record
 

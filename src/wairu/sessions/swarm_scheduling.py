@@ -15,6 +15,7 @@ from threading import Lock
 from typing import Callable
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention, drain_write
+from wairu.sessions.provider_failure import service_retry_after
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
 from wairu.sessions.swarm_capacity import (
     ACCOUNT_SCOPE,
@@ -316,7 +317,7 @@ class RouteScheduler:
         return set()
 
     def waits_on_capacity(self, token, owner, provider, model) -> bool:
-        """Defer a queued ticket while a read snapshot proves it has live blockers."""
+        """Defer a queued ticket while a read snapshot proves it cannot be granted."""
         now = self.clock()
         if now >= owner.deadline:
             return False
@@ -335,15 +336,18 @@ class RouteScheduler:
                     WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
                     (token, self.workspace, provider, model, owner.batch, owner.generation),
                 ).fetchone()
-                if (ticket is None or dispatch_hold_in(db, owner.batch) is not None
-                        or max(ticket["blocked_until"], account_cooldown(db, provider)) > now):
+                if ticket is None or dispatch_hold_in(db, owner.batch) is not None:
                     return False
                 key = (self.workspace, provider, model)
                 limits = capacity_limits(db, self.workspace, provider)
                 if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
                     return False
-                blockers = self._capacity_blockers(db, key, ticket["seq"], ticket["capacity"], limits, now)
-                if not blockers:
+                blocked_until = max(ticket["blocked_until"], account_cooldown(db, provider))
+                if blocked_until >= owner.deadline:
+                    return False
+                cooling = blocked_until > now
+                blockers = set() if cooling else self._capacity_blockers(db, key, ticket["seq"], ticket["capacity"], limits, now)
+                if not cooling and not blockers:
                     return False
                 if owner.check_waiting is not None:
                     owner.check_waiting(db)
@@ -417,15 +421,12 @@ class RouteScheduler:
                 WHERE workspace=? AND provider=? AND model=?""",
                 key,
             ).fetchone()
-            shared_until = account_cooldown(db, provider)
-            blocked_until = max(route["blocked_until"], shared_until)
+            blocked_until = max(route["blocked_until"], account_cooldown(db, provider))
             if blocked_until > now:
                 if blocked_until >= owner.deadline:
                     # Commit the queued record so the caller can record its expiry.
                     return None
-                delay = blocked_until - now
-                # Recheck an account wait so a membership change can release it.
-                return min(delay, POLL_SECONDS) if owner.check_admission is not None or shared_until > now else delay
+                return min(blocked_until - now, POLL_SECONDS)
             if blockers := self._capacity_blockers(db, key, ticket["seq"], route["capacity"], limits, now):
                 self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
                 return min(POLL_SECONDS, owner.deadline - now)
@@ -449,6 +450,11 @@ class RouteScheduler:
                 share_cooldown and state == "throttled" and ticket["state"] == "active"
             ) else None
             db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
+            if ticket["state"] == "active" and state == "unavailable" and hint is not None:
+                db.execute("""UPDATE swarm_routes SET blocked_until=max(blocked_until,?)
+                    WHERE workspace=? AND provider=? AND model=?""",
+                    (now + hint, self.workspace, ticket["provider"], ticket["model"]),
+                )
             if ticket["state"] != "active" or state not in {"throttled", "completed"}:
                 return ticket["started_at"] is None
             key = (self.workspace, ticket["provider"], ticket["model"])
@@ -584,7 +590,8 @@ async def bind_turn_schedule(scheduler: RouteScheduler, receipts, *, scheduled: 
             raise SchedulePaused("Cancellation is queued for this turn")
 
     return scheduler.bind(
-        receipts.id, generation, 1, float("inf"), check_admission=check_admission, shared_only=True,
+        receipts.id, generation, 1, float("inf"), check_admission=check_admission, check_waiting=check_admission,
+        shared_only=True,
     )
 
 
@@ -612,10 +619,10 @@ class MemberSchedule:
     track_dispatch: bool = False
     ended_before_admission: bool = field(default=False, init=False)
 
-    _throttled_error: Exception | None = None
+    _delay_managed_error: Exception | None = None
 
     def handles_retry_delay(self, exc: BaseException) -> bool:
-        return exc is self._throttled_error
+        return exc is self._delay_managed_error
 
     @asynccontextmanager
     async def slot(self, provider: str, model: str):
@@ -644,7 +651,7 @@ class MemberSchedule:
                 if delay <= POLL_SECONDS:
                     while await asyncio.to_thread(self.scheduler.waits_on_capacity, token, self, provider, model):
                         await asyncio.sleep(POLL_SECONDS)
-            self._throttled_error = None
+            self._delay_managed_error = None
             yield
             state = "completed"
         except StopBeforeDispatch:
@@ -658,8 +665,12 @@ class MemberSchedule:
             raise
         except Exception as exc:
             provider_error = getattr(exc, "provider_error", None) or exc
-            if classify(provider_error) == ErrorClass.RATE_LIMIT:
-                self._throttled_error = exc
+            if getattr(provider_error, "status_code", None) == 503:
+                if (hint := service_retry_after(provider_error)) is not None:
+                    self._delay_managed_error = exc
+                    state = "unavailable"
+            elif classify(provider_error) == ErrorClass.RATE_LIMIT:
+                self._delay_managed_error = exc
                 state, hint = "throttled", retry_after_hint(provider_error)
                 share_cooldown = getattr(provider_error, "rate_limit_scope", None) != "route"
             raise
