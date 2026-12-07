@@ -64,6 +64,27 @@ def test_timeout_specificity_is_typed_and_preserves_legacy_failure_records(error
     assert PRIVATE not in format_provider_failure(result)
 
 
+@pytest.mark.parametrize(("exception", "expected"), [
+    ("RemoteProtocolError", {"kind": "transport_connection"}),
+    ("ConnectError", {"kind": "transport_connection"}),
+    ("ReadTimeout", {"kind": "transport_timeout", "timeout_scope": "read"}),
+    ("PoolTimeout", {"kind": "transport_timeout", "timeout_scope": "pool"}),
+])
+def test_sdk_httpx2_failure_survives_spending_and_recording_wrappers(exception, expected):
+    from llmcore.routing.reservations import SpendUnconfirmed
+
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    httpx2 = pytest.importorskip("httpx2")
+    interrupted = SpendUnconfirmed(PRIVATE)
+    interrupted.__cause__ = getattr(httpx2, exception)(PRIVATE)
+    recorded = UnsettledTurn("budget_unconfirmed", PRIVATE)
+    recorded.__cause__ = interrupted
+    assert provider_failure_metadata(recorded) == expected
+    assert valid_provider_failure(expected)
+    assert PRIVATE not in format_provider_failure(expected)
+
+
 @pytest.mark.parametrize("interval", [True, -1, float("nan"), float("inf"), 10**9])
 def test_failure_discards_invalid_retry_intervals(interval):
     error = ProviderError("fixture", PRIVATE, status_code=503, retry_after_seconds=interval)

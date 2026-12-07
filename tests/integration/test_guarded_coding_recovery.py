@@ -508,7 +508,7 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
 
 
 @pytest.mark.parametrize(("provider", "model", "scope"), [
-    ("deepseek", "deepseek-chat", None),
+    ("deepseek", "deepseek-chat", "read"),
     ("vllm", "qwen4", "read"),
     ("vllm", "qwen4", "stream_idle"),
 ])
@@ -546,11 +546,66 @@ def test_headless_progress_preserves_a_typed_timeout_after_headers(tmp_path, pro
         [ended] = [row for row in rows if row.get("state") == "wait_ended"]
         assert ended["type"] == "model.progress" and ended["status_code"] == 200
         assert ended["activity"] == "awaiting_payload" and "since_payload_ms" not in ended
-        assert ended["failure"]["kind"] == "transport_timeout"
-        if scope is not None:
-            assert ended["failure"]["timeout_scope"] == scope
+        assert ended["failure"] == {"kind": "transport_timeout", "timeout_scope": scope}
         assert rows[-1]["type"] == "result" and rows[-1]["exit_code"] == result.returncode != 0
         assert not any(row["type"] == "model.settled" for row in rows)
+
+
+def test_guarded_swarm_records_a_sdk_disconnect_before_headers(tmp_path):
+    pytest.importorskip("httpx2")
+    model = "deepseek-chat"
+    dropped = threading.Event()
+
+    def respond(request, wire):
+        assert wire["stream"] is True
+        query = next(row["content"] for row in reversed(wire["messages"]) if row["role"] == "user")
+        if "Disconnect this review" in query and not dropped.is_set():
+            dropped.set()
+            request.close_connection = True
+            return
+        assert "Finish the control review" in query or "Disconnect this review" in query
+        header = {"id": "control", "object": "chat.completion.chunk", "created": 1, "model": model}
+        frames = [
+            {**header, "choices": [{"index": 0, "delta": {"content": "Control passed.\nGOAL_COMPLETE"},
+                                   "finish_reason": "stop"}]},
+            {**header, "choices": [], "usage": {"prompt_tokens": 16, "completion_tokens": 5, "total_tokens": 21}},
+        ]
+        body = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n").encode()
+        request.send_response(200)
+        request.send_header("Content-Type", "text/event-stream")
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        request.wfile.write(body)
+
+    with guarded_coding(tmp_path, "deepseek", model, respond=respond) as harness:
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        result = cli("swarm", "run", "--budget", budget, "--model", f"deepseek:{model}",
+                     "--task", "Disconnect this review", "--task", "Finish the control review")
+        assert len(harness.calls) == 2
+        assert [row["state"] for row in result["members"]] == ["failed", "completed"]
+        report = cli("swarm", "timeline", result["batch_id"], "--member", "1")
+        [attempt] = [item for item in report["worker_events"] if item["kind"] == "attempt.started"]
+        diagnostics = attempt["provider_diagnostics"]
+        assert diagnostics["failure"] == {"kind": "transport_connection"}
+        [route] = diagnostics["routes"]
+        assert route["outcome"] == "unconfirmed"
+        assert route["http"]["exchanges"] == [{"exchange": 1, "outcome": "unconfirmed"}]
+        charges = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert sorted(row["state"] for row in charges) == ["settled", "unknown"]
+        batch = result["batch_id"]
+        recovered = cli("swarm", "resume", batch, "--generation", "1", "--member", "1", expected=1)
+        assert len(harness.calls) == 2
+        assert [row["state"] for row in recovered["members"]] == ["failed", "completed"]
+        retried = cli("swarm", "resume", batch, "--generation", str(recovered["generation"]), "--member", "1",
+                      "--retry-unknown")
+        assert len(harness.calls) == 3
+        assert [row["state"] for row in retried["members"]] == ["completed", "completed"]
+        original = next(wire for wire in harness.calls if "Disconnect this review" in json.dumps(wire))
+        assert original["messages"] == harness.calls[-1]["messages"]
+        final_charges = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert final_charges[:len(charges)] == charges
+        assert sorted(row["state"] for row in final_charges) == ["settled", "settled", "unknown"]
 
 
 @pytest.mark.parametrize("already_authorized", [False, True])

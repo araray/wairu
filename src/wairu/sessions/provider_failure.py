@@ -1,5 +1,7 @@
 """Classify model request failures using typed evidence and fixed public text."""
 
+from functools import cache
+from importlib import import_module
 from math import ceil
 
 from wairu.sessions.journal import format_elapsed_us
@@ -43,12 +45,31 @@ def _supports_retry_interval(kind, status):
             or (kind in ("service_error", "routes_exhausted") and status == 503))
 
 
+@cache
+def _http_error_types():
+    clients = []
+    for name in ("httpx", "httpx2"):
+        try:
+            clients.append(import_module(name))
+        except ModuleNotFoundError as exc:
+            if exc.name != name:
+                raise
+    return {
+        name: tuple(getattr(client, name) for client in clients)
+        for name in ("TransportError", "TimeoutException", "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout")
+    }
+
+
 def provider_failure_metadata(error, *, observed_status=None, observed_failure=False):
     """Return only a known category and optional typed provider metadata."""
-    from httpx import ConnectTimeout, NetworkError, PoolTimeout, ReadTimeout, RemoteProtocolError, TimeoutException, WriteTimeout
     from llmcore.exceptions import (
-        ConfigError, ContextLengthError, NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed,
+        ConfigError,
+        ContextLengthError,
+        NoTargetAvailableError,
+        ProviderError,
+        StreamCompletionUnconfirmed,
     )
+
     from wairu.sessions.stream_idle import StreamIdleExpiry
 
     chain = []
@@ -63,6 +84,7 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
     original = getattr(provider, "original_exception", None)
     code = getattr(original, "code", None)
     quota = status == 429 and isinstance(code, str) and code in _QUOTA_CODES
+    http = _http_error_types()
     if any(isinstance(exc, NoTargetAvailableError) for exc in chain):
         kind = "routes_exhausted"
     elif any(isinstance(exc, ContextLengthError) for exc in chain):
@@ -73,9 +95,9 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
         kind = _HTTP_KINDS.get(status, "service_error" if status >= 500 else "request_rejected")
     elif any(isinstance(exc, StreamCompletionUnconfirmed) for exc in chain):
         kind = "stream_unconfirmed"
-    elif any(isinstance(exc, (TimeoutError, TimeoutException, StreamIdleExpiry)) for exc in chain):
+    elif any(isinstance(exc, (TimeoutError, StreamIdleExpiry, *http["TimeoutException"])) for exc in chain):
         kind = "transport_timeout"
-    elif any(isinstance(exc, (ConnectionError, NetworkError, RemoteProtocolError)) for exc in chain):
+    elif any(isinstance(exc, (ConnectionError, *http["TransportError"])) for exc in chain):
         kind = "transport_connection"
     elif any(isinstance(exc, ConfigError) for exc in chain):
         kind = "provider_configuration"
@@ -85,9 +107,9 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
         return None
     record = {"kind": kind}
     if kind == "transport_timeout":
-        scopes = ((StreamIdleExpiry, "stream_idle"), (ConnectTimeout, "connect"), (ReadTimeout, "read"),
-                  (WriteTimeout, "write"), (PoolTimeout, "pool"))
-        if scope := next((scope for cls, scope in scopes if any(isinstance(exc, cls) for exc in chain)), None):
+        scopes = (("stream_idle", (StreamIdleExpiry,)), ("connect", http["ConnectTimeout"]),
+                  ("read", http["ReadTimeout"]), ("write", http["WriteTimeout"]), ("pool", http["PoolTimeout"]))
+        if scope := next((scope for scope, classes in scopes if any(isinstance(exc, classes) for exc in chain)), None):
             record["timeout_scope"] = scope
     if status is not None:
         record["status_code"] = status
