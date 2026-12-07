@@ -28,6 +28,7 @@ _TIMEOUT_DETAILS = {
     "pool": ("Timed out waiting for an HTTP connection", "Check the provider's HTTP connection limits and concurrency."),
     "route_queue": ("Route queue deadline elapsed", "Check route capacity and active or cooling requests."),
     "seat": ("Council seat deadline elapsed", "Check the seat timeout, route queue and request progress."),
+    "stream_idle": ("Wairu stream idle deadline elapsed", "Check stream progress and wairu.protocol.stream_idle_seconds."),
 }
 _QUOTA_CODES = frozenset({"insufficient_quota", "billing_hard_limit_reached"})
 _MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
@@ -48,6 +49,7 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
     from llmcore.exceptions import (
         ConfigError, ContextLengthError, NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed,
     )
+    from wairu.sessions.stream_idle import StreamIdleExpiry
 
     chain = []
     current = error
@@ -71,7 +73,7 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
         kind = _HTTP_KINDS.get(status, "service_error" if status >= 500 else "request_rejected")
     elif any(isinstance(exc, StreamCompletionUnconfirmed) for exc in chain):
         kind = "stream_unconfirmed"
-    elif any(isinstance(exc, (TimeoutError, TimeoutException)) for exc in chain):
+    elif any(isinstance(exc, (TimeoutError, TimeoutException, StreamIdleExpiry)) for exc in chain):
         kind = "transport_timeout"
     elif any(isinstance(exc, (ConnectionError, NetworkError, RemoteProtocolError)) for exc in chain):
         kind = "transport_connection"
@@ -83,7 +85,8 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
         return None
     record = {"kind": kind}
     if kind == "transport_timeout":
-        scopes = ((ConnectTimeout, "connect"), (ReadTimeout, "read"), (WriteTimeout, "write"), (PoolTimeout, "pool"))
+        scopes = ((StreamIdleExpiry, "stream_idle"), (ConnectTimeout, "connect"), (ReadTimeout, "read"),
+                  (WriteTimeout, "write"), (PoolTimeout, "pool"))
         if scope := next((scope for cls, scope in scopes if any(isinstance(exc, cls) for exc in chain)), None):
             record["timeout_scope"] = scope
     if status is not None:

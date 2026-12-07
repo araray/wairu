@@ -507,11 +507,12 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
     assert private not in capture.read_text()
 
 
-@pytest.mark.parametrize(("provider", "model", "provider_settings"), [
-    ("deepseek", "deepseek-chat", ""),
-    ("vllm", "qwen4", 'transport="httpx"\nfallback_context_length=32768\n'),
+@pytest.mark.parametrize(("provider", "model", "scope"), [
+    ("deepseek", "deepseek-chat", None),
+    ("vllm", "qwen4", "read"),
+    ("vllm", "qwen4", "stream_idle"),
 ])
-def test_headless_progress_preserves_a_typed_read_timeout_after_headers(tmp_path, provider, model, provider_settings):
+def test_headless_progress_preserves_a_typed_timeout_after_headers(tmp_path, provider, model, scope):
     accepted, release = threading.Event(), threading.Event()
 
     def respond(request, wire):
@@ -523,8 +524,14 @@ def test_headless_progress_preserves_a_typed_read_timeout_after_headers(tmp_path
         accepted.set()
         assert release.wait(20)
 
-    with guarded_coding(tmp_path, provider, model, settings="stream_tools=true\n", respond=respond) as harness:
-        config = harness.config.read_text().replace('[wairu.protocol]', f'timeout=2\n{provider_settings}[wairu.protocol]')
+    settings = "stream_tools=true\n"
+    if scope == "stream_idle":
+        settings += "stream_idle_seconds=2\n"
+    with guarded_coding(tmp_path, provider, model, settings=settings, respond=respond) as harness:
+        provider_settings = f'timeout={30 if scope == "stream_idle" else 2}\n'
+        if provider == "vllm":
+            provider_settings += 'transport="httpx"\nfallback_context_length=32768\n'
+        config = harness.config.read_text().replace('[wairu.protocol]', f'{provider_settings}[wairu.protocol]')
         harness.config.write_text(config)
         try:
             result = subprocess.run(
@@ -540,8 +547,8 @@ def test_headless_progress_preserves_a_typed_read_timeout_after_headers(tmp_path
         assert ended["type"] == "model.progress" and ended["status_code"] == 200
         assert ended["activity"] == "awaiting_payload" and "since_payload_ms" not in ended
         assert ended["failure"]["kind"] == "transport_timeout"
-        if provider == "vllm":
-            assert ended["failure"]["timeout_scope"] == "read"
+        if scope is not None:
+            assert ended["failure"]["timeout_scope"] == scope
         assert rows[-1]["type"] == "result" and rows[-1]["exit_code"] == result.returncode != 0
         assert not any(row["type"] == "model.settled" for row in rows)
 
