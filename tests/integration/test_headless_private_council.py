@@ -4,6 +4,7 @@ import json
 import signal
 import sys
 import threading
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -63,6 +64,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
     cut_at_seat_return = boundary in {"seat.returned", "memory.withdraw"}
     explore = mode != "decision"
     sourced = mode == "sourced"
+    partial_sources = sourced and cut_at_seat_return
     if memory:
         pytest.importorskip("semantiscan.memory.persona")
     deliverables = ["Failure mode", "Verification"]
@@ -87,15 +89,28 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     assert report == {"council_id": report["council_id"], "mode": "consultation", "status": "owner_review"}
                     assert affected not in json.dumps(messages) and revised not in json.dumps(messages)
                 elif explore:
-                    assert report["mode"] == "consultation" and report["status"] == "consulted"
+                    assert report["mode"] == "consultation" and report["status"] == ("partial" if partial_sources else "consulted")
                     assert report["deliverables"] == deliverables and "votes" not in report
                     findings = report["role_findings"]
                     assert {f["seat"] for f in findings} == {"analyst", "reviewer"}
                     assert all(f["brief_quote"] == "storage format" for f in findings)
                     if sourced:
-                        assert {f["source_citation"]["path"] for f in findings} == {"recovery.txt"}
-                        assert {f["source_citation"]["commit"] for f in findings} == {commit}
-                        assert all(f["source_citation"]["quote_sha256"] for f in findings)
+                        assert {f["source_citation"]["file_line"] for f in findings} == {1, 2}
+                        scope = report["source_coverage"]
+                        assert scope["basis"] == "selected_git_ranges" and scope["final_round"] == 2
+                        assert scope["commit"] == commit and len(scope["ranges"]) == 2
+                        outcomes = {row["seat"]: row for row in report["seat_outcomes"]}
+                        ranges = {row["range_id"]: row for row in scope["ranges"]}
+                        for name, index in (("analyst", 0), ("reviewer", 1)):
+                            [range_id] = outcomes[name]["granted_ranges"]
+                            assert ranges[range_id] == {"range_id": range_id, "path": "recovery.txt", **source_range(index)}
+                            assert {f["source_citation"]["range_id"] for f in findings if f["seat"] == name} == {range_id}
+                            assert outcomes[name]["last_source_return_round"] == 2
+                            assert {f["round"] for f in findings if f["seat"] == name} == (
+                                {1} if partial_sources and name == "analyst" else {2}
+                            )
+                        assert outcomes["analyst"]["status"] == ("invalid_findings" if partial_sources else "consulted")
+                        assert outcomes["analyst"]["final_source_delivery"] == "returned"
                 else:
                     assert report["votes"] == {"SQLite": 2, "JSON": 0}
                     assert set(report) == {"council_id", "recommendation", "votes", "role_findings"}
@@ -135,7 +150,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     previous = brief.get("previous_findings", [])
                     assert {row["seat"] for row in previous} == ({alias} if self.ballots > 2 else set())
                     statement = source_texts[index]
-                    citation = {"source_citation": {"entry_id": entry["entry_id"], "line": 1}}
+                    line = 2 if partial_sources and self.ballots == 3 else 1
+                    citation = {"source_citation": {"entry_id": entry["entry_id"], "line": line}}
                 elif self.ballots > 2:
                     assert all(term in content for term in ('"previous_findings"', '"analyst"', '"reviewer"'))
                 return json.dumps({"findings": {name: {"finding": statement,
@@ -149,6 +165,12 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
     model = Model()
     project = tmp_path / "project"
     project.mkdir()
+
+    def source_range(index):
+        start = sum(len(text.encode()) + 1 for text in source_texts[:index])
+        return {"start": start, "end": start + len(source_texts[index].encode()) + 1,
+                "first_line": index + 1, "last_line": index + 1}
+
     if sourced:
         source = project / "recovery.txt"
         source.write_text("\n".join(source_texts) + "\n")
@@ -269,11 +291,11 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         assert report["council_id"] == child
         if explore:
             assert [row["status"] for row in report["rounds"]] == [
-                "partial" if memory_withdrawn else "consulted", "consulted",
+                "partial" if memory_withdrawn else "consulted", "partial" if partial_sources else "consulted",
             ]
             exported = invoke(cli, [*flags[:2], "council", "memo", child, "--format", "json"])
             assert exported["source"]["id"] == child
-            assert [len(row["role_findings"]) for row in exported["rounds"]] == [2 if memory_withdrawn else 4, 4]
+            assert [len(row["role_findings"]) for row in exported["rounds"]] == [2 if memory_withdrawn else 4, 2 if partial_sources else 4]
             if sourced:
                 assert all(finding["source_citation"]["commit"] == commit
                            for row in exported["rounds"] for finding in row["role_findings"])
@@ -293,6 +315,14 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         assert ledger.status(budget, attempts=True)["attempts"][:len(prior)] == prior
         assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2 * rounds - memory_withdrawn
         events = journal.events(str(project), "council", child)
+        if partial_sources:
+            from wairu.sessions.council_review import CouncilReview
+
+            changed = deepcopy(events)
+            first_return = next(event for event in changed if event["kind"] == "seat.returned")
+            first_return["body"]["record"]["source_delivery"]["entries"] = []
+            with pytest.raises(ValueError, match="source delivery differs from its request"):
+                CouncilReview(child, changed)
         if not cut_at_seat_return:
             assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
         else:

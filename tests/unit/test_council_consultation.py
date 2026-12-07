@@ -6,6 +6,7 @@ from wairu.sessions.council import Seat, _seat_generation
 from wairu.sessions.council_consultation import (
     bounded_findings,
     consultation_contract,
+    consultation_source_coverage,
     parse_findings,
     validate_findings,
 )
@@ -52,6 +53,38 @@ def test_consultation_rejects_ungranted_lines_and_changed_citations():
     forged = {**row, "source_citation": {**row["source_citation"], "start": 0}}
     with pytest.raises(ValueError, match="differs from the admitted source line"):
         validate_findings([forged], contract, question, {entry: source})
+
+
+def test_consultation_preserves_earlier_citations_without_overstating_final_delivery():
+    pytest.importorskip("semantiscan")
+    first = _file_entry(passage_type()("recover.txt", "a" * 40, 0, 6, "check\n"))
+    second = _file_entry(passage_type()("recover.txt", "a" * 40, 6, 11, "pass\n"))
+    packet = {"commit": "b" * 40, "entries": {row["entry_id"]: row for row in (first, second)}}
+    first_id, second_id = packet["entries"]
+    packet.update(order=[first_id, second_id], seats={"Analyst": [first_id], "Verifier": [second_id], "Observer": []})
+    contract = consultation_contract(["Check"], 128, 2, "c" * 64)
+    question = "What if an acknowledgment is missing?"
+    value = {key: text for key, text in finding("Check").items() if key != "deliverable"}
+    cited = parse_findings({"findings": {"Check": {**value, "source_citation": {"entry_id": first_id, "line": 1}}}},
+                           contract, question, {first_id: first})
+    uncited = parse_findings({"findings": {"Check": {**value, "source_citation": None}}}, contract, question)
+    rounds = [{"seats": [{"seat": "Analyst", "status": "consulted", "findings": cited,
+                         "source_delivery": {"status": "returned"}}]}]
+    final = [{"seat": "Analyst", "status": "timed_out", "source_delivery": {"status": "unconfirmed"}},
+             {"seat": "Verifier", "status": "consulted", "findings": uncited, "source_delivery": {"status": "returned"}},
+             {"seat": "Observer", "status": "budget_denied", "source_delivery": {"status": "denied"}}]
+    rounds.append({"seats": final})
+    result = consultation_source_coverage(final, rounds, contract, packet)
+    assert [(row["seat"], row["round"]) for row in result["role_findings"]] == [("Analyst", 1), ("Verifier", 2)]
+    assert result["role_findings"][0]["source_citation"]["range_id"] == 1
+    assert result["role_findings"][1]["source_citation"] is None
+    assert [row["evidence_status"] for row in result["role_findings"]] == ["verified_citation", "uncited"]
+    assert [(row["seat"], row["final_source_delivery"], row["last_source_return_round"]) for row in result["seat_outcomes"]] == [
+        ("Analyst", "unconfirmed", 1), ("Verifier", "returned", 2), ("Observer", "no_grant", None),
+    ]
+    assert result["source_coverage"]["ranges"][1] == {"range_id": 2, "path": "recover.txt", "start": 6, "end": 11}
+    assert not consultation_source_coverage(final, rounds, contract | {"max_findings": 0}, packet)["role_findings"]
+    assert not consultation_source_coverage([], rounds[:1], contract, packet)["role_findings"]
 
 
 @pytest.mark.parametrize(("workspace_limit", "answer", "thinking"), [(None, 1500, 800), (1700, 1500, 200),

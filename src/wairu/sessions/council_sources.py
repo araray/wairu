@@ -416,6 +416,7 @@ def _file_entry(span, pointer=None, *, commit=None):
 def freeze_sources(
     specs: list[str], seats: list[str], ref: str | None, reads: list[str] | None = None, *,
     config_path: Path | None = None, stop=None, workspace=False, json_specs=None, required_reads=(), checked_findings=(),
+    include_line_ranges=False,
 ) -> dict:
     passage_type()
     max_mib = _source_max_mib(config_path, workspace=workspace)
@@ -524,6 +525,8 @@ def freeze_sources(
                 raise ValueError("The selected source differs from the worker's verified quotation")
             fields = _file_entry(span, selection if isinstance(selection, JsonPointer) else None,
                                  commit=commit if multiple else None)
+            if include_line_ranges and isinstance(selection, tuple):
+                fields["first_line"], fields["last_line"] = selection
             entry_id = fields["entry_id"]
             ranges[selection] = entry_id
             if entry_id in entries:

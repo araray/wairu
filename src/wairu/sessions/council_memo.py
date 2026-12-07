@@ -593,7 +593,8 @@ def format_council_memo(report: dict) -> str:
                 if finding["brief_quote"]:
                     lines.append(f"- **From the brief** {_md(finding['brief_quote'])}")
                 if citation := finding.get("source_citation"):
-                    lines.append(f"- **Committed source** {_md(citation['path'])} at `{citation['commit']}` · "
+                    source = f"{_md(citation['path'])}:{citation['file_line']}" if "file_line" in citation else _md(citation["path"])
+                    lines.append(f"- **Committed source** {source} at `{citation['commit']}` · "
                                  f"UTF-8 bytes {citation['start']}–{citation['end']} (end excluded)")
         return "\n".join(lines) + "\n"
     options = {row["number"]: _md(row.get("label", f"Option {row['number']}")) for row in report["options"]}

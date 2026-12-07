@@ -7,6 +7,7 @@ from wairu.sessions.session_redaction import redact_known_secrets
 
 CONSULTATION_SPELL = "wairu/council/explore"
 CONSULTATION_SCHEMA = "wairu.council.consultation.v1"
+SOURCE_COVERAGE_PROJECTION = "source-coverage-v1"
 EXPLANATIONS = ("finding", "uncertainty", "objection", "verification")
 SOURCE_FINDING_INSTRUCTIONS = (
     "For this consultation add a sixth field, source_citation, to every finding. If a listed source in "
@@ -35,6 +36,16 @@ def require_consultation_packet(packet, digest, seats=None):
                    or len(set(ids)) != len(ids) for ids in grants.values())
             or {key for ids in grants.values() for key in ids} != entries.keys()):
         raise ValueError("The private Council source packet has invalid seat grants")
+    for entry in entries.values():
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid entry in the private Council source packet")
+        if {"first_line", "last_line"} & entry.keys() and (
+            type(entry.get("first_line")) is not int or type(entry.get("last_line")) is not int
+            or not 0 < entry["first_line"] <= entry["last_line"]
+            or not isinstance(entry.get("text"), str)
+            or entry["last_line"] - entry["first_line"] + 1 != len(entry["text"].splitlines())
+        ):
+            raise ValueError("Invalid line range in the private Council source packet")
 
 
 def consultation_contract(labels, field_chars: int, max_findings: int, source_sha256=None) -> dict:
@@ -158,5 +169,77 @@ def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, 
         for finding in findings:
             if citation := finding.get("source_citation"):
                 source = source_packet["entries"][citation["entry_id"]]
-                finding["source_citation"] = {**citation, "path": source["source"], "commit": source_packet["commit"]}
+                finding["source_citation"] = {
+                    **citation, "path": source["source"], "commit": source_packet["commit"],
+                    **({"file_line": source["first_line"] + citation["line"] - 1} if "first_line" in source else {}),
+                }
     return findings
+
+
+def consultation_source_coverage(seats, rounds, contract, packet):
+    """Project a bounded memo with attribution and the limits of the inspected evidence."""
+    final_round = len(rounds) if seats else None
+    final_by_seat = {row["seat"]: row for row in seats}
+    earlier_findings = {}
+    last_delivery = {}
+    range_ids = {key: index for index, key in enumerate(packet["order"], 1)}
+    for number, review in enumerate(rounds, 1):
+        for row in review["seats"]:
+            seat = row["seat"]
+            if packet["seats"][seat] and row.get("source_delivery", {}).get("status") == "returned":
+                last_delivery[seat] = number
+            if final_round and number < final_round and row["status"] == "consulted":
+                for finding in row["findings"]:
+                    if finding.get("source_citation"):
+                        earlier_findings[seat, finding["deliverable"]] = {**finding, "round": number}
+
+    presentation, outcomes = [], []
+    for seat in dict.fromkeys([*final_by_seat, *sorted(packet["seats"])]):
+        row = final_by_seat.get(seat, {})
+        grants = packet["seats"][seat]
+        delivery = row.get("source_delivery", {}).get("status", "no_sealed_outcome") if grants else "no_grant"
+        outcomes.append({
+            "seat": redact_known_secrets(seat), "status": row.get("status", "no_sealed_outcome"),
+            "granted_ranges": [range_ids[key] for key in grants], "final_source_delivery": delivery,
+            "last_source_return_round": last_delivery.get(seat),
+        })
+        current = [{**finding, "round": final_round} for finding in row["findings"]] if row.get("status") == "consulted" else []
+        cited = {finding["deliverable"] for finding in current if finding.get("source_citation")}
+        prior = [earlier_findings[seat, label] for label in contract["deliverables"]
+                 if label not in cited and (seat, label) in earlier_findings]
+        if current or prior:
+            presentation.append({"seat": seat, "status": "consulted", "findings": [*current, *prior]})
+
+    findings = bounded_findings(presentation, contract)
+    findings.sort(key=lambda finding: finding.get("source_citation") is None)
+    for finding in findings:
+        citation = finding.get("source_citation")
+        finding["evidence_status"] = "verified_citation" if citation else "uncited"
+        if citation:
+            entry = packet["entries"][citation["entry_id"]]
+            finding["source_citation"] = {
+                "range_id": range_ids[citation["entry_id"]], "start": citation["start"], "end": citation["end"],
+                **({"file_line": entry["first_line"] + citation["line"] - 1} if "first_line" in entry
+                   else {"excerpt_line": citation["line"]}),
+            }
+    return {
+        "role_findings": findings,
+        "seat_outcomes": outcomes,
+        "source_coverage": {
+            "basis": "selected_git_ranges",
+            "commit": packet["commit"],
+            "final_round": final_round,
+            "ranges": [{"range_id": number, **source_range(packet["entries"][key])}
+                       for key, number in range_ids.items()],
+        },
+        "synthesis_guidance": (
+            "Use file_line with the matching range path, seat and round. Excerpt_line is local to the range. "
+            "Uncited findings are hypotheses. Selected excerpts cannot establish that a check is absent from the rest "
+            "of a file. Verify such claims in the workspace or state that the absence is unverified."
+        ),
+    }
+
+
+def source_range(entry):
+    return {"path": entry["source"], "start": entry["start"], "end": entry["end"],
+            **({key: entry[key] for key in ("first_line", "last_line")} if "first_line" in entry else {})}

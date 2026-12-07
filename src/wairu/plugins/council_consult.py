@@ -15,9 +15,11 @@ from uuid import uuid4
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.council_consultation import (
     CONSULTATION_SCHEMA,
+    SOURCE_COVERAGE_PROJECTION,
     bounded_findings,
     consultation_contract,
     consultation_round,
+    consultation_source_coverage,
     validate_findings,
 )
 from wairu.sessions.journal import contract_digest
@@ -47,6 +49,7 @@ class CouncilConsultAdmission:
     mode: str = "decision"
     owner_memory: bool = False
     source_sha256: str | None = None
+    source_projection: str | None = None
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -65,6 +68,10 @@ class CouncilConsultAdmission:
         if self.source_sha256 is not None and (self.mode != "consultation" or not isinstance(self.source_sha256, str)
                                                or not _DIGEST.fullmatch(self.source_sha256)):
             raise ValueError("Committed sources need a valid private consultation grant.")
+        if self.source_projection is not None and (
+            self.source_projection != SOURCE_COVERAGE_PROJECTION or self.source_sha256 is None
+        ):
+            raise ValueError("Invalid private Council source projection.")
         for value, minimum in (
             (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
@@ -85,6 +92,8 @@ class CouncilConsultAdmission:
             fields.pop("owner_memory")
         if self.source_sha256 is None:
             fields.pop("source_sha256")
+        if self.source_projection is None:
+            fields.pop("source_projection")
         return fields
 
     def consultation(self, labels: tuple[str, ...]) -> dict | None:
@@ -330,8 +339,11 @@ def _consultation_result(report: dict, options: tuple[str, ...], admission: Coun
                   else consultation_round(report["question"], contract, seats)["status"])
         if report.get("status") != status:
             raise ValueError("Council consultation status differs from its findings")
-        return {"council_id": council_id, "mode": admission.mode, "status": status,
-                "deliverables": list(options), "role_findings": bounded_findings(seats, contract, source_packet=source_packet),
+        projection = {"council_id": council_id, "mode": admission.mode, "status": status,
+                      "deliverables": list(options)}
+        if admission.source_projection:
+            return projection | consultation_source_coverage(seats, report["rounds"], contract, source_packet)
+        return {**projection, "role_findings": bounded_findings(seats, contract, source_packet=source_packet),
                 "seat_outcomes": [{"seat": redact_known_secrets(row["seat"]), "status": row["status"]} for row in seats]}
     recommendation = report.get("recommendation")
     votes = report.get("votes")

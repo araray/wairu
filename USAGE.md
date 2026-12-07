@@ -5678,7 +5678,14 @@ For headless Lite, configure the same ranges in
 commit at admission and verifies the citations returned by each seat. A
 seat can receive a prior finding when it has access to all source passages
 granted to that finding's author. The private memo identifies the commit,
-file and verified UTF-8 byte range.
+file, absolute line and verified UTF-8 byte range.
+
+The assistant receives each seat's final outcome and the ranges it was
+granted. A timeout and a returned answer with an invalid citation have
+different outcomes. When the final round has no verified citation for
+a seat and deliverable, Wairu can include that seat's most recent cited
+finding, labeled with its original round. The existing
+`council_tool_max_findings` limit applies to the combined result.
 
 `wairu council memo ID` exports the private findings by round. The existing
 admission limits control deliverable count, field size and how many findings

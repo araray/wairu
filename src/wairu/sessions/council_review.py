@@ -505,6 +505,8 @@ class CouncilReview:
         memory_policy = (opened.get("preset") or {}).get("seat_memory")
         private_seats = (memory_policy or {}).get("spaces", {})
         selections = {}
+        source_starts = {}
+        source_returns = {}
         rounds = []
 
         def validate_record(row):
@@ -514,8 +516,10 @@ class CouncilReview:
 
         for event in self.events[1:]:
             kind, body = event["kind"], event["body"]
-            if kind == "seat.started" and packet and body.get("source_entries") != packet["seats"].get(body["seat"]):
-                raise ValueError("Recorded consultation request has different source grants")
+            if kind == "seat.started" and packet:
+                if body["seat"] not in packet["seats"] or body.get("source_entries") != packet["seats"][body["seat"]]:
+                    raise ValueError("Recorded consultation request has different source grants")
+                source_starts[body["round"], body["seat"], body.get("attempt", 1)] = body["brief_sha256"]
             if kind == "seat.started" and body["seat"] in private_seats:
                 pins = body.get("memory_selection")
                 if not isinstance(pins, list) or len(pins) > memory_policy["top_k"]:
@@ -523,8 +527,22 @@ class CouncilReview:
                 selections[body["round"], body["seat"], body.get("attempt", 1)] = pins
             elif kind == "seat.returned":
                 row = body["record"]
+                attempt_key = body["round"], row["seat"], row.get("attempt", 1)
+                if packet:
+                    delivery = row.get("source_delivery")
+                    if not isinstance(delivery, dict):
+                        raise ValueError("Recorded consultation source delivery is missing")
+                    delivery_status = delivery.get("status")
+                    if (attempt_key not in source_starts
+                            or delivery.get("brief_sha256") != source_starts[attempt_key]
+                            or delivery.get("packet_sha256") != packet["sha256"]
+                            or delivery_status not in ("returned", "denied", "unconfirmed")
+                            or delivery.get("entries") != (packet["seats"][row["seat"]] if delivery_status == "returned" else [])
+                            or (row["status"] == "consulted" and delivery_status != "returned")):
+                        raise ValueError("Recorded consultation source delivery differs from its request")
+                    source_returns[attempt_key] = row
                 if row["seat"] in private_seats:
-                    chosen = selections.get((body["round"], row["seat"], row.get("attempt", 1)))
+                    chosen = selections.get(attempt_key)
                     admitted = row.get("memory_admitted")
                     if (chosen is None or row.get("findings_audience") != "owner"
                             or admitted not in ([], chosen)
@@ -534,6 +552,8 @@ class CouncilReview:
             elif kind == "round.sealed":
                 decision = body["decision"]
                 for row in decision["seats"]:
+                    if packet and source_returns.get((body["round"], row["seat"], row.get("attempt", 1))) != row:
+                        raise ValueError("Sealed consultation source outcome differs from its returned receipt")
                     validate_record(row)
                 expected = consultation_round(question, contract, decision["seats"])
                 if any(decision.get(key) != value for key, value in expected.items()):

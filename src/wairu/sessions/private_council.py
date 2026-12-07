@@ -14,7 +14,7 @@ from wairu.plugins.council_consult import (
     _consultation_result,
     _parse_arguments,
 )
-from wairu.sessions.council_consultation import require_consultation_packet
+from wairu.sessions.council_consultation import SOURCE_COVERAGE_PROJECTION, require_consultation_packet
 from wairu.sessions.journal import contract_digest
 
 
@@ -62,6 +62,7 @@ async def freeze_private_council_sources(limits, seats, config):
         return None
     packet = await scan_evidence_in_thread(
         freeze_sources, citations, [seat.name for seat in seats], limits["council_tool_source_ref"], config_path=config,
+        include_line_ranges=True,
     )
     serialized = json.dumps(packet, ensure_ascii=False)
     if len(serialized.encode()) > limits["council_tool_source_bytes"]:
@@ -83,6 +84,7 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         mode=limits["council_tool_mode"],
         owner_memory=bool(preset.get("seat_memory")),
         source_sha256=source_packet["sha256"] if source_packet else None,
+        source_projection=SOURCE_COVERAGE_PROJECTION if source_packet and not preset.get("seat_memory") else None,
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     if source_packet is not None:
@@ -345,6 +347,11 @@ def recorded_council_result(turn, step, call, effect):
             raise ValueError("The private Council stream belongs to a different workspace or session")
         first = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq LIMIT 1", (effect["child"],)).fetchone()
         last = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (effect["child"],)).fetchone()
+        if (last is not None and last["kind"] == "council.closed"
+                and turn.opened["private_council_scope"].get("source_projection")):
+            events = list(turn.journal.replay_in(db, turn.workspace, "council", effect["child"]))
+        else:
+            events = None
     if first is None or first["kind"] != "council.opened":
         raise ValueError("The private Council has no opening")
     opened = json.loads(first["body"])
@@ -357,4 +364,8 @@ def recorded_council_result(turn, step, call, effect):
         raise ValueError("The saved private Council memo has a different identity")
     if memo.get("private_delivery") != "authorized":
         return "withheld", None
+    if events is not None:
+        from wairu.sessions.council_review import CouncilReview
+
+        CouncilReview(effect["child"], events)
     return "delivered", _consultation_result(memo, options, admission, source_packet=opened.get("source_packet"))
