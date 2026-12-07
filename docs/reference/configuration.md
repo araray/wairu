@@ -156,6 +156,18 @@ both receipts and asks the worker to advance using the retained evidence.
 The default is 1,200 characters. Set it to zero to omit repeat guidance.
 The timeline exposes the two receipts and excerpt size.
 
+Set `redirect_read_probe_bytes` to a positive per-file probe limit to
+opt in to redirecting a duplicate native read group before dispatch.
+`redirect_read_excerpt_chars` limits the total excerpt text attached
+to the correcting request and defaults to 4,000. Both limits and the
+proposal repair allowance must be positive. This policy checks each
+file's current revision. A changed file, new range, or group containing
+an edit follows the ordinary native path. A worker can repeat the read
+in its correction if it needs a physical refresh. The correction
+consumes a model attempt. Wairu pins the wording from the
+`wairu/subagents/read_redirect` Grimoire spell and exposes the source
+receipts and excerpt size in `swarm timeline`.
+
 The optional `[wairu.swarm_darwin.history_limits]` table sets
 `iterations` and `excerpt_chars` for the recent history projected into
 decisions, and `finalize_iterations` and `finalize_excerpt_chars` for

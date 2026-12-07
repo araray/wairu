@@ -14,6 +14,9 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
+from wairu.sessions.swarm_read_redirect import (
+    DIRECTIVE, NUMBERED_MATCHING, find_read_redirect, read_redirect_rejection, redirect_pages,
+)
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
@@ -43,6 +46,7 @@ _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
 _EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
 _REVISION_CONTEXT_SPELL = "wairu/subagents/revision_context"
+_READ_REDIRECT_SPELL = "wairu/subagents/read_redirect"
 DRAFT_CHECK_FEEDBACK = "native_v1"
 
 
@@ -81,7 +85,7 @@ def _valid_revision_context(policy):
 
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
-        "post_edit_evidence", "draft_check_feedback", "revision_context",
+        "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -106,6 +110,13 @@ def read_darwin_binding(binding):
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
         or ("post_edit_evidence" in binding and not _valid_edit_evidence(binding["post_edit_evidence"]))
         or ("revision_context" in binding and not _valid_revision_context(binding["revision_context"]))
+        or ("read_redirect" in binding and (
+            not repairs or not isinstance(redirect := binding["read_redirect"], dict)
+            or redirect.keys() - {"guidance", "matching"} != {"probe_bytes", "excerpt_chars"}
+            or any(type(redirect[key]) is not int or redirect[key] < 1 for key in ("probe_bytes", "excerpt_chars"))
+            or ("guidance" in redirect and not _valid_guidance(redirect["guidance"]))
+            or ("matching" in redirect and redirect["matching"] != NUMBERED_MATCHING)
+        ))
         or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
@@ -164,12 +175,17 @@ def admit_darwin_binding(client, config, runtime=None):
     repeated_read_chars = config.get("repeated_read_excerpt_chars", 0)
     if type(repeated_read_chars) is not int or repeated_read_chars < 0:
         raise ValueError("Set wairu.swarm_darwin.repeated_read_excerpt_chars to a nonnegative integer")
+    probe_bytes = config.get("redirect_read_probe_bytes", 0)
+    excerpt_chars = config.get("redirect_read_excerpt_chars", 0)
+    if any(type(value) is not int or value < 0 for value in (probe_bytes, excerpt_chars)):
+        raise ValueError("Set the Darwin read redirect budgets to nonnegative integers")
     try:
         descriptor = describe("darwin", replayable=True, **policy)
     except TypeError as exc:
         raise ValueError("The installed llmcore cannot bind this Darwin worker policy") from exc
     evidence = {}
-    if evidence_paths or revision_paths:
+    read_redirect = probe_bytes and excerpt_chars and repairs and read_redirect_rejection() is not None
+    if evidence_paths or revision_paths or read_redirect:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
         runtime = runtime or bundled_runtime()
@@ -181,6 +197,14 @@ def admit_darwin_binding(client, config, runtime=None):
             evidence["revision_context"] = {
                 "max_paths": revision_paths, "max_ranges": revision_ranges, "guidance": guidance,
                 **({"repeated_read_excerpt_chars": repeated_read_chars} if repeated_read_chars else {}),
+            }
+        if read_redirect:
+            guidance = runtime.capture_spell(_READ_REDIRECT_SPELL, system=True)
+            if not _valid_guidance(guidance) or read_redirect_rejection(guidance["text"]) is None:
+                raise ValueError("Darwin read redirection requires one printable line of Grimoire guidance")
+            evidence["read_redirect"] = {
+                "probe_bytes": probe_bytes, "excerpt_chars": excerpt_chars, "guidance": guidance,
+                "matching": NUMBERED_MATCHING,
             }
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
@@ -221,7 +245,7 @@ def _tool_limit_finalization(receipts, binding, operation):
     )
 
 
-def _phase_input(request, evidence, revisions, binding):
+def _phase_input(request, evidence, revisions, binding, redirected):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
         from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
@@ -231,12 +255,34 @@ def _phase_input(request, evidence, revisions, binding):
     if revisions:
         sources = {key: value for key, value in revisions.items() if key != "content_sha256"}
         prompt += "\n\n" + render_revision_context(sources, binding["revision_context"])
+    if redirected:
+        prompt += "\n\nSaved numbered excerpts for this correction:\n" + json.dumps(
+            redirected, sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+        )
     system = "\n\n".join(message.content for message in messages if message.role == "system")
     if evidence:
         guidance = binding["post_edit_evidence"]["guidance"]["text"]
         system = "\n\n".join((system, render_edit_evidence(guidance, evidence["files"])))
     inputs = [message for message in messages if message.role != "system"]
     return prompt, system, inputs
+
+
+def _redirect_context(receipts, step):
+    previous = receipts.steps.get(step - 1, {}).get("darwin_read_redirect")
+    if previous:
+        return redirect_pages(receipts, step - 1, previous, receipts.worker.engine["read_redirect"]["excerpt_chars"])
+    return None
+
+
+def _redirect_record(pages):
+    return None if pages is None else {
+        "pages": len(pages), "excerpt_chars": sum(len(page["excerpt"]) for page in pages),
+        "sha256": contract_digest(pages),
+    }
+
+
+def _redirect_detail(binding):
+    return binding.get("read_redirect", {}).get("guidance", {}).get("text", DIRECTIVE)
 
 
 def _phase_context(phase_input, tools):
@@ -339,6 +385,8 @@ def project_phase(receipts, kind, body, sequence=None):
     """Validate both the append candidate and the reconstructed journal row."""
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt
 
+    from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
     step, identity = body["step"], body["darwin_input"]
     binding = read_darwin_binding(receipts.worker.engine)
     repair_limit = binding["descriptor"].get("max_proposal_repairs", 0)
@@ -381,6 +429,7 @@ def project_phase(receipts, kind, body, sequence=None):
             receipts, step, identity["operation"], binding.get("post_edit_evidence"),
         )
         revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
+        redirected = _redirect_record(_redirect_context(receipts, step))
         tool_limit = _tool_limit_finalization(receipts, binding, identity["operation"])
         if (
             ("darwin_edit_evidence" in body) != (evidence is not None)
@@ -390,6 +439,8 @@ def project_phase(receipts, kind, body, sequence=None):
             or (revisions is not None and contract_digest(body["darwin_revision_context"]) != contract_digest(revisions))
             or ("darwin_tool_limit" in body) != tool_limit
             or (tool_limit and body["darwin_tool_limit"] is not True)
+            or body.get("darwin_redirect_context") != redirected
+            or ("darwin_redirect_context" in body) != (redirected is not None)
         ):
             raise ValueError("Darwin phase context or evidence is invalid")
         if sequence is not None:
@@ -409,6 +460,14 @@ def project_phase(receipts, kind, body, sequence=None):
         or rejection.detail != format_tool_proposal_issue(issue)
     ):
         raise ValueError("Darwin's saved schema issue differs from its correction feedback")
+    redirected = rejection is not None and rejection.status == "redundant_read"
+    if ("darwin_read_redirect" in body) != redirected or (
+        redirected and (not binding.get("read_redirect") or rejection.detail != _redirect_detail(binding)
+                        or (prior and "darwin_repair_of" in prior)
+                        or len(redirect_pages(receipts, step, body["darwin_read_redirect"], 0))
+                        > READ_FILE_RANGES_LIMIT * binding["descriptor"]["native_calls_per_reply"])
+    ):
+        raise ValueError("Invalid Darwin read redirection")
     if "darwin_read_group" in body:
         combined = combine_range_calls(body["darwin_read_group"])
         if combined is None or contract_digest({"calls": [combined]}) != contract_digest({
@@ -420,6 +479,7 @@ def project_phase(receipts, kind, body, sequence=None):
         or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
         or any(key in body for key in (
             "darwin_edit_evidence", "darwin_context", "darwin_revision_context", "darwin_tool_limit",
+            "darwin_redirect_context",
         ))
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
@@ -477,7 +537,7 @@ def _proposal_rejection(status, issue, fallback, *, catalog=None, calls=()):
     return HostedProposalRejection(status=status, detail=fallback), None
 
 
-async def _complete_phase(dispatcher, receipts, request, attempt, phase_input):
+async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
     from llmcore.models import ToolCall
@@ -571,6 +631,20 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input):
             if priced and prompt_count is not None and completion_count is not None else None
         ),
     }
+    if (repairable and not request.repair_of and redirect_readers and calls
+            and len({call["id"] for call in calls}) == len(calls) <= descriptor["native_calls_per_reply"]
+            and request.ordinal < receipts.worker.engine["max_model_attempts"]
+            and sum("darwin_repair_of" in row for row in receipts.steps.values()) < descriptor["max_proposal_repairs"]):
+        repeated = await asyncio.to_thread(
+            find_read_redirect, receipts, attempt["step"], calls, redirect_readers,
+            receipts.worker.engine["read_redirect"]["probe_bytes"],
+        )
+        if repeated:
+            rejection = read_redirect_rejection(_redirect_detail(receipts.worker.engine))
+            if rejection is None:
+                raise AdviceModelRefused("engine_changed")
+            fields["darwin_read_redirect"] = repeated
+            calls = []
     if (descriptor["native_calls_per_reply"] == 1
             and len(calls) > 1 and (combined := combine_range_calls(calls))):
         if request.operation != "cognitive.think" or combined["name"] not in {tool.name for tool in request.tools}:
@@ -597,6 +671,8 @@ async def run_darwin_worker(dispatcher, receipts):
     from wairu.sessions.coding_archive import storage_binding
     from wairu.sessions.tool_dispatch import (
         ToolTurnResult,
+        _is_builtin_file_reader,
+        _is_builtin_range_reader,
         convert_tools_to_llmcore,
         format_tool_result_content,
     )
@@ -610,6 +686,8 @@ async def run_darwin_worker(dispatcher, receipts):
     ):
         raise UnsettledTurn("contract_changed", "Darwin requires a direct recorded worktree route with its own phase history")
     descriptor = binding["descriptor"]
+    if binding.get("read_redirect") and read_redirect_rejection(_redirect_detail(binding)) is None:
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
     policy = {
         key: descriptor[key] for key in _DESCRIPTOR_OPTIONS
         if key in descriptor
@@ -628,6 +706,14 @@ async def run_darwin_worker(dispatcher, receipts):
         td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)
     ])
     names = {tool.name for tool in tools}
+    hooks = dispatcher._hooks
+    redirect_readers = {}
+    if binding.get("read_redirect") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
+        redirect_readers = {
+            td.name: td.handler.__self__.allowed_dirs for td, source in entries
+            if source is None and td.name in names and not td.requires_approval and td.execution_target != "remote"
+            and (_is_builtin_file_reader(td) or _is_builtin_range_reader(td))
+        }
     prior = tuple(
         HostedPhaseReceipt.model_validate_json(json.dumps(row["darwin_reply"], allow_nan=False))
         for row in receipts.steps.values()
@@ -671,7 +757,8 @@ async def run_darwin_worker(dispatcher, receipts):
             revisions = await asyncio.to_thread(
                 revision_context, receipts, step, request.operation, binding.get("revision_context"),
             )
-            phase_input = _phase_input(request, evidence, revisions, binding)
+            redirected = await asyncio.to_thread(_redirect_context, receipts, step)
+            phase_input = _phase_input(request, evidence, revisions, binding, redirected)
             repair_of = getattr(request, "repair_of", None)
             await receipts.add(
                 "attempt.started", str(step), step=step, darwin_input=identity, completion=completion,
@@ -680,10 +767,11 @@ async def run_darwin_worker(dispatcher, receipts):
                 **({"darwin_edit_evidence": evidence} if evidence else {}),
                 **({"darwin_revision_context": revisions} if revisions else {}),
                 **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
+                **({"darwin_redirect_context": _redirect_record(redirected)} if redirected else {}),
             )
             attempt = receipts.provider_attempt
         try:
-            reply, phase_usage = await _complete_phase(dispatcher, receipts, request, attempt, phase_input)
+            reply, phase_usage = await _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers)
         except UnsettledTurn as exc:
             raise AdviceModelRefused(exc.state) from None
         recovered_phase = recovering

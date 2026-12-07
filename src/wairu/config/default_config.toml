@@ -410,6 +410,8 @@ compact_observation_actions = true
 revision_context_paths = 6  # Set to zero to omit the latest file revisions and draft-check receipt.
 revision_context_ranges = 2
 repeated_read_excerpt_chars = 1200  # Set to zero to omit guidance after an exact repeat.
+redirect_read_probe_bytes = 0  # Opt in with a positive byte limit per file for redirecting an all-repeated group.
+redirect_read_excerpt_chars = 4000  # Total retained excerpt budget for one correction. Either zero disables redirection.
 post_edit_evidence_paths = 0  # Set a positive path limit to include recorded post-edit evidence.
 
 # [wairu.swarm_darwin.history_limits]

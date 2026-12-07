@@ -6,6 +6,7 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
+from wairu.sessions.swarm_read_redirect import NUMBERED_MATCHING, find_read_redirect, redirect_pages
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 
 
@@ -133,3 +134,43 @@ def test_revision_context_reuses_exact_range_receipts_and_discards_stale_revisio
     record("patch_file", path, None, error="stale_target")
     assert [row["path"] for row in at(8)["files"]] == ["README.md"]
     assert at(5) == first
+
+
+def test_redirect_leaves_changed_files_and_mixed_native_groups_for_execution(tmp_path):
+    path = tmp_path / "edit.py"
+    path.write_bytes(b"a=1\n")
+    read = {"name": "read_file_lines", "id": "call", "arguments": {"path": "edit.py", "limit": 1}}
+    key = 0, "call"
+    checkout = WorkerCheckout(SimpleNamespace(check_worker_checkout=lambda _: None), {
+        "path": str(tmp_path), "owned_paths": ["edit.py"],
+    })
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout, engine={"read_redirect": {"matching": NUMBERED_MATCHING}}),
+        steps={0: {"calls": [read]}},
+        results={key: {"executed": True, "result": {"success": True, "file_page": True, "result": {
+            "path": str(path), "revision": byte_revision(b"a=1\n"), "lines": ["1|a=1"], "offset": 1, "truncated": False,
+        }}}}, result_sequences={key: 4}, call_key=lambda step, call: (step, call),
+    )
+    readers = {tool: [str(tmp_path)] for tool in ("read_file_lines", "read_file_ranges")}
+    refs = find_read_redirect(turn, 1, [read], readers, 64)
+    assert refs == [[4, 0]]
+    [page] = redirect_pages(turn, 1, refs, 4)
+    assert page["excerpt"] == "1|a=" and page["excerpt_clipped"]
+    assert find_read_redirect(turn, 1, [read], readers, 3) is None
+    assert find_read_redirect(turn, 1, [read, {"name": "patch_file"}], readers, 64) is None
+    wider = {**read, "arguments": {"path": "edit.py", "limit": 2}}
+    assert find_read_redirect(turn, 1, [read, wider], readers, 64) is None
+    pinned = {**read, "arguments": {**read["arguments"], "expected_revision": byte_revision(b"a=1\n")}}
+    assert find_read_redirect(turn, 1, [pinned], readers, 64) == refs
+    cross = {"name": "read_file_ranges", "arguments": {"ranges": [{
+        "path": str(path), "limit": 1, "offset": 1, "expected_revision": byte_revision(b"a=1\n"),
+    }]}}
+    assert find_read_redirect(turn, 1, [cross], readers, 64) == refs
+    turn.results[key]["result"]["result"]["truncated"] = True
+    assert find_read_redirect(turn, 1, [cross], readers, 64) is None
+    turn.results[key]["result"]["result"]["truncated"] = False
+    stale = {**read, "arguments": {**read["arguments"], "expected_revision": byte_revision(b"a=0\n")}}
+    assert find_read_redirect(turn, 1, [stale], readers, 64) is None
+    path.write_bytes(b"a=2\n")
+    assert find_read_redirect(turn, 1, [read], readers, 64) is None
+    assert redirect_pages(turn, 1, refs, 4) == [page]

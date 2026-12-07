@@ -764,6 +764,9 @@ def read_swarm(
                     "revision_context_paths": engine.get("revision_context", {}).get("max_paths", 0),
                     "revision_context_ranges": engine.get("revision_context", {}).get("max_ranges", 0),
                     "repeated_read_excerpt_chars": engine.get("revision_context", {}).get("repeated_read_excerpt_chars", 0),
+                    **({"read_redirect": {
+                        key: engine["read_redirect"][key] for key in ("probe_bytes", "excerpt_chars")
+                    }} if "read_redirect" in engine else {}),
                     "max_calls_per_reply": descriptor["native_calls_per_reply"],
                     "max_proposal_repairs": descriptor.get("max_proposal_repairs", 0),
                     "finalize_on_tool_limit": descriptor.get("finalize_on_tool_limit", False),

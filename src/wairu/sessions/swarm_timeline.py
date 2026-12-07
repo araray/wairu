@@ -395,6 +395,12 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["darwin_repair_of"] = body["darwin_repair_of"]
         if body.get("darwin_tool_limit"):
             entry["darwin_tool_limit"] = True
+        if redirected := body.get("darwin_read_redirect"):
+            entry["darwin_read_redirect"] = [
+                {"receipt": receipt, "range": index} for receipt, index in redirected
+            ]
+        if context := body.get("darwin_redirect_context"):
+            entry["darwin_redirect_context"] = context
         if group := body.get("darwin_read_group"):
             entry["darwin_read_group"] = {
                 "calls": len(group), "ranges": sum(len(call["arguments"]["ranges"]) for call in group),
@@ -924,6 +930,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Corrects model request {repair}"
     if entry.get("darwin_tool_limit"):
         details += ("\n" if details else "") + "  Native tool allowance exhausted · report from settled evidence"
+    if redirected := entry.get("darwin_read_redirect"):
+        details += ("\n" if details else "") + f"  Redirected unchanged read group · {len(redirected)} retained pages"
     if context := entry.get("darwin_context"):
         details += ("\n" if details else "") + (
             f"  Input · system {context['system_bytes']:,} B · user {context['user_bytes']:,} B · "

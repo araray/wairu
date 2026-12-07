@@ -317,7 +317,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
             if limited:
                 stream.write("\n[wairu.swarm_darwin]\n"
-                             f"max_tool_attempts={3 if failed_check else 4}\nrepeated_read_excerpt_chars=5\n")
+                             f"max_tool_attempts={3 if failed_check else 4}\nrepeated_read_excerpt_chars=5\n"
+                             "redirect_read_probe_bytes=0\n")
 
         def command(*args, cut=False, expected_exit=0):
             code, expired, stdout, stderr = fixture.invoke(
@@ -401,6 +402,100 @@ async def cut(self, kind, key, **options):
 RecordedWorkerTurn.add = cut
 main()
 """
+
+
+@pytest.mark.parametrize("refresh_in_correction", [False, True])
+def test_unchanged_numbered_group_reuses_saved_pages_before_a_new_native_read(tmp_path, refresh_in_correction):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    names = ("first.txt", "second.txt")
+    for name in names:
+        (origin / name).write_text("pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    entry = Path(sys.executable).with_name("wairu")
+    wrapper = tmp_path / "cut-read-redirect"
+    wrapper.write_text(f"#!{sys.executable}\n" + _CUT_NATIVE_BATCH)
+    wrapper.chmod(0o700)
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            read = f"read-{phase}", "read_file_ranges", {"ranges": [{"path": name, "limit": 1} for name in names]}
+            if phase == 2:
+                return [(f"repeat-{index}", "read_file_lines", {"path": name, "offset": 1, "limit": 1})
+                        for index, name in enumerate(names, 1)]
+            if phase == 3:
+                assert "All proposed numbered reads match saved pages" in text
+                [line] = [line for line in text.splitlines() if line.startswith('[{"column_offset":')]
+                recovered = json.loads(line)
+                assert [page["path"] for page in recovered] == list(names)
+                assert all(page["excerpt"] == "1|pending" for page in recovered)
+                assert all((checkout / name).read_text() == "pending\n" for name in names)
+                if refresh_in_correction:
+                    return read
+            logical_phase = phase - int(refresh_in_correction and phase > 3)
+            if logical_phase in (1, 4):
+                return read
+            if logical_phase == 3:
+                assert "1|pending" in text and byte_revision(b"pending\n") in text
+                return [(f"edit-{i}", "patch_file", {
+                    "path": name, "old_string": "pending", "new_string": "done",
+                    "expected_revision": byte_revision(b"pending\n"),
+                }) for i, name in enumerate(names, 1)]
+            assert logical_phase == 5 and "1|done" in text
+            assert "Saved numbered excerpts for this correction" not in text
+            return "Final Answer: Edited and reread both files. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["DARWIN_BATCH_CUT"] = "repair-cut"
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\nbatch_reads=true\n")
+            stream.write('\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\n'
+                         'redirect_read_probe_bytes=262144\n'
+                         '\n[wairu.swarm_darwin.history_limits]\niterations=1\n')
+
+        def command(*args, cut=False):
+            code, expired, stdout, stderr = fixture.invoke(
+                wrapper if cut else entry, [*flags[:2], *args], env, origin, 90,
+            )
+            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            assert not writer.failures, writer.failures
+            return None if cut else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main",
+                             "--owns", "first.txt", "--owns", "second.txt")["assignment"]
+        command("swarm", "run", "--task", "Change both assigned files from pending to done",
+                "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}",
+                "--member-engine", "1=darwin", "--require-edit", "1", cut=True)
+        assert len(writer.requests) == 2
+        [batch] = command("swarm", "list")
+        config.write_text(config.read_text().replace("redirect_read_probe_bytes=262144", "redirect_read_probe_bytes=0"))
+        result = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "1")
+        [member] = result["members"]
+        assert member["state"] == "completed" and len(writer.requests) == (6 if refresh_in_correction else 5)
+        assert member["result"]["worktree_writes"] == 2
+        assert all((checkout / name).read_text() == "done\n" and (origin / name).read_text() == "pending\n" for name in names)
+        timeline = command("swarm", "timeline", batch["id"], "--member", "1")
+        events = timeline["worker_events"]
+        [redirect] = [event for event in events if event.get("darwin_read_redirect")]
+        assert redirect["darwin_proposal_rejection"]["status"] == "redundant_read" and redirect["proposed_tools"] == 0
+        [correction] = [event for event in events if event.get("darwin_redirect_context")]
+        assert correction["darwin_repair_of"] == 2 and correction["darwin_redirect_context"]["pages"] == 2
+        writes_at = 3 if refresh_in_correction else 2
+        assert [(event["step"], event["tool"]) for event in events if event["kind"] == "tool.result"] == [
+            (0, "read_file_ranges"), *([(2, "read_file_ranges")] if refresh_in_correction else []),
+            (writes_at, "patch_file"), (writes_at, "patch_file"), (writes_at + 1, "read_file_ranges"),
+        ]
 
 
 @pytest.mark.parametrize("boundary", [
