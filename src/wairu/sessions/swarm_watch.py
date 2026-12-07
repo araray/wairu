@@ -27,6 +27,7 @@ from wairu.sessions.swarm_evidence import check_required_reads, read_evidence_su
 from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, roster_worker
 from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required_read_proofs_in
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import SAVED_CAPACITY_REQUEST
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tool_outcomes import HOST_TOOL_REJECTION, valid_tool_proposal_issue
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -283,6 +284,11 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
         row = {"member": ordinal, "generation": member.get("generation", 1), "state": member["state"]}
         if (member.get("result") or {}).get("output_truncated") is True:
             row["output_truncated"] = True
+        if member.get("dispatch_state") == SAVED_CAPACITY_REQUEST and (
+            (member.get("result") or {}).get("timed_out") is True
+            or (member["state"] == "started" and roster["state"] == "timed_out" and row["generation"] == roster["generation"])
+        ):
+            row["deadline_scope"] = "route_queue"
         if "stop_requested_at" in member:
             row["stop_requested_at"] = member["stop_requested_at"]
         if data := activity["workers"].get(ordinal):
@@ -429,9 +435,11 @@ def format_swarm_watch(snapshot):
         label = f"  Member {member['member']} · g{member['generation']} · {member['state']}"
         if member.get("output_truncated"):
             label += " · output limit reached"
+        if member.get("deadline_scope") == "route_queue":
+            label += " · timed out in the route queue before dispatch"
         if coverage := member.get("read_coverage"):
             label += " · " + format_read_coverage(coverage)
-        if member["state"] == "started" and snapshot["state"] != "open":
+        if member["state"] == "started" and snapshot["state"] != "open" and not member.get("deadline_scope"):
             label += " · result unconfirmed"
         if "stop_requested_at" in member:
             requested = datetime.fromtimestamp(member["stop_requested_at"], timezone.utc).isoformat(timespec="milliseconds")

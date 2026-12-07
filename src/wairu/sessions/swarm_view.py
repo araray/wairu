@@ -166,7 +166,7 @@ def format_swarm_progress(roster: dict) -> str:
             if phase != "request active":
                 state = phase
         if state == "failed" and (member.get("result") or {}).get("timed_out") is True:
-            state = "timed_out"
+            state = "route_queue_timeout" if member.get("dispatch_state") == SAVED_CAPACITY_REQUEST else "timed_out"
         states[state] += 1
     title = "Swarm" if generation == 1 else f"Swarm g{generation}"
     parts = [title, f"{states['completed']}/{len(members)} completed"]
@@ -183,6 +183,7 @@ def format_swarm_progress(roster: dict) -> str:
         (states["queued"] + sum(states[label] for label in _SAVED_BOUNDARIES.values()), "queued"),
         (states["stop_requested"], "stopping"),
         (states["failed"], "failed"),
+        (states["route_queue_timeout"], "timed out in the route queue"),
         (states["timed_out"], "timed out"),
         (states["cancelled"], "cancelled"),
         (states["stop_unconfirmed"] + states["unconfirmed"], "unconfirmed"),
@@ -887,6 +888,8 @@ def project_swarm_view(batch, roster):
         elif state == "started":
             if ordinal in activity:
                 phase, route_detail = activity[ordinal]
+        elif state == "failed" and member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
+            display = "route queue deadline"
         if checkpoint := roster.get("worker_activity", {}).get(ordinal):
             worker_phase, worker_detail = format_worker_activity(checkpoint)
             if checkpoint.get("historical") or display != "started":

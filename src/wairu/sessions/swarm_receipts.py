@@ -589,7 +589,11 @@ def _saved_worker_boundary(db, worker):
 def _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees):
     from wairu.sessions.tower_surveys import worker_context
 
-    candidates = [member for member in members if member["state"] == "started" and not member.get("dispatch_state")]
+    candidates = [member for member in members if not member.get("dispatch_state")
+                  and "stop_requested_at" not in member and (
+                      member["state"] == "started" or (member["state"] == "failed"
+                          and member["result"].get("timed_out") is True and "stream_origin" in member)
+                  )]
     if not candidates:
         return
     with journal.transaction() as db:
@@ -614,7 +618,8 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 engine=engine,
             )
             if boundary := _saved_worker_boundary(db, worker):
-                member["dispatch_state"] = boundary
+                if member["state"] == "started" or boundary in {SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY}:
+                    member["dispatch_state"] = boundary
 
 
 def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_count):

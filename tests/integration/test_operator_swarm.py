@@ -117,7 +117,7 @@ main()
                 if row["kind"] == "attempt.started" and "http_read_timeout" in row] == [8]
 
 
-@pytest.mark.parametrize("cut", ["queued", "sent"])
+@pytest.mark.parametrize("cut", ["queued", "deadline", "sent"])
 def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path, cut):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import JournalWriter
@@ -127,6 +127,8 @@ def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path,
     workspace.mkdir()
     (workspace / "answer.txt").write_text("The fixture answer is 42.\n")
     feedback_seen, release_feedback = threading.Event(), threading.Event()
+    queued = cut != "sent"
+    expires = cut == "deadline"
 
     class Reviewer:
         def __init__(self):
@@ -177,9 +179,10 @@ main()
             return json.loads(out) if out else err.decode()
 
         with holder.claim():
+            worker_deadline = ["--member-timeout", "8"] if expires else []
             child = subprocess.Popen(
                 [sys.executable, "-B", "-c", pause_after_read, *flags[:2], "swarm", "run", "--task",
-                 "Read answer.txt and report the answer.", "--model", f"deepseek:{fixture.MODEL}"],
+                 "Read answer.txt and report the answer.", "--model", f"deepseek:{fixture.MODEL}", *worker_deadline],
                 cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             try:
@@ -187,16 +190,22 @@ main()
                 while not (workspace / "read-settled").exists():
                     assert child.poll() is None and time.monotonic() < deadline
                     time.sleep(.025)
-                if cut == "queued":
+                if queued:
                     scheduler.start_generation(holder.id, 1)
                     member = scheduler.bind(holder.id, 1, 1, time.time() + 45)
                     assert scheduler.poll("occupier", member, "deepseek", fixture.MODEL) == 0
                 (workspace / "allow-feedback").touch()
-                if cut == "queued":
+                if queued:
                     with journal.transaction() as db:
                         while not db.execute("SELECT 1 FROM swarm_slots WHERE state='queued' AND request_stream IS NOT NULL").fetchone():
                             assert not feedback_seen.is_set() and child.poll() is None and time.monotonic() < deadline
                             time.sleep(.025)
+                    if expires:
+                        out, err = child.communicate(timeout=18)
+                        assert child.returncode == 0, (out.decode(), err.decode())
+                        failed = json.loads(out)["members"][0]
+                        assert failed["state"] == "failed" and failed["result"]["timed_out"] is True
+                        assert failed["dispatch_state"] == "saved_capacity_request"
                 else:
                     assert feedback_seen.wait(30)
             finally:
@@ -204,10 +213,10 @@ main()
                     child.kill()
                 child.communicate(timeout=10)
                 release_feedback.set()
-            if cut == "queued":
+            if queued:
                 scheduler.finish("occupier", "completed")
 
-        requests_before_resume = 1 if cut == "queued" else 2
+        requests_before_resume = 1 if queued else 2
         assert len(script.requests) == requests_before_resume
         [batch] = journal.streams(str(workspace), "swarm")
         batch = batch["id"]
@@ -219,6 +228,14 @@ main()
             assert len(script.requests) == requests_before_resume
             completed = run(*retry_args, "--retry-unknown")
             assert script.requests[1] == script.requests[2]
+        elif expires:
+            assert "expired while it waited for a route slot" in worker["reason"]
+            [observed] = run("watch", batch, "--once", "--json")["members"]
+            assert observed["deadline_scope"] == "route_queue"
+            pending = run("usage", batch, "--attempts")["attempts"][-1]
+            assert pending["state"] == "not_sent" and pending["deadline_scope"] == "route_queue"
+            assert pending["usage"] is None and pending["batch_deadline_sequence"] > pending["batch_start_sequence"]
+            completed = run(*retry_args)
         else:
             assert "never got a route slot" in worker["reason"]
             code, expired, out, err = fixture.invoke(
@@ -234,13 +251,15 @@ main()
         starts = [row for row in timeline if row["kind"] == "attempt.started"]
         assert len(starts) == 3 and len({row["turn_id"] for row in starts}) == 1
         [retry] = [row for row in timeline if row["kind"] in {"attempt.capacity_retry", "attempt.owner_retry"}]
-        assert retry["kind"] == ("attempt.capacity_retry" if cut == "queued" else "attempt.owner_retry")
+        assert retry["kind"] == ("attempt.capacity_retry" if queued else "attempt.owner_retry")
         assert retry["original_attempt_sequence"] == starts[1]["sequence"]
         assert starts[2]["retry_sequence"] == retry["sequence"]
         assert len([row for row in timeline if row["kind"] == "tool.result"]) == 1
         usage = run("usage", batch, "--attempts")
         [original] = [row for row in usage["attempts"] if row["start_sequence"] == starts[1]["sequence"]]
-        assert original["state"] == ("not_sent" if cut == "queued" else "unconfirmed")
+        assert original["state"] == ("not_sent" if queued else "unconfirmed")
+        if expires:
+            assert original["batch_deadline_sequence"] == pending["batch_deadline_sequence"]
 
 
 def test_operator_swarm_keeps_distinct_personas_and_the_old_roster_after_retirement(tmp_path):
@@ -670,6 +689,11 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             assert slow["result"]["usage"]["partial"] is True
             assert fast["state"] == "completed"
             assert all(member["deadline"] <= report["generation_deadline"] for member in (slow, fast))
+            assert "dispatch_state" not in slow
+            code, usage, stderr = invoke("usage", report["batch_id"], "--member", "1", "--attempts")
+            assert code == 0, stderr
+            [attempt] = json.loads(usage)["attempts"]
+            assert attempt["state"] == "unconfirmed" and "deadline_scope" not in attempt
             resume = ("resume", report["batch_id"], "--generation", "1", "--member", "1")
             code, _, stderr = invoke(*resume)
             assert code != 0 and b"Ineligible swarm members" in stderr

@@ -62,7 +62,9 @@ def _worker_action(roster, member):
         reason = "The guarded attempt has a spending record and no verified reply."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
-        reason = "The saved request never got a route slot. Resume can queue the same input."
+        reason = ("The worker's deadline expired while it waited for a route slot. Resume can queue the same input."
+                  if (member.get("result") or {}).get("timed_out") is True
+                  else "The saved request never got a route slot. Resume can queue the same input.")
     elif member.get("dispatch_state") == SAVED_PROVIDER_RETRY:
         action = "resume"
         reason = "The prior phase retry was approved and has not started. Resume can use the saved approval."

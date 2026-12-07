@@ -2000,9 +2000,12 @@ when it gets a worker slot. The limit includes any provider waits after
 that point and remains bounded by the batch deadline. A timed-out reviewer
 settles with partial usage while its siblings continue. The roster shows the
 limit and the member’s outcome. `wairu swarm timeline BATCH` shows the
-recorded deadline and the timed-out settlement. An explicit retry starts a fresh attempt
-under the original limit. If an earlier buffered request might have reached
-the provider, review the roster and use `--retry-unknown` to retry it.
+recorded deadline and the timed-out settlement. `swarm watch` and
+`swarm usage --attempts` identify a recorded request whose deadline
+passed in the route queue before it received a slot. The worker can
+resume that request with its saved tool feedback under the original
+limit. If a request might have reached the provider, review the roster
+and use `--retry-unknown` to authorize a resend.
 With `/swarm on`, the setting applies to new model-delegated swarms in that
 conversation. A recorded turn keeps the setting it opened with.
 With `swarm follow`, the setting applies to the new assignment and

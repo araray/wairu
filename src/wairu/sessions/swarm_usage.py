@@ -27,6 +27,7 @@ from wairu.sessions.swarm_job_notices import owned_background_batches, review_jo
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start
 from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.swarm_scheduling import worker_request_waited_without_dispatch
 from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
@@ -217,7 +218,8 @@ def _admitted_route_fallback(pending, route):
             pending["route_source"] = "admitted"
 
 
-def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_requests=None, compare_input=False,
+def _worker_step_rows(db, receipt, manifest, starts, member, member_deadlines, generation_deadlines, *,
+                      provider_requests=None, compare_input=False,
                       include_unobserved=False):
     journal, workspace = receipt.journal, receipt.workspace
     for ordinal, origin, iteration, stream, _, worker in swarm_worker_turns(
@@ -225,6 +227,7 @@ def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_request
     ):
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
         pending = None
+        deadline = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             seq, kind, body = event["seq"], event["kind"], event["body"]
             if kind == "attempt.started":
@@ -243,6 +246,9 @@ def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_request
                     "start_sequence": seq, "batch_start_sequence": start["sequence"],
                     "state": "unconfirmed", "usage": None,
                 }
+                deadline = None
+                if body.get("capacity_queue") is True:
+                    deadline = member_deadlines.get((ordinal, generation)) or generation_deadlines.get(generation)
             elif kind in _BUFFERED_END:
                 if not pending or pending["step"] != body.get("step") or (
                     "attempt_sequence" in body and body["attempt_sequence"] != pending["start_sequence"]
@@ -252,6 +258,8 @@ def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_request
                 if kind == "attempt.context_rejected" and body.get("request_not_sent") is True:
                     state = "not_sent"
                 pending.update(state=state, end_sequence=seq)
+                if kind == "attempt.capacity_retry" and deadline:
+                    pending.update(deadline_scope="route_queue", batch_deadline_sequence=deadline)
                 if kind in ("attempt.settled", "attempt.reconciled"):
                     usage = body.get("worker_usage")
                     if not isinstance(usage, dict):
@@ -273,6 +281,10 @@ def _worker_step_rows(db, receipt, manifest, starts, member, *, provider_request
                 yield pending
                 pending = None
         if pending is not None:
+            if deadline and worker_request_waited_without_dispatch(
+                db, workspace, receipt.id, pending["generation"], ordinal, stream, pending["start_sequence"],
+            ):
+                pending.update(state="not_sent", deadline_scope="route_queue", batch_deadline_sequence=deadline)
             _admitted_route_fallback(pending, worker.route)
             yield pending
 
@@ -394,10 +406,15 @@ def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_reque
     budget = manifest.get("budget_id")
     observation_options = {"provider_requests": provider_requests, "compare_input": compare_input,
                            "include_unobserved": include_unobserved}
-    rows = (
-        _guarded_rows(db, receipt, manifest, starts, member, **observation_options) if budget is not None else
-        [*_worker_step_rows(db, receipt, manifest, starts, member, **observation_options), *_legacy_rows(events, roster, starts)]
-    )
+    if budget is not None:
+        rows = _guarded_rows(db, receipt, manifest, starts, member, **observation_options)
+    else:
+        member_deadlines = {(entry["member"], entry["generation"]): entry["sequence"] for entry in roster
+                            if entry["kind"] == "member.result" and entry["outcome"] == "timed_out"}
+        generation_deadlines = {entry["generation"]: entry["sequence"] for entry in roster
+                                if entry["kind"] == "batch.closed" and entry.get("outcome") == "timed_out"}
+        rows = [*_worker_step_rows(db, receipt, manifest, starts, member, member_deadlines, generation_deadlines,
+                                  **observation_options), *_legacy_rows(events, roster, starts)]
     return {
         "through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget,
         "assignments": _assignment_outcomes(roster, member, generation),

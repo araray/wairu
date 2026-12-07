@@ -118,12 +118,15 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 
 
 def needs_replay_authority(member):
-    if (member.get("result") or {}).get("timed_out") is True:
+    boundary = member.get("dispatch_state")
+    if (member.get("result") or {}).get("timed_out") is True and boundary not in {
+        SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY,
+    }:
         return True
-    if member.get("dispatch_state") == SAVED_DRAFT_CHECK:
+    if boundary == SAVED_DRAFT_CHECK:
         return False
     if (member["state"] == "started"
-            and member.get("dispatch_state") not in {
+            and boundary not in {
                 "before_first_request", SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_TOOL_REQUEST, SAVED_SYNTHESIS,
                 SAVED_READ_CHECK, SAVED_FINDING_CHECK,
             }

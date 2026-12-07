@@ -657,6 +657,7 @@ class LocalSwarm:
             roster["members"] = [
                 {
                     "ordinal": member["ordinal"], "state": member["state"], "generation": member.get("generation", 1),
+                    **({"dispatch_state": member["dispatch_state"]} if "dispatch_state" in member else {}),
                     "result": {"timed_out": (member.get("result") or {}).get("timed_out") is True},
                 }
                 for member in saved["members"]
