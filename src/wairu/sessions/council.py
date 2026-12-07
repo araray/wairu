@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import time
 import inspect
 import json
 import re
@@ -1310,6 +1309,7 @@ async def deliberate(
     max_parallel: int | None = None,
     private_call=None,
     consultation: dict | None = None,
+    capacity_owner: JournalWriter | None = None,
 ) -> dict:
     from wairu.sessions.council_consultation import (
         bounded_findings, consultation_round, findings_response_format, valid_consultation,
@@ -1530,7 +1530,8 @@ async def deliberate(
 
     if evidence is not None:
         material["review_evidence"] = evidence
-    council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
+    schedule_owner = writer or capacity_owner
+    council_id = schedule_owner.id if schedule_owner else (trace.council_id if trace else uuid.uuid4().hex)
     preview = previous.opened.get("roster_preview") if previous else None
     output_limit = (previous.opened.get("generation_output_limit") if previous and generation_policy else
                     preview["output_token_limit"] if preview else
@@ -1572,6 +1573,8 @@ async def deliberate(
     review_seats = (
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
+    scheduler = None
+    configured_only = not (scheduled or managed)
     has_effort = any(seat.effort is not None for seat in seats) or (facilitator is not None and facilitator.effort is not None)
     if not replay_only and review_seats:
         if managed and guarded_stream and getattr(llm, "supports_managed_openrouter_streams", False) is not True:
@@ -1584,6 +1587,14 @@ async def deliberate(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
+        if schedule_owner is not None:
+            candidate = RouteScheduler(schedule_owner.journal, schedule_owner.workspace)
+            if not configured_only or (not guarded_stream and (
+                capacity_owner is not None or await asyncio.to_thread(candidate.has_configured_limits)
+            )):
+                if configured_only and "request_schedule" not in inspect.signature(llm.chat_with_usage).parameters:
+                    raise ValueError("Configured Council route limits require llmcore buffered request scheduling")
+                scheduler = candidate
         if expected_roster is not None or (
             (managed or guarded_stream or ordered or has_effort or quorum or require_citations) and previous is None
         ):
@@ -2048,13 +2059,11 @@ async def deliberate(
     history = []
     limit = asyncio.Semaphore(max_parallel)
     owner_prefix = f"revision/{revision}/" if owner_review else ""
-    scheduler = None
-    if (scheduled or managed) and not replay_only and review_seats:
-        scheduler = RouteScheduler(writer.journal, writer.workspace)
-        generation = writer.tail + 1
+    if scheduler is not None:
+        generation = schedule_owner.tail + 1
         # The caller holds the invocation's journal lease. This is also
         # the liveness proof that protects its tickets from route reaping.
-        await writer.journal.run_write(scheduler.start_generation, writer.id, generation)
+        await schedule_owner.journal.run_write(scheduler.start_generation, schedule_owner.id, generation)
 
     def check_council_admission(db) -> None:
         fence = db.execute(
@@ -2069,8 +2078,8 @@ async def deliberate(
         if scheduler is not None:
             check_pause = check_council_admission if live else None
             return scheduler.bind(
-                writer.id, generation, ordinal, time.time() + seat_seconds,
-                check_admission=check_pause, check_waiting=check_pause,
+                schedule_owner.id, generation, ordinal, scheduler.clock() + seat_seconds,
+                check_admission=check_pause, check_waiting=check_pause, shared_only=configured_only,
             )
         return None
 

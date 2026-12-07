@@ -72,9 +72,9 @@ def _ensure_scheduling(db: Connection) -> None:
     enable_capacity(db)
 
 
-def _route_ceiling(db: Connection, key: tuple[str, str, str]) -> int:
+def _configured_route_ceiling(db: Connection, key: tuple[str, str, str]) -> int | None:
     row = db.execute("SELECT ceiling FROM swarm_route_limits WHERE workspace=? AND provider=? AND model=?", key).fetchone()
-    return row["ceiling"] if row is not None else MAX_ROUTE_CALLS
+    return row["ceiling"] if row is not None else None
 
 
 def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: int) -> bool:
@@ -202,6 +202,9 @@ class RouteScheduler:
         except FileNotFoundError:
             return []
 
+    def has_configured_limits(self) -> bool:
+        return self.journal.path.is_file() and bool(self.route_limits() or self.capacities())
+
     def remove_capacity(self, name: str, *, account: bool = False) -> bool:
         if not self.journal.path.is_file():
             return False
@@ -319,8 +322,9 @@ class RouteScheduler:
                 raise StopBeforeDispatch
             held = dispatch_hold_in(db, owner.batch) is not None
             limits = capacity_limits(db, self.workspace, provider)
-            if owner.shared_only and not limits and not held:
-                # An ungrouped route can skip capacity limits after the dispatch fences pass.
+            ceiling = _configured_route_ceiling(db, key)
+            if owner.shared_only and not limits and ceiling is None and not held:
+                # A route without configured limits can skip capacity after the dispatch fences pass.
                 if owner.track_dispatch:
                     # A request admitted without a limit still invalidates no-send proof.
                     db.execute(
@@ -340,7 +344,7 @@ class RouteScheduler:
             db.execute(
                 """INSERT INTO swarm_routes(workspace,provider,model,capacity)
                 VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
-                (*key, _route_ceiling(db, key)),
+                (*key, ceiling if ceiling is not None else MAX_ROUTE_CALLS),
             )
             db.execute(
                 """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at)
@@ -438,7 +442,7 @@ class RouteScheduler:
                 and now >= route["probe_after"]
                 and ticket["started_at"] >= route["blocked_until"]
             ):
-                ceiling = _route_ceiling(db, key)
+                ceiling = _configured_route_ceiling(db, key) or MAX_ROUTE_CALLS
                 capacity = min(ceiling, route["capacity"] + 1)
                 db.execute(
                     """UPDATE swarm_routes SET capacity=?,strikes=?,probe_after=?

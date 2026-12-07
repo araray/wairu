@@ -3113,6 +3113,69 @@ async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_rou
         await client.close()
 
 
+@pytest.mark.parametrize("recorded", [False, True], ids=["exact-route-unrecorded", "grouped-recorded"])
+async def test_buffered_council_shares_configured_capacity_with_swarm(pinned_routes, recorded):
+    from wairu.cli.commands.council import consult_options
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    config, calls = pinned_routes
+    journal, workspace = default_journal(), str(config.parent)
+    scheduler = RouteScheduler(journal, workspace)
+    if recorded:
+        scheduler.set_capacity("shared-kimi", 1, ["kimi"])
+        held_model = "another-model"
+    else:
+        scheduler.set_route_limit("kimi", "kimi-fixture", 1)
+        held_model = "kimi-fixture"
+    holder = JournalWriter(journal, workspace, "other-workflow", "swarm")
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+    session = SimpleNamespace(_llmcore=client, llmcore_session_id="queue-review",
+                              _require_grimoire_runtime=bundled_runtime)
+
+    def ticket():
+        with journal.transaction() as db:
+            return db.execute("SELECT batch FROM swarm_slots WHERE provider='kimi' AND model='kimi-fixture' "
+                              "AND state='queued' AND batch!=?", (holder.id,)).fetchone()
+
+    def dispatches():
+        return [body for path, body in calls if path == "/v1/chat/completions"]
+
+    run = None
+    try:
+        with holder.claim():
+            scheduler.start_generation(holder.id, 1)
+            schedule = scheduler.bind(holder.id, 1, 1, time.time() + 20)
+            async with schedule.slot("kimi", held_model):
+                run = asyncio.create_task(consult_options(
+                    question_file=None, question="Which design is verifiable?", seat=[f"one={KIMI}", f"two={DEEP}"],
+                    option=["A", "B"], seat_seconds=20, rounds=1, record=recorded, facilitator=None,
+                    budget=None, swarm=None, member=[], session=session, max_output_tokens=25,
+                    count_reasoning_tokens=True,
+                ))
+                async with asyncio.timeout(12):
+                    while not (queued := await asyncio.to_thread(ticket)) or not dispatches():
+                        if run.done():
+                            assert (await run)["votes"] == {"A": 2, "B": 0}
+                            pytest.fail("Council finished while the Swarm held the configured slot")
+                        await asyncio.sleep(.025)
+                assert [body["model"] for body in dispatches()] == ["deepseek-fixture"]
+                if recorded:
+                    view = await asyncio.to_thread(cli, ["council", "watch", queued["batch"], "--once", "--json"])
+                    assert view["seats"][0]["route_slot"]["state"] == "queued"
+        report = await asyncio.wait_for(run, 12)
+        assert [body["model"] for body in dispatches()] == ["deepseek-fixture", "kimi-fixture"]
+        assert not any(body.get("stream") for body in dispatches())
+        assert report["votes"] == {"A": 2, "B": 0}
+        assert len(journal.streams(workspace, "council")) == int(recorded)
+    finally:
+        if run is not None and not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+        await client.close()
+
+
 async def test_council_deadline_while_queued_records_no_provider_attempt(pinned_routes):
     from wairu.cli.commands.council import consult_options, format_memo
     from wairu.integrations.grimoire_runtime import bundled_runtime

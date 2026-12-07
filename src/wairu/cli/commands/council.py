@@ -1517,6 +1517,7 @@ async def _drive(
     trace_context=False, trace_http=False, trace_http_bodies=None, **round_options,
 ) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.swarm_scheduling import RouteScheduler
 
     previous = round_options.get("previous")
     continuing = previous is not None
@@ -1540,12 +1541,22 @@ async def _drive(
     trace = None
     exit_code = 1
     try:
+        capacity_owner = None
+        if writer is None:
+            journal, workspace = default_journal(), str(Path.cwd().resolve())
+            scheduler = RouteScheduler(journal, workspace)
+            if await asyncio.to_thread(scheduler.has_configured_limits):
+                capacity_owner = JournalWriter(journal, workspace, "", "council")
+        owner = writer or capacity_owner
         if trace_file is not None:
             trace = TraceRecorder(
-                trace_file, council_id=writer.id if writer else uuid.uuid4().hex, provider_attempts=True,
+                trace_file, council_id=owner.id if owner else uuid.uuid4().hex, provider_attempts=True,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
-        report = await deliberate(llm, runtime, seats, writer=writer, trace=trace, **round_options)
+        with capacity_owner.claim() if capacity_owner else nullcontext():
+            report = await deliberate(
+                llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner, **round_options,
+            )
         exit_code = council_exit_code(report)
         return report
     except asyncio.CancelledError:

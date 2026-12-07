@@ -2871,7 +2871,9 @@ waiting out a provider cooldown or using all its route slots leaves other
 models eligible. The rules apply across processes that use the same Wairu
 journal and workspace, including scheduled swarm workers, council seats,
 workflow model steps, recorded Lite turns, model-assisted compaction,
-and Tower draft requests. For recorded turns, the CLI and interactive host
+and Tower draft requests. Buffered Council seats honor configured groups
+and explicit route ceilings, including runs without `--record` or `--budget`.
+For recorded turns, the CLI and interactive host
 check groups when a turn starts or resumes. Each grouped model request waits
 before sending or reserving spend. Tool execution and approvals take place
 between slots. Queued work can be cancelled before dispatch. A running stream
