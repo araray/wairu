@@ -143,6 +143,11 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             assert all(row["request_context"]["fallback_window"] == {
                 "tokens": 4096, "source": "default_fallback", "discovery": "unavailable",
             } for row in run["seats"])
+            effective_caps = sorted(row["request_context"]["response_token_reserve"] for row in run["seats"])
+            assert effective_caps == sorted(
+                body.get("max_completion_tokens", body.get("max_tokens")) for body in dispatched
+            )
+            assert all(0 < cap <= window - 6300 for cap in effective_caps)
         return
 
     assert "/v1/chat/completions" not in observed
