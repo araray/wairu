@@ -906,7 +906,8 @@ def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_account):
     process = ctx.Process(target=hold_slots, args=(tmp_path, dead, ready))
     process.start()
     try:
-        assert ready.wait(15)
+        # Spawning a fresh test interpreter can take more than 15 seconds under load.
+        assert ready.wait(45), f"No slot-holder readiness signal (child exit code {process.exitcode})"
         live = JournalWriter(journal, scheduler.workspace, "other", "swarm")
         with live.claim():
             scheduler.start_generation(live.id, 1)
