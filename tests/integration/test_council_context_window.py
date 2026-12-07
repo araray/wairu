@@ -19,6 +19,8 @@ import pytest
         ("configured", "configured_fallback", "unavailable", 4096),
         ("catalog", "provider_catalog", "advertised", 4096),
         ("tokenizer", "provider_tokenizer", "advertised", 4096),
+        ("tokenizer_unavailable", "default_fallback", "unavailable", 4096),
+        ("tokenizer_recovers", "provider_tokenizer", "unavailable", 16384),
         ("wide", "configured_fallback", "unavailable", 16384),
     ],
 )
@@ -28,6 +30,8 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
 
     if "include_window_evidence" not in inspect.signature(LLMCore.preview_context_for_chat).parameters:
         pytest.skip("requires llmcore context window evidence")
+    if mode.startswith("tokenizer_") and not hasattr(LLMCore, "measure_rendered_chat_window"):
+        pytest.skip("requires llmcore rendered window binding")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
 
@@ -53,7 +57,7 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
 
         def do_GET(self):
             requests.append((self.path, None))
-            if mode in {"unavailable", "configured", "wide"}:
+            if mode in {"unavailable", "configured", "wide", "tokenizer_unavailable", "tokenizer_recovers"}:
                 self.respond(503, '{"error":{"message":"private upstream detail"}}')
                 return
             card = {"id": model}
@@ -65,7 +69,11 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, body))
             if self.path == "/tokenize":
-                self.respond(200, '{"count":6300,"max_model_len":4096}')
+                if mode == "tokenizer_unavailable":
+                    self.respond(503, "{}")
+                else:
+                    rendered_limit = 16384 if mode == "tokenizer_recovers" else 4096
+                    self.respond(200, json.dumps({"count": 6300, "max_model_len": rendered_limit}))
             elif self.path == "/v1/chat/completions":
                 _, output = fixture.completion(body, response_text)
                 self.respond(200, output)
@@ -82,7 +90,7 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         settings = f"fallback_context_length={window}\n" if mode in {"configured", "wide"} else ""
-        tokenizer = "true" if mode == "tokenizer" else "false"
+        tokenizer = json.dumps("auto" if mode.startswith("tokenizer_") else mode == "tokenizer")
         profile.write_text(
             '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
             f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
@@ -100,10 +108,15 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             return stdout.decode()
 
         try:
+            rescue_options = [
+                "--structured-ballots", "--seat-role", "first=wairu/council/roles/verifier",
+                "--seat-role", "second=wairu/council/roles/maintainer",
+            ] if mode == "tokenizer_recovers" else []
             run = json.loads(cli(
                 "run", "--question", question, "--option", "A", "--option", "B",
                 "--seat", f"first=serving:{model}", "--seat", f"second=serving:{model}",
-                "--context-preflight", "--max-output-tokens", "128", "--record", status=0 if mode == "wide" else 1,
+                "--context-preflight", "--max-output-tokens", "128", "--record", *rescue_options,
+                status=0 if mode in {"wide", "tokenizer_recovers"} else 1,
             ))
         finally:
             server.shutdown()
@@ -112,17 +125,28 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     observed = [path for path, _ in requests]
     assert "/v1/models" in observed
     expected = {"tokens": window, "source": source, "discovery": discovery}
-    if mode == "wide":
+    if mode in {"wide", "tokenizer_recovers"}:
         dispatched = [body for path, body in requests if path == "/v1/chat/completions"]
         assert len(dispatched) == 2
         assert all(question in next(row["content"] for row in body["messages"] if row["role"] == "user")
                    for body in dispatched)
         assert all(row["status"] == "voted" and row["request_context"]["window_evidence"] == expected
                    for row in run["seats"])
+        if mode == "tokenizer_recovers":
+            measured = [body for path, body in requests if path == "/tokenize"]
+            assert len(measured) == 2
+            def rendered_bodies(bodies):
+                return sorted(json.dumps([body["messages"], body["response_format"]], sort_keys=True)
+                              for body in bodies)
+            assert rendered_bodies(measured) == rendered_bodies(dispatched)
+            assert measured[0]["messages"] != measured[1]["messages"]
+            assert all(row["request_context"]["fallback_window"] == {
+                "tokens": 4096, "source": "default_fallback", "discovery": "unavailable",
+            } for row in run["seats"])
         return
 
     assert "/v1/chat/completions" not in observed
-    assert observed.count("/tokenize") == (2 if mode == "tokenizer" else 0)
+    assert observed.count("/tokenize") == (2 if mode in {"tokenizer", "tokenizer_unavailable"} else 0)
     councils = [row["context_rejection"] for row in run["seats"]]
     assert len(councils) == 2
     for row, context in zip(run["seats"], councils, strict=True):

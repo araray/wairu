@@ -451,26 +451,54 @@ def _fit_model_generation(generation, card, policy):
 
 async def _size_seat_generation(llm, seat, brief, system, generation, *, response_format=None, reserve_output=False):
     """Check the independently prepared brief and fit native generation to the remaining window."""
-    from llmcore.exceptions import ContextLengthError, ProviderError
+    from llmcore.exceptions import ContextLengthError, ProviderError, RequiredContextOverflow
     from llmcore.models import Message, Role
 
     preview = getattr(llm, "preview_context_for_chat", None)
     if seat.pool_name or not callable(preview):
-        return generation, None
+        return generation, None, None
     preview_parameters = inspect.signature(preview).parameters
     if "local_only" not in preview_parameters:
-        return generation, None
+        return generation, None, None
+    generation_parameters = inspect.signature(llm.chat_with_usage).parameters
     reserve_output = (reserve_output and "response_token_reserve" in preview_parameters
-                      and "response_token_reserve" in inspect.signature(llm.chat_with_usage).parameters)
+                      and "response_token_reserve" in generation_parameters)
     instance = seat.instance or seat.provider
     # Measure intact instructions with only the minimum generation space.
     # Use the same discoverable model window as dispatch, even on a cold route.
     preview_options = {"response_token_reserve": 1} if reserve_output else {}
     if "include_window_evidence" in preview_parameters:
         preview_options["include_window_evidence"] = True
-    prepared = await preview(brief, provider_name=instance, model_name=seat.model,
-                             system_message=system, local_only=not reserve_output, enable_rag=False,
-                             **preview_options)
+    prepared_preview = partial(preview, brief, provider_name=instance, model_name=seat.model,
+                               system_message=system, local_only=not reserve_output, enable_rag=False,
+                               **preview_options)
+    rendered_window = None
+    fallback_window = None
+    try:
+        prepared = await prepared_preview()
+    except RequiredContextOverflow as exc:
+        selection = getattr(exc, "context_window_evidence", None)
+        probe = getattr(llm, "measure_rendered_chat_window", None)
+        if (not reserve_output or not callable(probe)
+                or "rendered_context_window" not in preview_parameters
+                or "rendered_context_window" not in generation_parameters
+                or selection is None or selection.source not in {
+                    "default_fallback", "configured_fallback", "model_card", "provider_cache",
+                }):
+            raise
+        required = [Message(role=Role.SYSTEM, content=system)] if system else []
+        required.append(Message(role=Role.USER, content=brief))
+        try:
+            rendered_window = await probe(
+                required, provider_name=instance, model_name=seat.model, response_format=response_format,
+                reasoning_effort=seat.effort, near_limit=True,
+            )
+        except ProviderError:
+            rendered_window = None
+        if rendered_window is None or rendered_window.measurement.context_window <= exc.limit:
+            raise
+        fallback_window = selection.to_record()
+        prepared = await prepared_preview(rendered_context_window=rendered_window)
     messages = [Message.model_validate(row) for row in prepared["prepared_messages"]]
     if ((system and not any(m.role == Role.SYSTEM and m.content == system for m in messages))
             or not any(m.role == Role.USER and m.content == brief for m in messages)):
@@ -484,7 +512,12 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     local_remaining = evidence["context_window"] - evidence["input_tokens"] - margin
     get_provider = getattr(llm, "get_provider", None)
     measure = getattr(get_provider(instance), "count_rendered_chat_tokens", None) if callable(get_provider) else None
-    if callable(measure):
+    exact = None
+    if rendered_window is not None:
+        if [(m.role, m.content) for m in messages] != [(m.role, m.content) for m in required]:
+            raise ContextLengthError(seat.model, message="Council preparation changed the measured tokenizer input.")
+        exact = rendered_window.measurement
+    elif callable(measure):
         params = inspect.signature(measure).parameters
         supports_format = "response_format" in params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
@@ -497,12 +530,14 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
                 exact = await measure(messages, seat.model, reasoning_effort=seat.effort, **options)
             except ProviderError:
                 exact = None
-            if exact is not None:
-                evidence = {"basis": "provider_tokenizer", "input_tokens": exact.input_tokens,
-                            "context_window": exact.context_window, "window_evidence": {
-                                "tokens": exact.context_window, "source": "provider_tokenizer",
-                                "discovery": (selection or {}).get("discovery", "not_requested"),
-                            }}
+    if exact is not None:
+        discovery = (fallback_window or selection or {}).get("discovery", "not_requested")
+        evidence = {"basis": "provider_tokenizer", "input_tokens": exact.input_tokens,
+                    "context_window": exact.context_window, "window_evidence": {
+                        "tokens": exact.context_window, "source": "provider_tokenizer", "discovery": discovery,
+                    }}
+        if fallback_window is not None:
+            evidence["fallback_window"] = fallback_window
     window = evidence["context_window"]
     input_tokens = evidence["input_tokens"]
     remaining = window - input_tokens - margin
@@ -520,7 +555,7 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
         evidence["response_token_reserve"] = generation["max_output_tokens"]
         if limiting is not evidence:
             evidence["packing_input"] = local_evidence | {"output_allowance": local_remaining}
-    return generation, evidence
+    return generation, evidence, rendered_window
 
 
 async def prepare_managed_council(llm, seats, facilitator, budget_limit, *, requested_limit=None):
@@ -990,6 +1025,7 @@ async def _ask(
 
                 output_options = {"openrouter_quote": OpenRouterTextQuote.from_record(seat.openrouter_quote)}
             else:
+                rendered_window = None
                 generation = _seat_generation(llm, seat, output_limit, generation_policy,
                                               guard.output_limit if guard is not None else None)
                 if (generation_policy or {}).get("fit_model_output") and not seat.pool:
@@ -999,7 +1035,7 @@ async def _ask(
                     from llmcore.exceptions import ContextLengthError, RequiredContextOverflow
 
                     try:
-                        generation, context = await _size_seat_generation(
+                        generation, context, rendered_window = await _size_seat_generation(
                             llm, seat, brief, system, generation, response_format=response_format,
                             reserve_output=guard is None and generation_policy.get("reserve_output_context", False),
                         )
@@ -1028,6 +1064,8 @@ async def _ask(
                 output_options = {_output_cap_parameter(llm, seat): generation["max_output_tokens"]}
                 if reserve := record.get("request_context", {}).get("response_token_reserve"):
                     output_options["response_token_reserve"] = reserve
+                    if rendered_window is not None:
+                        output_options["rendered_context_window"] = rendered_window
                 if generation["reasoning"] == "separate":
                     output_options["thinking_token_budget"] = generation["reasoning_tokens"]
                 if response_format is not None:
