@@ -134,9 +134,10 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         if not saved.opened.get("consultation") or memo.get("council_id") != identifier:
             raise ValueError("Invalid private Council consultation memo")
         contract = memo["consultation"]
+        packet = saved.opened.get("source_packet")
         report = {key: memo[key] for key in ("schema", "question", "status", "consultation")}
         report["rounds"] = [{"round": number, "seal_seq": sequence, "status": seal["decision"]["status"],
-                              "role_findings": bounded_findings(seal["decision"]["seats"], contract)}
+                              "role_findings": bounded_findings(seal["decision"]["seats"], contract, source_packet=packet)}
                              for number, (sequence, seal) in enumerate(seals, 1)]
         report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
         return {**report, "sha256": contract_digest(report)}
@@ -591,6 +592,9 @@ def format_council_memo(report: dict) -> str:
                 lines.extend(f"- **{field.capitalize()}** {_md(finding[field])}" for field in EXPLANATIONS)
                 if finding["brief_quote"]:
                     lines.append(f"- **From the brief** {_md(finding['brief_quote'])}")
+                if citation := finding.get("source_citation"):
+                    lines.append(f"- **Committed source** {_md(citation['path'])} at `{citation['commit']}` · "
+                                 f"UTF-8 bytes {citation['start']}–{citation['end']} (end excluded)")
         return "\n".join(lines) + "\n"
     options = {row["number"]: _md(row.get("label", f"Option {row['number']}")) for row in report["options"]}
     lines = ["# Council decision memo", "", f"**Outcome** {report['status']}"]

@@ -46,6 +46,7 @@ class CouncilConsultAdmission:
     finding_chars: int = 512
     mode: str = "decision"
     owner_memory: bool = False
+    source_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -61,6 +62,9 @@ class CouncilConsultAdmission:
             raise ValueError("Choose decision or consultation for the private Council mode.")
         if type(self.owner_memory) is not bool or (self.owner_memory and self.mode != "consultation"):
             raise ValueError("Owner persona memory needs an exploratory private consultation.")
+        if self.source_sha256 is not None and (self.mode != "consultation" or not isinstance(self.source_sha256, str)
+                                               or not _DIGEST.fullmatch(self.source_sha256)):
+            raise ValueError("Committed sources need a valid private consultation grant.")
         for value, minimum in (
             (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
@@ -79,11 +83,13 @@ class CouncilConsultAdmission:
             fields.pop("mode")
         if not self.owner_memory:
             fields.pop("owner_memory")
+        if self.source_sha256 is None:
+            fields.pop("source_sha256")
         return fields
 
     def consultation(self, labels: tuple[str, ...]) -> dict | None:
         if self.mode == "consultation":
-            return consultation_contract(labels, self.finding_chars, self.max_findings)
+            return consultation_contract(labels, self.finding_chars, self.max_findings, self.source_sha256)
         return None
 
 
@@ -185,8 +191,15 @@ class LocalCouncilConsult:
             question, options = _parse_arguments(arguments, admission)
             if contract_digest({"question": question, "options": sorted(options)}) in self._requests:
                 raise ValueError("This consultation already used its admitted request.")
+            sources = {}
+            if admission.source_sha256:
+                packet = self._recorded_launch["source_packet"]
+                sources = {"source_commit": packet["commit"], "source_grants": {
+                    seat: [{key: packet["entries"][entry][key] for key in ("source", "start", "end")} for entry in entries]
+                    for seat, entries in packet["seats"].items() if entries
+                }}
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
-                    "roster": admission.roster_sha256,
+                    "roster": admission.roster_sha256, **sources,
                     **({"findings_audience": "owner"} if admission.owner_memory else {})}
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
@@ -204,7 +217,7 @@ class LocalCouncilConsult:
                 "Consult the owner-selected Council privately for an advisory decision. "
                 "Provide a focused question with any essential evidence in its text and at least "
                 "two distinct options. Each consultation uses the admission's model budget."
-            ),
+            ) + (" The owner has supplied scoped committed excerpts the seats can cite." if admission.source_sha256 else ""),
             parameters={
                 "type": "object",
                 "additionalProperties": False,
@@ -235,6 +248,8 @@ class LocalCouncilConsult:
                 raise LookupError("No live Council consultation is available for this session.")
             if self._in_flight:
                 raise RuntimeError("A Council consultation is already in progress.")
+            if admission.source_sha256 and effect is None:
+                raise ValueError("A source-backed consultation requires a recorded parent turn.")
             if effect is not None and (not self._recorded_consult or effect["activation"] != self.activation_id):
                 raise ValueError("The private Council invocation differs from its admitted activation.")
             question, options = _parse_arguments(arguments, admission)
@@ -294,7 +309,7 @@ def _parse_arguments(arguments: dict, admission: CouncilConsultAdmission) -> tup
     return question, options
 
 
-def _consultation_result(report: dict, options: tuple[str, ...], admission: CouncilConsultAdmission) -> dict:
+def _consultation_result(report: dict, options: tuple[str, ...], admission: CouncilConsultAdmission, *, source_packet=None) -> dict:
     council_id = report.get("council_id") if isinstance(report, dict) else None
     if not isinstance(council_id, str) or not _COUNCIL_ID.fullmatch(council_id):
         raise ValueError("Council service did not return a recorded consultation ID.")
@@ -308,13 +323,15 @@ def _consultation_result(report: dict, options: tuple[str, ...], admission: Coun
             if not isinstance(seat, dict) or not isinstance(seat.get("seat"), str) or not isinstance(seat.get("status"), str):
                 raise ValueError("Council service did not return attributed seat outcomes")
             if seat["status"] == "consulted":
-                validate_findings(seat.get("findings"), contract, report["question"])
+                grants = source_packet["seats"][seat["seat"]] if source_packet else ()
+                entries = {key: source_packet["entries"][key] for key in grants}
+                validate_findings(seat.get("findings"), contract, report["question"], entries)
         status = ("ended" if report.get("status") == "ended" and report.get("ended_by_pause") and not seats
                   else consultation_round(report["question"], contract, seats)["status"])
         if report.get("status") != status:
             raise ValueError("Council consultation status differs from its findings")
         return {"council_id": council_id, "mode": admission.mode, "status": status,
-                "deliverables": list(options), "role_findings": bounded_findings(seats, contract),
+                "deliverables": list(options), "role_findings": bounded_findings(seats, contract, source_packet=source_packet),
                 "seat_outcomes": [{"seat": redact_known_secrets(row["seat"]), "status": row["status"]} for row in seats]}
     recommendation = report.get("recommendation")
     votes = report.get("votes")

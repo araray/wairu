@@ -24,7 +24,8 @@ async def resume_unopened_council(session, pending, **trace_options):
     return await consult_options(
         **_consultation_options(session, pending.question, pending.options, pending.admission.budget_id,
                                 preset, seat_seconds, members, consultation=pending.admission.consultation(pending.options)),
-        expected_roster=pending.admission.roster_sha256, private_call=pending.call, **generation, **trace_options,
+        expected_roster=pending.admission.roster_sha256, private_call=pending.call,
+        private_source_packet=pending.launch.get("source_packet"), **generation, **trace_options,
     )
 
 
@@ -47,10 +48,27 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             if session._tool_dispatcher is not None:
                 session._tool_dispatcher.remove_source(prior)
         return "Private Council tool disabled."
-    flags = arguments[4:]
-    if (len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget"
-            or set(flags) - {"--automatic", "--consultation"} or len(flags) != len(set(flags))):
-        raise ValueError("Use /council tool on PRESET --budget ID [--automatic] [--consultation], or /council tool off.")
+    usage = (
+        "Use /council tool on PRESET --budget ID [--automatic] [--consultation] "
+        "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF], or /council tool off."
+    )
+    if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
+        raise ValueError(usage)
+    flags, citations, source_ref = set(), [], None
+    remaining = iter(arguments[4:])
+    for option in remaining:
+        if option in {"--automatic", "--consultation"} and option not in flags:
+            flags.add(option)
+        elif option == "--cite" or (option == "--source-ref" and source_ref is None):
+            value = next(remaining, "")
+            if not value or value.startswith("--"):
+                raise ValueError(usage)
+            if option == "--cite":
+                citations.append(value)
+            else:
+                source_ref = value
+        else:
+            raise ValueError(usage)
 
     from wairu.cli.commands.council import consult_options
     from wairu.sessions.council import council_generation_policy
@@ -58,6 +76,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
     from wairu.sessions.private_council import (
         PrivateCouncilCall,
+        freeze_private_council_sources,
         private_council_limits,
         private_council_source,
     )
@@ -79,19 +98,26 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     coordination = session._wairu_config_section("coordination")
     if "--consultation" in flags:
         coordination = {**coordination, "council_tool_mode": "consultation"}
+    if citations:
+        coordination = {**coordination, "council_tool_citations": citations}
+    if source_ref is not None:
+        coordination = {**coordination, "council_tool_source_ref": source_ref}
+        if not coordination.get("council_tool_citations"):
+            raise ValueError("Choose source ranges with --cite before choosing a source ref.")
     limits = private_council_limits(coordination, snapshot)
     max_calls = limits["council_tool_calls"]
     ttl = limits["council_tool_ttl_seconds"]
     seat_seconds = limits["council_tool_seat_seconds"]
     members = [*preset.seats, *([preset.facilitator] if preset.facilitator else [])]
     selector = f"{preset.name}@{snapshot['sha256']}"
+    packet = await freeze_private_council_sources(limits, preset.seats, session.config_path)
 
     def run_options(question, options, consultation=None):
-        return _consultation_options(session, question, options, budget, selector, seat_seconds, members,
-                                     consultation=consultation)
+        return {**_consultation_options(session, question, options, budget, selector, seat_seconds, members,
+                                       consultation=consultation), "private_source_packet": packet}
 
     preview_contract = (consultation_contract(("review scope",), limits["council_tool_finding_chars"],
-                                              limits["council_tool_max_findings"])
+                                              limits["council_tool_max_findings"], packet["sha256"] if packet else None)
                         if limits["council_tool_mode"] == "consultation" else None)
     preview = await consult_options(
         **run_options("Inspect the private Council admission.", ("proceed", "reconsider"), preview_contract), preview_only=True,
@@ -108,7 +134,9 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             **({"private_call": PrivateCouncilCall(effect, authorize)} if effect is not None else {}),
         )
 
-    source = private_council_source(source_session, budget, snapshot, roster, limits, consult, generation, automatic=automatic)
+    source = private_council_source(
+        source_session, budget, snapshot, roster, limits, consult, generation, automatic=automatic, source_packet=packet,
+    )
     if prior is not None:
         prior.revoke()
         dispatcher.remove_source(prior)
@@ -118,4 +146,5 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     return (f"Private Council tool enabled · {preset.name} · {source.admission.mode} · "
             f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
             f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off."
-            + (" Findings stay in the owner's Council report." if source.admission.owner_memory else ""))
+            + (" Findings stay in the owner's Council report." if source.admission.owner_memory else "")
+            + (f" Committed sources pinned at {packet['commit'][:12]}." if packet else ""))

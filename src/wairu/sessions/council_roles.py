@@ -27,11 +27,13 @@ RATIONALE_LINE_CITATION_INSTRUCTIONS = (
 
 
 def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None,
-                 require_citations: bool = False, line_citations: bool = False, consultation: bool = False) -> str:
+                 require_citations: bool = False, line_citations: bool = False, consultation: bool = False,
+                 sourced_consultation: bool = False) -> str:
     if consultation:
-        from wairu.sessions.council_consultation import CONSULTATION_SPELL
+        from wairu.sessions.council_consultation import CONSULTATION_SPELL, SOURCE_FINDING_INSTRUCTIONS
 
-        return runtime.render_system(CONSULTATION_SPELL)
+        system = runtime.render_system(CONSULTATION_SPELL)
+        return system + "\n\n" + SOURCE_FINDING_INSTRUCTIONS if sourced_consultation else system
     base = runtime.render_system(BASE_SPELL)
     if knowledge == "latest":
         base += "\n\n" + runtime.render_system("wairu/council/earlier_ballots")

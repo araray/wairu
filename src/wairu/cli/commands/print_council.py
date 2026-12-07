@@ -11,6 +11,7 @@ from wairu.sessions.council_presets import council_presets_for_profile, resolve_
 from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.private_council import (
     PrivateCouncilCall,
+    freeze_private_council_sources,
     private_council_limits,
     private_council_source,
     restore_private_launch,
@@ -29,6 +30,7 @@ async def prepare_print_council(llmcore, runtime, receipts, session_id, config, 
         raise ValueError(f"This profile allows up to {ceiling} council rounds")
     snapshot = preset.snapshot()
     limits = private_council_limits(coordination, snapshot)
+    packet = await freeze_private_council_sources(limits, preset.seats, config)
     generation = council_generation_policy(settings=settings)
     guarded = any(seat.pool_name for seat in preset.seats) or bool(preset.facilitator and preset.facilitator.pool_name)
     workspace = receipts.workspace if receipts else str(Path.cwd().resolve())
@@ -38,6 +40,7 @@ async def prepare_print_council(llmcore, runtime, receipts, session_id, config, 
         guarded_stream=guarded, workspace=workspace, journal=journal,
         order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum, generation_policy=generation,
         consultation=limits["council_tool_mode"] == "consultation",
+        sourced_consultation=bool(packet),
         seat_memory=preset.seat_memory,
     )
 
@@ -54,10 +57,10 @@ async def prepare_print_council(llmcore, runtime, receipts, session_id, config, 
                 preset.rounds, None, writer, budget_id=grant.budget_id, facilitator=preset.facilitator,
                 preset=snapshot, expected_roster=grant.roster_sha256, role_selectors=preset.roles,
                 guarded_stream=guarded, order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum,
-                private_call=PrivateCouncilCall(effect, authorize), consultation=consultation, **generation,
+                private_call=PrivateCouncilCall(effect, authorize), consultation=consultation, source_packet=packet, **generation,
             )
 
-    return private_council_source(session_id, budget, snapshot, roster, limits, consult, generation)
+    return private_council_source(session_id, budget, snapshot, roster, limits, consult, generation, source_packet=packet)
 
 
 async def resume_unopened_print_council(writer, pending, config, grimoire, trace_file, **trace_options):
@@ -72,7 +75,7 @@ async def resume_unopened_print_council(writer, pending, config, grimoire, trace
         return await _drive(
             None, config, grimoire, list(preset.seats), writer, trace_file, **trace_options,
             question=pending.question, options=[] if consultation else list(pending.options), seat_seconds=seat_seconds,
-            rounds=preset.rounds, evidence=None, consultation=consultation,
+            rounds=preset.rounds, evidence=None, consultation=consultation, source_packet=pending.launch.get("source_packet"),
             budget_id=pending.admission.budget_id, facilitator=preset.facilitator, preset=pending.launch["preset"],
             expected_roster=pending.admission.roster_sha256, role_selectors=preset.roles, guarded_stream=guarded,
             order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum, private_call=pending.call, **generation,

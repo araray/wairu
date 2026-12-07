@@ -55,12 +55,14 @@ main()
 
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
-                                               ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory")])
+                                               ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory"),
+                                               ("effect.started", "sourced"), ("seat.returned", "sourced")])
 def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch, boundary, mode):
     memory = mode == "owner-memory"
     memory_withdrawn = boundary == "memory.withdraw"
     cut_at_seat_return = boundary in {"seat.returned", "memory.withdraw"}
     explore = mode != "decision"
+    sourced = mode == "sourced"
     if memory:
         pytest.importorskip("semantiscan.memory.persona")
     deliverables = ["Failure mode", "Verification"]
@@ -68,6 +70,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
     answer = "Both recorded roles discussed recovery." if explore else "Both recorded seats preferred SQLite."
     affected = "ORCHID-QUEUE"
     revised = "COBALT-QUEUE"
+    source_texts = ["Preserve original receipt bytes.", "Compare against a historical digest."]
 
     class Model:
         def __init__(self):
@@ -84,11 +87,15 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     assert report == {"council_id": report["council_id"], "mode": "consultation", "status": "owner_review"}
                     assert affected not in json.dumps(messages) and revised not in json.dumps(messages)
                 elif explore:
-                    assert report["mode"] == mode and report["status"] == "consulted"
+                    assert report["mode"] == "consultation" and report["status"] == "consulted"
                     assert report["deliverables"] == deliverables and "votes" not in report
                     findings = report["role_findings"]
                     assert {f["seat"] for f in findings} == {"analyst", "reviewer"}
                     assert all(f["brief_quote"] == "storage format" for f in findings)
+                    if sourced:
+                        assert {f["source_citation"]["path"] for f in findings} == {"recovery.txt"}
+                        assert {f["source_citation"]["commit"] for f in findings} == {commit}
+                        assert all(f["source_citation"]["quote_sha256"] for f in findings)
                 else:
                     assert report["votes"] == {"SQLite": 2, "JSON": 0}
                     assert set(report) == {"council_id", "recommendation", "votes", "role_findings"}
@@ -101,6 +108,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 content = messages[-1]["content"]
                 assert '"options"' not in content
                 statement = "Interrupted writes lose data."
+                citation = {}
                 if memory:
                     brief = json.loads(content)
                     analyst = any("Analyze durable storage." in row["content"] for row in messages if row["role"] == "system")
@@ -117,11 +125,23 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                         assert lesson["revision"] == (2 if second_round and not memory_withdrawn else 1)
                         statement = revised if second_round else affected
                         assert statement in lesson["text"]
+                elif sourced:
+                    index = (self.ballots - 1) % 2
+                    alias = ("analyst", "reviewer")[index]
+                    brief = json.loads(content)
+                    [entry] = brief["source_passages"]
+                    assert entry["lines"] == [{"line": 1, "text": source_texts[index]}]
+                    assert "Moved HEAD" not in content and source_texts[1 - index] not in content
+                    previous = brief.get("previous_findings", [])
+                    assert {row["seat"] for row in previous} == ({alias} if self.ballots > 2 else set())
+                    statement = source_texts[index]
+                    citation = {"source_citation": {"entry_id": entry["entry_id"], "line": 1}}
                 elif self.ballots > 2:
                     assert all(term in content for term in ('"previous_findings"', '"analyst"', '"reviewer"'))
                 return json.dumps({"findings": {name: {"finding": statement,
                                                        "uncertainty": "Disk guarantees vary.", "objection": "More dependencies.",
-                                                       "verification": "Test recovery.", "brief_quote": "storage format"}
+                                                       "verification": "Test recovery.", "brief_quote": "storage format",
+                                                       **citation}
                                                 for name in deliverables}})
             return json.dumps({"choice": "SQLite", "rationale": "Stable transactional writes.",
                                "strongest_objection": "More dependencies.", "verification": "Test recovery."})
@@ -129,6 +149,15 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
     model = Model()
     project = tmp_path / "project"
     project.mkdir()
+    if sourced:
+        source = project / "recovery.txt"
+        source.write_text("\n".join(source_texts) + "\n")
+        fixture.git(project, "init", "-qb", "main")
+        fixture.git(project, "config", "user.name", "Fixture")
+        fixture.git(project, "config", "user.email", "fixture@example.invalid")
+        fixture.git(project, "add", source.name)
+        fixture.git(project, "commit", "-qm", "record recovery invariants")
+        commit = fixture.git(project, "rev-parse", "HEAD").strip()
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
@@ -139,10 +168,12 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
             "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
         }))
+        sources = 'council_tool_citations=["analyst=recovery.txt:1-1","reviewer=recovery.txt:2-2"]\n' if sourced else ""
         with config.open("a") as profile:
             profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                           '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
                           f'[wairu.coordination]\ncouncil_tool_mode="{"consultation" if explore else "decision"}"\n'
+                          f'{sources}'
                           f'[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\norder="fixed"\n'
                           f'seats=["analyst=deepseek:{fixture.MODEL}","reviewer=deepseek:{fixture.MODEL}"]\n')
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -212,6 +243,10 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         approval_at = turn.approval_sequences[turn.call_key(0, call["id"])]
         prior = ledger.status(budget, attempts=True)["attempts"]
         assert len(prior) == model.ballots == (1 if boundary == "seat.returned" else 0)
+        if sourced:
+            source.write_text("Moved HEAD and replaced both source lines.\n")
+            fixture.git(project, "commit", "-qam", "replace recovery invariants")
+            assert turn.opened["private_council_scope"]["launch"]["source_packet"]["commit"] == commit
         if memory:
             with journal.transaction(write=True) as db:
                 owner_participant_memory(db, str(project), space).change(
@@ -239,6 +274,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             exported = invoke(cli, [*flags[:2], "council", "memo", child, "--format", "json"])
             assert exported["source"]["id"] == child
             assert [len(row["role_findings"]) for row in exported["rounds"]] == [2 if memory_withdrawn else 4, 4]
+            if sourced:
+                assert all(finding["source_citation"]["commit"] == commit
+                           for row in exported["rounds"] for finding in row["role_findings"])
             if memory:
                 assert (affected in json.dumps(exported["rounds"][0])) is not memory_withdrawn
                 assert revised in json.dumps(exported["rounds"][1])

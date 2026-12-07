@@ -5664,6 +5664,22 @@ question. The result identifies which seats returned valid findings. Subsequent
 rounds see the previous round's bounded, attributed findings. Use an
 independent or previous-round preset without a facilitator or quorum.
 
+To give private seats exact committed excerpts, use `--cite` once per range.
+Seat names must match the preset. An omitted `--source-ref` uses the
+profile's `council_tool_source_ref`, initially `HEAD`.
+
+```text
+/council tool on release --budget ID --consultation --cite analyst=tests/test_recovery.py:145-151 --cite verifier=tests/test_recovery.py:137-140 --source-ref HEAD
+```
+
+For headless Lite, configure the same ranges in
+`[wairu.coordination] council_tool_citations`. Set
+`council_tool_source_bytes` to change the packet allowance. Wairu pins the
+commit at admission and verifies the citations returned by each seat. A
+seat can receive a prior finding when it has access to all source passages
+granted to that finding's author. The private memo identifies the commit,
+file and verified UTF-8 byte range.
+
 `wairu council memo ID` exports the private findings by round. The existing
 admission limits control deliverable count, field size and how many findings
 reach the parent. `structured_ballots = true` under `[wairu.council]` requests

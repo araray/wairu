@@ -14,6 +14,7 @@ from wairu.plugins.council_consult import (
     _consultation_result,
     _parse_arguments,
 )
+from wairu.sessions.council_consultation import require_consultation_packet
 from wairu.sessions.journal import contract_digest
 
 
@@ -37,6 +38,15 @@ def private_council_limits(config, preset):
         raise ValueError("Consultation uses independent or previous-round findings with no facilitator or quorum")
     if preset.get("seat_memory") and mode != "consultation":
         raise ValueError("A preset with owner-taught memory requires private Council consultation mode.")
+    citations = limits["council_tool_citations"]
+    ref = limits["council_tool_source_ref"]
+    source_bytes = limits["council_tool_source_bytes"]
+    if (not isinstance(citations, list) or any(not isinstance(item, str) or not item.isprintable() for item in citations)
+            or not isinstance(ref, str) or not ref.strip() or not ref.isprintable()
+            or type(source_bytes) is not int or not 0 < source_bytes <= 65_536):
+        raise ValueError("Invalid private Council source configuration")
+    if citations and mode != "consultation":
+        raise ValueError("Private Council source ranges require consultation mode.")
     allowed = limits["council_tool_requests_per_call"]
     if preset["max_model_calls"] > allowed:
         raise ValueError(f"The selected Council can make up to {preset['max_model_calls']} requests. "
@@ -44,7 +54,26 @@ def private_council_limits(config, preset):
     return limits
 
 
-def private_council_source(session_id, budget, preset, roster, limits, consult, generation, *, automatic=False):
+async def freeze_private_council_sources(limits, seats, config):
+    from wairu.sessions.council_sources import freeze_sources, scan_evidence_in_thread
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    if not (citations := limits["council_tool_citations"]):
+        return None
+    packet = await scan_evidence_in_thread(
+        freeze_sources, citations, [seat.name for seat in seats], limits["council_tool_source_ref"], config_path=config,
+    )
+    serialized = json.dumps(packet, ensure_ascii=False)
+    if len(serialized.encode()) > limits["council_tool_source_bytes"]:
+        raise ValueError("The private Council source packet exceeds its configured byte allowance.")
+    if redact_known_secrets(serialized) != serialized or any(
+        redact_known_secrets(entry["text"]) != entry["text"] for entry in packet["entries"].values()
+    ):
+        raise ValueError("A selected private Council source contains a recognized credential.")
+    return packet
+
+
+def private_council_source(session_id, budget, preset, roster, limits, consult, generation, *, automatic=False, source_packet=None):
     admission = CouncilConsultAdmission(
         session_id=session_id, preset_sha256=preset["sha256"], roster_sha256=roster["sha256"], budget_id=budget,
         max_calls=limits["council_tool_calls"], expires_at=monotonic() + limits["council_tool_ttl_seconds"], automatic=automatic,
@@ -53,8 +82,11 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         finding_chars=limits["council_tool_finding_chars"],
         mode=limits["council_tool_mode"],
         owner_memory=bool(preset.get("seat_memory")),
+        source_sha256=source_packet["sha256"] if source_packet else None,
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
+    if source_packet is not None:
+        launch["source_packet"] = source_packet
     return LocalCouncilConsult(session_id=session_id, admission=admission, consult=consult,
                                recorded_consult=consult, recorded_launch=launch)
 
@@ -84,8 +116,15 @@ class PrivateCouncilCall:
             return {**body, "private_resumed_parent_at": self.resumed_parent_at}
         return body
 
-    def require_opening(self, db, writer, budget):
+    def require_opening(self, db, writer, budget, *, source_packet=None):
         self.require_current(db, writer.workspace)
+        row = db.execute(
+            "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='turn.opened'", (self.effect["turn"],),
+        ).fetchone()
+        scope = json.loads(row["body"]).get("private_council_scope") if row else None
+        if (scope is None or contract_digest(scope) != self.effect["scope"]
+                or (scope.get("launch") or {}).get("source_packet") != source_packet):
+            raise ValueError("The private Council source packet differs from its parent grant")
         if self.resumed_parent_at is not None:
             from wairu.sessions.council_usage import council_owner_prefix
             from wairu.sessions.spending import BudgetLedger
@@ -130,12 +169,19 @@ def admission_from_scope(scope):
         raise ValueError("Incomplete private Council scope")
     if "launch" in scope:
         launch = scope["launch"]
-        if (not isinstance(launch, dict) or set(launch) != {"preset", "seat_seconds", "generation_policy"}
+        if (not isinstance(launch, dict) or launch.keys() - {"source_packet"} != {"preset", "seat_seconds", "generation_policy"}
                 or type(launch["seat_seconds"]) is not int or launch["seat_seconds"] < 1
                 or not isinstance(launch["generation_policy"], dict) or not isinstance(launch["preset"], dict)
                 or launch["preset"].get("sha256") != admission.preset_sha256
                 or bool(launch["preset"].get("seat_memory")) != admission.owner_memory):
             raise ValueError("Invalid private Council launch settings")
+        packet = launch.get("source_packet")
+        if ("source_packet" in launch) != bool(admission.source_sha256):
+            raise ValueError("The private Council source packet differs from its admission")
+        if admission.source_sha256:
+            require_consultation_packet(packet, admission.source_sha256)
+    elif admission.source_sha256:
+        raise ValueError("The private Council source grant is missing its recorded packet")
     return admission
 
 
@@ -184,6 +230,7 @@ def _check_opening(turn, call, effect, opened):
     if (opened.get("private_council") != effect
             or opened.get("question") != question or opened.get("options") != ([] if consultation else list(options))
             or opened.get("consultation") != consultation
+            or opened.get("source_packet") != (turn.opened["private_council_scope"].get("launch") or {}).get("source_packet")
             or opened.get("budget_id") != admission.budget_id
             or bool((opened.get("preset") or {}).get("seat_memory")) != admission.owner_memory
             or (opened.get("preset") or {}).get("sha256") != admission.preset_sha256
@@ -310,4 +357,4 @@ def recorded_council_result(turn, step, call, effect):
         raise ValueError("The saved private Council memo has a different identity")
     if memo.get("private_delivery") != "authorized":
         return "withheld", None
-    return "delivered", _consultation_result(memo, options, admission)
+    return "delivered", _consultation_result(memo, options, admission, source_packet=opened.get("source_packet"))

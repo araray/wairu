@@ -982,7 +982,7 @@ async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
     decision_method=None, quorum=None, require_citations=False, generation_policy=None,
-    max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False, seat_memory=None,
+    max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False, sourced_consultation=False, seat_memory=None,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
@@ -1002,7 +1002,8 @@ async def preview_roster(
         )
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                          require_citations=require_citations,
-                         line_citations=(generation_policy or {}).get("line_citations", False), consultation=consultation)
+                         line_citations=(generation_policy or {}).get("line_citations", False), consultation=consultation,
+                         sourced_consultation=sourced_consultation)
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
     if seat_memory:
@@ -1127,6 +1128,7 @@ async def consult_options(
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
     consultation: dict | None = None,
+    private_source_packet: dict | None = None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1306,7 +1308,11 @@ async def consult_options(
         raise ValueError("--guarded-stream requires --budget")
     if pooled and not (budget and guarded_stream):
         raise ValueError("Council pools require --budget and --guarded-stream")
-    source_packet = None
+    source_packet = private_source_packet
+    if private_source_packet is not None and (
+        not consultation or file_passages or cite_index or cite_search or cite_receipt
+    ):
+        raise ValueError("The private Council uses its admitted source packet.")
     if file_passages or cite_index or cite_search or cite_receipt:
         try:
             source_packet = await scan_evidence_in_thread(
@@ -1406,6 +1412,7 @@ async def consult_options(
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                 quorum=quorum, require_citations=require_citations, generation_policy=generation_policy,
                 max_parallel=max_parallel, consultation=consultation is not None,
+                sourced_consultation=bool(consultation and source_packet),
                 seat_memory=selected.seat_memory if selected else None,
             )
             if policy and (result["sha256"] != expected_roster

@@ -6,8 +6,10 @@ from wairu.sessions.council import Seat, _seat_generation
 from wairu.sessions.council_consultation import (
     bounded_findings,
     consultation_contract,
+    parse_findings,
     validate_findings,
 )
+from wairu.sessions.council_sources import _file_entry, passage_type
 
 
 def finding(deliverable, brief_quote="an acknowledgment is missing"):
@@ -33,6 +35,23 @@ def test_bounded_findings_admit_one_from_each_seat_before_more_deliverables():
              {"seat": "reviewer", "status": "consulted", "findings": rows}]
     result = bounded_findings(seats, contract)
     assert [(row["seat"], row["deliverable"]) for row in result] == [("maintainer", "Cause"), ("reviewer", "Cause")]
+
+
+def test_consultation_rejects_ungranted_lines_and_changed_citations():
+    pytest.importorskip("semantiscan")
+    source = _file_entry(passage_type()("recover.txt", "a" * 40, 0, 11, "check\npass\n"))
+    entry = source["entry_id"]
+    contract = consultation_contract(["Check"], 128, 2, "a" * 64)
+    question = "What if an acknowledgment is missing?"
+    value = {key: text for key, text in finding("Check").items() if key != "deliverable"}
+    payload = {"findings": {"Check": {**value, "source_citation": {"entry_id": entry, "line": 2}}}}
+    [row] = parse_findings(payload, contract, question, {entry: source})
+    assert row["source_citation"]["start"] == 6
+    with pytest.raises(ValueError, match="unavailable source passage"):
+        parse_findings(payload, contract, question, {})
+    forged = {**row, "source_citation": {**row["source_citation"], "start": 0}}
+    with pytest.raises(ValueError, match="differs from the admitted source line"):
+        validate_findings([forged], contract, question, {entry: source})
 
 
 @pytest.mark.parametrize(("workspace_limit", "answer", "thinking"), [(None, 1500, 800), (1700, 1500, 200),

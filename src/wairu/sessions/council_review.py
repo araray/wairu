@@ -17,7 +17,7 @@ from wairu.sessions.council_blind import (
 )
 from wairu.sessions.council_catalog import VLLM_IDENTITY_POLICY
 from wairu.sessions.council_consultation import (
-    CONSULTATION_SCHEMA, consultation_round, valid_consultation, validate_findings,
+    CONSULTATION_SCHEMA, consultation_round, require_consultation_packet, valid_consultation, validate_findings,
 )
 from wairu.sessions.council_decision import (
     active_seats,
@@ -494,15 +494,28 @@ class CouncilReview:
         if (
             not valid_consultation(contract) or not isinstance(question, str) or opened.get("options") != []
             or not opened.get("private_council") or opened.get("pinned_facilitator") or self.knowledge == "latest"
-            or any(opened.get(key) for key in ("quorum", "source_packet", "citation_policy", "decision_method"))
+            or any(opened.get(key) for key in ("quorum", "citation_policy", "decision_method"))
         ):
             raise ValueError("Invalid recorded private Council consultation opening")
+        packet = opened.get("source_packet")
+        if "source_sha256" in contract:
+            require_consultation_packet(packet, contract["source_sha256"], (row["seat"] for row in opened["roster"]))
+        elif "source_packet" in opened:
+            raise ValueError("A source packet needs a recorded consultation grant")
         memory_policy = (opened.get("preset") or {}).get("seat_memory")
         private_seats = (memory_policy or {}).get("spaces", {})
         selections = {}
         rounds = []
+
+        def validate_record(row):
+            if row["status"] == "consulted":
+                entries = {key: packet["entries"][key] for key in packet["seats"][row["seat"]]} if packet else None
+                validate_findings(row.get("findings"), contract, question, entries)
+
         for event in self.events[1:]:
             kind, body = event["kind"], event["body"]
+            if kind == "seat.started" and packet and body.get("source_entries") != packet["seats"].get(body["seat"]):
+                raise ValueError("Recorded consultation request has different source grants")
             if kind == "seat.started" and body["seat"] in private_seats:
                 pins = body.get("memory_selection")
                 if not isinstance(pins, list) or len(pins) > memory_policy["top_k"]:
@@ -517,10 +530,11 @@ class CouncilReview:
                             or admitted not in ([], chosen)
                             or (row["status"] == "consulted" and admitted != chosen)):
                         raise ValueError("Council finding differs from its private memory admission")
-                if row["status"] == "consulted":
-                    validate_findings(row.get("findings"), contract, question)
+                validate_record(row)
             elif kind == "round.sealed":
                 decision = body["decision"]
+                for row in decision["seats"]:
+                    validate_record(row)
                 expected = consultation_round(question, contract, decision["seats"])
                 if any(decision.get(key) != value for key, value in expected.items()):
                     raise ValueError("Sealed Council consultation differs from its admitted brief")

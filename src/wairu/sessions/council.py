@@ -1115,14 +1115,17 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
     }
 
 
-def _record_findings(record: dict, consultation: dict, question: str) -> dict:
+def _record_findings(record: dict, consultation: dict, question: str, entries=None) -> dict:
     from wairu.sessions.council_consultation import EXPLANATIONS, parse_findings
     from wairu.sessions.session_redaction import redact_known_secrets
 
     if record["status"] != "returned":
         return record
     try:
-        findings = parse_findings(_read_object(record["response"]), consultation, question)
+        findings = parse_findings(_read_object(record["response"]), consultation, question, entries)
+    except CitationRejection as exc:
+        return {**record, "status": "invalid_findings", "completion_issue": "invalid_finding_citation",
+                "citation_rejection": {"reason": exc.reason, "citation": exc.number}}
     except (TypeError, ValueError, RecursionError):
         issue = _completion_issue(record) or {"completion_issue": "invalid_findings_format"}
         return {**record, "status": "invalid_findings", **issue}
@@ -1312,7 +1315,8 @@ async def deliberate(
     capacity_owner: JournalWriter | None = None,
 ) -> dict:
     from wairu.sessions.council_consultation import (
-        bounded_findings, consultation_round, findings_response_format, valid_consultation,
+        bounded_findings, consultation_round, findings_response_format,
+        require_consultation_packet, valid_consultation,
     )
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -1324,11 +1328,16 @@ async def deliberate(
         raise ValueError("Council seat memory requires a budgeted, recorded private consultation.")
     if consultation is not None and (
         not valid_consultation(consultation) or private_call is None or writer is None or options
-        or facilitator or quorum or evidence or source_packet or evidence_requests or poll or workflow_effect or finding_review
+        or facilitator or quorum or evidence or evidence_requests or poll or workflow_effect or finding_review
         or require_citations or decision_method or intent or source_refresh
         or (previous.knowledge if previous else knowledge) != "previous-round"
     ):
         raise ValueError("A consultation needs its recorded private brief and an independent or previous-round roster")
+    if consultation is not None:
+        if "source_sha256" in consultation:
+            require_consultation_packet(source_packet, consultation["source_sha256"], (seat.name for seat in seats))
+        elif source_packet is not None:
+            raise ValueError("Committed sources require a recorded consultation grant.")
     poll = previous.opened.get("poll") if previous else poll
     max_parallel = council_parallelism(
         previous.opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL) if previous else max_parallel,
@@ -1443,7 +1452,7 @@ async def deliberate(
                                                    else expected_roster is None)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
-    if line_citations and source_packet:
+    if source_packet and (line_citations or consultation):
         from wairu.sessions.council_sources import require_display_windows
 
         require_display_windows()
@@ -1474,7 +1483,7 @@ async def deliberate(
     else:
         system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                               require_citations=require_citations, line_citations=line_citations,
-                              consultation=consultation is not None)
+                              consultation=consultation is not None, sourced_consultation=bool(consultation and source_packet))
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
@@ -1520,11 +1529,15 @@ async def deliberate(
         else owner_review
     )
     material = {"question": question, **({"consultation": consultation} if consultation else {"options": options})}
+    previous_consultation_records = []
 
     def share_prior(records):
         if consultation:
             shareable = [record for record in records if record["seat"] not in seat_memories]
-            material["previous_findings"] = bounded_findings(shareable, consultation, redact=False)
+            if source_packet:
+                previous_consultation_records[:] = shareable
+            else:
+                material["previous_findings"] = bounded_findings(shareable, consultation, redact=False)
         else:
             material["previous_round"] = ballot_projection(records)
 
@@ -1883,7 +1896,7 @@ async def deliberate(
                         check_managed_charge(db, agenda, facilitator)
                 before_insert = check_seal
             if private_call and kind == "council.opened":
-                before_insert = partial(private_call.require_opening, writer=writer, budget=budget_id)
+                before_insert = partial(private_call.require_opening, writer=writer, budget=budget_id, source_packet=source_packet)
                 body = private_call.with_owner_resume({**body, "private_council": private_call.effect})
             elif private_call and kind in {"seat.started", "facilitator.started"}:
                 before_insert = partial(private_call.require_current, workspace=writer.workspace)
@@ -2186,7 +2199,7 @@ async def deliberate(
                 response_format = None
                 if (generation_policy or {}).get("structured_ballots"):
                     if consultation:
-                        response_format = findings_response_format(consultation)
+                        response_format = findings_response_format(consultation, admitted)
                     else:
                         line_entries = admitted if generation_policy.get("constrain_line_citations") else None
                         response_format = _ballot_response_format(
@@ -2217,7 +2230,7 @@ async def deliberate(
             if not recovered and catalog_policy == VLLM_IDENTITY_POLICY:
                 attach_vllm_identity(reply, seat, catalog_identities)
             if consultation:
-                record = {"seat": seat.name, **_record_findings(reply, consultation, question)}
+                record = {"seat": seat.name, **_record_findings(reply, consultation, question, admitted)}
             else:
                 record = {"seat": seat.name, **_vote(
                     reply, options, admitted, with_requests=evidence_requests,
@@ -2283,7 +2296,12 @@ async def deliberate(
                 scoped = {**scoped, "review_evidence": focused_views[seat.name]}
             if source_packet:
                 allowed = source_packet["seats"][seat.name]
-                scoped = scoped_material(scoped, source_packet, allowed, line_citations=line_citations)
+                scoped = scoped_material(scoped, source_packet, allowed, line_citations=line_citations or bool(consultation))
+                if consultation and previous_consultation_records:
+                    permitted = set(allowed)
+                    visible = [row for row in previous_consultation_records
+                               if permitted.issuperset(source_packet["seats"][row["seat"]])]
+                    scoped["previous_findings"] = bounded_findings(visible, consultation, redact=False)
                 if blind_origins:
                     links = finding_source_links(blind_origins, source_packet, (seat.name,), allowed)
                     if links:
