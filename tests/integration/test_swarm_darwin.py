@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,8 @@ async def cut(self, kind, key, **options):
     patch_effect = kind == "tool.result" and options["result"]["tool_name"] == "patch_file"
     patch_reply = kind == "attempt.settled" and any(call["name"] == "patch_file" for call in options["calls"])
     final_reply = kind == "attempt.settled" and options["text"].startswith("Final Answer:")
-    if self.worker.engine and {"effect": patch_effect, "model": patch_reply, "final": final_reply}[boundary]:
+    if self.worker.engine and {"effect": patch_effect, "model": patch_reply, "final": final_reply,
+                               "steered-model": patch_reply}[boundary]:
         assert options["result"]["success"] if patch_effect else options["worker_usage"]["completion_tokens"]
         while not any(event["kind"] == "member.result" and event["body"]["ordinal"] == 1
                       for event in self.journal.replay(self.workspace, "swarm", self.worker.batch)):
@@ -43,7 +45,8 @@ main()
 
 @pytest.mark.parametrize(
     ("boundary", "reflection"),
-    [("effect", "on_action"), ("model", "on_action"), ("effect", "on_failure"), ("final", "on_failure")],
+    [("effect", "on_action"), ("model", "on_action"), ("effect", "on_failure"), ("final", "on_failure"),
+     ("steered-model", "on_failure")],
 )
 def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path, boundary, reflection):
     from llmcore.api import LLMCore
@@ -63,6 +66,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     skip_successful_reflection = reflection == "on_failure"
     custom_guidance = skip_successful_reflection and boundary == "effect"
+    steer = boundary == "steered-model"
+    instruction = "Owner adjustment for the next phase. Verify the assigned file after the edit."
     patch_phase = 3 if skip_successful_reflection else 4
     verify_phase = 4 if skip_successful_reflection else 6
     final_phase = 5 if skip_successful_reflection else 8
@@ -73,6 +78,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             self.requests = []
             self.failures = []
             self.phases = 0
+            self.waiting = threading.Event()
+            self.proceed = threading.Event()
 
         def answer(self, wire):
             messages = wire["messages"]
@@ -83,6 +90,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 return "Lite review settled. GOAL_COMPLETE"
             assert "Update and verify assigned.txt" in text
             self.phases += 1
+            if steer:
+                assert text.count(instruction) == (1 if self.phases == patch_phase else 0)
             if self.phases == 1:
                 assert not tools
                 return "Plan:\n1. Read, patch, and verify the assignment.\nReasoning:\nPrivate fixture plan."
@@ -101,7 +110,14 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert byte_revision(b"state=done\n") in text
                 assert ('"whole_file":true' in text) is (self.phases == final_phase)
             if self.phases in (2, verify_phase):
-                return f"read-{self.phases}", "read_file_lines", {"path": "assigned.txt"}
+                answer = f"read-{self.phases}", "read_file_lines", {"path": "assigned.txt"}
+                if steer and self.phases == 2:
+                    def wait_for_owner():
+                        self.waiting.set()
+                        assert self.proceed.wait(40)
+                        return answer
+                    return wait_for_owner
+                return answer
             if self.phases == patch_phase:
                 assert "state=pending" in text
                 return "patch", "patch_file", {
@@ -147,10 +163,30 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             return None if cut else json.loads(stdout)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")["assignment"]
-        command("swarm", "run", "--task", "Inspect only the origin", "--task", "Update and verify assigned.txt",
-                "--worktree", f"2={assignment}", "--member-engine", "2=darwin", "--model", f"deepseek:{fixture.MODEL}",
-                "--require-edit", "2", cut=True)
-        assert (checkout / "assigned.txt").read_text() == ("state=pending\n" if boundary == "model" else "state=done\n")
+        launch = ("swarm", "run", "--task", "Inspect only the origin", "--task", "Update and verify assigned.txt",
+                  "--worktree", f"2={assignment}", "--member-engine", "2=darwin", "--model", f"deepseek:{fixture.MODEL}",
+                  "--require-edit", "2")
+        if steer:
+            from wairu.sessions.swarm_inbox import read_message, submit_message
+            from wairu.sessions.swarm_receipts import read_swarm
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(command, *launch, cut=True)
+                try:
+                    assert model.waiting.wait(35)
+                    [opened] = journal.streams(str(workspace), "swarm")
+                    active = read_swarm(journal, str(workspace), opened["id"])
+                    queued = submit_message(
+                        journal, str(workspace), active["session_id"], opened["id"], 2, 1, "owner-steer", instruction,
+                    )
+                finally:
+                    model.proceed.set()
+                pending.result(timeout=75)
+        else:
+            command(*launch, cut=True)
+        assert (checkout / "assigned.txt").read_text() == (
+            "state=pending\n" if boundary in ("model", "steered-model") else "state=done\n"
+        )
         assert model.phases == (final_phase if boundary == "final" else patch_phase)
         [batch] = command("swarm", "list")
         if skip_successful_reflection:
@@ -197,7 +233,18 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             0 if skip_successful_reflection else 3
         )
         recovered_phase = {"model": [phases[3]["sequence"]], "final": [phases[-1]["sequence"]]}
-        assert [event["original_attempt_sequence"] for event in resumed] == recovered_phase.get(boundary, [])
+        expected_recovered = [phases[patch_phase - 1]["sequence"]] if steer else recovered_phase.get(boundary, [])
+        assert [event["original_attempt_sequence"] for event in resumed] == expected_recovered
+        if steer:
+            delivery = read_message(journal, str(workspace), roster["session_id"], batch["id"], sequence=queued["sequence"])
+            assert delivery["delivery"] == {
+                "state": "delivered", "confirmed_generation": 1, "latest": {"generation": 1, "state": "delivered"},
+            }
+            [steered] = [event["body"] for event in events if event["kind"] == "attempt.started"
+                         and event["body"].get("guarded_input")]
+            assert steered["step"] == patch_phase - 1
+            assert steered["guarded_input"]["sequence"] == queued["sequence"]
+            assert phases[patch_phase - 1]["inbox_delivery"]["entries"][0]["state"] == "delivered"
         assert [event["darwin_edit_evidence"]["read_backs"] for event in phases if "darwin_edit_evidence" in event] == (
             [0, 1] if skip_successful_reflection else []
         )

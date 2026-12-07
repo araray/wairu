@@ -2972,6 +2972,14 @@ wairu swarm steer BATCH_ID 'Check the old schema.' --parent SESSION_ID --member 
 wairu swarm message BATCH_ID schema-check --parent SESSION_ID
 ```
 
+A managed Darwin writer with `phase_steering = true` in
+`[wairu.swarm_darwin]` accepts the same command. It receives the
+instruction at its next prepared model phase. The receipt is confirmed
+when that phase settles. If Wairu already saved the reply when the host
+stopped, resume can acknowledge it from the original phase. Inspect
+`engine_policy.phase_steering` in the roster and the phase's inbox
+delivery in `swarm timeline`.
+
 In `wairu swarm attach BATCH_ID`, Tab focuses the composer. Type
 `1 2 Check the old schema.` to address generation one, member two. The address
 stays in the draft as the graph refreshes. Enter submits it. The member detail

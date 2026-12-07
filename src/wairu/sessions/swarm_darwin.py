@@ -14,6 +14,7 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
+from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
 from wairu.sessions.swarm_read_redirect import (
     DIRECTIVE, NUMBERED_MATCHING, find_read_redirect, read_redirect_rejection, redirect_pages,
 )
@@ -22,6 +23,7 @@ from wairu.sessions.swarm_routes import MemberRoute, pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
 from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
 from wairu.sessions.turn_usage import valid_model_usage
+from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.usage import (
     UsageRoute,
     WorkerSpendStopped,
@@ -85,7 +87,7 @@ def _valid_revision_context(policy):
 
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
-        "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect",
+        "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -118,6 +120,7 @@ def read_darwin_binding(binding):
             or ("matching" in redirect and redirect["matching"] != NUMBERED_MATCHING)
         ))
         or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
+        or ("phase_steering" in binding and binding["phase_steering"] is not True)
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
     return binding
@@ -137,6 +140,9 @@ def admit_darwin_binding(client, config, runtime=None):
     describe = getattr(client, "describe_hosted_tool_engine", None)
     if not callable(describe) or not getattr(client, "supports_saved_buffered_tool_results", False):
         raise ValueError("Darwin workers require llmcore hosted replay and saved native responses")
+    phase_steering = config.get("phase_steering", True)
+    if type(phase_steering) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.phase_steering to true or false")
     reflection_mode = config.get("reflection_mode", "on_action")
     policy = {"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}
     for setting in ("require_final_answer", "compact_context", "finalize_on_tool_limit"):
@@ -209,6 +215,7 @@ def admit_darwin_binding(client, config, runtime=None):
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
+        **({"phase_steering": True} if phase_steering else {}),
         **evidence,
     })
 
@@ -402,6 +409,16 @@ def project_phase(receipts, kind, body, sequence=None):
     if kind == "attempt.started":
         completion = body.get("completion", {})
         rejected = receipts.steps.get(step - 1, {}).get("darwin_reply", {}).get("proposal_rejection")
+        input_binding = body.get("guarded_input")
+        prompt_digest = body.get("darwin_steered_prompt_sha256")
+        steering = binding.get("phase_steering") and receipts.worker.steering
+        if (
+            (steering and not receipts._valid_input(step, input_binding))
+            or (not steering and "guarded_input" in body)
+            or bool(input_binding) != ("darwin_steered_prompt_sha256" in body)
+            or (input_binding and (not isinstance(prompt_digest, str) or not re.fullmatch("[a-f0-9]{64}", prompt_digest)))
+        ):
+            raise ValueError("Invalid recorded Darwin steering input")
         if (
             "darwin_read_group" in body or receipts.inflight is not None or not all(
                 receipts.call_key(step - 1, proposal["id"]) in receipts.results
@@ -446,6 +463,8 @@ def project_phase(receipts, kind, body, sequence=None):
         if sequence is not None:
             receipts.inflight = step
             receipts.provider_attempt = {**body, "sequence": sequence}
+            if steering:
+                receipts._step_inputs[step] = input_binding
             receipts.blocked = None
         return
     phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
@@ -479,7 +498,7 @@ def project_phase(receipts, kind, body, sequence=None):
         or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
         or any(key in body for key in (
             "darwin_edit_evidence", "darwin_context", "darwin_revision_context", "darwin_tool_limit",
-            "darwin_redirect_context",
+            "darwin_redirect_context", "guarded_input", "darwin_steered_prompt_sha256",
         ))
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
@@ -540,6 +559,7 @@ def _proposal_rejection(status, issue, fallback, *, catalog=None, calls=()):
 async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
+    from llmcore.exceptions import LLMCoreError
     from llmcore.models import ToolCall
     from llmcore.sessions import SessionInputPin
 
@@ -584,6 +604,14 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     reply = await read_bound_saved_completion(client, completion, session)
     if reply is None:
         raise AdviceModelRefused("provider_outcome_unknown")
+    if attempt.get("guarded_input"):
+        try:
+            history = (await client.get_session(session)).messages
+        except LLMCoreError as exc:
+            raise AdviceModelRefused("history_unavailable") from exc
+        if (len(history) < 2 or history[-1].id != reply.assistant.id or history[-2].role != "user"
+                or contract_digest({"prompt": history[-2].content}) != attempt["darwin_steered_prompt_sha256"]):
+            raise AdviceModelRefused("worker_input_changed")
     dispatcher._verify_worker_reply(route, reply.usage)
     if reply.stream_finish_reason == "length" or getattr(reply.usage, "finish_reason", None) == "length":
         raise AdviceModelRefused("output_limit")
@@ -758,17 +786,32 @@ async def run_darwin_worker(dispatcher, receipts):
                 revision_context, receipts, step, request.operation, binding.get("revision_context"),
             )
             redirected = await asyncio.to_thread(_redirect_context, receipts, step)
-            phase_input = _phase_input(request, evidence, revisions, binding, redirected)
+            original = _phase_input(request, evidence, revisions, binding, redirected)
             repair_of = getattr(request, "repair_of", None)
-            await receipts.add(
-                "attempt.started", str(step), step=step, darwin_input=identity, completion=completion,
-                darwin_context=_phase_context(phase_input, request.tools),
-                **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
-                **({"darwin_edit_evidence": evidence} if evidence else {}),
-                **({"darwin_revision_context": revisions} if revisions else {}),
-                **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
-                **({"darwin_redirect_context": _redirect_record(redirected)} if redirected else {}),
-            )
+            while True:
+                phase_input = original
+                admission = {}
+                if binding.get("phase_steering") and worker.steering:
+                    prompt, system, inputs = original
+                    input_binding, prompt, guidance = await dispatcher._assemble_worker_input(receipts, step, prompt)
+                    admission["guarded_input"] = input_binding
+                    if input_binding:
+                        phase_input = prompt, "\n\n".join([system, *guidance]), inputs
+                        admission["darwin_steered_prompt_sha256"] = contract_digest({"prompt": prompt})
+                try:
+                    await receipts.add(
+                        "attempt.started", str(step), step=step, darwin_input=identity, completion=completion,
+                        darwin_context=_phase_context(phase_input, request.tools),
+                        **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
+                        **({"darwin_edit_evidence": evidence} if evidence else {}),
+                        **({"darwin_revision_context": revisions} if revisions else {}),
+                        **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
+                        **({"darwin_redirect_context": _redirect_record(redirected)} if redirected else {}),
+                        **admission,
+                    )
+                except (SteeringAdvanced, QueuedInstructionWithdrawn):
+                    continue
+                break
             attempt = receipts.provider_attempt
         try:
             reply, phase_usage = await _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers)
@@ -781,11 +824,16 @@ async def run_darwin_worker(dispatcher, receipts):
         step = len(receipts.steps)
         start = receipts.provider_attempt
         reject_field = {"proposal_rejection"} if getattr(phase, "proposal_rejection", None) is None else None
+
+        def confirm_input(db):
+            receipts._confirm_input(db, start, None)
+
         await receipts.add(
             "attempt.settled", str(step), step=step, darwin_input=phase_identity(phase),
             darwin_reply=phase.model_dump(mode="json", exclude=reject_field),
             attempt_sequence=start["sequence"],
             text=phase.text, calls=phase_calls(receipts, step, phase.tool_calls),
+            before_insert=confirm_input if start.get("guarded_input") else None,
             **({"darwin_repair_of": start["darwin_repair_of"]} if "darwin_repair_of" in start else {}),
             **({"darwin_provider_recovered": True} if recovered_phase else {}), **phase_usage,
         )

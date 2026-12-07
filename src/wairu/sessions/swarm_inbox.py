@@ -107,8 +107,9 @@ def _operator_target(db, journal, batch, member, generation, admission):
         "SELECT json_extract(body,'$.member_engines') FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'",
         (batch,),
     ).fetchone()
-    if opened and opened[0] is not None and json.loads(opened[0])[member - 1] is not None:
-        raise ValueError("Darwin workers use their pinned phase inputs. Stop or resume the worker from its saved phase.")
+    engine = json.loads(opened[0])[member - 1] if opened and opened[0] is not None else None
+    if engine is not None and engine.get("phase_steering") is not True:
+        raise ValueError("This Darwin assignment was opened with phase steering disabled.")
 
 
 def _store_operator_message(db, journal, batch, member, generation, message_id, text, admission, *, before_insert=None):
