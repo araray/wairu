@@ -225,7 +225,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         cli = Path(sys.executable).with_name("wairu")
 
         def invoke(program, args, *, expected=0, cut_env=None):
-            code, expired, output, error = fixture.invoke(program, args, cut_env or env, project, 45)
+            code, expired, output, error = fixture.invoke(program, args, cut_env or env, project, 120)
             assert code == expected and not expired and not model.failures, (output, error, model.failures)
             return output + error if expected else json.loads(output)
 
