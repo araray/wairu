@@ -1857,6 +1857,9 @@ class LocalSwarm:
                             if not getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False):
                                 raise ValueError("Checked Darwin writers require llmcore portable session imports")
                             engine = {**engine, "draft_check_feedback": DRAFT_CHECK_FEEDBACK}
+                        engine = {key: value for key, value in engine.items() if key != "apply_edit_tool_reserve"}
+                        if "edit_tool_reserve" in engine and ordinal in required_edits:
+                            engine["apply_edit_tool_reserve"] = True
                         engines[ordinal - 1] = engine
                 pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None

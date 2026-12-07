@@ -401,6 +401,7 @@ warn_usd = 0.0
 phase_steering = true  # Deliver an owner instruction at the next recorded phase.
 follow_history_bytes = 16384  # Cap the evidence presented to a continued Darwin worker.
 show_tool_budget = true  # Include the remaining allowances in each native tool decision.
+reserve_edit_tool_positions = 1  # Protect native calls for a required edit. Zero disables the reserve.
 max_iterations = 6
 max_model_attempts = 14
 max_tool_attempts = 6

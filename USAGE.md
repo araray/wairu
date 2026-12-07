@@ -2980,6 +2980,12 @@ stopped, resume can acknowledge it from the original phase. Inspect
 `engine_policy.phase_steering` in the roster and the phase's inbox
 delivery in `swarm timeline`.
 
+When the assignment requires an edit, `reserve_edit_tool_positions`
+in `[wairu.swarm_darwin]` keeps a tool position available for the first
+successful write. A decision that proposes too many inspections returns
+the remaining inspection allowance before running any of the calls.
+Set the reserve to `0` to disable it.
+
 In `wairu swarm attach BATCH_ID`, Tab focuses the composer. Type
 `1 2 Check the old schema.` to address generation one, member two. The address
 stays in the draft as the graph refreshes. Enter submits it. The member detail

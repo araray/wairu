@@ -301,6 +301,73 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert model.follow_phases == 4 and not model.failures
 
 
+def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path):
+    entry = Path(sys.executable).with_name("wairu")
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    (origin / "assigned.txt").write_text("pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+
+    class Writer:
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if phase == 1:
+                return "Plan:\n1. Read the assigned file.\n2. Update and verify it.\nReasoning:\nScoped change."
+            if phase == 2:
+                assert "positions available for inspections before the required edit: 2" in text
+                return [(f"unneeded-{i}", "glob", {"pattern": "*"}) for i in range(3)]
+            if phase == 3:
+                assert "before any call executed" in text
+                assert "Only 2 tool positions are available for inspections before the required edit" in text
+                return "read", "read_file_lines", {"path": "assigned.txt"}
+            if phase == 4:
+                assert "positions available for inspections before the required edit: 1" in text
+                return "write", "patch_file", {
+                    "path": "assigned.txt", "old_string": "pending", "new_string": "done",
+                    "expected_revision": byte_revision(b"pending\n"),
+                }
+            if phase == 5:
+                assert "positions available for inspections before the required edit" not in text
+                return "verify", "read_file_lines", {"path": "assigned.txt"}
+            assert phase == 6 and not wire.get("tools")
+            return "Final Answer: The verified file contains done. GOAL_COMPLETE"
+
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.lock = threading.Lock()
+
+    model = Writer()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as stream:
+            stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+            stream.write("\n[wairu.swarm_darwin]\nmax_tool_attempts=3\nreserve_edit_tool_positions=1\n")
+
+        def command(*args):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 75)
+            assert code == 0 and not expired, (out + err).decode(errors="replace")
+            return json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")
+        report = command("swarm", "run", "--task", "Update assigned.txt", "--worktree", f"1={assignment['assignment']}",
+                         "--member-engine", "1=darwin", "--model", f"deepseek:{fixture.MODEL}", "--require-edit", "1")
+        assert report["state"] == "completed", report
+        assert report["members"][0]["result"]["worktree_writes"] == 1
+        timeline = command("swarm", "timeline", report["batch_id"], "--member", "1")
+
+    assert (checkout / "assigned.txt").read_text() == "done\n"
+    assert len(model.requests) == 6 and not model.failures
+    events = timeline["worker_events"]
+    assert [event["tool"] for event in events if event["kind"] == "tool.result"] == ["read_file_lines", "patch_file", "read_file_lines"]
+    [rejected] = [event for event in events if event.get("darwin_proposal_rejection")]
+    assert rejected["darwin_proposal_rejection"]["status"] == "tool_attempt_limit"
+    assert rejected["proposed_tools"] == 0
+
+
 _CUT_DRAFT_WRITER = """
 import os
 import signal

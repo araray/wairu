@@ -20,7 +20,7 @@ from wairu.sessions.swarm_read_redirect import (
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route
-from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
 from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.turn_steering import SteeringAdvanced
@@ -46,6 +46,7 @@ _DESCRIPTOR_OPTIONS = (
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
+_WRITE_TOOLS = WORKTREE_EDITS | {PATCH_FILES}
 _EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
 _REVISION_CONTEXT_SPELL = "wairu/subagents/revision_context"
 _READ_REDIRECT_SPELL = "wairu/subagents/read_redirect"
@@ -89,7 +90,7 @@ def _valid_revision_context(policy):
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
-        "follow_history", "tool_budget_guidance",
+        "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -125,6 +126,13 @@ def read_darwin_binding(binding):
         or ("phase_steering" in binding and binding["phase_steering"] is not True)
         or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
         or ("tool_budget_guidance" in binding and not _valid_guidance(binding["tool_budget_guidance"]))
+        or ("edit_tool_reserve" in binding and (
+            not repairs or type(binding["edit_tool_reserve"]) is not int
+            or not 0 < binding["edit_tool_reserve"] < binding["max_tool_attempts"]
+        ))
+        or ("apply_edit_tool_reserve" in binding and (
+            binding["apply_edit_tool_reserve"] is not True or "edit_tool_reserve" not in binding
+        ))
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
     return binding
@@ -189,6 +197,10 @@ def admit_darwin_binding(client, config, runtime=None):
         raise ValueError("Set wairu.swarm_darwin.max_proposal_repairs to a nonnegative integer")
     if repairs:
         policy["max_proposal_repairs"] = repairs
+    edit_reserve = config.get("reserve_edit_tool_positions", 0)
+    if type(edit_reserve) is not int or edit_reserve < 0:
+        raise ValueError("Set wairu.swarm_darwin.reserve_edit_tool_positions to a nonnegative integer")
+    tool_attempts = config.get("max_tool_attempts")
     history_limits = config.get("history_limits", {})
     if not _valid_history_limits(history_limits):
         raise ValueError("Set wairu.swarm_darwin.history_limits fields to positive integers")
@@ -241,6 +253,8 @@ def admit_darwin_binding(client, config, runtime=None):
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({"phase_steering": True} if phase_steering else {}),
+        **({"edit_tool_reserve": min(edit_reserve, tool_attempts - 1)}
+           if repairs and edit_reserve and type(tool_attempts) is int and tool_attempts > 1 else {}),
         **evidence,
     })
 
@@ -269,6 +283,10 @@ def validate_member_engines(opened, worktrees, routes):
             raise ValueError("Darwin follow-up history differs from the admitted source")
         if "draft_check_feedback" in engine and not admitted_draft_check(opened, ordinal):
             raise ValueError("Darwin draft feedback needs an admitted writer check")
+        if bool(engine.get("apply_edit_tool_reserve")) != (
+            "edit_tool_reserve" in engine and ordinal in required_edit_members(opened)
+        ):
+            raise ValueError("The Darwin edit reserve requires an admitted required-edit assignment")
 
 
 def phase_identity(request):
@@ -282,14 +300,14 @@ def phase_identity(request):
 def _tool_limit_finalization(receipts, binding, operation):
     return (
         operation == "cognitive.finalize" and binding["descriptor"].get("finalize_on_tool_limit") is True
-        and sum(len(row["calls"]) for row in receipts.steps.values()) == binding["max_tool_attempts"]
+        and _remaining_tool_positions(receipts, binding) == 0
     )
 
 
 def _decision_budget(receipts, binding, operation):
     if operation != "cognitive.think" or "tool_budget_guidance" not in binding:
         return None
-    positions = binding["max_tool_attempts"] - sum(len(row["calls"]) for row in receipts.steps.values())
+    positions = _remaining_tool_positions(receipts, binding)
     return {"tool_positions": positions, "later_model_requests": binding["max_model_attempts"] - len(receipts.steps) - 1}
 
 
@@ -298,7 +316,24 @@ def valid_darwin_budget(budget):
             and all(type(value) is int and value >= 0 for value in budget.values()))
 
 
-def _phase_input(request, evidence, revisions, binding, redirected, budget):
+def _remaining_tool_positions(receipts, binding):
+    return binding["max_tool_attempts"] - sum(len(row["calls"]) for row in receipts.steps.values())
+
+
+def _unreserved_tool_positions(receipts, binding):
+    if not binding.get("apply_edit_tool_reserve") or any(
+        row["executed"] and (name := row["result"]["tool_name"]) in _WRITE_TOOLS and tool_outcome_ok(name, row["result"])
+        for row in receipts.results.values()
+    ):
+        return None
+    return max(0, _remaining_tool_positions(receipts, binding) - binding["edit_tool_reserve"])
+
+
+def _exceeds_unreserved(calls, allowance):
+    return allowance is not None and sum(call["name"] not in _WRITE_TOOLS for call in calls) > allowance
+
+
+def _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
         from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
@@ -318,6 +353,8 @@ def _phase_input(request, evidence, revisions, binding, redirected, budget):
             f"Model requests remaining after this one: {budget['later_model_requests']}.\n"
             + binding["tool_budget_guidance"]["text"]
         )
+    if unreserved is not None:
+        prompt += f"\n\nTool positions available for inspections before the required edit: {unreserved}."
     system = "\n\n".join(message.content for message in messages if message.role == "system")
     if guidance := binding.get("follow_history", {}).get("guidance"):
         system = "\n\n".join((system, guidance["text"]))
@@ -560,6 +597,7 @@ def project_phase(receipts, kind, body, sequence=None):
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
         or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
+        or _exceeds_unreserved(proposals, _unreserved_tool_positions(receipts, binding))
         or len({call.id for call in phase.tool_calls}) != len(proposals)
         or (proposals and (phase.operation != "cognitive.think" or any(call["name"] not in _TOOLS for call in proposals)))
         or (proposals and sum(len(row["calls"]) for row in receipts.steps.values()) + len(proposals)
@@ -736,6 +774,15 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             raise AdviceModelRefused("unadmitted_tool_call")
         fields["darwin_read_group"] = calls
         calls = [combined]
+    unreserved = _unreserved_tool_positions(receipts, receipts.worker.engine)
+    if _exceeds_unreserved(calls, unreserved):
+        rejection, issue = _proposal_rejection(
+            "tool_attempt_limit", None,
+            f"Only {unreserved} tool positions are available for inspections before the required edit. "
+            "Use the settled evidence to propose the next edit or select a smaller inspection.",
+        )
+        fields.pop("darwin_read_group", None)
+        calls = []
     if issue is not None:
         fields["darwin_proposal_issue"] = issue
     return HostedToolModelReply(
@@ -848,7 +895,8 @@ async def run_darwin_worker(dispatcher, receipts):
                 revision_context, receipts, step, request.operation, binding.get("revision_context"),
             )
             redirected = await asyncio.to_thread(_redirect_context, receipts, step)
-            original = _phase_input(request, evidence, revisions, binding, redirected, budget)
+            unreserved = _unreserved_tool_positions(receipts, binding) if request.tools else None
+            original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved)
             repair_of = getattr(request, "repair_of", None)
             while True:
                 phase_input = original

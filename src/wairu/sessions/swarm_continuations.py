@@ -197,7 +197,7 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
             raise JournalConflict("Continue this writer through its original goal runner")
         if engines and (binding := engines[position - 1]) is not None:
             original = member_engine(manifest, member)
-            replaceable = {"follow_history", "draft_check_feedback"}
+            replaceable = {"follow_history", "draft_check_feedback", "apply_edit_tool_reserve"}
             if not original or (
                 {key: value for key, value in original.items() if key not in replaceable}
                 != {key: value for key, value in binding.items() if key not in replaceable}
