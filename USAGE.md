@@ -9706,6 +9706,12 @@ selects the coder for the second worker. For a typed launch, pair
 `--member-role 2=wairu/subagents/roles/worktree-coder` with
 `--worktree 2=ASSIGNMENT_ID`.
 
+Choose `--member-engine 2=darwin` to run that managed writer through the
+Darwin engine. Its saved report and native tool results become a reviewable
+worker transcript. Preview the exact checkout with `wairu swarm commit BATCH 2`.
+Add `--draft-check 2=CHECK` to require the assignment's named verifier before
+delivery. Use `--check-base` to include a check of the starting revision.
+
 Run `wairu swarm run --manifest reviews.json` or `/swarm launch --manifest
 reviews.json` in the owner terminal. Use `wairu swarm resume BATCH --generation
 N --member M` to recover the writer's original assignment. After it settles

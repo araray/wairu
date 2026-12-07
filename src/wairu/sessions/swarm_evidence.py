@@ -236,9 +236,11 @@ def verify_member_read_result(db, receipt, body):
     if not (result.get("ok") or cutoff or finding_report is not None):
         return
     opening = db.execute(
-        """SELECT json_extract(body,?) AS ranges, json_extract(body,?) AS finding_policy
+        """SELECT json_extract(body,?) AS ranges, json_extract(body,?) AS finding_policy,
+                  json_extract(body,?) AS engine
            FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'""",
-        (f"$.member_required_reads[{ordinal - 1}]", f"$.member_required_findings[{ordinal - 1}]", receipt.id),
+        (f"$.member_required_reads[{ordinal - 1}]", f"$.member_required_findings[{ordinal - 1}]",
+         f"$.member_engines[{ordinal - 1}]", receipt.id),
     ).fetchone()
     ranges = json.loads(opening["ranges"]) if opening and opening["ranges"] else []
     finding_policy = json.loads(opening["finding_policy"]) if opening and opening["finding_policy"] else None
@@ -263,7 +265,14 @@ def verify_member_read_result(db, receipt, body):
         (receipt.workspace, receipt.parent, turn),
     ).fetchone()
     closing = json.loads(closed["body"]) if closed else None
-    if result.get("session_id") != worker.session or not closing or closing.get("read_evidence") != evidence:
+    session_id = worker.session
+    if opening["engine"] and (transcript := result.get("transcript")):
+        from wairu.sessions.swarm_darwin_archive import darwin_transcript_id
+
+        session_id = darwin_transcript_id(worker.session)
+        if transcript.get("session_id") != session_id:
+            raise ValueError("The Darwin transcript differs from its recorded worker")
+    if result.get("session_id") != session_id or not closing or closing.get("read_evidence") != evidence:
         raise ValueError("The worker result differs from its sealed read evidence")
     if finding_report is not None or (finding_policy is not None and result.get("ok")):
         if (finding_policy is None or finding_report != closing.get("finding_evidence")

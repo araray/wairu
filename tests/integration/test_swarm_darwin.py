@@ -165,6 +165,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert writer["engine_policy"]["post_edit_evidence_paths"] == (8 if skip_successful_reflection else 0)
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
+        transcript = writer["result"]["transcript"]
+        assert transcript["messages"] == 8 and transcript["session_id"] == writer["result"]["session_id"]
+        assert writer["result"]["worktree_checkpoint"]["head"] == fixture.git(workspace, "rev-parse", "HEAD").strip()
         assert (workspace / "assigned.txt").read_text() == "state=pending\n"
         assert (checkout / "other.txt").read_bytes() == (workspace / "other.txt").read_bytes()
         events = [
@@ -191,6 +194,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert [event["darwin_edit_evidence"]["read_backs"] for event in phases if "darwin_edit_evidence" in event] == (
             [0, 1] if skip_successful_reflection else []
         )
+        preview = command("swarm", "commit", batch["id"], "2", "--json")
+        assert preview["state"] == "ready" and preview["sha256"]
         assert not model.failures
 
 

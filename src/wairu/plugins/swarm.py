@@ -2798,6 +2798,11 @@ class LocalSwarm:
         async def member_event(position, result):
             ordinal = ordinals[position - 1]
             draft_check = draft_checks.get(ordinal)
+            worker = recorded_workers[position - 1] if recorded_workers else None
+            darwin_archive = (
+                worker is not None and worker.engine is not None
+                and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
+            )
             stop_at = None
             if result is None and member_timeout_seconds is not None:
                 stop_at = member_deadlines.setdefault(ordinal, min(deadline, time.time() + member_timeout_seconds))
@@ -2812,22 +2817,30 @@ class LocalSwarm:
                 and ordinal not in memories
                 and not result.cancelled
                 and (result.last_service or {}).get("configured_instance")
+                and (not darwin_archive or result.error != "required_read_evidence_missing")
             ):
                 try:
-                    worker = recorded_workers[position - 1] if recorded_workers else None
-                    if worker and (worker.engine or {}).get("draft_check_feedback"):
+                    session_id = result.session_id
+                    if darwin_archive:
                         from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
 
-                        result.session_id = await publish_darwin_transcript(self.dispatcher._llmcore, worker, result)
-                    result.transcript = await self.plugin.review_transcript(result.to_dict(), output_pin=result.terminal_output_pin)
-                except (ValueError, OSError) as exc:
+                        session_id = await publish_darwin_transcript(self.dispatcher._llmcore, worker, result)
+                    result.transcript = await self.plugin.review_transcript(
+                        {**result.to_dict(), "session_id": session_id}, output_pin=result.terminal_output_pin,
+                    )
+                    result.session_id = session_id
+                except (ValueError, OSError, sqlite3.Error) as exc:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__
                     )
-            if (draft_check or require_edit) and result and result.ok and not result.transcript:
+            if result and result.ok and not result.transcript and (draft_check or require_edit or darwin_archive):
                 result.ok = False
-                result.error = ("The required edit has no settled worker transcript" if require_edit
-                                else "The checked writer has no settled transcript")
+                if darwin_archive:
+                    result.recovery_state = "worker_transcript_unavailable"
+                    result.error = "The Darwin writer could not publish its settled transcript"
+                else:
+                    result.error = ("The required edit has no settled worker transcript" if require_edit
+                                    else "The checked writer has no settled transcript")
             if (ordinal in continued_checks and sources and sources[position - 1] and result and result.transcript
                     and not result.worktree_writes and not result.recovery_state and not result.cancelled
                     and not result.timed_out):

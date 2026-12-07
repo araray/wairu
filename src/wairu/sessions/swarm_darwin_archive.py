@@ -14,6 +14,10 @@ _SCHEMA = "wairu.swarm.darwin-transcript.v1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
+def darwin_transcript_id(source_session: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"{_SCHEMA}:{source_session}"))
+
+
 def _public_rows(worker, iterations):
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
@@ -42,8 +46,9 @@ def _public_rows(worker, iterations):
                     call_id = call["id"]
                     key = turn.call_key(step, call_id)
                     saved = turn.results[key]["result"]
-                    if check := draft_check_at(db, worker.workspace, turn.id, step, call_id,
-                                               worker.draft_check, output=True):
+                    if worker.draft_check and (check := draft_check_at(
+                        db, worker.workspace, turn.id, step, call_id, worker.draft_check, output=True,
+                    )):
                         saved = {**saved, "result": {**saved["result"], "draft_check": draft_feedback(check)}}
                     wire_call = {"id": call_id, "type": "function", "function": {
                         "name": call["name"], "arguments": json.dumps(call["arguments"], sort_keys=True),
@@ -77,7 +82,7 @@ async def publish_darwin_transcript(client, worker, result):
     rows, turns = await asyncio.to_thread(_public_rows, worker, result.iterations)
     if not rows:
         raise ValueError("Darwin transcript has no settled turns")
-    ident = str(uuid5(NAMESPACE_URL, f"{_SCHEMA}:{worker.session}"))
+    ident = darwin_transcript_id(worker.session)
     metadata = {"schema": _SCHEMA, "source": worker.session, "turns": turns, "sha256": contract_digest({"rows": rows})}
     try:
         try:
