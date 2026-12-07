@@ -50,6 +50,10 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
 
         def answer(self, body):
             query = body["messages"][-1]["content"]
+            if "Continue without the selected advice." in query:
+                assert all('"discussion_sources"' not in (message.get("content") or "") for message in body["messages"])
+                assert all(pinned_text.strip() not in (message.get("content") or "") for message in body["messages"])
+                return "Continuing with the ordinary conversation."
             if "Compare the second-round advice." in query:
                 assert all(f"Refined {alias}" in query for alias in replies)
                 assert query.count(pinned_text.strip()) == 1
@@ -132,10 +136,11 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             [(b"Enter sends", invites[0]), (b"Invited @maintainer", invites[1]),
              (b"Invited @verifier", f"/participants discuss @maintainer,@verifier 2 --cite 'storage contract.txt:2-2' -- {question}\r".encode()),
              (b"4/4 settled replies", use_replies),
-             (b"Keep the old reader and verify one recovered exchange.", b"/quit --after-turn\r")],
+             (b"Keep the old reader and verify one recovered exchange.", b"Continue without the selected advice.\r"),
+             (b"Continuing with the ordinary conversation.", b"/quit --after-turn\r")],
             cwd=workspace, dimensions=(39, 132), line_input=False,
         )
-        assert not model.failures and len(model.requests) == 5
+        assert not model.failures and len(model.requests) == 6
         assert [c["round"] for c in model.discussion] == [1, 1, 2, 2]
         assert {c["speaker"] for c in model.discussion[:2]} == {c["speaker"] for c in model.discussion[2:]} == replies.keys()
         assert model.discussion[2]["previous_round"] == model.discussion[3]["previous_round"]
@@ -150,9 +155,12 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
         assert all(row["source_evidence_sha256"] == digest
                    for row in state.outcomes.values())
         assert fixture.git(workspace, "rev-parse", "HEAD").strip() != revision
-        [record] = journal.streams(str(workspace), "coding")
-        main = CodingReceipts(journal, str(workspace), record["id"], parent="owner")
-        main.load()
+        coding = [CodingReceipts(journal, str(workspace), row["id"], parent="owner")
+                  for row in journal.streams(str(workspace), "coding")]
+        for turn in coding:
+            turn.load()
+        main, = (turn for turn in coding if "participant_guidance" in turn.opened)
+        assert len(coding) == 2
         assert main.closed and not main.effects
         assert main.opened["participant_guidance"]["sources"] == {digest: opening["source_evidence"]}
         assert main.status()["participant_sources"] == [

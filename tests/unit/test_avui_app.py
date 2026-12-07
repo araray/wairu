@@ -3136,7 +3136,11 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
             expect(marker)
             data.clear()
             os.write(master, (reply() if callable(reply) else reply) + (b"\r" if line_input else b""))
-        assert process.wait(timeout=5) == 0
+        deadline = time.monotonic() + 5
+        while process.poll() is None and time.monotonic() < deadline:
+            if select.select([master], [], [], min(0.1, max(0, deadline - time.monotonic())))[0]:
+                data.extend(os.read(master, 32768))
+        assert process.wait(timeout=0) == 0, bytes(data[-3000:])
         assert termios.tcgetattr(slave) == before
     finally:
         if process is not None and process.poll() is None:
