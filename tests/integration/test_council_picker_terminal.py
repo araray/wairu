@@ -1473,6 +1473,8 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
     original = "Cutover requires the SILVER-CHECK fixture."
     corrected = "Cutover requires the BRONZE-CHECK fixture."
     query = "What is the cutover gate?"
+    candidate_query = "What is the advice on incremental changes?"
+    invites = f"{selector} --route aa-kimi:moonshot-v1-8k --budget {budget}"
 
     # Peer uses execv; the fixture executable is already an absolute path.
     def terminal(name):
@@ -1493,12 +1495,18 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
         with journal.transaction() as db:
             lesson, = db.execute("SELECT lesson FROM semantiscan_persona_lessons WHERE space=?", (space,)).fetchone()
         assert not council_http.calls
+        command(teacher, "teacher", f"/participants invite proposer {invites}", b"Invited @proposer")
+        command(teacher, "teacher", f"@proposer {candidate_query}", b"Use incremental changes.")
+        source = ConversationParticipants(journal, str(tmp_path), "teacher").snapshot()
+        [reply] = source.outcomes.values()
+        command(teacher, "teacher", f"/participants memory propose {space} {reply['request_id']} --lines 1:1", b"proposed")
+        with journal.transaction() as db:
+            candidate, = db.execute("SELECT lesson FROM semantiscan_persona_lessons WHERE state='proposed'").fetchone()
         teacher.send(b"/quit\r")
         assert teacher.process.wait(timeout=10) == 0
 
     with terminal("reader") as reader:
         reader.terminal(b"wairu [reader]>")
-        invites = f"{selector} --route aa-kimi:moonshot-v1-8k --budget {budget}"
         command(reader, "reader", f"/participants invite trained {invites} --memory {space}", b"Invited @trained")
         command(reader, "reader", f"/participants invite ordinary {invites}", b"Invited @ordinary")
         command(reader, "reader", "/participants list", b"private memory")
@@ -1508,22 +1516,28 @@ def test_terminal_persona_lessons_are_private_and_follow_owner_revisions(tmp_pat
         command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
         command(reader, "reader", f"/participants memory withdraw {space} {lesson}@2", b"withdrawn")
         command(reader, "reader", f"@trained {query}", b"Use incremental changes.")
+        command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
+        command(reader, "reader", f"/participants memory approve {space} {candidate}@1", b"accepted")
+        command(reader, "reader", f"@trained {candidate_query}", b"Use incremental changes.")
         reader.send(b"/quit\r")
         assert reader.process.wait(timeout=10) == 0
 
     wires = [wire["messages"][-1]["content"] for _, wire in council_http.calls]
-    first, ordinary, second, withdrawn = wires
+    proposal, first, ordinary, second, withdrawn, pending, approved = wires
     assert ordinary == withdrawn == query
+    assert proposal == pending == candidate_query
     [before] = json.loads(first)["private_owner_taught_lessons"]
     [after] = json.loads(second)["private_owner_taught_lessons"]
     assert before == {"id": lesson, "revision": 1, "text": original}
     assert after == {"id": lesson, "revision": 2, "text": corrected}
+    [adopted] = json.loads(approved)["private_owner_taught_lessons"]
+    assert adopted == {"id": candidate, "revision": 2, "text": reply["text"], "origin": "persona_reply"}
     history = ConversationParticipants(journal, str(tmp_path), "reader").snapshot()
     private = [row for row in history.outcomes.values() if row["audience"] == "owner"]
-    assert [row["status"] for row in private] == ["returned"] * 3
-    assert [[item["revision"] for item in row["memory_admitted"]] for row in private] == [[1], [2], []]
+    assert [row["status"] for row in private] == ["returned"] * 5
+    assert [[item["revision"] for item in row["memory_admitted"]] for row in private] == [[1], [2], [], [], [2]]
     settled = council_http.cli("budget", "show", budget, "--attempts", "--by-workload")
-    assert settled["workloads"]["participant"]["attempts"] == 4 and settled["held"] == 0
+    assert settled["workloads"]["participant"]["attempts"] == 7 and settled["held"] == 0
 
 
 def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):

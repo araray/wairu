@@ -21,7 +21,11 @@ from wairu.sessions.participant_guidance import (
     validate_participant_guidance,
 )
 from wairu.sessions.participant_inbox import bind_participant_input, queued_participant_input
-from wairu.sessions.participant_memory import create_participant_memory, owner_participant_memory
+from wairu.sessions.participant_memory import (
+    create_participant_memory,
+    owner_participant_memory,
+    propose_participant_lesson,
+)
 from wairu.sessions.participants import ConversationParticipants
 
 
@@ -335,3 +339,33 @@ def test_taught_persona_memory_is_private_and_withdrawal_fences_spending(tmp_pat
     private = second.finish(member, new, {"status": "returned", "response": "Private reply."})
     with pytest.raises(ValueError, match="returned participant reply"):
         prepare_participant_guidance(second, [private["request_id"]], max_replies=2, max_bytes=1000)
+
+
+def test_persona_proposal_uses_only_the_selected_visible_reply_and_owner_space(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    first = ConversationParticipants(journal, workspace, "first")
+    other = ConversationParticipants(journal, workspace, "other")
+    identity = {"id": "reviewer", "origin": "catalog-a", "revision": 1}
+    seat = Seat.from_spec("reviewer=fixture:model")
+    limits = {"max_members": 2, "ttl_seconds": 60, "calls": 2, "question_chars": 80, "response_chars": 160,
+              "memory_top_k": 2, "memory_max_bytes": 200}
+    with journal.transaction(write=True) as db:
+        space = create_participant_memory(db, workspace, identity)
+        wrong_space = create_participant_memory(db, workspace, {**identity, "origin": "catalog-b"})
+    visible = first.invite("reviewer", identity, seat, "budget", "Advice.", limits)
+    hidden = first.invite("private", identity, seat, "budget", "Advice.", limits, memory_space=space)
+    source = first.finish(visible, first.start(visible, "Suggest a lesson."),
+                          {"status": "returned", "response": "Background\nKeep acceptance receipts.\nOptional detail."})
+    private = first.finish(hidden, first.start(hidden, "Suggest a lesson."),
+                           {"status": "returned", "response": "Private generated advice."})
+    with journal.transaction(write=True) as db:
+        for host, target, reply in ((other, space, source), (first, wrong_space, source), (first, space, private)):
+            with pytest.raises(ValueError, match="conversation-visible reply"):
+                propose_participant_lesson(db, host, target, reply["request_id"], operation="invalid", max_bytes=160)
+        with pytest.raises(ValueError, match="outside the saved reply"):
+            propose_participant_lesson(db, first, space, source["request_id"], operation="invalid", lines=(4, 4), max_bytes=160)
+        staged = propose_participant_lesson(db, first, space, source["request_id"], operation="valid", lines=(2, 2), max_bytes=160)
+        assert staged.text == "Keep acceptance receipts.\n"
+        assert staged.source.reply_sha256 == contract_digest(source)
+        assert owner_participant_memory(db, workspace, space).rank("acceptance receipts", limit=2, max_bytes=160) == []

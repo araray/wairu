@@ -48,10 +48,15 @@ _MEMORY_HELP = (
     "/participants memory create persona:ID\n"
     "/participants memory list SPACE_ID\n"
     "/participants memory teach SPACE_ID [--op ID] TEXT\n"
+    "/participants memory propose SPACE_ID REPLY_ID [--lines FIRST:LAST] [--op ID]\n"
+    "/participants memory approve SPACE_ID LESSON_ID@REV [--op ID]\n"
+    "/participants memory decline SPACE_ID LESSON_ID@REV [--op ID]\n"
     "/participants memory correct SPACE_ID LESSON_ID@REV [--op ID] TEXT\n"
     "/participants memory withdraw SPACE_ID LESSON_ID@REV [--op ID]"
 )
 _LESSON = re.compile(r"([a-f0-9]{32})@([1-9][0-9]{0,8})")
+_MEMORY_ID = re.compile(r"[a-f0-9]{32}")
+_REPLY_LINES = re.compile(r"([1-9][0-9]{0,8}):([1-9][0-9]{0,8})")
 
 
 def _conversation(session):
@@ -185,6 +190,7 @@ async def _memory_command(session, participants, arguments):
     from wairu.sessions.participant_memory import (
         create_participant_memory,
         owner_participant_memory,
+        propose_participant_lesson,
     )
     from wairu.sessions.session_redaction import redact_known_secrets
 
@@ -209,7 +215,7 @@ async def _memory_command(session, participants, arguments):
             return f"Created memory space {space} for {persona.draft.display_name} in this workspace."
 
         return await asyncio.to_thread(create)
-    if verb not in {"teach", "list", "correct", "withdraw"} or not re.fullmatch(r"[a-f0-9]{32}", scope):
+    if verb not in {"teach", "list", "correct", "withdraw", "propose", "approve", "decline"} or not _MEMORY_ID.fullmatch(scope):
         raise ValueError(_MEMORY_HELP)
     if verb == "list" and not detail:
         def list_lessons():
@@ -218,12 +224,22 @@ async def _memory_command(session, participants, arguments):
                 return owner_participant_memory(db, workspace, scope).current()
 
         rows = await asyncio.to_thread(list_lessons)
-        return "\n".join(f"{row.id}@{row.revision} · {row.state}" + (f" · {row.text}" if row.text else "")
-                         for row in rows) or "No lessons in this space yet."
+        return "\n".join(_memory_lesson_line(row) for row in rows) or "No lessons in this space yet."
     if verb == "list":
         raise ValueError(_MEMORY_HELP)
+    if verb == "propose":
+        reply, operation, lines = _memory_proposal_options(detail)
+        maximum = _limits(session)["memory_lesson_max_bytes"]
+
+        def propose():
+            with journal.transaction(write=True) as db:
+                return propose_participant_lesson(db, participants, scope, reply, operation=operation, lines=lines,
+                                                  max_bytes=maximum)
+
+        row = await asyncio.to_thread(propose)
+        return f"{_memory_lesson_line(row)}\nOperation {operation}"
     lesson, revision = None, None
-    if verb in {"correct", "withdraw"}:
+    if verb in {"correct", "withdraw", "approve", "decline"}:
         key, detail = (*detail.split(maxsplit=1), "", "")[:2]
         match = _LESSON.fullmatch(key)
         if not match:
@@ -232,7 +248,7 @@ async def _memory_command(session, participants, arguments):
     operation = uuid4().hex
     if detail.split(maxsplit=1)[:1] == ["--op"]:
         _, operation, detail = (*detail.split(maxsplit=2), "", "", "")[:3]
-        if not re.fullmatch(r"[a-f0-9]{32}", operation):
+        if not _MEMORY_ID.fullmatch(operation):
             raise ValueError("Supply a 32-digit lowercase hexadecimal operation ID.")
     maximum = _limits(session)["memory_lesson_max_bytes"]
     if len(detail.encode()) > maximum or redact_known_secrets(detail) != detail:
@@ -246,6 +262,31 @@ async def _memory_command(session, participants, arguments):
 
     changed = await asyncio.to_thread(change)
     return f"Lesson {changed.id}@{changed.revision} · {changed.state} · operation {operation}"
+
+
+def _memory_lesson_line(row):
+    line = f"{row.id}@{row.revision} · {row.state}"
+    if source := getattr(row, "source", None):
+        line += f" · persona reply {source.reply_id} lines {source.first_line}–{source.last_line}"
+    return line + (f" · {row.text}" if row.text else "")
+
+
+def _memory_proposal_options(detail):
+    fields = detail.split()
+    if not fields or len(fields) % 2 == 0 or not _MEMORY_ID.fullmatch(fields[0]):
+        raise ValueError(_MEMORY_HELP)
+    options = dict(zip(fields[1::2], fields[2::2], strict=True))
+    if len(options) * 2 != len(fields) - 1 or options.keys() - {"--lines", "--op"}:
+        raise ValueError(_MEMORY_HELP)
+    operation = options.get("--op") or uuid4().hex
+    if not _MEMORY_ID.fullmatch(operation):
+        raise ValueError("Supply a 32-digit lowercase hexadecimal operation ID.")
+    lines = None
+    if "--lines" in options:
+        if not (match := _REPLY_LINES.fullmatch(options["--lines"])):
+            raise ValueError("Supply the saved reply's one-based line range as FIRST:LAST.")
+        lines = int(match[1]), int(match[2])
+    return fields[0], operation, lines
 
 
 def _check_persona(catalog, member):

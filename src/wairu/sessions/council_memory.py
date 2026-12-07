@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from wairu.config import load_default_config
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.participant_memory import bound_participant_memory
+from wairu.sessions.participant_memory import bound_participant_memory, lesson_prompt_rows
 
 
 def council_memory_policy(settings, roles):
@@ -54,9 +54,7 @@ class CouncilMemory:
         if not lessons:
             return brief, []
         body = json.loads(brief)
-        body["private_owner_taught_lessons"] = [
-            {"id": row.id, "revision": row.revision, "text": row.text} for row in lessons
-        ]
+        body["private_owner_taught_lessons"] = lesson_prompt_rows(lessons)
         return json.dumps(body, ensure_ascii=False, sort_keys=sort_keys), [row.receipt() for row in lessons]
 
     def require_current(self, db, pins):

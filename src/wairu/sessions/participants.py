@@ -226,12 +226,10 @@ class ConversationParticipants:
                     "request_id": earlier["request_id"], "text": earlier["text"],
                 }
             if pins := call.get("memory_selection"):
-                from wairu.sessions.participant_memory import member_memory
+                from wairu.sessions.participant_memory import lesson_prompt_rows, member_memory
 
                 lessons = member_memory(db, self.workspace, member).resolve_current(pins)
-                material["private_owner_taught_lessons"] = [
-                    {"id": record.id, "revision": record.revision, "text": record.text} for record in lessons
-                ]
+                material["private_owner_taught_lessons"] = lesson_prompt_rows(lessons)
         return json.dumps(material, ensure_ascii=False)
 
     def _current(self, state, member):
