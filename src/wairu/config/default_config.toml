@@ -463,6 +463,8 @@ structured_ballots = false
 line_citations = false
 # With structured numbered ballots, constrain each citation to its admitted passage.
 constrain_line_citations = true
+# With structured quoted ballots and required citations, require the citation array during decoding.
+require_quote_citation_array = true
 # UTF-8 bytes per explanation in a prior ballot delivered to a voter. Zero keeps full text.
 prior_ballot_field_bytes = 0
 # Give voters the verified tally for the previous ballots they may see.

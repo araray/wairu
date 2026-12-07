@@ -129,6 +129,31 @@ def test_numbered_brief_and_schema_use_only_granted_rows():
     assert citation["properties"]["entry_id"]["enum"] == ["ok"]
 
 
+def test_required_quote_array_applies_to_new_structured_councils_and_survives_replay():
+    from jsonschema import Draft202012Validator
+
+    original = council_generation_policy(structured_ballots=True, settings={})
+    opened = council_generation_policy(structured_ballots=True, settings={}, require_citations=True)
+    assert opened == {**original, "require_quote_citation_array": True}
+    assert council_generation_policy(**opened) == opened
+    assert council_generation_policy(**original) == original
+    assert council_generation_policy(
+        structured_ballots=True, settings={"require_quote_citation_array": False}, require_citations=True,
+    ) == original
+
+    ballot = {"choice": "Ship", "rationale": "Evidence", "strongest_objection": "Risk", "verification": "Check"}
+    for policy in (original, opened):
+        schema = _ballot_response_format(
+            ["Ship"], ["granted"], with_requests=False, can_assess=False, require_citations=True,
+            require_quote_citation_array=policy.get("require_quote_citation_array", False),
+        )["json_schema"]["schema"]
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid(ballot) == (policy == original)
+        citation = {"field": "rationale", "entry_id": "granted", "quote": "Verified text"}
+        assert validator.is_valid({**ballot, "citations": [citation]})
+        assert validator.is_valid({**ballot, "choice": None, "citations": []})
+
+
 def test_structured_citation_lines_are_scoped_to_the_named_passage():
     from jsonschema import Draft202012Validator
 

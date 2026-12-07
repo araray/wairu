@@ -1414,6 +1414,7 @@ async def consult_options(
         generation_policy = council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                       context_preflight, structured_ballots, line_citations,
                                                       settings=council_config,
+                                                      require_citations=require_citations,
                                                       prior_ballot_field_bytes=prior_ballot_field_bytes)
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows

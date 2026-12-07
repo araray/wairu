@@ -344,7 +344,8 @@ def council_parallelism(value=None, *, settings=None):
 def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=None, reasoning_tokens=None,
                               context_preflight=None, structured_ballots=None, line_citations=None, *, settings=None,
                               constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
-                              include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None):
+                              include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
+                              require_citations=False, require_quote_citation_array=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -373,9 +374,14 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     if deduplicate is None:
         deduplicate = settings is not None and configured["deduplicate_citations"]
     fit_model = settings is not None if fit_model_output is None else fit_model_output
+    quote_array = require_quote_citation_array
+    if quote_array is None:
+        quote_array = require_citations and configured["require_quote_citation_array"]
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
-    if any(type(value) is not bool for value in (count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model)):
+    if any(type(value) is not bool for value in (
+        count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array,
+    )):
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
         raise ValueError("Council prior_ballot_field_bytes must be a non-negative integer")
@@ -384,6 +390,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"fit_model_output": True} if fit_model else {}),
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
+            **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
             **({"include_prior_ballot_tally": True} if tally else {}),
@@ -883,7 +890,7 @@ def _ballot(
 
 
 def _ballot_response_format(options, source_ids, *, with_requests, can_assess, line_citations=False,
-                            require_citations=False, line_entries=None):
+                            require_citations=False, line_entries=None, require_quote_citation_array=False):
     string = {"type": "string"}
 
     def object_schema(properties, required):
@@ -929,9 +936,8 @@ def _ballot_response_format(options, source_ids, *, with_requests, can_assess, l
     # before choosing an outcome.
     properties["choice"] = {"type": ["string", "null"], "enum": [*options, None]}
     required = [*_BALLOT_EXPLANATIONS, "choice"]
-    if require_citations and source_ids and line_citations:
-        # Every cited run provides a place to answer its source requirement.
-        # The host still permits an abstention with an empty array.
+    if require_citations and source_ids and (line_citations or require_quote_citation_array):
+        # An abstention can still provide an empty array.
         required.insert(-1, "citations")
     return {"type": "json_schema", "json_schema": {
         "name": "wairu_council_ballot_v1",
@@ -1491,6 +1497,7 @@ async def deliberate(
     include_prior_ballot_tally: bool | None = None,
     deduplicate_citations: bool | None = None,
     fit_model_output: bool | None = None,
+    require_quote_citation_array: bool | None = None,
     max_parallel: int | None = None,
     private_call=None,
     consultation: dict | None = None,
@@ -1622,7 +1629,7 @@ async def deliberate(
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
         constrain_line_citations, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
-        deduplicate_citations, fit_model_output,
+        deduplicate_citations, fit_model_output, require_quote_citation_array,
     ))
     if previous and generation_requested:
         raise ValueError("A continued council uses its saved generation policy")
@@ -1634,6 +1641,8 @@ async def deliberate(
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
                                                    deduplicate_citations=deduplicate_citations,
+                                                   require_citations=require_citations,
+                                                   require_quote_citation_array=require_quote_citation_array,
                                                    fit_model_output=fit_model_output if fit_model_output is not None
                                                    else expected_roster is None)
                          if generation_requested or not expected_roster else None)
@@ -2422,6 +2431,7 @@ async def deliberate(
                         response_format = _ballot_response_format(
                             options, source_ids, with_requests=evidence_requests, can_assess=can_assess,
                             line_citations=line_citations, require_citations=require_citations, line_entries=line_entries,
+                            require_quote_citation_array=generation_policy.get("require_quote_citation_array", False),
                         )
                 if memory_changed:
                     reply = {"requested": seat.target, "resolved": None, "usage": None, "status": "memory_changed"}
