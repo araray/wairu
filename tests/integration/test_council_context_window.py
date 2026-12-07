@@ -26,6 +26,7 @@ import pytest
         ("tokenizer_available", "provider_tokenizer", "advertised", 16384),
         ("tokenizer_overflow", "provider_tokenizer", "advertised", 8192),
         ("wide", "configured_fallback", "unavailable", 16384),
+        ("shared_catalog", "provider_cache", "advertised", 32768),
     ],
 )
 def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mode, source, discovery, window):
@@ -44,6 +45,7 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     import replacement as fixture
 
     model = "council-window-fixture"
+    shared = mode == "shared_catalog"
     question = "Review the evidence." + " independent evidence item" * 2100
     requests = []
     response_text = json.dumps({
@@ -98,11 +100,13 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         settings = f"fallback_context_length={window}\n" if mode in {"configured", "wide"} else ""
+        catalog_ttl_ms = 60000 if shared else 0
         tokenizer = json.dumps("auto" if mode.startswith("tokenizer_") else mode == "tokenizer")
         profile.write_text(
             '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
             f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
             f'default_model="{model}"\ntransport="httpx"\nrendered_chat_tokenizer={tokenizer}\n'
+            f'context_catalog_ttl_ms={catalog_ttl_ms}\n'
             f'{settings}[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
             f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
         )
@@ -121,11 +125,14 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
                 "--seat-role", "second=wairu/council/roles/maintainer",
                 "--separate-reasoning-tokens", "--reasoning-tokens", "4096",
             ] if exact_success or mode == "catalog_only" else []
+            seats = ("first", "second") if not shared else tuple(f"reviewer{i}" for i in range(1, 13))
+            seat_options = [token for name in seats for token in ("--seat", f"{name}=serving:{model}")]
+            if shared:
+                seat_options.extend(("--max-rounds", "2", "--max-parallel", "12"))
             run = json.loads(cli(
-                "run", "--question", question, "--option", "A", "--option", "B",
-                "--seat", f"first=serving:{model}", "--seat", f"second=serving:{model}",
+                "run", "--question", question, "--option", "A", "--option", "B", *seat_options,
                 "--context-preflight", "--max-output-tokens", "128", "--record", *rescue_options,
-                status=0 if mode == "wide" or exact_success else 1,
+                status=0 if mode == "wide" or exact_success or shared else 1,
             ))
         finally:
             server.shutdown()
@@ -134,6 +141,13 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     observed = [path for path, _ in requests]
     assert "/v1/models" in observed
     expected = {"tokens": window, "source": source, "discovery": discovery}
+    if shared:
+        assert observed.count("/v1/models") == 1
+        assert observed.count("/v1/chat/completions") == 24 and "/tokenize" not in observed
+        assert len(run["seats"]) == 12
+        assert all(row["status"] == "voted" and row["request_context"]["window_evidence"] == expected
+                   for row in run["seats"])
+        return
     if mode == "wide" or exact_success:
         dispatched = [body for path, body in requests if path == "/v1/chat/completions"]
         assert len(dispatched) == 2
