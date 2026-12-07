@@ -16,14 +16,19 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
 from wairu.sessions.swarm_read_redirect import (
-    DIRECTIVE, NUMBERED_MATCHING, find_read_redirect, read_redirect_rejection, redirect_pages,
+    DIRECTIVE,
+    NUMBERED_MATCHING,
+    edit_correction_page,
+    find_read_redirect,
+    read_redirect_rejection,
+    redirect_pages,
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
-from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.turn_steering import SteeringAdvanced
+from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.usage import (
     UsageRoute,
     WorkerSpendStopped,
@@ -51,6 +56,7 @@ _EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
 _REVISION_CONTEXT_SPELL = "wairu/subagents/revision_context"
 _READ_REDIRECT_SPELL = "wairu/subagents/read_redirect"
 _TOOL_BUDGET_SPELL = "wairu/subagents/tool_budget"
+_EDIT_CORRECTION_SPELL = "wairu/subagents/edit_correction_evidence"
 DRAFT_CHECK_FEEDBACK = "native_v1"
 
 
@@ -87,10 +93,19 @@ def _valid_revision_context(policy):
     )
 
 
+def _valid_edit_correction_evidence(policy):
+    return (
+        isinstance(policy, dict) and policy.keys() == {"excerpt_chars", "probe_bytes", "guidance"}
+        and all(type(policy[key]) is int and policy[key] > 0 for key in ("excerpt_chars", "probe_bytes"))
+        and _valid_guidance(policy["guidance"])
+    )
+
+
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
+        "edit_correction_evidence",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -135,6 +150,10 @@ def read_darwin_binding(binding):
         ))
         or ("narrow_edit_corrections" in binding and (
             binding["narrow_edit_corrections"] is not True or "edit_tool_reserve" not in binding
+        ))
+        or ("edit_correction_evidence" in binding and (
+            not binding.get("narrow_edit_corrections")
+            or not _valid_edit_correction_evidence(binding["edit_correction_evidence"])
         ))
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
@@ -207,6 +226,13 @@ def admit_darwin_binding(client, config, runtime=None):
     narrow = config.get("narrow_edit_corrections", False)
     if type(narrow) is not bool:
         raise ValueError("Set wairu.swarm_darwin.narrow_edit_corrections to true or false")
+    edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
+    edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
+    if (
+        any(type(value) is not int or value < 0 for value in (edit_excerpt_chars, edit_probe_bytes))
+        or (edit_excerpt_chars and not edit_probe_bytes)
+    ):
+        raise ValueError("Set nonnegative Darwin edit correction limits and a positive probe size when excerpts are enabled")
     tool_attempts = config.get("max_tool_attempts")
     history_limits = config.get("history_limits", {})
     if not _valid_history_limits(history_limits):
@@ -233,7 +259,13 @@ def admit_darwin_binding(client, config, runtime=None):
         raise ValueError("The installed llmcore cannot bind this Darwin worker policy") from exc
     evidence = {}
     read_redirect = probe_bytes and excerpt_chars and repairs and read_redirect_rejection() is not None
-    if evidence_paths or revision_paths or read_redirect or show_tool_budget:
+    reserve = {}
+    if repairs and edit_reserve and type(tool_attempts) is int and tool_attempts > 1:
+        reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
+        if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
+            reserve["narrow_edit_corrections"] = True
+    edit_evidence = edit_excerpt_chars and reserve.get("narrow_edit_corrections")
+    if evidence_paths or revision_paths or read_redirect or show_tool_budget or edit_evidence:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
         runtime = runtime or bundled_runtime()
@@ -256,11 +288,11 @@ def admit_darwin_binding(client, config, runtime=None):
                 "probe_bytes": probe_bytes, "excerpt_chars": excerpt_chars, "guidance": guidance,
                 "matching": NUMBERED_MATCHING,
             }
-    reserve = {}
-    if repairs and edit_reserve and type(tool_attempts) is int and tool_attempts > 1:
-        reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
-        if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
-            reserve["narrow_edit_corrections"] = True
+        if edit_evidence:
+            evidence["edit_correction_evidence"] = {
+                "excerpt_chars": edit_excerpt_chars, "probe_bytes": edit_probe_bytes,
+                "guidance": runtime.capture_spell(_EDIT_CORRECTION_SPELL, system=True),
+            }
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
@@ -344,7 +376,7 @@ def _exceeds_unreserved(calls, allowance):
     return allowance is not None and sum(call["name"] not in _WRITE_TOOLS for call in calls) > allowance
 
 
-def _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved):
+def _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page=None):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
         from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
@@ -366,6 +398,9 @@ def _phase_input(request, evidence, revisions, binding, redirected, budget, unre
         )
     if unreserved is not None:
         prompt += f"\n\nTool positions available for inspections before the required edit: {unreserved}."
+    if edit_page:
+        guidance = binding["edit_correction_evidence"]["guidance"]["text"]
+        prompt += "\n\n" + guidance + "\n" + json.dumps(edit_page, ensure_ascii=True, sort_keys=True)
     system = "\n\n".join(message.content for message in messages if message.role == "system")
     if guidance := binding.get("follow_history", {}).get("guidance"):
         system = "\n\n".join((system, guidance["text"]))
@@ -392,6 +427,13 @@ def _redirect_record(pages):
 
 def _redirect_detail(binding):
     return binding.get("read_redirect", {}).get("guidance", {}).get("text", DIRECTIVE)
+
+
+def _edit_correction_record(page):
+    return None if page is None else {
+        "receipt": page["receipt"], "range": page["range"], "rows": len(page["lines"]),
+        "content_sha256": contract_digest(page),
+    }
 
 
 def _phase_context(phase_input, tools):
@@ -549,6 +591,10 @@ def project_phase(receipts, kind, body, sequence=None):
         )
         revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
         redirected = _redirect_record(_redirect_context(receipts, step))
+        if "darwin_edit_correction_source" in body:
+            page = edit_correction_page(receipts, step, binding.get("edit_correction_evidence"))
+            if page is None or body["darwin_edit_correction_source"] != _edit_correction_record(page):
+                raise ValueError("Darwin edit correction source differs from the recorded numbered page")
         tool_limit = _tool_limit_finalization(receipts, binding, identity["operation"])
         budget = _decision_budget(receipts, binding, identity["operation"])
         if (
@@ -610,7 +656,8 @@ def project_phase(receipts, kind, body, sequence=None):
         or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
         or any(key in body for key in (
             "darwin_edit_evidence", "darwin_context", "darwin_revision_context", "darwin_tool_limit",
-            "darwin_redirect_context", "darwin_budget", "guarded_input", "darwin_steered_prompt_sha256",
+            "darwin_edit_correction_source", "darwin_redirect_context", "darwin_budget", "guarded_input",
+            "darwin_steered_prompt_sha256",
         ))
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
@@ -925,8 +972,13 @@ async def run_darwin_worker(dispatcher, receipts):
                 revision_context, receipts, step, request.operation, binding.get("revision_context"),
             )
             redirected = await asyncio.to_thread(_redirect_context, receipts, step)
+            edit_page = None
+            if binding.get("edit_correction_evidence") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
+                edit_page = await asyncio.to_thread(
+                    edit_correction_page, receipts, step, binding["edit_correction_evidence"], verify_now=True,
+                )
             unreserved = _unreserved_tool_positions(receipts, binding) if request.tools else None
-            original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved)
+            original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page)
             repair_of = getattr(request, "repair_of", None)
             while True:
                 phase_input = original
@@ -945,6 +997,7 @@ async def run_darwin_worker(dispatcher, receipts):
                         **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
                         **({"darwin_edit_evidence": evidence} if evidence else {}),
                         **({"darwin_revision_context": revisions} if revisions else {}),
+                        **({"darwin_edit_correction_source": _edit_correction_record(edit_page)} if edit_page else {}),
                         **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
                         **({"darwin_budget": budget} if budget is not None else {}),
                         **({"darwin_redirect_context": _redirect_record(redirected)} if redirected else {}),

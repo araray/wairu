@@ -301,10 +301,14 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert model.follow_phases == 4 and not model.failures
 
 
-@pytest.mark.parametrize("narrow", [False, True], ids=["inspection-allowance", "narrowed-correction"])
-def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path, narrow):
+@pytest.mark.parametrize("mode", [
+    "inspection-allowance", "narrowed-correction", "current-page", "stale-page", "over-limit",
+])
+def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path, mode):
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
 
+    narrow = mode != "inspection-allowance"
+    excerpt_chars = {"current-page": 200, "stale-page": 200, "over-limit": 3}.get(mode, 0)
     if narrow and "allowed_tools" not in HostedProposalRejection.model_fields:
         pytest.skip("requires the hosted correction tool subset")
     entry = Path(sys.executable).with_name("wairu")
@@ -330,6 +334,8 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
                 return "read", "read_file_lines", {"path": "assigned.txt"}
             if phase == 3 and narrow:
                 assert "positions available for inspections before the required edit: 0" in text
+                if mode == "stale-page":
+                    (checkout / "assigned.txt").write_text("external update\n")
                 return "unneeded", "glob", {"pattern": "*"}
             if phase == 2:
                 assert "positions available for inspections before the required edit: 2" in text
@@ -342,6 +348,16 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
                 if narrow:
                     assert "Only 0 tool positions are available for inspections before the required edit" in text
                     assert {tool["function"]["name"] for tool in wire["tools"]} == {"patch_file", "edit_file", "patch_files"}
+                    marker = "Verified numbered source for this edit correction."
+                    assert (marker in text) is (mode == "current-page")
+                    if mode == "current-page":
+                        page = json.loads(text.split(marker, 1)[1].splitlines()[1])
+                        assert page["path"] == "assigned.txt"
+                        assert page["first_line"] == 1
+                        assert page["lines"] == ["1|pending"]
+                        assert page["revision"] == byte_revision(b"pending\n")
+                    if mode == "stale-page":
+                        (checkout / "assigned.txt").write_text("pending\n")
                 else:
                     assert "positions available for inspections before the required edit: 1" in text
                 return "write", "patch_file", {
@@ -361,6 +377,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         with profile.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
             stream.write(f"\n[wairu.swarm_darwin]\nmax_tool_attempts={2 if narrow else 3}\nreserve_edit_tool_positions=1\n")
+            stream.write(f"edit_correction_excerpt_chars={excerpt_chars}\n")
 
         def command(*args):
             code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 75)
@@ -386,6 +403,15 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         ["edit_file", "patch_file", "patch_files"] if narrow else []
     )
     assert rejected["proposed_tools"] == 0
+    packets = [event["darwin_edit_correction_source"] for event in events if "darwin_edit_correction_source" in event]
+    if mode == "current-page":
+        [packet] = packets
+        read = next(event for event in events if event.get("tool") == "read_file_lines")
+        assert packet["receipt"] == read["sequence"]
+        assert packet["range"] == 0 and packet["rows"] == 1
+        assert set(packet) == {"receipt", "range", "rows", "content_sha256"}
+    else:
+        assert not packets
 
 
 _CUT_DRAFT_WRITER = """

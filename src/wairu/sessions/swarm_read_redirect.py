@@ -8,7 +8,7 @@ import stat
 
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.swarm_revision_context import _read_pages, _relative_path, _REVISION
+from wairu.sessions.swarm_revision_context import _REVISION, _read_pages, _relative_path
 from wairu.sessions.swarm_worktrees import WORKTREE_SEARCHES
 
 DIRECTIVE = (
@@ -61,9 +61,8 @@ def _request_key(checkout, arguments, equivalent):
     return contract_digest({"path": path, **coordinates})
 
 
-def _saved_pages(receipts, step):
+def _saved_pages(receipts, step, equivalent):
     pages = {}
-    equivalent = _equivalent_reads(receipts)
     for ordinal, model in receipts.steps.items():
         if ordinal >= step:
             break
@@ -99,9 +98,9 @@ def _saved_pages(receipts, step):
     return pages
 
 
-def _unchanged(checkout, request, page, roots, max_bytes, checked):
+def _unchanged(checkout, request, page, roots, max_bytes, checked, *, write=False):
     try:
-        path = checkout.resolve(request["path"], roots)
+        path = checkout.resolve(request["path"], roots, write=write)
         if str(path) != page["path"]:
             return False
         if path not in checked:
@@ -127,11 +126,11 @@ def find_read_redirect(receipts, step, calls, readers, max_bytes):
     """Match the entire group or leave it to the ordinary native dispatcher."""
     if not calls or not all(call["name"] in readers for call in calls):
         return None
-    saved = _saved_pages(receipts, step)
+    equivalent = _equivalent_reads(receipts)
+    saved = _saved_pages(receipts, step, equivalent)
     references = []
     checked = {}
     checkout = receipts.worker.checkout
-    equivalent = _equivalent_reads(receipts)
     for call in calls:
         tool = call["name"]
         requests = _requests(call)
@@ -164,7 +163,7 @@ def redirect_pages(receipts, step, references, limit):
                    or any(type(value) is not int or value < 0 for value in ref) for ref in references)
             or len({tuple(ref) for ref in references}) != len(references)):
         raise ValueError("Invalid Darwin redirected read references")
-    saved = dict(_saved_pages(receipts, step).values())
+    saved = dict(_saved_pages(receipts, step, _equivalent_reads(receipts)).values())
     result = []
     remaining = limit
     for ordinal, reference in enumerate(references):
@@ -181,3 +180,30 @@ def redirect_pages(receipts, step, references, limit):
             "excerpt": text[:size], "excerpt_clipped": size < len(text) or page["truncated"],
         })
     return result
+
+
+def edit_correction_page(receipts, step, policy, *, verify_now=False):
+    """Reuse one complete, owned numbered page on a reserved edit correction."""
+    rejected = receipts.steps.get(step - 1, {}).get("darwin_reply", {}).get("proposal_rejection") or {}
+    if not policy or not rejected.get("allowed_tools"):
+        return None
+    checkout = receipts.worker.checkout
+    candidates = sorted(_saved_pages(receipts, step, True).values(), key=lambda item: item[0], reverse=True)
+    for (sequence, index), page in candidates:
+        lines = page["lines"]
+        if not lines or page["truncated"] or page.get("column_offset", 0):
+            continue
+        if len("\n".join(lines)) > policy["excerpt_chars"]:
+            continue
+        path = _relative_path(checkout, page["path"])
+        if not checkout.owns(checkout.root / path):
+            continue
+        if verify_now and not _unchanged(
+            checkout, {"path": path}, page, [str(checkout.root)], policy["probe_bytes"], {}, write=True,
+        ):
+            return None
+        return {
+            "receipt": sequence, "range": index, "path": path, "revision": page["revision"],
+            "first_line": page["offset"], "lines": lines,
+        }
+    return None
