@@ -371,7 +371,10 @@ def _grouped_evidence_notes(options, grouped_refs):
     return tuple(notes)
 
 
-def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, archive_notice=None, **options):
+def _archive_extract(
+    sources, byte_limit, *, head_chars=256, tail_chars=512, archive_notice=None,
+    prioritize_worktree_reads=False, **options,
+):
     """Bounded rendering for an interval no literal variant can render in full.
 
     Distinct user text stays exact, and complete native exchange groups are
@@ -438,12 +441,17 @@ def _archive_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, arc
         if any(message.id in exact_tool_feedback for message in span):
             reserved.update(message.id for message in span)
 
+    newest_first = list(reversed(spans))
+    if prioritize_worktree_reads:
+        pages = options.get("worktree_read_pages") or {}
+        newest_first.sort(key=lambda span: not any(message.id in pages for message in span))
+
     def fit(remaining):
         selected = set(reserved)
         remaining -= sum(row_bytes[message.id] for message in sources if message.id in reserved)
         if remaining < 0:
             raise HandoffSizeExceeded()
-        for span in reversed(spans):
+        for span in newest_first:
             optional = sum(row_bytes[message.id] for message in span if message.id not in reserved)
             if optional <= remaining:
                 remaining -= optional
@@ -857,7 +865,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
                             compact_worker_reads=False, worktree_read_pages=None, coalesce_worktree_history=False,
                             worktree_read_excerpts=None, worktree_read_ranges=None, coalesce_batch_cursors=False,
                             bounded_worktree_evidence=False,
-                            required_read_excerpts=None, archive_worker_history=False):
+                            required_read_excerpts=None, archive_worker_history=False, handoff_byte_limit=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
@@ -868,7 +876,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     excerpt_limits = {"head_chars": 160, "tail_chars": 256} if suffix else {}
     if compact_worker_reads:
         excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
-    budget = MAX_HANDOFF_BYTES - len(suffix.encode())
+    budget = (MAX_HANDOFF_BYTES if handoff_byte_limit is None else handoff_byte_limit) - len(suffix.encode())
     try:
         literal, excerpts = await asyncio.to_thread(
             _bounded_literal_extract, covered, budget, worker_evidence=worker_evidence,
@@ -895,6 +903,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
             exact_tool_feedback=(frozenset(required_read_excerpts or ()) | frozenset(worktree_read_excerpts or ())
                                  | frozenset(worktree_read_ranges or ())),
             archive_notice=WORKTREE_ARCHIVE_NOTICE,
+            prioritize_worktree_reads=handoff_byte_limit is not None,
             **excerpt_limits,
         )
     literal += suffix

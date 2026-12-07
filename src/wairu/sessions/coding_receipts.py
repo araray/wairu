@@ -1769,11 +1769,23 @@ class CodingReceipts(JournalWriter):
 
             pin = body.get("handoff")
             initial = self.opened.get("history_handoff")
+            fit_probes = body.get("opening_fit_probes")
+            prompt_budget = body.get("budget")
             if (
                 not self.opened.get("compaction") or self.context_pressure is not None
                 or self.steps or self.inflight is not None or self.rejections
                 or not isinstance(body.get("outcome"), str)
                 or not valid_opening_pressure_bytes(self.opened["compaction"], body)
+                or ("opening_fit_probes" in body and (
+                    self.stream_category != "swarm-turn" or type(fit_probes) is not int
+                    or not 1 <= fit_probes <= self.opened["compaction"].get("opening_fit_attempts", 0)
+                    or body.get("method") != "provider" or body["outcome"] not in ("compacted", "still_over_budget")
+                    or not isinstance(prompt_budget, dict) or type(prompt_budget.get("prompt_tokens_available")) is not int
+                    or type(body.get("after_tokens")) is not int
+                    or (body["after_tokens"] > prompt_budget["prompt_tokens_available"]) != (
+                        body["outcome"] == "still_over_budget"
+                    )
+                ))
                 or (body["outcome"] == "compacted") != (pin is not None)
                 or (pin is not None and (
                     not _valid_handoff_pin(pin) or pin["sequence"] != (initial["sequence"] + 1 if initial else 1)

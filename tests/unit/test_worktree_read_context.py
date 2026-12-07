@@ -402,10 +402,14 @@ def test_tokenizer_deadline_is_pinned_and_pooled_workers_use_local_sizing():
     assert worker_rolling_policy({"compaction": admitted})["tokenizer_timeout_ms"] == 5000
     assert admitted["opening_tokenizer"] == "provider"
     assert admitted["opening_tokenizer_timeout_ms"] == 5000
+    assert admitted["opening_fit_attempts"] == 3
+    disabled = worker_compaction_policy({**settings, "opening_fit_attempts": 0})
+    assert validate_worker_compaction_policy(disabled)["opening_fit_attempts"] == 0
     explicit = worker_compaction_policy({**settings, "opening_tokenizer": "local"})
     assert explicit["opening_tokenizer"] == "local" and "opening_tokenizer_timeout_ms" not in explicit
-    legacy = {key: value for key, value in admitted.items()
-              if key not in ("rolling_tokenizer_timeout_ms", "opening_tokenizer", "opening_tokenizer_timeout_ms")}
+    legacy = {key: value for key, value in admitted.items() if key not in (
+        "rolling_tokenizer_timeout_ms", "opening_tokenizer", "opening_tokenizer_timeout_ms", "opening_fit_attempts",
+    )}
     assert "tokenizer_timeout_ms" not in worker_rolling_policy({"compaction": validate_worker_compaction_policy(legacy)})
     for invalid in (True, 0, -1, 2**31):
         with pytest.raises(ValueError, match="rolling_tokenizer_timeout_ms"):

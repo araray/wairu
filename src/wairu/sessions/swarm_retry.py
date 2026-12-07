@@ -28,6 +28,7 @@ SAVED_WORKER_OPENING = "saved_worker_opening"
 WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
 WORKER_FEEDBACK_PENDING = "worker_feedback_pending"
 WORKER_REPLY_PENDING = "worker_reply_pending"
+WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
 MIXED_CHECKPOINT_RESUME = 2
 
 
@@ -157,6 +158,7 @@ def retry_candidate(member: dict) -> bool:
         member["state"] in {"queued", "failed", "started"}
         and not member.get("continued_as")
         and "stop_requested_at" not in member
+        and (member.get("result") or {}).get("recovery_state") != WORKER_OPENING_OVER_BUDGET
         and not settled_missing_edit(member)
     )
 

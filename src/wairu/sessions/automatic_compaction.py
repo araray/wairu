@@ -395,6 +395,33 @@ def _pool_windows(pool):
     ]
 
 
+async def _fit_literal_opening(body, excerpts, result, *, build, measure, attempts):
+    """Seek a smaller archive and adopt it only after the serving tokenizer measures it."""
+    lower, upper = 0, len(body["text"].encode())
+    probes = 0
+    for _ in range(attempts):
+        if upper - lower < 2:
+            break
+        # Reduce the current archive while leaving room to approach it again
+        # if the tighter byte cap cannot hold the protected evidence.
+        cap = upper - max(1, (upper - lower) // 8)
+        probes += 1
+        try:
+            candidate, quotes = await build(handoff_byte_limit=cap)
+        except HandoffSizeExceeded:
+            lower = cap
+            continue
+        pressure = await measure(candidate)
+        if pressure["method"] != "provider":
+            break
+        if _replacement_outcome(pressure) == "compacted":
+            return candidate, quotes, {**pressure, "opening_fit_probes": probes}
+        upper = len(candidate["text"].encode())
+        if pressure["after_tokens"] < result["after_tokens"]:
+            body, excerpts, result = candidate, quotes, pressure
+    return body, excerpts, {**result, "opening_fit_probes": probes} if probes else result
+
+
 async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session, replacement=None):
     from llmcore.context import history_handoff_digest
     from llmcore.exceptions import LLMCoreError
@@ -448,16 +475,19 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             from wairu.sessions.swarm_reads import required_read_excerpts
 
             protected_reads = await asyncio.to_thread(required_read_excerpts, worker, covered, excerpt_limit)
-        body, excerpts = await _literal_proposal(
-            session, covered, review, coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
+        archive = exact_pages is not None and policy.get("worktree_archive_overflow", False)
+        build_literal = partial(
+            _literal_proposal, session, covered, review,
+            coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
             compact_worker_reads=compact_worker_reads or exact_pages is not None, worktree_read_pages=exact_pages,
             coalesce_worktree_history=exact_pages is not None and worktree_evidence >= COALESCED_WORKTREE_HISTORY,
             required_read_excerpts=protected_reads,
-            archive_worker_history=exact_pages is not None and policy.get("worktree_archive_overflow", False),
+            archive_worker_history=archive,
             worktree_read_excerpts=focused_pages, worktree_read_ranges=batch_pages,
             coalesce_batch_cursors=batch_pages is not None and worktree_evidence == SHARED_BATCH_CURSOR_HISTORY,
             bounded_worktree_evidence=bool(page_limit),
         )
+        body, excerpts = await build_literal()
     except JournalConflict:
         raise
     except HandoffSizeExceeded:
@@ -481,8 +511,16 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             summary_outcome = draft["summary"]["outcome"]
             if draft["proposal"]:
                 body = {key: value for key, value in draft.items() if key != "proposal"}
-    result = (await replacement(measure, session, previous, covered, body) if replacement is not None else
-              await _replacement_pressure(measure, session, previous, covered, body))
+    measure_candidate = (
+        partial(replacement, measure, session, previous, covered) if replacement is not None
+        else partial(_replacement_pressure, measure, session, previous, covered)
+    )
+    result = await measure_candidate(body)
+    if (archive and (attempts := policy.get("opening_fit_attempts", 0)) and result["method"] == "provider"
+            and _replacement_outcome(result) == "still_over_budget"):
+        body, excerpts, result = await _fit_literal_opening(
+            body, excerpts, result, build=build_literal, measure=measure_candidate, attempts=attempts,
+        )
     if summary_outcome:
         result["summary_outcome"] = summary_outcome
     outcome = _replacement_outcome(result)

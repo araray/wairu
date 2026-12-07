@@ -2292,7 +2292,7 @@ main()
         assert anchor not in output.decode()
 
 
-@pytest.mark.parametrize("mode", ["literal", "model", "provider"])
+@pytest.mark.parametrize("mode", ["literal", "model", "provider", "provider-fit", "provider-refuse"])
 def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
 
@@ -2311,7 +2311,9 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
     task = "Repair the assignment after examining its references."
     partial = "The references are verified. Apply the pending change to the owned file."
     tokenizer_counts = []
-    literal = mode in ("literal", "provider")
+    rendered = mode.startswith("provider")
+    literal = mode != "model"
+    handoff_lengths = []
 
     class Writer:
         def __init__(self):
@@ -2351,7 +2353,7 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
                 return partial
             if step == 7:
                 assert messages[-2]["content"] == partial
-                if mode == "provider":
+                if rendered:
                     assert messages[-1]["content"].startswith("Continue working toward the task.")
                 else:
                     assert task in messages[-1]["content"]
@@ -2396,14 +2398,23 @@ main()
         assert messages[-1]["content"].startswith("Continue working toward the task.")
         assert any(task in (row["content"] or "") for row in messages)
         assert any(tool["function"]["name"] == "patch_file" for tool in body["tools"])
-        projected = any((row["content"] or "").startswith("Handoff from settled conversation history")
-                        for row in messages)
-        count = 4_800 if projected else 34_464
+        projected = next((row["content"] for row in messages if (row["content"] or "").startswith(
+            "Handoff from settled conversation history",
+        )), None)
+        if projected:
+            handoff_lengths.append(len(projected.encode()))
+            assert anchor in projected
+            if mode == "provider-refuse" or (mode == "provider-fit" and len(handoff_lengths) == 1):
+                count = 33_200
+            else:
+                count = 4_800
+        else:
+            count = 34_464
         tokenizer_counts.append(count)
         return {"count": count, "max_model_len": 32_768}
 
     script = Writer()
-    with fixture.serve(script, tokenize=tokenize if mode == "provider" else None) as endpoint:
+    with fixture.serve(script, tokenize=tokenize if rendered else None) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
         cli = Path(sys.executable).with_name("wairu")
@@ -2411,13 +2422,15 @@ main()
         settings = (f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
                     f'\n[wairu.swarm_compaction]\nauto="{auto}"\nkeep_recent=1\n')
         provider = "deepseek"
-        if mode == "provider":
+        if rendered:
             provider = "vllm"
             config.write_text(config.read_text().replace("providers.deepseek", "providers.vllm")
                               .replace('default_provider="deepseek"', 'default_provider="vllm"')
                               .replace('thinking="disabled"',
                                        'transport="httpx"\nfallback_context_length=32768\nrendered_chat_tokenizer=true'))
             settings += 'opening_tokenizer="provider"\n'
+            if mode == "provider-refuse":
+                settings += 'opening_fit_attempts=1\n'
         else:
             settings += "continuation_threshold_tokens=1500\n"
         if mode == "model":
@@ -2439,17 +2452,38 @@ main()
                              "--model", f"{provider}:{fixture.MODEL}", "--worktree", f"1={assignment}"],
             env, origin, 45,
         )
-        assert code == 74 and not expired and script.worker_calls == 7, (error.decode(), output.decode(), script.failures)
+        assert not expired and not script.failures and script.worker_calls == 7, (error, output, script.failures)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [batch] = journal.streams(str(origin), "swarm")
         turns = journal.streams(str(origin), "swarm-turn")
+        if mode == "provider-refuse":
+            assert code == 0, error
+            [member] = json.loads(output)["members"]
+            assert member["result"]["recovery_state"] == "context_opening_over_budget"
+            [refused] = [row["body"] for turn in turns for row in journal.replay(str(origin), "swarm-turn", turn["id"])
+                         if row["kind"] == "context.pressure" and row["body"]["outcome"] == "still_over_budget"]
+            assert refused["opening_fit_probes"] == 1 and "handoff" not in refused
+            assert tokenizer_counts == [34_464, 33_200, 33_200]
+            assert (checkout / "owned.txt").read_text() == source
+            code, expired, output, error = fixture.invoke(
+                cli, [*flags[:2], "swarm", "recovery", batch["id"]], env, origin, 45,
+            )
+            assert code == 0 and not expired, error
+            recovery = json.loads(output)
+            assert not recovery["choices"] and "larger window" in recovery["workers"][0]["reason"]
+            return
+        assert code == 74, (error, output)
         [(turn_id, cut)] = [(turn["id"], row) for turn in turns
                             for row in journal.replay(str(origin), "swarm-turn", turn["id"])
                             if row["kind"] == "context.pressure" and row["body"]["outcome"] == "compacted"]
         assert cut["body"]["exact_read_pages"] == 1
         assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
-        if mode == "provider":
-            assert tokenizer_counts == [34_464, 4_800]
+        if rendered:
+            expected_counts = [34_464, 33_200, 4_800] if mode == "provider-fit" else [34_464, 4_800]
+            assert tokenizer_counts == expected_counts
+            if mode == "provider-fit":
+                first, fitted = handoff_lengths
+                assert fitted < first and cut["body"]["opening_fit_probes"] == 1
             assert cut["body"]["method"] == "provider"
             assert cut["body"]["tokenizer_window"] == 32_768
             assert cut["body"]["before_tokens"] == 34_464 and cut["body"]["after_tokens"] == 4_800
@@ -2464,8 +2498,8 @@ main()
         recovered = json.loads(output)
         assert recovered["state"] == "completed" and script.worker_calls == (10 if literal else 9)
         assert script.summary_calls == (1 if mode == "model" else 0)
-        if mode == "provider":
-            assert tokenizer_counts == [34_464, 4_800]
+        if rendered:
+            assert tokenizer_counts == expected_counts
         rows = list(journal.replay(str(origin), "swarm-turn", turn_id))
         assert next(row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started") == cut["seq"]
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, "updated")

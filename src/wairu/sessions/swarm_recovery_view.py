@@ -19,6 +19,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKER_OPENING,
     WORKER_ACCOUNTING_PENDING,
     WORKER_FEEDBACK_PENDING,
+    WORKER_OPENING_OVER_BUDGET,
     WORKER_REPLY_PENDING,
     batch_retries,
     foreground_retry_mode,
@@ -62,6 +63,9 @@ def _worker_action(roster, member):
             return {**row, "action": "follow", "worker_id": member["agent_id"],
                     **({"verification_run": seal["failure"]["run"]} if seal else {}),
                     "reason": reason}
+    if result.get("recovery_state") == WORKER_OPENING_OVER_BUDGET:
+        return {**row, "action": None,
+                "reason": "The saved opening exceeds the pinned model window. A fresh assignment can use a larger window."}
     if not retry_candidate(member):
         if member.get("continued_as"):
             reason = "The reviewer continued in another batch."

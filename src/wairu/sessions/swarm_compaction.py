@@ -19,6 +19,8 @@ DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
 DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
+DEFAULT_OPENING_FIT_ATTEMPTS = 3
+MAX_OPENING_FIT_ATTEMPTS = 8
 _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 
@@ -86,6 +88,16 @@ def _base_policy(settings):
             raise ValueError("worktree_archive_overflow requires literal Swarm compaction and a boolean")
         if archive:
             policy["worktree_archive_overflow"] = True
+    if "opening_fit_attempts" in settings:
+        attempts = settings["opening_fit_attempts"]
+        if (policy is None or policy["auto"] != "literal" or policy.get("opening_tokenizer") != "provider"
+                or not settings.get("worktree_archive_overflow", True)
+                or type(attempts) is not int or not 0 <= attempts <= MAX_OPENING_FIT_ATTEMPTS):
+            raise ValueError(
+                "opening_fit_attempts needs literal Swarm archival, a provider opening tokenizer, "
+                f"and a value from 0 to {MAX_OPENING_FIT_ATTEMPTS}"
+            )
+        policy["opening_fit_attempts"] = attempts
     return policy
 
 
@@ -108,6 +120,8 @@ def worker_compaction_policy(settings):
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
     if policy["auto"] == "literal" and settings.get("worktree_archive_overflow", True):
         policy["worktree_archive_overflow"] = True
+        if policy.get("opening_tokenizer") == "provider":
+            policy.setdefault("opening_fit_attempts", DEFAULT_OPENING_FIT_ATTEMPTS)
     continuation = COALESCED_WORKTREE_HISTORY if policy["auto"] == "literal" else WORKTREE_CONTINUATION_EVIDENCE
     if "worktree_continuation_page_bytes" in policy:
         continuation = SHARED_BATCH_CURSOR_HISTORY if share_cursors else BATCHED_WORKTREE_HISTORY

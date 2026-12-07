@@ -3573,6 +3573,14 @@ exchanges as fit. Older groups stay in the saved conversation. Set
 `worktree_archive_overflow = false` in a literal `[wairu.swarm_compaction]`
 policy to keep the original history when the full handoff exceeds the limit.
 
+For a direct literal worktree worker using the serving tokenizer, Wairu
+also tries a smaller handoff if the first one exceeds the prompt budget.
+Set `opening_fit_attempts` in `[wairu.swarm_compaction]` to change the
+default of three extra probes, from zero through eight. The worker gets
+the first measured fit. If the probes cannot fit the handoff, Wairu
+reports the measured requirement and available budget before dispatch.
+The Swarm timeline reports the number of fitting probes.
+
 Both handoff modes keep previously delivered peer observations as attributed
 historical evidence. For newly recorded guarded deliveries, `wairu swarm
 timeline BATCH` and `/swarm lineage WORKER` list original inbox receipt numbers,

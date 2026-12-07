@@ -3954,6 +3954,18 @@ class ToolDispatcher:
             if receipts.active_handoff != old_pin:
                 handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
 
+        pressure = worker_turn.context_pressure if worker_turn else None
+        if (pressure and pressure.get("opening_fit_probes") and pressure["outcome"] == "still_over_budget"
+                and not worker_turn.steps and worker_turn.inflight is None and not worker_turn.rejections):
+            from wairu.sessions.swarm_retry import WORKER_OPENING_OVER_BUDGET
+
+            available = pressure["budget"]["prompt_tokens_available"]
+            raise UnsettledTurn(
+                WORKER_OPENING_OVER_BUDGET,
+                f"The smallest measured worker opening needs {pressure['after_tokens']:,} prompt tokens "
+                f"with {available:,} available. The provider request was not sent.",
+            )
+
         pending_reads = {}
         observe_reads = set()
         if (worker_turn or isinstance(worker_inbox, WorkerInbox)) and verify_owner and _accepts_kwarg(
