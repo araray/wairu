@@ -90,7 +90,7 @@ def _valid_revision_context(policy):
 def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
-        "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve",
+        "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -133,6 +133,9 @@ def read_darwin_binding(binding):
         or ("apply_edit_tool_reserve" in binding and (
             binding["apply_edit_tool_reserve"] is not True or "edit_tool_reserve" not in binding
         ))
+        or ("narrow_edit_corrections" in binding and (
+            binding["narrow_edit_corrections"] is not True or "edit_tool_reserve" not in binding
+        ))
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
     return binding
@@ -162,6 +165,7 @@ def member_engine(opened, ordinal):
 
 
 def admit_darwin_binding(client, config, runtime=None):
+    from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
 
     describe = getattr(client, "describe_hosted_tool_engine", None)
@@ -200,6 +204,9 @@ def admit_darwin_binding(client, config, runtime=None):
     edit_reserve = config.get("reserve_edit_tool_positions", 0)
     if type(edit_reserve) is not int or edit_reserve < 0:
         raise ValueError("Set wairu.swarm_darwin.reserve_edit_tool_positions to a nonnegative integer")
+    narrow = config.get("narrow_edit_corrections", False)
+    if type(narrow) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.narrow_edit_corrections to true or false")
     tool_attempts = config.get("max_tool_attempts")
     history_limits = config.get("history_limits", {})
     if not _valid_history_limits(history_limits):
@@ -249,12 +256,16 @@ def admit_darwin_binding(client, config, runtime=None):
                 "probe_bytes": probe_bytes, "excerpt_chars": excerpt_chars, "guidance": guidance,
                 "matching": NUMBERED_MATCHING,
             }
+    reserve = {}
+    if repairs and edit_reserve and type(tool_attempts) is int and tool_attempts > 1:
+        reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
+        if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
+            reserve["narrow_edit_corrections"] = True
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({"phase_steering": True} if phase_steering else {}),
-        **({"edit_tool_reserve": min(edit_reserve, tool_attempts - 1)}
-           if repairs and edit_reserve and type(tool_attempts) is int and tool_attempts > 1 else {}),
+        **reserve,
         **evidence,
     })
 
@@ -564,10 +575,17 @@ def project_phase(receipts, kind, body, sequence=None):
     phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
     proposals = phase_calls(receipts, step, phase.tool_calls)
     rejection = getattr(phase, "proposal_rejection", None)
+    allowed_tools = getattr(rejection, "allowed_tools", ())
+    unreserved = _unreserved_tool_positions(receipts, binding)
     if rejection is not None and (
         not repair_limit or phase.operation != "cognitive.think" or phase.text or proposals or "darwin_read_group" in body
     ):
         raise ValueError("A rejected Darwin proposal cannot contain callable tools or answer text")
+    if allowed_tools and (
+        not binding.get("narrow_edit_corrections") or unreserved != 0
+        or rejection.status != "tool_attempt_limit" or not set(allowed_tools) <= _WRITE_TOOLS
+    ):
+        raise ValueError("A reduced Darwin correction must preserve the required edit allowance")
     if "darwin_proposal_issue" in body and (
         rejection is None or not valid_tool_proposal_issue(issue := body["darwin_proposal_issue"])
         or rejection.detail != format_tool_proposal_issue(issue)
@@ -597,7 +615,7 @@ def project_phase(receipts, kind, body, sequence=None):
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
         or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
-        or _exceeds_unreserved(proposals, _unreserved_tool_positions(receipts, binding))
+        or _exceeds_unreserved(proposals, unreserved)
         or len({call.id for call in phase.tool_calls}) != len(proposals)
         or (proposals and (phase.operation != "cognitive.think" or any(call["name"] not in _TOOLS for call in proposals)))
         or (proposals and sum(len(row["calls"]) for row in receipts.steps.values()) + len(proposals)
@@ -653,6 +671,7 @@ def _proposal_rejection(status, issue, fallback, *, catalog=None, calls=()):
 
 async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+    from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
     from llmcore.exceptions import LLMCoreError
     from llmcore.models import ToolCall
@@ -776,11 +795,20 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
         calls = [combined]
     unreserved = _unreserved_tool_positions(receipts, receipts.worker.engine)
     if _exceeds_unreserved(calls, unreserved):
-        rejection, issue = _proposal_rejection(
-            "tool_attempt_limit", None,
-            f"Only {unreserved} tool positions are available for inspections before the required edit. "
-            "Use the settled evidence to propose the next edit or select a smaller inspection.",
+        allowed_tools = (
+            tuple(tool.name for tool in request.tools if tool.name in _WRITE_TOOLS)
+            if unreserved == 0 and receipts.worker.engine.get("narrow_edit_corrections") else ()
         )
+        detail = f"Only {unreserved} tool positions are available for inspections before the required edit. "
+        detail += (
+            "Use the settled evidence and an attached edit tool."
+            if allowed_tools else "Use the settled evidence to propose the next edit or select a smaller inspection."
+        )
+        rejection = HostedProposalRejection(
+            status="tool_attempt_limit", detail=detail,
+            **({"allowed_tools": allowed_tools} if allowed_tools else {}),
+        )
+        issue = None
         fields.pop("darwin_read_group", None)
         calls = []
     if issue is not None:
@@ -795,7 +823,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
 async def run_darwin_worker(dispatcher, receipts):
     """Run admitted phases through a host-owned transport and recorded tools."""
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
-    from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedReplay
+    from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedProposalRejection, HostedReplay
     from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred
     from llmcore.models import ToolResult
     from llmcore.usage import ChatUsage
@@ -820,6 +848,8 @@ async def run_darwin_worker(dispatcher, receipts):
     descriptor = binding["descriptor"]
     if binding.get("read_redirect") and read_redirect_rejection(_redirect_detail(binding)) is None:
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
+    if binding.get("narrow_edit_corrections") and "allowed_tools" not in HostedProposalRejection.model_fields:
+        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen narrowed Darwin corrections")
     policy = {
         key: descriptor[key] for key in _DESCRIPTOR_OPTIONS
         if key in descriptor

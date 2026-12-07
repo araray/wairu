@@ -301,7 +301,12 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert model.follow_phases == 4 and not model.failures
 
 
-def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path):
+@pytest.mark.parametrize("narrow", [False, True], ids=["inspection-allowance", "narrowed-correction"])
+def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path, narrow):
+    from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
+
+    if narrow and "allowed_tools" not in HostedProposalRejection.model_fields:
+        pytest.skip("requires the hosted correction tool subset")
     entry = Path(sys.executable).with_name("wairu")
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -311,11 +316,21 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
 
     class Writer:
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.lock = threading.Lock()
+
         def answer(self, wire):
             phase = len(self.requests)
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             if phase == 1:
                 return "Plan:\n1. Read the assigned file.\n2. Update and verify it.\nReasoning:\nScoped change."
+            if phase == 2 and narrow:
+                assert "positions available for inspections before the required edit: 1" in text
+                return "read", "read_file_lines", {"path": "assigned.txt"}
+            if phase == 3 and narrow:
+                assert "positions available for inspections before the required edit: 0" in text
+                return "unneeded", "glob", {"pattern": "*"}
             if phase == 2:
                 assert "positions available for inspections before the required edit: 2" in text
                 return [(f"unneeded-{i}", "glob", {"pattern": "*"}) for i in range(3)]
@@ -324,20 +339,20 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
                 assert "Only 2 tool positions are available for inspections before the required edit" in text
                 return "read", "read_file_lines", {"path": "assigned.txt"}
             if phase == 4:
-                assert "positions available for inspections before the required edit: 1" in text
+                if narrow:
+                    assert "Only 0 tool positions are available for inspections before the required edit" in text
+                    assert {tool["function"]["name"] for tool in wire["tools"]} == {"patch_file", "edit_file", "patch_files"}
+                else:
+                    assert "positions available for inspections before the required edit: 1" in text
                 return "write", "patch_file", {
                     "path": "assigned.txt", "old_string": "pending", "new_string": "done",
                     "expected_revision": byte_revision(b"pending\n"),
                 }
-            if phase == 5:
+            if phase == 5 and not narrow:
                 assert "positions available for inspections before the required edit" not in text
                 return "verify", "read_file_lines", {"path": "assigned.txt"}
-            assert phase == 6 and not wire.get("tools")
+            assert phase == (5 if narrow else 6) and not wire.get("tools")
             return "Final Answer: The verified file contains done. GOAL_COMPLETE"
-
-        def __init__(self):
-            self.requests, self.failures = [], []
-            self.lock = threading.Lock()
 
     model = Writer()
     with fixture.serve(model) as endpoint:
@@ -345,7 +360,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         profile = Path(flags[1])
         with profile.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
-            stream.write("\n[wairu.swarm_darwin]\nmax_tool_attempts=3\nreserve_edit_tool_positions=1\n")
+            stream.write(f"\n[wairu.swarm_darwin]\nmax_tool_attempts={2 if narrow else 3}\nreserve_edit_tool_positions=1\n")
 
         def command(*args):
             code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 75)
@@ -360,11 +375,16 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         timeline = command("swarm", "timeline", report["batch_id"], "--member", "1")
 
     assert (checkout / "assigned.txt").read_text() == "done\n"
-    assert len(model.requests) == 6 and not model.failures
+    assert len(model.requests) == (5 if narrow else 6) and not model.failures
     events = timeline["worker_events"]
-    assert [event["tool"] for event in events if event["kind"] == "tool.result"] == ["read_file_lines", "patch_file", "read_file_lines"]
+    assert [event["tool"] for event in events if event["kind"] == "tool.result"] == [
+        "read_file_lines", "patch_file", *([] if narrow else ["read_file_lines"]),
+    ]
     [rejected] = [event for event in events if event.get("darwin_proposal_rejection")]
     assert rejected["darwin_proposal_rejection"]["status"] == "tool_attempt_limit"
+    assert rejected["darwin_proposal_rejection"].get("allowed_tools", []) == (
+        ["edit_file", "patch_file", "patch_files"] if narrow else []
+    )
     assert rejected["proposed_tools"] == 0
 
 

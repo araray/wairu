@@ -939,6 +939,8 @@ def format_swarm_worker_entry(entry):
         heading += f" · Darwin {phase.removeprefix('cognitive.')}"
     if rejection := entry.get("darwin_proposal_rejection"):
         details += ("\n" if details else "") + f"  Tool proposal rejected · {rejection['detail']}"
+        if scoped := rejection.get("allowed_tools"):
+            details += "\n  Correction tools · " + ", ".join(scoped)
     if repair := entry.get("darwin_repair_of"):
         details += ("\n" if details else "") + f"  Corrects model request {repair}"
     if entry.get("darwin_tool_limit"):
