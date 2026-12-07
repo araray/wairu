@@ -410,6 +410,12 @@ class RecordedWorkerTurn(CodingReceipts):
                 if (allowance is None or type(rounds) is not int or rounds != min(allowance, body["rounds"] - 1)
                         or self.iteration < 1 or self.worker.engine is not None or self.worker.checkout is None):
                     raise ValueError("The focused edit turn differs from its admitted read allowance")
+            if "focus_failed_draft" in body and (
+                body["focus_failed_draft"] is not True or self.worker.engine is not None
+                or self.worker.checkout is None or self.worker.draft_check is None
+                or self.worker.required_edit_focus_read_rounds is None
+            ):
+                raise ValueError("Focused draft repair requires a checked Lite writer with an admitted edit focus")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -619,6 +625,10 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"max_output_tokens": output_limit} if output_limit is not None else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
+            **({"focus_failed_draft": True} if (
+                self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None
+                and self.worker.required_edit_focus_read_rounds is not None
+            ) else {}),
             prompt=prompt, system_prompt=system_prompt, rounds=rounds,
             input_pin=input_pin, send_system=send_system,
             **context,
@@ -658,12 +668,14 @@ class RecordedWorkerTurn(CodingReceipts):
                 before_insert(db)
             if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
-            if kind == "turn.closed" and body.get("darwin_host_handoff"):
+            if kind == "turn.closed" and (
+                body.get("darwin_host_handoff") or (self.opened.get("focus_failed_draft") and "draft_repair" in body)
+            ):
                 from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin
 
                 repair = draft_repair_for_turn(self, db=db)
                 if repair is None or body["draft_repair"] != draft_repair_pin(repair):
-                    raise JournalConflict("The checked Darwin draft changed before the handoff")
+                    raise JournalConflict("The checked draft changed before the repair handoff")
             if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
                 raise JournalConflict("Required read evidence changed before worker settlement")
             if (kind == "turn.closed" and "finding_evidence" in body

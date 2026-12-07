@@ -9938,6 +9938,12 @@ offers only editors. In `[wairu.subagents]`, set
 Use `0` for editors only or `false` to keep the usual tools. Wairu always
 leaves at least one round for an edit.
 
+If a named draft check fails and the writer ends its turn with work
+remaining, Wairu carries that exact failure into the next focused repair
+turn. A repair that makes no new edit leaves the failed draft available
+for a checked follow-up. The original iteration and time limits still
+apply.
+
 Run `wairu swarm run --manifest reviews.json` or `/swarm launch --manifest
 reviews.json` in the owner terminal. Use `wairu swarm resume BATCH --generation
 N --member M` to recover the writer's original assignment. After it settles

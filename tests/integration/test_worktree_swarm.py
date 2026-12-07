@@ -1028,6 +1028,7 @@ main()
 @pytest.mark.parametrize("case", [
     "follow", "follow-required", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
     "incomplete", "required-edit", "no-auto-context",
+    "partial-repair", "partial-exclusive", "partial-restart", "partial-no-edit", "partial-blocker",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -1051,7 +1052,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     check_base = inherit or parallel_target or case in {"base", "watch", "draft-blocked", "incomplete"}
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     follow_failure = case in {"follow", "follow-required"}
-    limit = 1 if follow_failure else 2
+    focused_failure = case.startswith("partial-")
+    limit = 1 if follow_failure else 3 if focused_failure else 2
     diagnostic_source = follow_failure or case == "resume"
     verbose_failure = case == "resume"
     location = "source.txt:1: expected verified"
@@ -1157,6 +1159,17 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 if case == "resume":
                     return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                     "new_string": "verified", "expected_revision": edit["revision"]}
+                if focused_failure:
+                    if case == "partial-blocker":
+                        return "NEEDS_ESCALATION: The owner must choose the expected output."
+                    if case == "partial-exclusive":
+                        revision = edit["revision"]
+                        args = {"path": "source.txt", "old_string": "incomplete", "new_string": "unverified group",
+                                "expected_revision": revision}
+                        batch_args = {"files": [{"path": "source.txt", "expected_revision": revision,
+                                                 "edits": [{"old": "incomplete", "new": "unverified group"}]}]}
+                        return [("exclusive-1", "patch_files", batch_args), ("exclusive-2", "patch_file", args)]
+                    return "The check failed. I will make the next change in another iteration."
                 return "Candidate ready. GOAL_COMPLETE"
             if case == "incomplete":
                 if step in (3, 4):
@@ -1206,6 +1219,14 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                 assert evidence["run"] == self.failed["run"] and evidence["diagnostics"]["exit_code"] == 9
                 if diagnostic_source:
                     assert evidence["diagnostics"]["source_excerpts"] == self.failed["source_excerpts"]
+                if focused_failure:
+                    names = {tool["function"]["name"] for tool in body["tools"]}
+                    assert {"patch_file", "read_file_lines"} <= names
+                    assert names <= {"patch_file", "patch_files", "edit_file", "read_file_lines"}
+                    assert "Submit one edit tool call per round" in prompt
+                    assert (checkout / "source.txt").read_text() == "incomplete\n"
+                    if case == "partial-no-edit":
+                        return "I have the failure and still need to edit."
                 if case == "follow-required" and step == 3:
                     return "The draft is ready. GOAL_COMPLETE"
                 if follow_failure and step == 3:
@@ -1230,6 +1251,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
             ).replace('thinking="disabled"\n', ''))
         config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
                           f"\n[wairu.subagents]\nmax_iterations_per_child={limit}\n"
+                          + ("max_tool_rounds_per_iteration=3\n" if case == "partial-exclusive" else "")
                           + ('\n[wairu.swarm_compaction]\nauto=false\n' if case == "no-auto-context" else ""))
         cli = Path(sys.executable).with_name("wairu")
 
@@ -1241,7 +1263,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
                          "--verifier-profile", str(profile))["assignment"]
         launch = ("swarm", "run", "--task", "Draft the candidate", "--model", f"deepseek:{fixture.MODEL}",
-                  "--worktree", f"1={assignment}")
+                  "--worktree", f"1={assignment}", *(("--require-edit", "1") if focused_failure else ()))
         assert "no check named missing" in run(*launch, "--draft-check", "1=missing", status=2)
         assert not script.requests and not count.exists()
         request = (*launch, "--draft-check", "1=candidate", *(("--check-base",) if check_base else ()),
@@ -1374,6 +1396,32 @@ main()
             assert len(script.requests) == 4
             started = run("swarm", "resume", interrupted["batch_id"], "--generation", "1", "--member", "1",
                           "--retry-unknown")
+        elif case == "partial-restart":
+            cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def stop_after_open(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == "turn.opened" and "still fails on the latest edited draft" in body["prompt"]:
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+RecordedWorkerTurn.add = stop_after_open
+main()
+"""
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", cut, *flags[:2], *request], env, origin, 45,
+            )
+            assert code == -signal.SIGKILL and not expired and len(script.requests) == 3, (output, error, script.failures)
+            assert count.read_text().splitlines() == ["checked"]
+            config.write_text(config.read_text() + "required_edit_focus_read_rounds=false\n")
+            [batch] = run("swarm", "list")
+            [recovery] = run("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["retry_unknown"] is False
+            started = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         else:
             started = run(*request)
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
@@ -1386,6 +1434,28 @@ main()
         [member] = started["members"]
         assert member["draft_check"]["check"] == "candidate"
         assert member["draft_check"]["base"] == base
+        if focused_failure:
+            timeline = run("swarm", "timeline", started["batch_id"])
+            plans = [row["draft_repair"] for row in timeline["worker_events"] if "draft_repair" in row]
+            result = member["result"]
+            if case in ("partial-no-edit", "partial-blocker"):
+                assert member["state"] == "failed" and result["worktree_writes"] == 1
+                assert result["failed_draft"]["failure"]["run"] == script.failed["run"]
+                assert count.read_text().splitlines() == ["checked"]
+                if case == "partial-no-edit":
+                    assert len(script.requests) == 4 and "focused repair made no native edit" in result["error"]
+                    assert plans == [result["failed_draft"]["failure"]]
+                else:
+                    assert len(script.requests) == 3 and result["error"] == "subagent requested escalation"
+                    assert not plans
+            else:
+                [plan] = plans
+                assert plan["run"] == script.failed["run"] and plan["draft_commit"] == script.failed["draft_commit"]
+                assert member["state"] == "completed" and result["worktree_writes"] == 2
+                assert result["verified_draft"]["state"] == "passed"
+                assert len(script.requests) == 5 and count.read_text().splitlines() == ["checked", "checked"]
+            assert (origin / "source.txt").read_text() == "original\n"
+            return
         if limit == 1:
             seal = member["result"]["failed_draft"]
             assert member["state"] == "failed" and seal["failure"]["run"] == script.failed["run"]

@@ -78,7 +78,7 @@ from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.swarm_worktrees import FRESH_EDIT_MISSING, REQUIRED_EDIT_MISSING, WORKTREE_EDITS
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
 from wairu.sessions.tool_outcomes import (
-    CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, max_output_tokens_from_config,
+    CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, max_output_tokens_from_config, tool_outcome_ok,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,6 +102,16 @@ RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task", "agent_
 
 #: Risk levels a subagent may run unattended by default (no requested subset).
 _DEFAULT_ALLOWED_RISK: frozenset[str] = frozenset({"low"})
+
+def _focused_edit_guidance(read_rounds):
+    serial = "Submit one edit tool call per round. Use patch_files for related changes if it is available."
+    if read_rounds:
+        return (
+            f"{serial} The exact file reader is available for {read_rounds} opening tool round(s). "
+            "Read only the missing anchor or revision. Use an editor in the remaining rounds."
+        )
+    return f"{serial} Use the retained source and revision with an editor. This turn has no read tools."
+
 
 def subagent_system_prompt() -> str:
     """System prompt handed to every worker (W2, from the pack).
@@ -710,6 +720,7 @@ class SubagentRunner:
         pending_error: Optional[str] = None
         worker_output = None
         repair_input = None
+        repair_focus = False
         edit_retry_limit = (
             self._recorded_worker.required_edit_retry_turns
             if has_worktree_editor and self._recorded_worker and self._recorded_worker.engine is None
@@ -745,14 +756,18 @@ class SubagentRunner:
             last_peer_receipt = peers.last_receipt if peers else None
             synthesis_policy = None
             result.finding_evidence = None
+            focused_repair_turn = repair_focus
             try:
                 if self._recorded_worker:
                     turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         protocol=protocol, iteration_limit=iteration_limit,
-                        edit_focus_read_rounds=focus_reads if edit_retries and not edit_recorded else None,
+                        edit_focus_read_rounds=(
+                            focus_reads if focused_repair_turn or (edit_retries and not edit_recorded) else None
+                        ),
                     )
                     repair_input = None
+                    repair_focus = False
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -805,12 +820,14 @@ class SubagentRunner:
                 continue
 
             turns += 1
+            native_edit = False
             for executed in turn.tools_executed:
                 name = executed.get("tool_name")
                 if name:
                     result.tools_used.append(str(name))
-                if edit_retry_limit and name in WORKTREE_EDITS | {PATCH_FILES} and executed.get("success") is True:
-                    edit_recorded = True
+                if name in WORKTREE_EDITS | {PATCH_FILES} and tool_outcome_ok(name, executed):
+                    native_edit = True
+            edit_recorded |= native_edit
 
             text = turn.response_text or ""
             if turn.output_truncated:
@@ -820,7 +837,7 @@ class SubagentRunner:
                 result.read_evidence = turn.read_evidence
                 result.terminal_output_pin = worker_output
                 break
-            if turn.tool_stop:
+            if turn.tool_stop and not turn.draft_repair:
                 result.summary = text
                 if (
                     self._recorded_worker and self._checkout and turn.tool_stop == TOOL_REJECTED
@@ -885,7 +902,10 @@ class SubagentRunner:
 
                 result.summary = completion if complete else text.strip()
                 repair_input = turn.draft_repair
-                message = draft_repair_prompt(repair_input)
+                repair_focus = turn.focus_draft_repair
+                message = draft_repair_prompt(
+                    repair_input, guidance=_focused_edit_guidance(focus_reads) if repair_focus else "",
+                )
                 if self._recorded_worker.engine is not None:
                     message = f"{self._initial_message(description)}\n\n{message}"
                 continue
@@ -897,6 +917,7 @@ class SubagentRunner:
                 and (complete or read_limit_exhausted or edit_retries > 0
                      or not any(entry.get("success") is True for entry in turn.tools_executed))
             )
+            stalled_repair = focused_repair_turn and not native_edit and not escalate
             if stalled_edit and edit_retries < edit_retry_limit and turns < iteration_limit:
                 edit_retries += 1
                 message = (
@@ -907,16 +928,9 @@ class SubagentRunner:
                     "Use the returned draft check when supplied. If you are blocked, give the specific reason with NEEDS_ESCALATION."
                 )
                 if focus_reads is not None:
-                    message += " Submit one edit tool call per round. Use patch_files for related changes if it is available."
-                    if focus_reads:
-                        message += (
-                            f" The exact file reader is available for {focus_reads} opening tool round(s)."
-                            " Read only the missing anchor or revision. Use an editor in the remaining rounds."
-                        )
-                    else:
-                        message += " Use the retained source and revision with an editor. This turn has no read tools."
+                    message += " " + _focused_edit_guidance(focus_reads)
                 continue
-            if self._recorded_worker and (complete or escalate or stalled_edit):
+            if self._recorded_worker and (complete or escalate or stalled_edit or stalled_repair):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
                     message = ""
@@ -925,7 +939,7 @@ class SubagentRunner:
                 if pin != worker_output:
                     result.error = "history_changed: The terminal recorded worker reply changed"
                     break
-            if self._inbox and (complete or escalate or stalled_edit):
+            if self._inbox and (complete or escalate or stalled_edit or stalled_repair):
                 try:
                     closed = await asyncio.to_thread(self._inbox.close_if_empty)
                 except (StopBeforeDispatch, asyncio.CancelledError) as exc:
@@ -940,8 +954,11 @@ class SubagentRunner:
                         break
                     message = ""
                     continue
-            if stalled_edit:
-                result.error = FRESH_EDIT_MISSING if self._checkout.edit_baseline else REQUIRED_EDIT_MISSING
+            if stalled_edit or stalled_repair:
+                if stalled_repair:
+                    result.error = "The checked draft still fails. Its focused repair made no native edit."
+                else:
+                    result.error = FRESH_EDIT_MISSING if self._checkout.edit_baseline else REQUIRED_EDIT_MISSING
                 result.summary = completion if complete else text.strip()
                 result.terminal_output_pin = worker_output
                 break
@@ -1054,6 +1071,7 @@ class SubagentRunner:
                         read_evidence=receipts.closed.get("read_evidence"),
                         finding_evidence=receipts.closed.get("finding_evidence"),
                         draft_repair=repair,
+                        focus_draft_repair=bool(repair and receipts.opened.get("focus_failed_draft")),
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                     ), receipts.closed["output_pin"], policy)
             if repair_input is not None and not receipts.effects:
@@ -1108,11 +1126,19 @@ class SubagentRunner:
                     result.finding_evidence = await asyncio.to_thread(receipts.finding_evidence, result.response_text)
                 capped = (receipts.tool_round_limit_reached is not None and not result.tool_stop
                           and not result.output_truncated)
-                if capped and (escalation := worker_escalation(result.response_text)) is not None:
+                escalation = worker_escalation(result.response_text)
+                if capped and escalation is not None:
                     capped = worker_can_continue_after_tool_limit(escalation)
+                focus_partial = (
+                    receipts.opened.get("focus_failed_draft") and not result.output_truncated and escalation is None
+                    and (not result.tool_stop or (
+                        result.tool_stop == TOOL_REJECTED and result.tool_rejection_code == "exclusive_tool"
+                    ))
+                )
                 if (not result.darwin_host_handoff and receipts.allows_draft_repair() and iteration + 1 < iteration_limit
-                        and (complete or capped or self._recorded_worker.engine is not None)):
+                        and (complete or capped or focus_partial or self._recorded_worker.engine is not None)):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
+                    result.focus_draft_repair = bool(result.draft_repair and receipts.opened.get("focus_failed_draft"))
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
                                    **({"output_truncated": True} if result.output_truncated else {}),
