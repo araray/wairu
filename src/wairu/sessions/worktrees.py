@@ -105,11 +105,14 @@ def _git(
     allowed: tuple[int, ...] = (0,),
     independent: bool = False,
     isolated_config: bool = False,
+    c_locale: bool = False,
 ) -> subprocess.CompletedProcess:
     env = repository_environment()
     if isolated_config:
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
                    GIT_ALLOW_PROTOCOL="file")
+    if c_locale:
+        env["LC_ALL"] = "C"
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(cwd), *args],
@@ -1101,6 +1104,24 @@ class Worktrees:
                 )
         return {**request, "admitted_seq": admitted, "seq": seq, **result}
 
+    def _checkout_verifier_snapshot(self, checkout: Path, hooks: Path, head: str) -> Path:
+        try:
+            _git(self.origin, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", "--",
+                 str(self.common), str(checkout), c_locale=True)
+            _git(checkout, "-c", f"core.hooksPath={hooks}", "checkout", "--quiet", "--detach", head, c_locale=True)
+        except ValueError as exc:
+            if "ignoring alternate object stores, nesting too deep" not in str(exc):
+                raise
+            # The verifier clone added one edge to an otherwise readable object store.
+            checkout = checkout.with_name("standalone-checkout")
+            object_format = "sha256" if len(head) == 64 else "sha1"
+            _git(checkout.parent, "init", "--quiet", "--template=", f"--object-format={object_format}",
+                 str(checkout), isolated_config=True)
+            _git(checkout, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--",
+                 str(self.common), head, isolated_config=True)
+            _git(checkout, "-c", f"core.hooksPath={hooks}", "checkout", "--quiet", "--detach", head)
+        return checkout
+
     def _execute_verifier(
         self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None,
         diagnostic_head_bytes=None, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
@@ -1121,9 +1142,7 @@ class Worktrees:
                 return current == head and not status
 
             try:
-                _git(self.origin, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", "--",
-                     str(self.common), str(checkout))
-                _git(checkout, "-c", f"core.hooksPath={hooks}", "checkout", "--quiet", "--detach", head)
+                checkout = self._checkout_verifier_snapshot(checkout, hooks, head)
                 if not unchanged():
                     raise ValueError("The verifier could not get the exact tracked snapshot")
                 result = asyncio.run(run_local_command(

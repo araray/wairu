@@ -903,6 +903,31 @@ def test_worktree_create_rejects_invalid_verifier_diagnostic_capacity(workspace,
     assert not destination.exists()
 
 
+def test_verifier_checkout_recovers_from_git_alternate_depth(workspace, tmp_path, monkeypatch):
+    origin, _ = workspace
+    source = origin
+    for depth in range(6):
+        child = tmp_path / f"shared-{depth}"
+        git(tmp_path, "clone", "--quiet", "--shared", str(source), str(child))
+        source = child
+    monkeypatch.chdir(source)
+    destination = tmp_path / "writer"
+    assignment = command("create", destination, "--target", "main", "--owns", "left.txt")
+    base = assignment["base"]
+    head = write_commit(destination, "left.txt", "candidate\n")
+    script = (
+        "import subprocess; from pathlib import Path; "
+        "assert Path('left.txt').read_text() == 'candidate\\n'; "
+        "assert not Path('.git/objects/info/alternates').exists(); "
+        f"assert subprocess.check_output(['git', 'rev-parse', 'HEAD^']).decode().strip() == {base!r}"
+    )
+    result = command(*verification_args(assignment["assignment"], base, head, sys.executable, "-B", "-c", script))
+    assert result["state"] == "passed", result
+    assert git(source, "rev-parse", "HEAD") == base
+    assert git(destination, "rev-parse", "HEAD") == head
+    assert git(source, "status", "--porcelain") == git(destination, "status", "--porcelain") == ""
+
+
 def test_frozen_verifier_profile_requires_one_complete_latest_round(workspace, tmp_path, monkeypatch):
     from wairu.repl.worktree_commands import worktree_report
 
