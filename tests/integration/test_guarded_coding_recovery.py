@@ -410,19 +410,22 @@ async def test_native_recorded_schedule_opens_the_adapter_only_after_consumption
     assert actions == ["admit", "sdk open", "sdk close", "release"]
 
 
-@pytest.mark.parametrize("capacity", ["route", "account"])
-def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, capacity):
+@pytest.mark.parametrize(("capacity", "interrupt"), [
+    ("route", False), ("account", False), ("route", True),
+], ids=["route", "account", "interrupted-route"])
+def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, capacity, interrupt):
     from llmcore.api import LLMCore
     from llmcore.routing.context_manifest import AttemptContextPolicy
 
     from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.recorded_provider import read_turn_attempts
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
     if not hasattr(AttemptContextPolicy, "stream_activity_observer") or not getattr(
         LLMCore, "supports_scheduled_recorded_streams", False,
     ):
         pytest.skip("requires scheduled native stream activity")
-    release = threading.Event()
+    begin_payload, release = threading.Event(), threading.Event()
     private = "Retain no reasoning text from this fixture."
 
     def respond(request, wire):
@@ -438,10 +441,13 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
         request.send_header("Content-Type", "text/event-stream")
         request.send_header("Content-Length", str(len(reason) + len(tail)))
         request.end_headers()
+        request.wfile.flush()
+        assert begin_payload.wait(20)
         request.wfile.write(reason)
         request.wfile.flush()
         assert release.wait(20)
-        request.wfile.write(tail)
+        with suppress(BrokenPipeError, ConnectionResetError):
+            request.wfile.write(tail)
 
     capture = tmp_path / "progress.jsonl"
 
@@ -483,6 +489,11 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
                 assert "status_code" not in waiting and "since_payload_ms" not in waiting and harness.calls == []
                 scheduler.finish("occupied", "completed")
                 deadline = time.monotonic() + 15
+                while not (headers := [row for row in progress_rows() if row.get("activity") == "awaiting_payload"]):
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+                assert headers[-1]["status_code"] == 200 and "first_payload" not in headers[-1]["client_timing"]
+                begin_payload.set()
                 while len(reasoning := [row for row in progress_rows() if row.get("activity") == "reasoning"]) < 2:
                     assert process.poll() is None and time.monotonic() < deadline
                     time.sleep(.025)
@@ -494,18 +505,45 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
                 assert first["route_wait"] == later["route_wait"]
                 assert first["route_wait"]["state"] == "admitted"
                 assert first["route_wait"]["wait_ms"] >= waiting["route_wait"]["wait_ms"]
-                release.set()
-                assert process.wait(timeout=15) == 0, process.stderr.read()
+                if interrupt:
+                    [turn] = journal.streams(workspace, "coding")
+                    recovery_arguments = (journal, workspace, turn["id"])
+                    source = read_turn_attempts(*recovery_arguments, include_headless=True)["requests"][0]
+                    assert source["provider_outcome"]["routes"][0]["client_timing"] == first["client_timing"]
+                    process.kill()
+                    assert process.wait(timeout=15) != 0
+                    reopened = read_turn_attempts(*recovery_arguments, include_headless=True)["requests"][0]
+                    assert reopened["state"] == "unconfirmed"
+                    assert reopened["provider_outcome"] == source["provider_outcome"]
+                else:
+                    release.set()
+                    assert process.wait(timeout=15) == 0, process.stderr.read()
             finally:
+                begin_payload.set()
                 release.set()
                 if process.poll() is None:
                     process.kill()
 
     assert len(harness.calls) == 1
+    if interrupt:
+        assert private not in json.dumps(reopened) and private not in capture.read_text()
+        return
     settled = progress_rows()[-1]
     assert settled["state"] == "wait_ended" and settled["activity"] == "text"
     assert settled["since_payload_ms"] < later["since_payload_ms"]
+    [turn] = journal.streams(workspace, "coding")
+    [attempt] = read_turn_attempts(journal, workspace, turn["id"], include_headless=True, include_usage=True)["requests"]
+    [route] = attempt["provider_outcome"]["routes"]
+    timing = route["client_timing"]
+    assert timing == first["client_timing"] == settled["client_timing"]
+    assert timing["first_payload"]["kinds"] == ["reasoning"]
+    wait = timing["queue_wait"]
+    assert wait["state"] == "admitted"
+    assert wait["end_ns"] - wait["queued_ns"] >= waiting["route_wait"]["wait_ms"] * 1_000_000
+    entered_at = route["dispatch_timing"]["adapter_entered_ns"]
+    assert wait["end_ns"] <= entered_at < timing["first_payload"]["at_ns"] < attempt["first_stream_text_ns"]
     assert private not in capture.read_text()
+    assert private not in json.dumps(attempt)
 
 
 @pytest.mark.parametrize(("provider", "model", "scope"), [
@@ -1043,7 +1081,7 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut, capac
 def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider, model, scheduled, explicit, limit_source, settings):
     from benchmarks import replacement
     from wairu.host.client import connect_host
-    from wairu.host.protocol import TURN_PROVIDER_PHASES, TURN_TOOLS_TRANSPORT
+    from wairu.host.protocol import TURN_PROVIDER_CLIENT_TIMING, TURN_PROVIDER_PHASES, TURN_TOOLS_TRANSPORT
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.tool_inventory_receipts import read_tool_inventory
@@ -1138,11 +1176,12 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
                 legacy_route, = legacy["provider_outcome"]["routes"]
                 assert legacy_route == {key: value for key, value in route.items()
                                         if key not in {"http", "http_transfers"}}
+                client.hello["capabilities"].remove(TURN_PROVIDER_CLIENT_TIMING)
                 client.hello["capabilities"].remove(TURN_PROVIDER_PHASES)
                 basic = await client.turn_tools(turn["id"], attempt=original)
                 [basic_route] = basic["provider_outcome"]["routes"]
                 assert basic_route == {key: value for key, value in legacy_route.items()
-                                       if key not in {"phases", "dispatch_timing", "context_packing"}}
+                                       if key not in {"phases", "dispatch_timing", "context_packing", "client_timing"}}
 
         asyncio.run(inspect_rejected())
 

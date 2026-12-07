@@ -3208,8 +3208,11 @@ async def test_council_deadline_while_queued_records_no_provider_attempt(pinned_
         assert queued["status"] in {"timed_out", "schedule_denied"} and returned["status"] == "voted"
         diagnosis = queued["provider_diagnostics"]
         assert diagnosis["failure"] == {"kind": "transport_timeout", "timeout_scope": "route_queue"}
-        for route in diagnosis["routes"]:
-            assert route["http"]["exchanges"] == [] and "reservation_id" not in route
+        [route] = diagnosis["routes"]
+        assert route["http"]["exchanges"] == [] and "reservation_id" not in route
+        assert "first_payload" not in route["client_timing"]
+        wait = route["client_timing"]["queue_wait"]
+        assert wait["state"] == "ended" and wait["end_ns"] > wait["queued_ns"]
         assert [body["model"] for _, body in calls] == ["deepseek-fixture"]
         [attempt] = BudgetLedger(journal, workspace).status(budget, attempts=True)["attempts"]
         assert attempt["state"] == "settled" and attempt["owner"] == returned["budget_owner"]
@@ -4603,6 +4606,12 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
         assert usage["token_sources"] == {"provider": 6}
         assert usage["reported_fees_usd"] == pytest.approx(0.000150)
         assert usage["priced_calls"] == 6 and usage["estimated_cost_usd"] == pytest.approx(0.000102)
+        observed = [route for request in usage["provider_requests"] for route in request["routes"]
+                    if route["outcome"] == "returned"]
+        assert len(observed) == 6
+        assert {tuple(route["client_timing"]["first_payload"]["kinds"]) for route in observed} == {
+            ("tool_call",), ("text",),
+        }
         for member in roster["members"]:
             worker_usage = member["result"]["usage"]
             assert worker_usage["fee_calls"] == worker_usage["priced_calls"] == worker_usage["metered_calls"] == 3

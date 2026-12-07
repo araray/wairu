@@ -13,6 +13,7 @@ from wairu.sessions.live_response import LIVE_BOUNDARY
 from wairu.sessions.managed_accounting import format_openrouter_reply_state
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_client_timing,
     format_dispatch_timing,
     format_prepared_change,
     format_prepared_context,
@@ -375,6 +376,7 @@ def format_worker_activity(row):
         if (outcome := row.get("provider_outcome")) and outcome != "unconfirmed":
             details.append(f"route {outcome.replace('_', ' ')}")
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))
+        details.extend(format_client_timing(row))
         details.extend(format_stream_activity(row.get("stream_activity")))
         if context := row.get("prepared_context"):
             details.extend(format_prepared_context(context))

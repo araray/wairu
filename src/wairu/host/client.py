@@ -30,6 +30,7 @@ from wairu.host.protocol import (
     TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
     TURN_CONTEXT_CHANGE,
+    TURN_PROVIDER_CLIENT_TIMING,
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
@@ -544,6 +545,8 @@ class HostClient:
             scope["include_timing"] = True
         if TURN_PROVIDER_PHASES in capabilities:
             scope["include_phases"] = True
+        if TURN_PROVIDER_CLIENT_TIMING in capabilities:
+            scope["include_client_timing"] = True
         if TURN_TOOL_PROPOSAL_ISSUES in capabilities:
             scope["include_issues"] = True
         if TURN_TOOL_PROPOSAL_SCHEMA_LIMITS in capabilities:
@@ -590,6 +593,8 @@ class HostClient:
             scope["include_timing"] = True
         if TURN_PROVIDER_PHASES in self.hello["capabilities"]:
             scope["include_phases"] = True
+        if TURN_PROVIDER_CLIENT_TIMING in self.hello["capabilities"]:
+            scope["include_client_timing"] = True
         if TURN_CONTEXT_CHANGE in self.hello["capabilities"]:
             scope["include_context_change"] = True
         if anchor_turn_id is not None:
@@ -1259,6 +1264,8 @@ class HostClient:
         scope = {key: value for key, value in (("member", member), ("generation", generation)) if value is not None}
         if details and TURN_PROVIDER_PHASES in self.hello["capabilities"]:
             scope["include_phases"] = True
+        if details and TURN_PROVIDER_CLIENT_TIMING in self.hello["capabilities"]:
+            scope["include_client_timing"] = True
         report = await self._read_view("swarm.usage", "swarm.usage.page", batch_id=batch, details=details, **scope)
         if (
             report.get("schema") != SWARM_USAGE or report.get("batch_id") != batch

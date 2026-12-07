@@ -57,6 +57,7 @@ _PREPARED_LABELS = {
 _ROUTE_ATTACHMENTS = {
     "wire_transfers": "http_transfers",
     "dispatch_timing": "dispatch_timing",
+    "client_timing": "client_timing",
     "context_packing": "context_packing",
     "stream_activity": "stream_activity",
     "native_input": "native_input",
@@ -167,6 +168,8 @@ class ProviderObservation:
                 route["native_input"] = self._current["native_input"]
             if "phases" in route and "dispatch_timing" in self._current:
                 route["dispatch_timing"] = self._current["dispatch_timing"]
+            if "phases" in route and "client_timing" in self._current:
+                route["client_timing"] = self._current["client_timing"]
         if "status_code" in fields:
             route["status_code"] = fields["status_code"]
         if active:
@@ -236,7 +239,30 @@ class ProviderObservation:
             if sample["chunks"] <= previous["chunks"] or any(sample[key] < previous[key] for key in _STREAM_COUNTS):
                 return
         self._current["stream_activity"] = sample
+        timing = self._current.get("client_timing", {})
+        dispatch = self._current.get("dispatch_timing", {})
+        if "first_payload" not in timing and "adapter_entered_ns" in dispatch:
+            kinds = [kind for kind, key in _STREAM_PAYLOAD_FIELDS.items() if sample[key]]
+            if kinds:
+                self._current["client_timing"] = {**timing, "first_payload": {
+                    "at_ns": monotonic_ns() - self.started_ns, "kinds": kinds,
+                }}
         self._publish(progress=True)
+
+    def observe_queue_wait(self, instance, model, state):
+        route = self._current
+        if not route or "dispatch_timing" not in route or (instance, model) != (route["instance"], route["model"]):
+            return
+        timing = route.get("client_timing", {})
+        elapsed = monotonic_ns() - self.started_ns
+        if state == "queued" and "queue_wait" not in timing:
+            wait = {"state": state, "queued_ns": elapsed}
+        elif state in ("admitted", "ended") and (prior := timing.get("queue_wait", {})).get("state") == "queued":
+            wait = {**prior, "state": state, "end_ns": elapsed}
+        else:
+            return
+        route["client_timing"] = {**timing, "queue_wait": wait}
+        self._publish()
 
     def _attach_wire(self, route, evidence):
         if wire := summarize_wire(evidence, self._wire_capability):
@@ -276,6 +302,38 @@ def _valid_dispatch_timing(timing, phases):
         and observed == any(row["phase"] == "adapter_entered" for row in phases)
         and (not observed or timing["resolved_ns"] <= timing["adapter_entered_ns"])
     )
+
+
+def _valid_client_timing(timing, route):
+    if not isinstance(timing, dict) or not timing or not timing.keys() <= {"queue_wait", "first_payload"}:
+        return False
+    dispatch = route.get("dispatch_timing", {})
+    if "queue_wait" in timing:
+        wait = timing["queue_wait"]
+        if not isinstance(wait, dict) or wait.get("state") not in ("queued", "admitted", "ended"):
+            return False
+        closed = wait["state"] != "queued"
+        if wait.keys() != ({"state", "queued_ns", "end_ns"} if closed else {"state", "queued_ns"}):
+            return False
+        start = dispatch.get("resolved_ns")
+        queued = wait["queued_ns"]
+        end = wait.get("end_ns", queued)
+        if (start is None or type(queued) is not int or type(end) is not int
+                or not start <= queued <= end < 2**63):
+            return False
+    if "first_payload" in timing:
+        payload = timing["first_payload"]
+        start = dispatch.get("adapter_entered_ns")
+        if (not isinstance(payload, dict) or payload.keys() != {"at_ns", "kinds"} or start is None
+                or type(payload["at_ns"]) is not int or not start <= payload["at_ns"] < 2**63):
+            return False
+        kinds = payload["kinds"]
+        counts = route.get("stream_activity", {})
+        if (not isinstance(kinds, list) or not 1 <= len(kinds) <= len(_STREAM_PAYLOAD_FIELDS)
+                or any(not isinstance(kind, str) or not counts.get(_STREAM_PAYLOAD_FIELDS.get(kind)) for kind in kinds)
+                or len(kinds) != len(set(kinds))):
+            return False
+    return True
 
 
 def _valid_route_packing(packing, route):
@@ -340,6 +398,7 @@ def _valid_route(route):
         and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
         and ("context_packing" not in route or _valid_route_packing(route["context_packing"], route))
         and ("stream_activity" not in route or _valid_stream_activity(route["stream_activity"]))
+        and ("client_timing" not in route or _valid_client_timing(route["client_timing"], route))
     )
 
 
@@ -515,8 +574,15 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
                                       prepared_counts=prepared_counts, started_ns=started_ns)
     token = _active.set(observation)
     failure = None
+    live_wait = getattr(activity, "route_wait", None)
+
+    def route_wait(instance, model, state):
+        observation.observe_queue_wait(instance, model, state)
+        if live_wait is not None:
+            live_wait(instance, model, state)
+
     try:
-        with observe_schedule_wait(getattr(activity, "route_wait", None)):
+        with observe_schedule_wait(route_wait):
             yield observation
     except Exception as exc:
         try:
@@ -765,6 +831,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["stream_activity"]):
                 if _valid_stream_activity(values):
                     route["stream_activity"] = values
+        if "client_timing" in columns:
+            for route, values in _evidence_items(result, raw, row["client_timing"]):
+                if _valid_client_timing(values, route):
+                    route["client_timing"] = values
         if "native_input" in columns:
             for route, values in _evidence_items(result, raw, row["native_input"]):
                 if valid_native_input(values):
@@ -890,9 +960,17 @@ def parse_turn_attempt_options(terms, *, default_turn=None, usage_command=False)
     return options
 
 
+def trim_provider_timing(route, *, include_phases, include_client_timing):
+    if not include_phases:
+        for key in ("phases", "dispatch_timing", "context_packing"):
+            route.pop(key, None)
+    if not include_phases or not include_client_timing:
+        route.pop("client_timing", None)
+
+
 def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None,
                        include_timing=True, include_usage=False, include_phases=True, include_context_change=True,
-                       include_headless=False):
+                       include_headless=False, include_client_timing=True):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
@@ -950,9 +1028,8 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
                         prior = previous_prepared_request_in(db, turn.id, row["request_sequence"])
                         if change := prepared_request_change(outcome, prior):
                             row["context_change"] = change
-                    if not include_phases:
-                        for route in outcome["routes"]:
-                            route.pop("phases", None)
+                    for route in outcome["routes"]:
+                        trim_provider_timing(route, include_phases=include_phases, include_client_timing=include_client_timing)
                     row["provider_outcome"] = outcome
             return {
                 "schema": TURN_ATTEMPTS_SCHEMA, "turn_id": turn.id, "through_seq": turn.tail,
@@ -1042,6 +1119,8 @@ def turn_attempt_rows(report):
                     rows.append(("Provider phases", _format_route_phases(route)))
                 if timing := format_dispatch_timing(route.get("dispatch_timing")):
                     rows.append(("Dispatch timing", " · ".join(timing)))
+                if timing := format_client_timing(route):
+                    rows.append(("Observed client timing", " · ".join(timing)))
                 if estimate := format_native_input(route.get("native_input")):
                     rows.append(("Prepared Chat Completions input", estimate))
                 if packing := route.get("context_packing"):
@@ -1117,6 +1196,8 @@ def provider_activity_fields(summary):
         fields["provider_phase"] = phases[-1]["phase"]
     if timing := route.get("dispatch_timing"):
         fields["dispatch_timing"] = timing
+    if timing := route.get("client_timing"):
+        fields["client_timing"] = timing
     if context := route.get("prepared_context"):
         fields["prepared_context"] = context
     if native_input := route.get("native_input"):
@@ -1231,6 +1312,23 @@ def format_dispatch_timing(timing):
     return parts
 
 
+def format_client_timing(route):
+    timing = route.get("client_timing", {})
+    parts = []
+    if wait := timing.get("queue_wait"):
+        if wait["state"] == "queued":
+            parts.append("route wait observed without a closing boundary")
+        else:
+            elapsed = wait["end_ns"] - wait["queued_ns"]
+            label = "route slot granted" if wait["state"] == "admitted" else "wait ended before grant"
+            parts.append(f"{label} after {format_elapsed_us(elapsed // 1_000)}")
+    if payload := timing.get("first_payload"):
+        elapsed = payload["at_ns"] - route["dispatch_timing"]["adapter_entered_ns"]
+        kinds = ", ".join(kind.replace("_", " ") for kind in payload["kinds"])
+        parts.append(f"first model payload ({kinds}) {format_elapsed_us(elapsed // 1_000)} after adapter entry")
+    return parts
+
+
 def format_stream_activity(activity):
     if not activity:
         return []
@@ -1325,6 +1423,8 @@ def provider_outcome_lines(observed):
         yield f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}"
         if route.get("phases"):
             yield f"Provider phases · {_format_route_phases(route)}"
+        if timing := format_client_timing(route):
+            yield "Observed client timing · " + " · ".join(timing)
         if estimate := format_native_input(route.get("native_input")):
             yield f"Prepared Chat Completions input · {estimate}"
         if "http" in route:
@@ -1343,6 +1443,8 @@ def provider_diagnostic_lines(summary):
         yield format_route_outcome(route)
         if route.get("phases"):
             yield f"  Provider phases · {_format_route_phases(route)}"
+        if timing := format_client_timing(route):
+            yield "  Observed client timing · " + " · ".join(timing)
         if estimate := format_native_input(route.get("native_input")):
             yield f"  Prepared Chat Completions input · {estimate}"
         if "http" in route:

@@ -219,6 +219,8 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         "prepared_context": {"messages": 1},
         "stream_activity": {"chunks": 6, "reasoning_chunks": 3, "text_chunks": 1,
                             "tool_call_chunks": 1, "usage_chunks": 1, "latest_payload": "tool_call"},
+        "client_timing": {"queue_wait": {"state": "admitted", "queued_ns": 13, "end_ns": 19},
+                          "first_payload": {"at_ns": 27, "kinds": ["reasoning"]}},
         "context_packing": {"estimated_budget": {"final_token_count": 17, "available_context_tokens": 99},
                             "preparation": {"source_counts": {"query": 1}, "changes": []}}}
     _record(journal, writer.workspace, writer.id, at, {
@@ -229,7 +231,15 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         assert current["routes"] == [route]
         [raw] = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=?", (writer.id,)).fetchone()
         core = json.loads(raw)
-        assert {"http_transfers", "dispatch_timing", "context_packing", "stream_activity"}.isdisjoint(core["routes"][0])
+        assert {"http_transfers", "dispatch_timing", "context_packing", "stream_activity",
+                "client_timing"}.isdisjoint(core["routes"][0])
+        [client] = db.execute("SELECT client_timing FROM coding_provider_outcomes").fetchone()
+        invalid = json.loads(client)
+        invalid["routes"][0]["first_payload"]["at_ns"] = 7
+        db.execute("UPDATE coding_provider_outcomes SET client_timing=?", (json.dumps(invalid),))
+        checked = provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0)["routes"][0]
+        assert "client_timing" not in checked and checked["stream_activity"] == route["stream_activity"]
+        db.execute("UPDATE coding_provider_outcomes SET client_timing=?", (client,))
         [attachment] = db.execute("SELECT context_packing FROM coding_provider_outcomes").fetchone()
         tampered = json.loads(attachment)
         tampered["routes"][0]["preparation"]["source_counts"]["query"] = 2
@@ -256,6 +266,10 @@ async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp
     response = {"instance": "primary", "model": "team/chess", "outcome": "failed", "duration_ns": 63 * ms,
                 "phases": [resolved, entering, {"phase": "finished", "elapsed_ns": 63 * ms}],
                 "dispatch_timing": {"resolved_ns": 7 * ms, "adapter_entered_ns": 10 * ms},
+                "client_timing": {"queue_wait": {"state": "admitted", "queued_ns": 8 * ms, "end_ns": 9 * ms},
+                                  "first_payload": {"at_ns": 51 * ms, "kinds": ["reasoning"]}},
+                "stream_activity": {"chunks": 1, "reasoning_chunks": 1, "text_chunks": 0,
+                                    "tool_call_chunks": 0, "usage_chunks": 0, "latest_payload": "reasoning"},
                 "http": {"state": "observed", "missing": 1, "limited": True, "exchanges": [
                     {"exchange": 1, "outcome": "eof", "status_code": 429, "duration_ns": 20 * ms},
                     {"exchange": 2, "outcome": "unconfirmed", "status_code": 200},
@@ -297,6 +311,12 @@ async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp
     adapter = stages["adapter_to_finish"]
     assert (adapter["measured"], adapter["possible"]) == (2, 12)
     assert adapter["longest"]["instance"] == "fallback" and adapter["p95_ns"] == 70 * ms
+    wait = stages["route_queue_to_admission"]
+    assert wait["measured"] == 1 and wait["p95_ns"] == ms
+    assert stages["route_queue_to_exit"]["measured"] == 0
+    payload = stages["adapter_to_first_payload"]
+    assert payload["measured"] == 1 and payload["p95_ns"] == 41 * ms
+    assert payload["longest"]["payload_kinds"] == ["reasoning"]
     headers = stages["http_to_headers"]
     assert headers["longest"]["status_code"] == 429 and headers["longest"]["exchange"] == 1
     assert (headers["measured"], headers["p50_ns"]) == (3, 8 * ms)

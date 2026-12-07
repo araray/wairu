@@ -15,6 +15,7 @@ from wairu.sessions.journal import JournalWriter
 from wairu.sessions.provider_failure import format_provider_failure
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_client_timing,
     format_dispatch_timing,
     format_provider_phase,
     format_stream_activity,
@@ -300,6 +301,7 @@ def format_council_watch(snapshot):
         if "provider_phase" in row:
             details.append(format_provider_phase(row["provider_phase"]))
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))
+        details.extend(format_client_timing(row))
         details.extend(format_stream_activity(row.get("stream_activity")))
         if "exchange" in row:
             details.append(f"exchange {row['exchange']}")

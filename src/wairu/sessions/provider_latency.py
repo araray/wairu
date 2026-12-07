@@ -8,11 +8,15 @@ _STAGES = {
     "dispatch_to_first_resolution": ("Dispatch to first observed route resolution", "requests"),
     "resolution_to_adapter": ("Route resolution to adapter entry", "observed_routes"),
     "adapter_to_finish": ("Adapter entry to route finish", "observed_routes"),
+    "route_queue_to_admission": ("Observed route wait to slot grant", "observed_routes"),
+    "route_queue_to_exit": ("Observed route wait to exit before grant", "observed_routes"),
+    "adapter_to_first_payload": ("Adapter entry to first observed model payload", "observed_routes"),
     "http_to_headers": ("HTTP request to headers", "observed_http_exchanges"),
     "headers_to_body_sample": ("HTTP headers to first observed body sample", "observed_http_exchanges"),
     "body_sample_to_end": ("HTTP first observed body sample to end", "observed_http_exchanges"),
     "http_to_end": ("HTTP request to end", "observed_http_exchanges"),
 }
+_OPTIONAL_STAGES = {"route_queue_to_admission", "route_queue_to_exit", "adapter_to_first_payload"}
 
 
 def _interval(start, end):
@@ -74,6 +78,15 @@ def provider_latency_profile(requests, checkpoints):
                 samples["resolution_to_adapter"].append({**coordinate, "elapsed_ns": entry})
                 if (tail := _interval(entry, phases.get("finished"))) is not None:
                     samples["adapter_to_finish"].append({**coordinate, "elapsed_ns": tail})
+            client = route.get("client_timing", {})
+            if (wait := client.get("queue_wait")) and "end_ns" in wait:
+                name = "route_queue_to_admission" if wait["state"] == "admitted" else "route_queue_to_exit"
+                samples[name].append({**coordinate, "elapsed_ns": wait["end_ns"] - wait["queued_ns"]})
+            if payload := client.get("first_payload"):
+                samples["adapter_to_first_payload"].append({
+                    **coordinate, "elapsed_ns": payload["at_ns"] - timing["adapter_entered_ns"],
+                    "payload_kinds": payload["kinds"],
+                })
             _observe_http(route, coordinate, samples, coverage)
     stages = {}
     for name, (_, population) in _STAGES.items():
@@ -104,7 +117,7 @@ def provider_latency_rows(profile):
     rows = [("Provider timing coverage", detail)]
     for name, (label, _) in _STAGES.items():
         timing = profile["stages"][name]
-        if not timing["possible"]:
+        if not timing["possible"] or (name in _OPTIONAL_STAGES and not timing["measured"]):
             continue
         detail = f"{timing['measured']:,}/{timing['possible']:,} measured"
         if longest := timing["longest"]:

@@ -1155,7 +1155,8 @@ def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes,
     assert "Interrupted private question" not in json.dumps(result) and not list(config.parent.glob("*.jsonl"))
     lost = cli(["council", "watch", stream["id"], "--once", "--json"])
     assert lost["state"] == "idle" and not lost["coordinator_active"]
-    assert lost["seats"][0] == {**seat, "state": "unconfirmed"}
+    retained_seat = {key: value for key, value in seat.items() if key != "route_slot"}
+    assert lost["seats"][0] == {**retained_seat, "state": "unconfirmed"}
     assert "Interrupted private question" not in json.dumps(lost) and "interrupted" not in json.dumps(lost)
     assert cli(["budget", "show", budget])["held"] > 0
 

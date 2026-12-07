@@ -21,6 +21,7 @@ TURN_TOOL_PROPOSAL_SCHEMA_FIELDS = "turn.tool_proposal_schema_fields"
 INTERACTION_DENIAL_REASON = "interaction.denial_reason"
 TURN_RECEIPT_TIMING = "turn.receipt_timing"
 TURN_PROVIDER_PHASES = "turn.provider_phases"
+TURN_PROVIDER_CLIENT_TIMING = "turn.provider_client_timing"
 TURN_CONTEXT_CHANGE = "turn.context_change"
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 
