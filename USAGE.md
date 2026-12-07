@@ -2004,6 +2004,12 @@ conversation. A recorded turn keeps the setting it opened with.
 With `swarm follow`, the setting applies to the new assignment and
 is bound to its request ID.
 
+Scheduled Darwin workers also honor `wairu.protocol.stream_idle_seconds`
+after they obtain a provider slot. Wairu closes the stream if no model
+output advances, including streams that keep sending transport
+keepalives. The original reply remains unconfirmed, and
+`wairu swarm timeline BATCH` shows the idle timeout.
+
 If the whole swarm generation reaches its deadline, completed worker results
 remain available. A recorded parent waits at the original swarm call while
 any unstopped workers need recovery. Run `wairu swarm recovery BATCH_ID`

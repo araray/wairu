@@ -191,6 +191,26 @@ def test_attach_builds_watchdog_only_context():
     assert guard.progressed()
 
 
+@pytest.mark.asyncio
+async def test_scheduled_watchdog_arms_on_provider_entry_after_queue_wait():
+    def chat(*, attempt_context=None, attempt_observer=None):
+        pass
+
+    phases = []
+    stream_args = {"attempt_observer": lambda event: phases.append(event.phase)}
+    guard = attach_stream_idle_watchdog(chat, stream_args, 0.05, after_admission=True)
+    assert guard is not None
+    observe = stream_args["attempt_observer"]
+    with pytest.raises(StreamIdleExpiry):
+        async with guard.guarded():
+            observe(SimpleNamespace(phase="resolved"))
+            await asyncio.sleep(0.12)
+            assert not guard.expired
+            observe(SimpleNamespace(phase="adapter_entered"))
+            await asyncio.sleep(0.2)
+    assert phases == ["resolved", "adapter_entered"]
+
+
 def test_attach_skips_unsupported_or_disabled():
     stream_args = {}
     assert attach_stream_idle_watchdog(lambda **kw: None, stream_args, None) is None

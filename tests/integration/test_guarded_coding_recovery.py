@@ -552,6 +552,58 @@ def test_headless_progress_preserves_a_typed_timeout_after_headers(tmp_path, pro
         assert not any(row["type"] == "model.settled" for row in rows)
 
 
+def test_darwin_swarm_closes_a_stream_that_only_sends_keepalives(tmp_path):
+    from benchmarks import replacement as fixture
+
+    accepted, release = threading.Event(), threading.Event()
+
+    def respond(request, wire):
+        assert wire["stream"] is True
+        request.send_response(200)
+        request.send_header("Content-Type", "text/event-stream")
+        request.end_headers()
+        accepted.set()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            while not release.is_set():
+                request.wfile.write(b": keepalive\n\n")
+                request.wfile.flush()
+                release.wait(0.15)
+
+    with guarded_coding(
+        tmp_path, "vllm", "qwen4", settings="stream_idle_seconds=2\n", respond=respond,
+    ) as harness:
+        profile = harness.config.read_text().replace(
+            "[wairu.protocol]", 'timeout=30\ntransport="httpx"\nfallback_context_length=32768\n[wairu.protocol]',
+        )
+        harness.config.write_text(profile + '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\n')
+        fixture.git(tmp_path, "init", "-qb", "main")
+        fixture.git(tmp_path, "add", "fixture.py")
+        fixture.git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+        cli = harness.cli
+        checkout = tmp_path.with_name(tmp_path.name + "-writer")
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "fixture.py")
+        cli("swarm", "capacity", "set", "held-provider", "--limit", "1", "vllm")
+        try:
+            result = cli("swarm", "run", "--model", "vllm:qwen4", "--task", "Update the fixture.",
+                         "--member-engine", "1=darwin", "--worktree", f"1={assignment['assignment']}",
+                         "--require-edit", "1", "--member-timeout", "20")
+        finally:
+            release.set()
+        assert accepted.is_set() and len(harness.calls) == 1
+        [member] = result["members"]
+        assert member["state"] == "failed" and member["result"]["recovery_state"] == "provider_outcome_unknown"
+        [route_status] = result["routes"]
+        assert route_status["active"] == 0 and route_status["requests"] == 1
+        assert (checkout / "fixture.py").read_text() == harness.original
+        timeline = cli("swarm", "timeline", result["batch_id"], "--member", "1")
+        events = timeline["worker_events"]
+        [attempt] = [event for event in events if event["kind"] == "attempt.started"]
+        assert attempt["provider_diagnostics"]["failure"] == {"kind": "transport_timeout", "timeout_scope": "stream_idle"}
+        [route] = attempt["provider_diagnostics"]["routes"]
+        assert route["http"]["exchanges"][0]["status_code"] == 200
+        assert not any(event["kind"] in ("attempt.settled", "tool.result") for event in events)
+
+
 def test_guarded_swarm_records_a_sdk_disconnect_before_headers(tmp_path):
     pytest.importorskip("httpx2")
     model = "deepseek-chat"

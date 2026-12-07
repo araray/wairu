@@ -1,5 +1,5 @@
 # src/wairu/sessions/stream_idle.py
-"""[wairu.protocol] ``stream_idle_seconds`` — recorded Lite stream liveness.
+"""[wairu.protocol] ``stream_idle_seconds`` — recorded stream liveness.
 
 A provider that keeps the HTTP transport open while sending only SSE
 comments and empty normalized deltas used to hold Wairu's recorded turn
@@ -100,9 +100,10 @@ class StreamIdleGuard:
     distinct from an actual idle expiry via ``timeout.expired()``.
     """
 
-    def __init__(self, idle_seconds: float) -> None:
+    def __init__(self, idle_seconds: float, *, after_admission: bool = False) -> None:
         self.idle_seconds = float(idle_seconds)
-        self._counts = {field: 0 for field in STREAM_ACTIVITY_FIELDS}
+        self._after_admission = after_admission
+        self._counts = dict.fromkeys(STREAM_ACTIVITY_FIELDS, 0)
         self._timeout: asyncio.Timeout | None = None
         self.expired = False
         self.text_chunks = 0
@@ -122,10 +123,15 @@ class StreamIdleGuard:
             self._counts = counts
             self.text_chunks = max(self.text_chunks, counts["text_chunks"])
         timeout = self._timeout
-        if increased and timeout is not None:
-                # Reschedule inside the active timeout: this runs in the
-                # stream-consuming task, between its awaits.
-                timeout.reschedule(asyncio.get_running_loop().time() + self.idle_seconds)
+        if increased and timeout is not None and not timeout.expired():
+            # Activity runs in the stream-consuming task between its awaits.
+            timeout.reschedule(asyncio.get_running_loop().time() + self.idle_seconds)
+
+    def admit(self) -> None:
+        """Start a previously unarmed timer at the provider admission boundary."""
+        timeout = self._timeout
+        if timeout is not None and timeout.when() is None and not timeout.expired():
+            timeout.reschedule(asyncio.get_running_loop().time() + self.idle_seconds)
 
     def progressed(self) -> bool:
         """Whether any normalized model-progress chunk has been observed."""
@@ -148,28 +154,31 @@ class StreamIdleGuard:
         watchdog expiry distinct from provider or operator failures.
         """
         try:
-            async with asyncio.timeout(self.idle_seconds) as timeout:
+            async with asyncio.timeout(None if self._after_admission else self.idle_seconds) as timeout:
                 self._timeout = timeout
                 try:
                     yield self
                 finally:
                     self._timeout = None
-        except TimeoutError:
+        except TimeoutError as exc:
             if not timeout.expired():
                 raise
             self.expired = True
             expiry = StreamIdleExpiry(self.idle_seconds)
             expiry.text_chunks = self.text_chunks
-            raise expiry
+            raise expiry from exc
 
 
-def attach_stream_idle_watchdog(method: Any, stream_args: dict[str, Any], idle_seconds: float | None):
+def attach_stream_idle_watchdog(
+    method: Any, stream_args: dict[str, Any], idle_seconds: float | None, *, after_admission: bool = False,
+):
     """Chain the idle watchdog onto ``stream_args``' attempt-context policy.
 
     Returns the :class:`StreamIdleGuard`, or ``None`` when the deadline is
     disabled or the installed llmcore lacks the observation capability. An
     existing policy keeps every trace/persistence observer; a watchdog-only
-    context carries no content capture and a fresh 32-byte key.
+    context carries no content capture and a fresh 32-byte key. For a
+    scheduled native stream, adapter entry follows route slot admission.
     """
     if idle_seconds is None:
         return None
@@ -180,12 +189,12 @@ def attach_stream_idle_watchdog(method: Any, stream_args: dict[str, Any], idle_s
     if not hasattr(AttemptContextPolicy, "stream_activity_observer"):
         return None
     try:
-        accepts = "attempt_context" in inspect.signature(method).parameters
+        parameters = inspect.signature(method).parameters
     except (TypeError, ValueError):
-        accepts = False
-    if not accepts:
         return None
-    guard = StreamIdleGuard(idle_seconds)
+    if "attempt_context" not in parameters or (after_admission and "attempt_observer" not in parameters):
+        return None
+    guard = StreamIdleGuard(idle_seconds, after_admission=after_admission)
 
     def observe_stream(activity):
         guard.observe(activity)
@@ -205,4 +214,13 @@ def attach_stream_idle_watchdog(method: Any, stream_args: dict[str, Any], idle_s
         stream_args["attempt_context"] = AttemptContextPolicy(
             token_bytes(32), capture_manifest=False, stream_activity_observer=observe_stream,
         )
+    if after_admission:
+        prior_attempt = stream_args.get("attempt_observer")
+
+        def observe_attempt(event):
+            if getattr(event, "phase", None) == "adapter_entered":
+                guard.admit()
+            return prior_attempt(event) if prior_attempt is not None else None
+
+        stream_args["attempt_observer"] = observe_attempt
     return guard

@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import json
 import re
-from contextlib import ExitStack, aclosing
+from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import asdict
 from uuid import NAMESPACE_URL, uuid5
 
@@ -764,6 +764,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     from llmcore.sessions import SessionInputPin
 
     from wairu.sessions.coding_archive import read_bound_saved_completion
+    from wairu.sessions.recorded_provider import record_provider_outcomes
+    from wairu.sessions.stream_idle import StreamIdleExpiry, attach_stream_idle_watchdog
     from wairu.sessions.tool_dispatch import _ToolProposalError, _validate_coding_group, extract_tool_calls
     from wairu.sessions.turn_usage import capture_model_usage
 
@@ -790,17 +792,28 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                 trace.enter_context(recorder.attempt(
                     len(request.tools), len(inputs), 0, darwin_phase=request.operation.removeprefix("cognitive."),
                 ))
-            observation = dispatcher._provider_trace_options(client.chat, {"tools": request.tools})
-            request_result = await client.chat(
-                prompt, system_message=system, extra_messages=inputs, session_id=session,
-                session_input_pin=SessionInputPin(**completion["session"]), completion_key=completion["key"],
-                tools=list(request.tools) or None, retain_tool_requests=bool(request.tools),
-                enable_rag=False, stream=completion["stream"], **route.request_options(), **options, **observation,
-            )
-            if completion["stream"]:
-                async with aclosing(request_result):
-                    async for _ in request_result:
-                        pass
+            try:
+                async with record_provider_outcomes(receipts, attempt["step"], attempt["sequence"]):
+                    observation = dispatcher._provider_trace_options(client.chat, {"tools": request.tools})
+                    guard = (
+                        attach_stream_idle_watchdog(
+                            client.chat, observation, dispatcher._stream_idle_seconds, after_admission=True,
+                        )
+                        if completion["stream"] else None
+                    )
+                    async with guard.guarded() if guard is not None else nullcontext():
+                        request_result = await client.chat(
+                            prompt, system_message=system, extra_messages=inputs, session_id=session,
+                            session_input_pin=SessionInputPin(**completion["session"]), completion_key=completion["key"],
+                            tools=list(request.tools) or None, retain_tool_requests=bool(request.tools),
+                            enable_rag=False, stream=completion["stream"], **route.request_options(), **options, **observation,
+                        )
+                        if completion["stream"]:
+                            async with aclosing(request_result):
+                                async for _ in request_result:
+                                    pass
+            except StreamIdleExpiry as exc:
+                raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
     reply = await read_bound_saved_completion(client, completion, session)
     if reply is None:
         raise AdviceModelRefused("provider_outcome_unknown")
