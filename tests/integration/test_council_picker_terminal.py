@@ -1156,6 +1156,45 @@ def test_avui_ranks_a_sealed_first_round_before_showing_authors(tmp_path, counci
     assert council_http.calls == []
 
 
+def test_terminal_saves_a_darwin_engine_on_one_seat(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    down, enter = b"\x1b[B", b"\r"
+    run_terminal_case(
+        [*council_http.exe, "run", "--engine", "lite", "--tui-backend", "avui",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", b"/council\r"),
+            (b"Build a custom roster", enter),
+            (b"Add voting seat", enter),
+            (b"aa-kimi", enter),
+            (b"model on", enter),
+            (b"Name the seat", b"reader\r"),
+            (b"Add voting seat", down + enter),
+            (b"ab-deep", down + enter),
+            (b"model on", enter),
+            (b"Choose effort", enter),
+            (b"Name the seat", b"critic\r"),
+            (b"Use this roster", enter),
+            (b"Engine", down * 3 + enter),
+            (b"Darwin", down + enter),
+            ("Engine · Darwin".encode(), b"Back\r"),
+            (b"Save roster as preset", b"Save roster\r"),
+            (b"this council preset", b"mixed-engines\r"),
+            (b"Saved council preset", b"\x1b"),
+            (b"Enter sends", b"\x11"),
+        ],
+        cwd=tmp_path, dimensions=(24, 80), line_input=False,
+    )
+    [saved] = council_http.cli("council", "presets", "mixed-engines")
+    assert saved["seats"][0].startswith("reader=aa-kimi/moonshot-v1-8k?engine=darwin&")
+    assert saved["seats"][1] == "critic=ab-deep/deepseek-chat"
+    assert saved["max_model_calls"] > len(saved["seats"])
+    assert council_http.calls == []
+
+
 @pytest.mark.parametrize(("with_role", "guarded_stream", "fixed"), [
     (False, False, False), (True, False, False), ("persona", False, False),
     (False, True, False), (False, True, True),
