@@ -472,33 +472,57 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     prepared_preview = partial(preview, brief, provider_name=instance, model_name=seat.model,
                                system_message=system, local_only=not reserve_output, enable_rag=False,
                                **preview_options)
+    probe = getattr(llm, "measure_rendered_chat_window", None)
+    can_bind_window = (
+        reserve_output and callable(probe) and "rendered_context_window" in preview_parameters
+        and "rendered_context_window" in generation_parameters
+    )
+    can_bind_input = can_bind_window and "response_format" in preview_parameters
+
+    async def measured_window(messages, *, near_limit):
+        try:
+            return await probe(
+                messages, provider_name=instance, model_name=seat.model, response_format=response_format,
+                reasoning_effort=seat.effort, near_limit=near_limit,
+            )
+        except ProviderError:
+            return None
+
     rendered_window = None
+    rejected_window = None
     fallback_window = None
     try:
         prepared = await prepared_preview()
     except RequiredContextOverflow as exc:
         selection = getattr(exc, "context_window_evidence", None)
-        probe = getattr(llm, "measure_rendered_chat_window", None)
-        if (not reserve_output or not callable(probe)
-                or "rendered_context_window" not in preview_parameters
-                or "rendered_context_window" not in generation_parameters
-                or selection is None or selection.source not in {
-                    "default_fallback", "configured_fallback", "model_card", "provider_cache",
-                }):
+        if not can_bind_window or selection is None:
+            raise
+        soft_window = selection.source in {"default_fallback", "configured_fallback", "model_card", "provider_cache"}
+        if not soft_window and not can_bind_input:
             raise
         required = [Message(role=Role.SYSTEM, content=system)] if system else []
         required.append(Message(role=Role.USER, content=brief))
-        try:
-            rendered_window = await probe(
-                required, provider_name=instance, model_name=seat.model, response_format=response_format,
-                reasoning_effort=seat.effort, near_limit=True,
-            )
-        except ProviderError:
-            rendered_window = None
-        if rendered_window is None or rendered_window.measurement.context_window <= exc.limit:
+        rendered_window = await measured_window(required, near_limit=True)
+        if rendered_window is None:
             raise
-        fallback_window = selection.to_record()
-        prepared = await prepared_preview(rendered_context_window=rendered_window)
+        exact_window = rendered_window.for_exact_input() if can_bind_input else None
+        if exact_window is None and (not soft_window or rendered_window.measurement.context_window <= exc.limit):
+            raise
+        rendered_window = exact_window or rendered_window
+        rejected_window = selection.to_record()
+        if soft_window:
+            fallback_window = rejected_window
+        try:
+            prepared = await prepared_preview(
+                rendered_context_window=rendered_window,
+                **({"response_format": response_format} if exact_window is not None else {}),
+            )
+        except RequiredContextOverflow as measured_error:
+            if measured_error.context_window_evidence is not None:
+                measured_error.context_window_evidence = replace(
+                    measured_error.context_window_evidence, discovery=selection.discovery,
+                )
+            raise
     messages = [Message.model_validate(row) for row in prepared["prepared_messages"]]
     if ((system and not any(m.role == Role.SYSTEM and m.content == system for m in messages))
             or not any(m.role == Role.USER and m.content == brief for m in messages)):
@@ -511,12 +535,19 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     margin = prepared.get("safety_margin_tokens") or 0
     local_remaining = evidence["context_window"] - evidence["input_tokens"] - margin
     get_provider = getattr(llm, "get_provider", None)
-    measure = getattr(get_provider(instance), "count_rendered_chat_tokens", None) if callable(get_provider) else None
+    provider = get_provider(instance) if callable(get_provider) else None
+    measure = getattr(provider, "count_rendered_chat_tokens", None)
+    destination_revision = getattr(provider, "chat_destination_revision", None)
     exact = None
     if rendered_window is not None:
         if [(m.role, m.content) for m in messages] != [(m.role, m.content) for m in required]:
             raise ContextLengthError(seat.model, message="Council preparation changed the measured tokenizer input.")
         exact = rendered_window.measurement
+    elif can_bind_input and callable(measure) and callable(destination_revision) and destination_revision():
+        bound = await measured_window(messages, near_limit=generation["max_output_tokens"] >= local_remaining)
+        if bound is not None:
+            exact = bound.measurement
+            rendered_window = bound.for_exact_input()
     elif callable(measure):
         params = inspect.signature(measure).parameters
         supports_format = "response_format" in params or any(
@@ -531,7 +562,7 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
             except ProviderError:
                 exact = None
     if exact is not None:
-        discovery = (fallback_window or selection or {}).get("discovery", "not_requested")
+        discovery = (rejected_window or selection or {}).get("discovery", "not_requested")
         evidence = {"basis": "provider_tokenizer", "input_tokens": exact.input_tokens,
                     "context_window": exact.context_window, "window_evidence": {
                         "tokens": exact.context_window, "source": "provider_tokenizer", "discovery": discovery,
@@ -542,7 +573,8 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     input_tokens = evidence["input_tokens"]
     remaining = window - input_tokens - margin
     limiting = evidence
-    if reserve_output and local_remaining < remaining:
+    measured_input = rendered_window is not None and getattr(rendered_window, "uses_measured_input", False)
+    if reserve_output and not measured_input and local_remaining < remaining:
         # The request must also fit llmcore's mandatory-context packing.
         remaining = local_remaining
         limiting = local_evidence
@@ -553,6 +585,8 @@ async def _size_seat_generation(llm, seat, brief, system, generation, *, respons
     generation = _fit_generation(generation, remaining)
     if reserve_output:
         evidence["response_token_reserve"] = generation["max_output_tokens"]
+        if measured_input:
+            evidence["packing_basis"] = "provider_tokenizer"
         if limiting is not evidence:
             evidence["packing_input"] = local_evidence | {"output_allowance": local_remaining}
     return generation, evidence, rendered_window
