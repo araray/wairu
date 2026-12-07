@@ -193,10 +193,21 @@ class ConversationParticipants:
 
     def _brief(self, call, member=None):
         if "discussion_id" in call:
-            return json.dumps({
+            material = {
                 "owner_question": call["question"], "speaker": call["alias"], "round": call["discussion_round"],
                 "previous_round": call["previous_round"],
-            }, ensure_ascii=False)
+            }
+            if digest := call.get("source_evidence_sha256"):
+                with self.journal.transaction() as db:
+                    opening = db.execute(
+                        "SELECT body FROM events WHERE stream=? AND command=? AND kind='participant.discussion_opened'",
+                        (self.stream, call["discussion_id"]),
+                    ).fetchone()
+                evidence = json.loads(opening["body"]).get("source_evidence") if opening else None
+                if not evidence or contract_digest(evidence) != digest:
+                    raise ValueError("The recorded participant source evidence changed.")
+                material["source_evidence"] = evidence
+            return json.dumps(material, ensure_ascii=False)
         if "reply_to" not in call and not call.get("memory_selection"):
             return call["question"]
         material = {"owner_question": call["question"]}
@@ -277,7 +288,7 @@ class ConversationParticipants:
                 "request_id": key, "actor": "persona", "membership_id": member["membership_id"],
                 "persona": member["persona"], "alias": member["alias"], "audience": call["audience"],
                 "status": status, "text": reply, "truncated": clipped,
-                **{key: call[key] for key in ("discussion_id", "discussion_round") if key in call},
+                **{key: call[key] for key in ("discussion_id", "discussion_round", "source_evidence_sha256") if key in call},
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
@@ -318,9 +329,14 @@ class ConversationParticipants:
             brief = await asyncio.to_thread(self._brief, call, member)
             system = member["system"]
             if discussion is not None:
-                from wairu.sessions.participant_discussion import DISCUSSION_INSTRUCTIONS
+                from wairu.sessions.participant_discussion import (
+                    DISCUSSION_INSTRUCTIONS,
+                    DISCUSSION_SOURCE_INSTRUCTIONS,
+                )
 
                 system += "\n\n" + DISCUSSION_INSTRUCTIONS
+                if call.get("source_evidence_sha256"):
+                    system += "\n\n" + DISCUSSION_SOURCE_INSTRUCTIONS
             record = await _ask(
                 client, Seat.from_record(member["seat"]), brief, system,
                 limits["timeout_seconds"], guard, output_limit=min(limits["output_tokens"], guard.output_limit),

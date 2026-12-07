@@ -7,7 +7,12 @@ import pytest
 
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import SessionJournal, contract_digest
-from wairu.sessions.participant_discussion import discussion_status, open_discussion, run_discussion, stop_discussion
+from wairu.sessions.participant_discussion import (
+    discussion_status,
+    open_discussion,
+    run_discussion,
+    stop_discussion,
+)
 from wairu.sessions.participant_guidance import (
     bind_participant_guidance,
     live_participant_guidance,
@@ -22,11 +27,16 @@ def test_discussion_uses_the_same_bounded_prior_round_and_fences_a_stopped_speak
     host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
     limits = {"max_members": 2, "ttl_seconds": 60, "calls": 3, "question_chars": 100,
               "response_chars": 1_000, "discussion_max_rounds": 2, "discussion_timeout_seconds": 30,
-              "guidance_max_bytes": 600}
+              "guidance_max_bytes": 950}
     members = [host.invite(alias, {"revision": 1}, Seat.from_spec(f"{alias}=fixture:model"), "budget", "Advice.", limits)
                for alias in ("reader", "reviewer")]
     question = "How should we verify the redesign?"
-    opening = open_discussion(host, ["reader", "reviewer"], 2, question, limits)
+    evidence = {"commit": "a" * 40, "passages": [{"address": "contract.txt:1-1", "text": "Pinned source.\n"}]}
+    with pytest.raises(ValueError, match="context byte allowance"):
+        open_discussion(host, ["reader", "reviewer"], 2, question, {**limits, "guidance_max_bytes": 100},
+                        source_evidence=evidence)
+    assert not host.snapshot().discussions
+    opening = open_discussion(host, ["reader", "reviewer"], 2, question, limits, source_evidence=evidence)
     starter, verifier = members
     original = host.start(starter, question, discussion=(opening["id"], 1))
     with pytest.raises(ValueError, match="previous participant discussion round"):
@@ -38,8 +48,11 @@ def test_discussion_uses_the_same_bounded_prior_round_and_fences_a_stopped_speak
         host.start(starter, question, discussion=(opening["id"], 1))
 
     next_calls = [host.start(member, question, discussion=(opening["id"], 2)) for member in members]
-    a, b = (json.loads(host._brief(call))["previous_round"] for call in next_calls)
-    assert a == b and len(json.dumps(a, ensure_ascii=False).encode()) <= limits["guidance_max_bytes"]
+    briefs = [json.loads(host._brief(call)) for call in next_calls]
+    a, b = (brief["previous_round"] for brief in briefs)
+    assert all(brief["source_evidence"] == evidence for brief in briefs)
+    combined = json.dumps({"source_evidence": evidence, "previous_round": a}, ensure_ascii=False)
+    assert a == b and len(combined.encode()) <= limits["guidance_max_bytes"]
     assert [row["sha256"] for row in a] == [contract_digest(first), contract_digest(second)]
     assert a[0]["truncated"] and first["text"].startswith(a[0]["text"])
     with host.journal.transaction(write=True) as db:
@@ -105,7 +118,7 @@ async def test_discussion_fills_a_free_seat_without_waiting_for_its_sibling(tmp_
         host.finish(member, call, {"status": "returned", "response": alias})
 
     monkeypatch.setattr(host, "ask", ask)
-    report = await asyncio.wait_for(run_discussion(host, None, opening, None), timeout=5)
+    report = await asyncio.wait_for(run_discussion(host, None, opening, lambda member: None), timeout=5)
     assert opening["max_parallel"] == 2
     assert report["status"] == "complete"
     assert [reply["alias"] for reply in report["replies"]] == aliases

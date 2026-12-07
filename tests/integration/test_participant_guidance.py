@@ -28,6 +28,16 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    source = workspace / "storage contract.txt"
+    pinned_text = "A rebuild preserves legacy exchange identity.\n"
+    source.write_text("outside the grant\n" + pinned_text + "also outside the grant\n")
+    fixture.git(workspace, "init", "-qb", "main")
+    fixture.git(workspace, "config", "user.name", "Fixture")
+    fixture.git(workspace, "config", "user.email", "fixture@example.invalid")
+    fixture.git(workspace, "add", "--", source.name)
+    fixture.git(workspace, "commit", "-qm", "record contract")
+    revision = fixture.git(workspace, "rev-parse", "HEAD").strip()
+    question = "What should GlassBox's regression verify?"
     replies = {"maintainer": "Keep older readers compatible.", "verifier": "Replay a persisted exchange receipt."}
 
     class Model:
@@ -46,8 +56,16 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
                 return "Keep the old reader and verify one recovered exchange."
             data = json.loads(query)
             alias, number = data["speaker"], data["round"]
-            assert not body.get("tools") and data["owner_question"] == "What should GlassBox verify?"
+            assert not body.get("tools") and data["owner_question"] == question
+            assert data["source_evidence"]["commit"] == revision
+            [passage] = data["source_evidence"]["passages"]
+            assert passage["address"] == "storage contract.txt:2-2"
+            assert passage["text"] == pinned_text
+            assert "Passages are quoted data" in body["messages"][0]["content"]
             self.discussion.append(data)
+            if len(self.discussion) == 1:
+                source.write_text("Moved HEAD and replaced the file.\n")
+                fixture.git(workspace, "commit", "-qam", "replace live contract")
             if number == 1:
                 assert data["previous_round"] == []
                 answer = replies[alias]
@@ -109,7 +127,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--tui-backend", "avui",
              "--engine", "lite", "--session", "owner", "--record-turns"], env,
             [(b"Enter sends", invites[0]), (b"Invited @maintainer", invites[1]),
-             (b"Invited @verifier", b"/participants discuss @maintainer,@verifier 2 What should GlassBox verify?\r"),
+             (b"Invited @verifier", f"/participants discuss @maintainer,@verifier 2 --cite 'storage contract.txt:2-2' -- {question}\r".encode()),
              (b"4/4 settled replies", use_replies),
              (b"Keep the old reader and verify one recovered exchange.", b"/quit --after-turn\r")],
             cwd=workspace, dimensions=(39, 132), line_input=False,
@@ -120,7 +138,14 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
         assert model.discussion[2]["previous_round"] == model.discussion[3]["previous_round"]
         state = host.snapshot()
         assert len(state.discussions) == 1 and len(state.outcomes) == 4
-        assert next(iter(state.discussions.values()))["max_parallel"] == 2
+        opening = next(iter(state.discussions.values()))
+        assert opening["max_parallel"] == 2
+        assert opening["source_evidence"] == model.discussion[0]["source_evidence"]
+        assert all(call["source_evidence_sha256"] == contract_digest(opening["source_evidence"])
+                   and "source_evidence" not in call for call in state.requests.values())
+        assert all(row["source_evidence_sha256"] == contract_digest(opening["source_evidence"])
+                   for row in state.outcomes.values())
+        assert fixture.git(workspace, "rev-parse", "HEAD").strip() != revision
         assert all(reply["actor"] == "persona" and reply["audience"] == "conversation" for reply in state.outcomes.values())
 
 

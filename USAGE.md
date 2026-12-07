@@ -6419,6 +6419,7 @@ additional model requests for advice arriving near the end of the review.
 
 ```text
 /participants discuss @maintainer,@verifier 2 What should the rollback fixture verify?
+/participants discuss @maintainer,@verifier 2 --cite tests/test_recovery.py:80-110 --source-ref HEAD -- Does the rebuild preserve the original receipt?
 /participants discussions
 /participants discussion DISCUSSION_ID
 /participants resume-discussion DISCUSSION_ID
@@ -6440,6 +6441,14 @@ and `guidance_max_bytes` in `[wairu.coordination.participants]`.
 Set `discussion_max_parallel` there to choose the maximum number of active
 speakers per round. The default is four. Set it to one for sequential
 delivery. Wairu records the effective limit when a discussion opens.
+
+Repeat `--cite PATH:FIRST-LAST` after the round count to give all speakers
+the same committed source passages. The line range is inclusive. Quote
+paths with spaces. Use `--source-ref REF` to choose a commit or branch, or
+omit it to use the current commit. `--` marks where the question starts.
+The source excerpts are retained with the discussion, and they share
+`guidance_max_bytes` with the preceding round's replies. Use
+`/participants discussion ID` to see the admitted commit and ranges.
 
 Use `/participants use` to give selected reply IDs to the read-only main
 assistant. Add `--deliver` immediately after `discuss` to queue returned replies

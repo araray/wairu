@@ -18,7 +18,13 @@ from wairu.sessions.coordination_roles import (
 )
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import default_journal
-from wairu.sessions.participant_discussion import inspect_discussion, open_discussion, run_discussion, stop_discussion
+from wairu.sessions.participant_discussion import (
+    freeze_discussion_evidence,
+    inspect_discussion,
+    open_discussion,
+    run_discussion,
+    stop_discussion,
+)
 from wairu.sessions.participant_guidance import (
     live_participant_guidance,
     prepare_participant_guidance,
@@ -33,7 +39,7 @@ _HELP = (
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
     "/participants use REPLY_ID[,REPLY_ID...] QUESTION | use --live QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
-    "/participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION\n"
+    "/participants discuss [--deliver] @NAME,@NAME ROUNDS [--cite PATH:FIRST-LAST] [--source-ref REF] QUESTION\n"
     "/participants discussions | discussion ID | resume-discussion ID | stop-discussion ID\n"
     "/participants memory help"
 )
@@ -234,8 +240,38 @@ def _discussion_text(opening, report, *, include_replies=True):
     status = report["status"].replace("_", " ")
     summary = (f"{status} · {len(report['replies'])}/{report['expected']} settled replies"
                f" · {opening['rounds']} rounds · {opening.get('max_parallel', 1)} speakers at a time")
+    if evidence := opening.get("source_evidence"):
+        addresses = ", ".join(row["address"] for row in evidence["passages"])
+        header += f"\nSource {evidence['commit'][:12]} · {addresses}"
     replies = [_reply_text(reply) for reply in report["replies"]] if include_replies else []
     return "\n\n".join([header, *replies, summary]) if replies else f"{header}\n{summary}"
+
+
+def _discussion_source_options(question):
+    from wairu.repl.command_input import split_path_argument
+
+    windows, ref = [], None
+    while parts := question.split(maxsplit=1):
+        option = parts[0]
+        if option == "--":
+            question = parts[1] if len(parts) == 2 else ""
+            break
+        if option not in {"--cite", "--source-ref"}:
+            break
+        if len(parts) == 1:
+            raise ValueError(f"Give a value after {option}.")
+        value, question = split_path_argument(parts[1])
+        if not value or value.startswith("--"):
+            raise ValueError(f"Give a value after {option}.")
+        if option == "--cite":
+            windows.append(value)
+        elif ref is None:
+            ref = value
+        else:
+            raise ValueError("Choose one --source-ref per discussion.")
+    if ref is not None and not windows:
+        raise ValueError("Choose source ranges with --cite when using --source-ref.")
+    return windows, ref, question.strip()
 
 
 async def _discussion_command(session, host, verb, rest):
@@ -243,13 +279,20 @@ async def _discussion_command(session, host, verb, rest):
         delivered = rest.startswith("--deliver ")
         fields = (rest.partition(" ")[2] if delivered else rest).split(maxsplit=2)
         if len(fields) != 3 or not fields[1].isascii() or not fields[1].isdecimal():
-            raise ValueError("Use /participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION.")
+            raise ValueError("Use /participants discuss @NAME,@NAME ROUNDS [--cite PATH:FIRST-LAST] QUESTION.")
         aliases = [participant_alias(value) for value in fields[0].split(",")]
+        windows, ref, question = _discussion_source_options(fields[2])
         client = _client(session)
         catalog = persona_catalog(_runtime(session))
         target = await asyncio.to_thread(live_target, host.journal, host.workspace, host.conversation) if delivered else None
-        opening = await asyncio.to_thread(open_discussion, host, aliases, int(fields[1]), fields[2].strip(),
-                                          _limits(session), delivery_turn=target)
+        limits = _limits(session)
+        evidence = None
+        if windows:
+            from wairu.sessions.council_sources import scan_evidence_in_thread
+
+            evidence = await scan_evidence_in_thread(freeze_discussion_evidence, windows, ref, config_path=session.config_path)
+        opening = await asyncio.to_thread(open_discussion, host, aliases, int(fields[1]), question, limits,
+                                          delivery_turn=target, source_evidence=evidence)
         session._recorded_notice(f"Discussion {opening['id']} opened for {opening['rounds']} rounds.")
     else:
         state = await asyncio.to_thread(host.snapshot)
