@@ -107,6 +107,10 @@ def test_revision_context_reuses_exact_range_receipts_and_discards_stale_revisio
     record("read_file_lines", path, page(path, "first line"))
     record("read_file_lines", path, page(path, "second line", first=2))
     record("read_file_lines", path, page(path, "first line"))
+    assert "repeated_read" not in at(3)
+    duplicate = at(3, repeated_read_excerpt_chars=4)["repeated_read"]
+    assert (duplicate["previous_receipt"], duplicate["receipt"], duplicate["revision"]) == (20, 22, old)
+    assert duplicate["excerpt"] == "1|fi" and duplicate["excerpt_clipped"]
     record("read_file_lines", "README.md", page("README.md", "read only"))
     record("read_file_lines", "../foreign", page("../foreign", "out of scope"))
     first = at(5)
@@ -125,6 +129,7 @@ def test_revision_context_reuses_exact_range_receipts_and_discards_stale_revisio
     changed = at(6)["files"][-1]
     assert changed["revision"] == new and changed["edit_receipt"] == 25 and changed["reads"] == []
     record("read_file_lines", path, page(path, "new source", revision=new))
+    assert "repeated_read" not in at(7, repeated_read_excerpt_chars=4)
     record("patch_file", path, None, error="stale_target")
     assert [row["path"] for row in at(8)["files"]] == ["README.md"]
     assert at(5) == first

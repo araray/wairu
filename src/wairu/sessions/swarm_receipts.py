@@ -758,8 +758,10 @@ def read_swarm(
                     "compact_observation_actions": descriptor.get("compact_observation_actions", False),
                     "revision_context_paths": engine.get("revision_context", {}).get("max_paths", 0),
                     "revision_context_ranges": engine.get("revision_context", {}).get("max_ranges", 0),
+                    "repeated_read_excerpt_chars": engine.get("revision_context", {}).get("repeated_read_excerpt_chars", 0),
                     "max_calls_per_reply": descriptor["native_calls_per_reply"],
                     "max_proposal_repairs": descriptor.get("max_proposal_repairs", 0),
+                    "finalize_on_tool_limit": descriptor.get("finalize_on_tool_limit", False),
                     **({"history_limits": descriptor["history_limits"]} if "history_limits" in descriptor else {}),
                     "post_edit_evidence_paths": engine.get("post_edit_evidence", {}).get("max_paths", 0),
                 }

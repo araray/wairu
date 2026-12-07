@@ -979,10 +979,13 @@ class SubagentRunner:
                     raise UnsettledTurn("contract_changed", "The recorded worker assignment or round limit changed")
                 if receipts.closed is not None:
                     repair = None
+                    policy = receipts.opened.get("tool_limit_synthesis")
                     if saved_repair := receipts.closed.get("draft_repair"):
                         repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                         if not repair or draft_repair_pin(repair) != saved_repair:
                             raise UnsettledTurn("draft_check_changed", "The recorded repair evidence changed")
+                        if policy != CONTINUABLE_WORKER_SYNTHESIS_POLICY:
+                            repair = None
                     dispatcher.usage_tally.begin_turn()
                     await dispatcher.restore_worker_usage(receipts)
                     final_step = receipts.steps.get(max(receipts.steps, default=-1), {})
@@ -997,7 +1000,7 @@ class SubagentRunner:
                         read_evidence=receipts.closed.get("read_evidence"),
                         finding_evidence=receipts.closed.get("finding_evidence"),
                         draft_repair=repair,
-                    ), receipts.closed["output_pin"], receipts.opened.get("tool_limit_synthesis"))
+                    ), receipts.closed["output_pin"], policy)
             if repair_input is not None and not receipts.effects:
                 await asyncio.to_thread(require_repair_checkpoint, self._recorded_worker, repair_input)
             if not exists:
@@ -1042,7 +1045,9 @@ class SubagentRunner:
                     result.read_evidence = evidence
                 if self._recorded_worker.finding_policy is not None and complete and evidence and evidence["verified"]:
                     result.finding_evidence = await asyncio.to_thread(receipts.finding_evidence, result.response_text)
-                if self._recorded_worker.draft_check and iteration + 1 < self._max_iterations and complete:
+                if (self._recorded_worker.draft_check and complete
+                        and iteration + 1 < self._max_iterations
+                        and receipts.opened.get("tool_limit_synthesis") == CONTINUABLE_WORKER_SYNTHESIS_POLICY):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),

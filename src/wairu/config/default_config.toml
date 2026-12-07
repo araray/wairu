@@ -401,6 +401,7 @@ max_model_attempts = 14
 max_tool_attempts = 6
 max_calls_per_reply = 4
 max_proposal_repairs = 3  # Bounded model retries after rejected native proposals. Zero disables.
+finalize_on_tool_limit = true  # Report from settled effects using a remaining model request.
 planning_mode = "first"
 reflection_mode = "on_failure"
 require_final_answer = true
@@ -408,6 +409,7 @@ compact_context = true
 compact_observation_actions = true
 revision_context_paths = 6  # Set to zero to omit the latest file revisions and draft-check receipt.
 revision_context_ranges = 2
+repeated_read_excerpt_chars = 1200  # Set to zero to omit guidance after an exact repeat.
 post_edit_evidence_paths = 0  # Set a positive path limit to include recorded post-edit evidence.
 
 # [wairu.swarm_darwin.history_limits]

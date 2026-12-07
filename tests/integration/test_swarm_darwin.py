@@ -233,7 +233,7 @@ main()
 """
 
 
-@pytest.mark.parametrize("boundary", ["check", "transcript"])
+@pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -255,6 +255,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     wrapper = tmp_path / "cut-draft-writer"
     wrapper.write_text(f"#!{sys.executable}\n" + _CUT_DRAFT_WRITER)
     wrapper.chmod(0o700)
+    limited = boundary.startswith("tool-limit")
+    failed_check = boundary == "tool-limit-failed-check"
 
     class Writer:
         def __init__(self):
@@ -268,8 +270,16 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             if phase == 1:
                 assert not wire.get("tools")
                 return "Plan:\n1. Read, patch, and check.\nReasoning:\nPrivate draft plan."
-            if phase == 2:
+            if phase == 2 or (limited and phase == 3):
                 return "read-source", "read_file_lines", {"path": "source.txt"}
+            if limited:
+                if phase == 4:
+                    [briefing] = [line for line in text.splitlines() if line.startswith('{"files":')]
+                    duplicate = json.loads(briefing)["repeated_read"]
+                    assert duplicate["receipt"] > duplicate["previous_receipt"]
+                    assert duplicate["excerpt"] == "1|ori" and duplicate["excerpt_clipped"]
+                    assert "repeated an unchanged page" in text
+                phase -= 1
             if phase == 3:
                 return "incomplete-edit", "patch_file", {
                     "path": "source.txt", "old_string": "original", "new_string": "incomplete",
@@ -286,26 +296,36 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 assert (checker["state"], checker["exit_code"], checker["stdout"]) == (
                     "failed", 9, "Expected the text verified.\n",
                 )
+                if failed_check:
+                    assert not wire.get("tools") and "native tool allowance is exhausted" in text
+                    return "Final Answer: The draft passed. GOAL_COMPLETE"
                 return "repair", "patch_file", {
                     "path": "source.txt", "old_string": "incomplete", "new_string": "verified",
                     "expected_revision": byte_revision(b"incomplete\n"),
                 }
             assert phase == 5 and (checker["state"], checker["exit_code"]) == ("passed", 0)
+            if limited:
+                assert not wire.get("tools") and "native tool allowance is exhausted" in text
             return "Final Answer: The repaired draft passed. GOAL_COMPLETE"
 
     writer = Writer()
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
-        env.update(DARWIN_DRAFT_CUT=boundary, DARWIN_DRAFT_COUNT=str(counter))
+        env.update(DARWIN_DRAFT_CUT="transcript" if limited else boundary, DARWIN_DRAFT_COUNT=str(counter))
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+            if limited:
+                stream.write("\n[wairu.swarm_darwin]\n"
+                             f"max_tool_attempts={3 if failed_check else 4}\nrepeated_read_excerpt_chars=5\n")
 
-        def command(*args, cut=False):
+        def command(*args, cut=False, expected_exit=0):
             code, expired, stdout, stderr = fixture.invoke(
                 wrapper if cut else entry, [*flags[:2], *args], env, origin, 90,
             )
-            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            assert not expired and code == (-signal.SIGKILL if cut else expected_exit), (
+                stdout + stderr
+            ).decode(errors="replace")
             assert not writer.failures, writer.failures
             return None if cut else json.loads(stdout)
 
@@ -315,23 +335,45 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--draft-check", "1=candidate",
                 "--check-base", cut=True)
         assert counter.read_text().splitlines() == (
-            ["original", "incomplete"] if boundary == "check" else ["original", "incomplete", "verified"]
+            ["original", "incomplete"] if boundary == "check" or failed_check else ["original", "incomplete", "verified"]
         )
         [batch] = command("swarm", "list")
-        roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "1")
+        if limited:
+            config.write_text(config.read_text().replace("repeated_read_excerpt_chars=5",
+                                                         "repeated_read_excerpt_chars=0\nfinalize_on_tool_limit=false"))
+        roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "1",
+                         expected_exit=1 if failed_check else 0)
         [member] = roster["members"]
-        assert member["state"] == "completed", member
         result = member["result"]
+        if failed_check:
+            assert member["state"] == "failed", member
+            assert result["worktree_writes"] == 1 and "verified_draft" not in result
+            assert result["failed_draft"]["failure"]["state"] == "failed"
+            assert result["transcript"]["messages"] == 8
+            assert (checkout / "source.txt").read_text() == "incomplete\n"
+            assert counter.read_text().splitlines() == ["original", "incomplete"] and len(writer.requests) == 5
+            timeline = command("swarm", "timeline", batch["id"], "--member", "1")
+            [final] = [event for event in timeline["worker_events"] if event.get("darwin_tool_limit")]
+            assert final["darwin_context"]["tool_count"] == 0
+            assert (origin / "source.txt").read_text() == "original\n"
+            return
+        assert member["state"] == "completed", member
         assert result["worktree_writes"] == 2 and result["verified_draft"]["state"] == "passed"
         assert result["transcript"]["session_id"] == result["session_id"]
-        assert result["transcript"]["messages"] == 8
+        assert result["transcript"]["messages"] == (10 if limited else 8)
         assert counter.read_text().splitlines() == ["original", "incomplete", "verified"]
-        assert len(writer.requests) == 5 and (checkout / "source.txt").read_text() == "verified\n"
+        assert len(writer.requests) == (6 if limited else 5) and (checkout / "source.txt").read_text() == "verified\n"
         assert (origin / "source.txt").read_text() == "original\n"
         timeline = command("swarm", "timeline", batch["id"], "--member", "1")
         checks = [event["draft_check"] for event in timeline["worker_events"] if "draft_check" in event]
         assert [check["state"] for check in checks] == ["failed", "passed"]
         assert checks[-1] == result["verified_draft"]
+        if limited:
+            [final] = [event for event in timeline["worker_events"] if event.get("darwin_tool_limit")]
+            assert final["darwin_phase"] == "cognitive.finalize" and final["darwin_context"]["tool_count"] == 0
+            [repeated] = [event["darwin_revision_context"]["repeated_read"] for event in timeline["worker_events"]
+                          if "repeated_read" in event.get("darwin_revision_context", {})]
+            assert repeated["excerpt_chars"] == 5 and "excerpt" not in repeated
 
 
 _CUT_NATIVE_BATCH = """

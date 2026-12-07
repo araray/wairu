@@ -393,6 +393,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             }
         if "darwin_repair_of" in body:
             entry["darwin_repair_of"] = body["darwin_repair_of"]
+        if body.get("darwin_tool_limit"):
+            entry["darwin_tool_limit"] = True
         if group := body.get("darwin_read_group"):
             entry["darwin_read_group"] = {
                 "calls": len(group), "ranges": sum(len(call["arguments"]["ranges"]) for call in group),
@@ -410,6 +412,11 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 "content_sha256": revisions["content_sha256"],
                 **({"draft_check": revisions["draft_check"]} if "draft_check" in revisions else {}),
             }
+            if repeat := revisions.get("repeated_read"):
+                entry["darwin_revision_context"]["repeated_read"] = {
+                    "receipt": repeat["receipt"], "previous_receipt": repeat["previous_receipt"],
+                    "excerpt_chars": len(repeat["excerpt"]), "excerpt_clipped": repeat["excerpt_clipped"],
+                }
         if body.get("darwin_provider_recovered") is True:
             entry["original_attempt_sequence"] = body["attempt_sequence"]
             entry["provider_reply_recovered"] = True
@@ -915,6 +922,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Tool proposal rejected · {rejection['detail']}"
     if repair := entry.get("darwin_repair_of"):
         details += ("\n" if details else "") + f"  Corrects model request {repair}"
+    if entry.get("darwin_tool_limit"):
+        details += ("\n" if details else "") + "  Native tool allowance exhausted · report from settled evidence"
     if context := entry.get("darwin_context"):
         details += ("\n" if details else "") + (
             f"  Input · system {context['system_bytes']:,} B · user {context['user_bytes']:,} B · "
@@ -927,6 +936,8 @@ def format_swarm_worker_entry(entry):
         )
         if check := revisions.get("draft_check"):
             details += f" · {check['check']} {check['state']}"
+        if repeat := revisions.get("repeated_read"):
+            details += f" · unchanged reread #{repeat['receipt']} repeats #{repeat['previous_receipt']}"
     if usage := entry.get("darwin_usage"):
         labels = {
             "prompt_tokens": "input", "completion_tokens": "output", "cached_tokens": "cached",

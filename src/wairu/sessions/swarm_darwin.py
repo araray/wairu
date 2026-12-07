@@ -36,7 +36,7 @@ _CONTEXT_COUNTS = frozenset({
 _HISTORY_LIMITS = frozenset({"iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars"})
 _DESCRIPTOR_OPTIONS = (
     "reflection_mode", "require_final_answer", "compact_context", "history_limits", "max_proposal_repairs",
-    "compact_observation_actions",
+    "compact_observation_actions", "finalize_on_tool_limit",
 )
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
@@ -72,8 +72,9 @@ def _valid_history_limits(limits):
 
 def _valid_revision_context(policy):
     return (
-        isinstance(policy, dict) and policy.keys() - {"guidance"} == {"max_paths", "max_ranges"}
-        and all(type(policy[key]) is int and policy[key] > 0 for key in ("max_paths", "max_ranges"))
+        isinstance(policy, dict)
+        and policy.keys() - {"guidance", "repeated_read_excerpt_chars"} == {"max_paths", "max_ranges"}
+        and all(type(policy[key]) is int and policy[key] > 0 for key in policy if key != "guidance")
         and ("guidance" not in policy or _valid_guidance(policy["guidance"]))
     )
 
@@ -93,6 +94,7 @@ def read_darwin_binding(binding):
         or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
+        or ("finalize_on_tool_limit" in descriptor and descriptor["finalize_on_tool_limit"] is not True)
         or ("compact_context" in descriptor and descriptor["compact_context"] is not True)
         or ("compact_observation_actions" in descriptor and (
             descriptor["compact_observation_actions"] is not True or descriptor.get("compact_context") is not True
@@ -126,7 +128,7 @@ def admit_darwin_binding(client, config, runtime=None):
         raise ValueError("Darwin workers require llmcore hosted replay and saved native responses")
     reflection_mode = config.get("reflection_mode", "on_action")
     policy = {"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}
-    for setting in ("require_final_answer", "compact_context"):
+    for setting in ("require_final_answer", "compact_context", "finalize_on_tool_limit"):
         value = config.get(setting, False)
         if type(value) is not bool:
             raise ValueError(f"Set wairu.swarm_darwin.{setting} to true or false")
@@ -159,6 +161,9 @@ def admit_darwin_binding(client, config, runtime=None):
     revision_ranges = config.get("revision_context_ranges", 2)
     if type(revision_paths) is not int or revision_paths < 0 or type(revision_ranges) is not int or revision_ranges < 1:
         raise ValueError("Set revision_context_paths to a nonnegative integer and revision_context_ranges to a positive integer")
+    repeated_read_chars = config.get("repeated_read_excerpt_chars", 0)
+    if type(repeated_read_chars) is not int or repeated_read_chars < 0:
+        raise ValueError("Set wairu.swarm_darwin.repeated_read_excerpt_chars to a nonnegative integer")
     try:
         descriptor = describe("darwin", replayable=True, **policy)
     except TypeError as exc:
@@ -175,6 +180,7 @@ def admit_darwin_binding(client, config, runtime=None):
             guidance = runtime.capture_spell(_REVISION_CONTEXT_SPELL, system=True)
             evidence["revision_context"] = {
                 "max_paths": revision_paths, "max_ranges": revision_ranges, "guidance": guidance,
+                **({"repeated_read_excerpt_chars": repeated_read_chars} if repeated_read_chars else {}),
             }
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
@@ -206,6 +212,13 @@ def phase_identity(request):
         "operation": request.operation,
         "input_sha256": request.input_sha256,
     }
+
+
+def _tool_limit_finalization(receipts, binding, operation):
+    return (
+        operation == "cognitive.finalize" and binding["descriptor"].get("finalize_on_tool_limit") is True
+        and sum(len(row["calls"]) for row in receipts.steps.values()) == binding["max_tool_attempts"]
+    )
 
 
 def _phase_input(request, evidence, revisions, binding):
@@ -368,12 +381,15 @@ def project_phase(receipts, kind, body, sequence=None):
             receipts, step, identity["operation"], binding.get("post_edit_evidence"),
         )
         revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
+        tool_limit = _tool_limit_finalization(receipts, binding, identity["operation"])
         if (
             ("darwin_edit_evidence" in body) != (evidence is not None)
             or (evidence is not None and contract_digest(body["darwin_edit_evidence"]) != contract_digest(evidence))
             or ("darwin_context" in body and not valid_darwin_context(body["darwin_context"], identity["operation"]))
             or ("darwin_revision_context" in body) != (revisions is not None)
             or (revisions is not None and contract_digest(body["darwin_revision_context"]) != contract_digest(revisions))
+            or ("darwin_tool_limit" in body) != tool_limit
+            or (tool_limit and body["darwin_tool_limit"] is not True)
         ):
             raise ValueError("Darwin phase context or evidence is invalid")
         if sequence is not None:
@@ -402,7 +418,9 @@ def project_phase(receipts, kind, body, sequence=None):
     if (
         receipts.inflight != step or not prior or identity != prior["darwin_input"]
         or body.get("darwin_repair_of") != prior.get("darwin_repair_of")
-        or "darwin_edit_evidence" in body or "darwin_context" in body or "darwin_revision_context" in body
+        or any(key in body for key in (
+            "darwin_edit_evidence", "darwin_context", "darwin_revision_context", "darwin_tool_limit",
+        ))
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
         or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
@@ -661,6 +679,7 @@ async def run_darwin_worker(dispatcher, receipts):
                 **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
                 **({"darwin_edit_evidence": evidence} if evidence else {}),
                 **({"darwin_revision_context": revisions} if revisions else {}),
+                **({"darwin_tool_limit": True} if _tool_limit_finalization(receipts, binding, request.operation) else {}),
             )
             attempt = receipts.provider_attempt
         try:

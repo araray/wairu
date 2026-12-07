@@ -368,7 +368,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 return
             if any(key in body for key in ("darwin_input", "darwin_reply", "darwin_edit_evidence",
                                            "darwin_read_group", "darwin_context", "darwin_repair_of", "darwin_proposal_issue",
-                                           "darwin_revision_context")):
+                                           "darwin_revision_context", "darwin_tool_limit")):
                 raise ValueError("Darwin phases require a recorded engine binding")
         if kind in {"approval.requested", "approval.decided", "effect.started", "tool.result"}:
             if self.worker.engine is not None:
@@ -463,8 +463,11 @@ class RecordedWorkerTurn(CodingReceipts):
             from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
 
             repair = body["draft_repair"]
+            # Earlier Darwin builds could append the verified failure pin
+            # before flagging it as ineligible for Lite auto-repair.
+            darwin_failure = self.worker.engine is not None and self.worker.draft_check is not None
             if (not valid_draft_repair_pin(repair) or repair["edit_receipt"] not in self.result_sequences.values()
-                    or self.opened.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY):
+                    or (not darwin_failure and self.opened.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY)):
                 raise ValueError("Invalid draft repair receipt in the worker turn")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
         if kind == "attempt.started" and self.worker.guarded:

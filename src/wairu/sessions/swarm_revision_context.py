@@ -23,6 +23,12 @@ _GUIDANCE = (
 
 def render_revision_context(sources, policy=None):
     guidance = (policy or {}).get("guidance", {}).get("text", _GUIDANCE)
+    if "repeated_read" in sources:
+        guidance += (
+            " The latest native read group repeated an unchanged page. Use the retained excerpt to advance "
+            "the assignment while it answers the question. Read a different range for missing evidence or "
+            "verify a new revision after an edit. When the work and required checks are done, report the result."
+        )
     return guidance + "\n" + json.dumps(sources, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
@@ -46,11 +52,11 @@ def _read_pages(tool, result, payload):
     return ()
 
 
-def _observe_page(files, checkout, page, sequence, max_ranges):
+def _observe_page(files, checkout, page, sequence, max_ranges, excerpt_chars):
     path = _relative_path(checkout, page.get("path"))
     revision = page.get("revision")
     if page.get("error") or not path or not isinstance(revision, str) or not _REVISION.fullmatch(revision):
-        return False
+        return False, None
     previous = files.get(path)
     changed = previous is not None and previous["revision"] != revision
     current = (
@@ -62,11 +68,20 @@ def _observe_page(files, checkout, page, sequence, max_ranges):
         "first_line": page["offset"], "rows": len(lines), "column_offset": page.get("column_offset", 0),
         "truncated": page["truncated"], "excerpt_sha256": contract_digest({"lines": lines}),
     }
-    reads = [row for row in current["reads"] if any(row[key] != value for key, value in evidence.items())]
+    previous_read = next((
+        row for row in current["reads"] if all(row[key] == value for key, value in evidence.items())
+    ), None)
+    reads = [row for row in current["reads"] if row is not previous_read]
     current["reads"] = [*reads, {**evidence, "receipt": sequence}][-max_ranges:]
     files.pop(path, None)
     files[path] = current
-    return changed
+    if not excerpt_chars or not previous_read or previous_read["receipt"] == sequence:
+        return changed, None
+    excerpt = "\n".join(lines)
+    return changed, {
+        "path": path, "revision": revision, **evidence, "previous_receipt": previous_read["receipt"],
+        "receipt": sequence, "excerpt": excerpt[:excerpt_chars], "excerpt_clipped": len(excerpt) > excerpt_chars,
+    }
 
 
 def _discard_stale(files, checkout, call, payload, *, range_index=None):
@@ -92,9 +107,12 @@ def revision_context(receipts, step, operation, policy):
     checkout = receipts.worker.checkout
     files = {}
     last_edit = None
+    repeated = None
     for ordinal, model in receipts.steps.items():
         if ordinal >= step:
             break
+        if model["calls"]:
+            repeated = None
         for call in model["calls"]:
             key = receipts.call_key(ordinal, call["id"])
             settled = receipts.results.get(key, {})
@@ -107,7 +125,9 @@ def revision_context(receipts, step, operation, policy):
             ):
                 _discard_stale(files, checkout, call, payload)
                 last_edit = None
+                repeated = None
             if tool in WORKTREE_EDITS or tool == PATCH_FILES:
+                repeated = None
                 proof = receipts.effects.get(key, {}).get("proof") or {}
                 for image, observed in _affected_images(tool, proof, payload if result.get("success") else {}):
                     path = _relative_path(checkout, image["path"])
@@ -128,11 +148,21 @@ def revision_context(receipts, step, operation, policy):
                     if page.get("error") == _CHANGED_READ:
                         _discard_stale(files, checkout, call, page, range_index=index)
                         last_edit = None
-                    if _observe_page(files, checkout, page, receipts.result_sequences[key], policy["max_ranges"]):
+                        repeated = None
+                    changed, duplicate = _observe_page(
+                        files, checkout, page, receipts.result_sequences[key], policy["max_ranges"],
+                        policy.get("repeated_read_excerpt_chars", 0),
+                    )
+                    if changed:
                         last_edit = None
+                        repeated = None
+                    if duplicate:
+                        repeated = duplicate
 
     ordered = sorted(files.values(), key=lambda entry: entry["editable"])
     sources = {"files": ordered[-policy["max_paths"]:]}
+    if repeated and any(file["path"] == repeated["path"] for file in sources["files"]):
+        sources["repeated_read"] = repeated
     if last_edit is not None and (pin := receipts.worker.draft_check):
         ordinal, call_id = last_edit
         with receipts.journal.transaction() as db:

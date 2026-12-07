@@ -100,6 +100,18 @@ every proposal against the offered schema. Each dispatched call keeps its
 individual receipt and approvals. `swarm timeline` shows the batch size and
 any positions that never ran.
 
+`finalize_on_tool_limit=true` lets a worker report from settled results
+when it spends its last admitted tool position. Darwin skips any further
+reflection and uses one remaining model attempt with an empty tool catalog.
+The request records why it is finalizing, and any verified draft still
+depends on its named check. A pending approval or an unconfirmed effect
+keeps its normal recovery behavior. Set the option to `false` for the
+earlier loop behavior.
+If the named check failed, Wairu keeps the settled report and binds the
+failure to the checked draft. Use the failure's run ID with
+`swarm follow WORKER INSTRUCTION --verification RUN --recheck` to pass
+the exact diagnostics into the next writer.
+
 `max_proposal_repairs` defaults to three corrections across a fresh
 Darwin worker turn. If a tool proposal fails validation, Wairu rejects
 the entire group before dispatch and returns a diagnostic based on the
@@ -136,6 +148,13 @@ omit the briefing. Customize its wording through the Grimoire system
 spell `wairu/subagents/revision_context`. Each roster pins the limits
 and the rendered instructions. `swarm timeline` reports the files,
 ranges and draft check included in each request.
+
+`repeated_read_excerpt_chars` caps the excerpt included when the latest
+native group repeats a page still in the revision index. The path, range,
+revision and excerpt must match a prior result. The briefing points to
+both receipts and asks the worker to advance using the retained evidence.
+The default is 1,200 characters. Set it to zero to omit repeat guidance.
+The timeline exposes the two receipts and excerpt size.
 
 The optional `[wairu.swarm_darwin.history_limits]` table sets
 `iterations` and `excerpt_chars` for the recent history projected into
