@@ -143,13 +143,14 @@ def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp_path)
         assert scheduler.poll("older", owner, *route) > 0
         assert scheduler.poll("younger", owner, *route) > 0
         assert scheduler.poll("foreign", foreign, *route) > 0
-        assert scheduler.waits_in_generation("older", owner, *route)
-        assert scheduler.waits_in_generation("younger", owner, *route)
-        assert not scheduler.waits_in_generation("foreign", foreign, *route)
+        assert scheduler.waits_on_capacity("older", owner, *route)
+        assert scheduler.waits_on_capacity("younger", owner, *route)
+        assert scheduler.waits_on_capacity("foreign", foreign, *route)
         scheduler.finish("active", "completed")
-        assert not scheduler.waits_in_generation("older", owner, *route)
-        assert scheduler.waits_in_generation("younger", owner, *route)
+        assert not scheduler.waits_on_capacity("older", owner, *route)
+        assert scheduler.waits_on_capacity("younger", owner, *route)
         assert scheduler.poll("older", owner, *route) == 0
+    assert not scheduler.waits_on_capacity("foreign", foreign, *route)
 
 
 @pytest.mark.asyncio
@@ -164,7 +165,7 @@ async def test_same_generation_waiter_practices_read_only_wait_before_repoll(tmp
     reads = threading.Event()
     writes = []
     poll = scheduler.poll
-    check = scheduler.waits_in_generation
+    check = scheduler.waits_on_capacity
 
     def track_write(token, owner, provider, model):
         if owner is second:
@@ -178,7 +179,7 @@ async def test_same_generation_waiter_practices_read_only_wait_before_repoll(tmp
         return blocked
 
     monkeypatch.setattr(scheduler, "poll", track_write)
-    monkeypatch.setattr(scheduler, "waits_in_generation", track_wait)
+    monkeypatch.setattr(scheduler, "waits_on_capacity", track_wait)
 
     async def run_second():
         async with second.slot(*route):
@@ -190,6 +191,73 @@ async def test_same_generation_waiter_practices_read_only_wait_before_repoll(tmp
         assert len(writes) == 1 and not waiting.done()
     assert await asyncio.wait_for(waiting, timeout=5)
     assert len(writes) == 2 and writes[0] == writes[1]
+
+
+@pytest.mark.asyncio
+async def test_shared_account_waiters_avoid_writes_before_the_live_foreign_slot_releases(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    first, second = (RouteScheduler(journal, name) for name in ("repo-a", "repo-b"))
+    first.set_capacity("shared", 1, ["primary", "alternate"], account=True)
+    left, right = (JournalWriter(journal, driver.workspace, "", "swarm") for driver in (first, second))
+    count = 12
+    enrolled = threading.Event()
+    all_waiting = threading.Event()
+    metrics_lock = threading.Lock()
+    writes, reads, admitted = [], {}, []
+    poll = second.poll
+    read = second.waits_on_capacity
+
+    def track_poll(token, owner, *route):
+        result = poll(token, owner, *route)
+        with metrics_lock:
+            writes.append((token, owner.member))
+            if len({ticket for ticket, _ in writes}) == count:
+                enrolled.set()
+        return result
+
+    def track_read(token, owner, *route):
+        blocked = read(token, owner, *route)
+        if blocked and enrolled.is_set():
+            with metrics_lock:
+                reads[token] = reads.get(token, 0) + 1
+                if len(reads) == count and min(reads.values()) >= 3:
+                    all_waiting.set()
+        return blocked
+
+    monkeypatch.setattr(second, "poll", track_poll)
+    monkeypatch.setattr(second, "waits_on_capacity", track_read)
+
+    async def run(owner):
+        async with owner.slot("alternate", "review"):
+            admitted.append(owner.member)
+
+    with left.claim(), right.claim():
+        first.start_generation(left.id, 1)
+        second.start_generation(right.id, 1)
+        deadline = first.clock() + 45
+        holder = first.bind(left.id, 1, 1, deadline)
+        work = []
+        try:
+            async with holder.slot("primary", "review"):
+                work = [asyncio.create_task(run(second.bind(right.id, 1, member, deadline, shared_only=True)))
+                        for member in range(1, count + 1)]
+                assert await asyncio.to_thread(enrolled.wait, 15)
+                with metrics_lock:
+                    enrolled_writes = len(writes)
+                assert await asyncio.to_thread(all_waiting.wait, 15)
+                assert len(writes) == enrolled_writes and not admitted
+                with journal.transaction() as db:
+                    roster = [row["member"] for row in db.execute(
+                        "SELECT member FROM swarm_slots WHERE batch=? AND state='queued' ORDER BY seq", (right.id,),
+                    )]
+                assert len(roster) == count
+            await asyncio.wait_for(asyncio.gather(*work), 20)
+            assert admitted == roster
+        finally:
+            for task in work:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*work, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -679,32 +747,35 @@ def hold_slots(path, batch, ready):
         signal.pause()
 
 
-@pytest.mark.parametrize("share_account", [False, True], ids=["same-route", "shared-account"])
+@pytest.mark.parametrize("share_account", [False, True], ids=["same-route", "cross-workspace-account"])
 def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_account):
     ctx = mp.get_context("spawn")
     dead = uuid.uuid4().hex
     ready = ctx.Event()
     journal = SessionJournal(tmp_path)
-    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    holder = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    scheduler = RouteScheduler(journal, "another-repo", clock=lambda: 1000) if share_account else holder
     provider, model = ("alias", "other-model") if share_account else ("p", "m")
     if share_account:
-        scheduler.set_capacity("account", 3, ["p", "alias"])
+        scheduler.set_capacity("account", 3, ["p", "alias"], account=True)
     process = ctx.Process(target=hold_slots, args=(tmp_path, dead, ready))
     process.start()
     try:
         assert ready.wait(15)
-        live = JournalWriter(journal, "repo", "other", "swarm")
+        live = JournalWriter(journal, scheduler.workspace, "other", "swarm")
         with live.claim():
             scheduler.start_generation(live.id, 1)
-            owner = scheduler.bind(live.id, 1, 1, 3000)
+            owner = scheduler.bind(live.id, 1, 1, 3000, shared_only=share_account)
             assert scheduler.poll("fresh", owner, provider, model) > 0
-            assert scheduler.snapshot(dead, 1)[0]["active"] == 3
+            assert scheduler.waits_on_capacity("fresh", owner, provider, model)
+            assert holder.snapshot(dead, 1)[0]["active"] == 3
             process.kill()
             process.join(8)
             assert not process.is_alive()
+            assert not scheduler.waits_on_capacity("fresh", owner, provider, model)
             scheduler.poll("fresh", owner, provider, model)  # clears the four dead tickets
             assert scheduler.poll("fresh", owner, provider, model) == 0
-            assert scheduler.snapshot(dead, 1)[0]["abandoned"] == 4
+            assert holder.snapshot(dead, 1)[0]["abandoned"] == 4
     finally:
         if process.is_alive():
             process.kill()

@@ -3239,7 +3239,7 @@ async def test_council_pause_withdraws_seat_queued_behind_its_own_round(pinned_r
     calls.stream_workers = True
     calls.hold_worker_stream = ("", entered, release)
     loop = asyncio.get_running_loop()
-    read_wait = RouteScheduler.waits_in_generation
+    read_wait = RouteScheduler.waits_on_capacity
 
     def confirm_wait(self, *args):
         blocked = read_wait(self, *args)
@@ -3248,7 +3248,7 @@ async def test_council_pause_withdraws_seat_queued_behind_its_own_round(pinned_r
             assert pause_committed.wait(8)
         return blocked
 
-    monkeypatch.setattr(RouteScheduler, "waits_in_generation", confirm_wait)
+    monkeypatch.setattr(RouteScheduler, "waits_on_capacity", confirm_wait)
     client = await _create_llmcore(config, "kimi", "kimi-fixture")
     session = SimpleNamespace(_llmcore=client, llmcore_session_id="review-owner",
                               _require_grimoire_runtime=bundled_runtime)

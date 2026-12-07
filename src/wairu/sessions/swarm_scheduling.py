@@ -301,35 +301,59 @@ class RouteScheduler:
             except CoordinatorBusy:
                 continue
 
-    def waits_in_generation(self, token, owner, provider, model) -> bool:
-        """Use a snapshot to defer an already queued, locally blocked ticket."""
-        if owner.shared_only or self.clock() >= owner.deadline:
+    def _capacity_blockers(self, db, key, seq, route_capacity, limits, now):
+        rows = db.execute(
+            """SELECT batch,state FROM swarm_slots
+            WHERE workspace=? AND provider=? AND model=? AND
+                (state='active' OR (state='queued' AND seq<?))""",
+            (*key, seq),
+        ).fetchall()
+        if len(rows) >= route_capacity or any(row["state"] == "queued" for row in rows):
+            return {(key[0], row["batch"]) for row in rows}
+        for limit in limits:
+            if blockers := capacity_blockers(db, *limit, seq, now):
+                return blockers
+        return set()
+
+    def waits_on_capacity(self, token, owner, provider, model) -> bool:
+        """Defer a queued ticket while a read snapshot proves it has live blockers."""
+        now = self.clock()
+        if now >= owner.deadline:
             return False
         with self._release_lock:
             if self._pending_releases:
                 return False
         try:
-            with self.journal.transaction(timeout=0) as db:
-                blockers = db.execute(
-                    """SELECT r.capacity,
-                    SUM(s.state='active') AS active, SUM(s.state='queued') AS older,
-                    SUM(s.batch!=t.batch OR s.generation!=t.generation) AS elsewhere
+            with self.journal.transaction(timeout=min(POLL_SECONDS, owner.deadline - now)) as db:
+                db.execute("BEGIN")
+                ticket = db.execute(
+                    """SELECT t.seq,r.capacity,r.blocked_until
                     FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
-                    JOIN swarm_slots s ON (s.workspace,s.provider,s.model)=(t.workspace,t.provider,t.model)
-                    AND (s.state='active' OR (s.state='queued' AND s.seq<t.seq))
                     WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
                     AND t.batch=? AND t.generation=? AND t.state='queued'
                     AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
-                    WHERE batch=t.batch AND member=t.member AND generation<=t.generation)
-                    GROUP BY r.capacity""",
+                    WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
                     (token, self.workspace, provider, model, owner.batch, owner.generation),
                 ).fetchone()
-                # Keep lease recovery on the transactional path for other generations.
-                waiting = bool(blockers and not blockers["elsewhere"]
-                               and (blockers["older"] or blockers["active"] >= blockers["capacity"]))
-                if waiting and owner.check_waiting is not None:
+                if (ticket is None or dispatch_hold_in(db, owner.batch) is not None
+                        or max(ticket["blocked_until"], account_cooldown(db, provider)) > now):
+                    return False
+                key = (self.workspace, provider, model)
+                limits = capacity_limits(db, self.workspace, provider)
+                if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
+                    return False
+                blockers = self._capacity_blockers(db, key, ticket["seq"], ticket["capacity"], limits, now)
+                if not blockers:
+                    return False
+                if owner.check_waiting is not None:
                     owner.check_waiting(db)
-                return waiting
+            # Release the main database snapshot before probing other leases.
+            # An apparently dead coordinator requires the transactional reap path.
+            return all(
+                (workspace, batch) == (self.workspace, owner.batch)
+                or JournalWriter(self.journal, workspace, "", "swarm", batch).claimed()
+                for workspace, batch in blockers
+            )
         except OperationalError as exc:
             if not _is_contention(exc):
                 raise
@@ -402,20 +426,9 @@ class RouteScheduler:
                 delay = blocked_until - now
                 # Recheck an account wait so a membership change can release it.
                 return min(delay, POLL_SECONDS) if owner.check_admission is not None or shared_until > now else delay
-            others = db.execute(
-                """SELECT batch,state FROM swarm_slots
-                WHERE workspace=? AND provider=? AND model=? AND
-                    (state='active' OR (state='queued' AND seq<?))""",
-                (*key, ticket["seq"]),
-            ).fetchall()
-            if any(r["state"] == "queued" for r in others) or len(others) >= route["capacity"]:
-                self._reap_dead(db, {(self.workspace, r["batch"]) for r in others if r["batch"] != owner.batch}, now)
-                # Recheck after releasing this write transaction; a live older ticket wins.
+            if blockers := self._capacity_blockers(db, key, ticket["seq"], route["capacity"], limits, now):
+                self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
                 return min(POLL_SECONDS, owner.deadline - now)
-            for limit in limits:
-                if blockers := capacity_blockers(db, *limit, ticket["seq"], now):
-                    self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
-                    return min(POLL_SECONDS, owner.deadline - now)
             # Compare the stop with the grant in the same write transaction.
             # A busy coordinator's polling interval cannot let a stopped waiter send.
             db.execute(
@@ -629,7 +642,7 @@ class MemberSchedule:
                     waiting = True
                 await asyncio.sleep(delay)
                 if delay <= POLL_SECONDS:
-                    while await asyncio.to_thread(self.scheduler.waits_in_generation, token, self, provider, model):
+                    while await asyncio.to_thread(self.scheduler.waits_on_capacity, token, self, provider, model):
                         await asyncio.sleep(POLL_SECONDS)
             self._throttled_error = None
             yield
