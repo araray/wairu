@@ -88,6 +88,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert not tools
                 return "Evaluation: Private fixture reflection.\nProgress: 20%\nStep_Completed: no"
             assert {"read_file_lines", "patch_file"} <= tools
+            compact_catalog = "Admitted tooling:\nUse the native function schemas attached to this request."
+            assert (compact_catalog in text) is skip_successful_reflection
             if self.phases in (2, verify_phase):
                 return f"read-{self.phases}", "read_file_lines", {"path": "assigned.txt"}
             if self.phases == patch_phase:
@@ -105,10 +107,11 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         config = Path(flags[1])
+        full_context = '\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\ncompact_context=false\n'
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
             if not skip_successful_reflection:
-                stream.write('\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\n')
+                stream.write(full_context)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
 
         def command(*args, cut=False):
@@ -128,11 +131,12 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         [batch] = command("swarm", "list")
         if skip_successful_reflection:
             with config.open("a") as stream:
-                stream.write('\n[wairu.swarm_darwin]\nreflection_mode="on_action"\nrequire_final_answer=false\n')
+                stream.write(full_context)
         roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "2")
         reader, writer = roster["members"]
         assert reader["state"] == writer["state"] == "completed", writer
         assert reader["engine"] == "lite" and writer["engine"] == "darwin"
+        assert writer["engine_policy"]["compact_context"] is skip_successful_reflection
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["result"]["worktree_writes"] == 1 and model.phases == final_phase
         assert (workspace / "assigned.txt").read_text() == "state=pending\n"

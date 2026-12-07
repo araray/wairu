@@ -37,6 +37,7 @@ def read_darwin_binding(binding):
         or descriptor.get("recovery") != "host_phase_replay" or descriptor.get("tools") != "host_native"
         or descriptor.get("reflection_mode", "on_action") not in ("always", "on_action", "on_failure")
         or ("require_final_answer" in descriptor and descriptor["require_final_answer"] is not True)
+        or ("compact_context" in descriptor and descriptor["compact_context"] is not True)
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
     ):
@@ -59,13 +60,13 @@ def admit_darwin_binding(client, config):
     if not callable(describe) or not getattr(client, "supports_saved_buffered_tool_results", False):
         raise ValueError("Darwin workers require llmcore hosted replay and saved native responses")
     reflection_mode = config.get("reflection_mode", "on_action")
-    require_final_answer = config.get("require_final_answer", False)
-    if type(require_final_answer) is not bool:
-        raise ValueError("Set wairu.swarm_darwin.require_final_answer to true or false")
-    policy = {
-        **({"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}),
-        **({"require_final_answer": True} if require_final_answer else {}),
-    }
+    policy = {"reflection_mode": reflection_mode} if reflection_mode != "on_action" else {}
+    for setting in ("require_final_answer", "compact_context"):
+        value = config.get(setting, False)
+        if type(value) is not bool:
+            raise ValueError(f"Set wairu.swarm_darwin.{setting} to true or false")
+        if value:
+            policy[setting] = True
     try:
         descriptor = describe("darwin", replayable=True, **policy)
     except TypeError as exc:
@@ -285,7 +286,10 @@ async def run_darwin_worker(dispatcher, receipts):
     ):
         raise UnsettledTurn("contract_changed", "Darwin requires a direct recorded worktree route with its own phase history")
     descriptor = binding["descriptor"]
-    policy = {key: descriptor[key] for key in ("reflection_mode", "require_final_answer") if key in descriptor}
+    policy = {
+        key: descriptor[key] for key in ("reflection_mode", "require_final_answer", "compact_context")
+        if key in descriptor
+    }
     try:
         current = dispatcher._llmcore.describe_hosted_tool_engine("darwin", replayable=True, **policy)
     except (AttributeError, TypeError) as exc:

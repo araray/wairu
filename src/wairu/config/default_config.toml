@@ -402,6 +402,7 @@ max_tool_attempts = 6
 planning_mode = "first"
 reflection_mode = "on_failure"
 require_final_answer = true
+compact_context = true
 
 [wairu.council]
 # Maximum voting requests in flight within a concurrent round.

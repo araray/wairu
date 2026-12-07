@@ -741,7 +741,17 @@ def read_swarm(
     for member in members:
         pos = member["ordinal"]
         if "member_engines" in opened:
-            member["engine"] = "darwin" if member_engine(opened, pos) is not None else "lite"
+            if engine := member_engine(opened, pos):
+                descriptor = engine["descriptor"]
+                member["engine"] = "darwin"
+                member["engine_policy"] = {
+                    **{key: value for key, value in engine.items() if key != "descriptor"},
+                    "reflection_mode": descriptor.get("reflection_mode", "on_action"),
+                    "require_final_answer": descriptor.get("require_final_answer", False),
+                    "compact_context": descriptor.get("compact_context", False),
+                }
+            else:
+                member["engine"] = "lite"
         if draft_check := admitted_draft_check(opened, pos):
             member["draft_check"] = draft_check
         if check := verifications.get(str(pos)):

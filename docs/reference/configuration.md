@@ -92,6 +92,12 @@ worker continues after it completes the plan until it returns a final
 report or reaches its limit. Resume uses the policies recorded at the
 original launch.
 
+The default `compact_context=true` sends the native schemas once and
+keeps one copy of a tool result when the observation repeats it. Distinct
+observations and expected outcomes remain in context. Set it to `false`
+to retain the full prompt projection for a new run. `swarm status BATCH`
+shows the recorded settings for each Darwin writer under `engine_policy`.
+
 | Section | Controls |
 |---|---|
 | `[wairu]` | Default provider/model for Wairu, log level, data dir. |
