@@ -351,8 +351,9 @@ main()
         assert len(script.requests) == 2 and not script.failures
 
 
-@pytest.mark.parametrize("move_and_delete", [False, True], ids=["edit", "move-delete"])
-def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, move_and_delete):
+@pytest.mark.parametrize("move_and_delete,create_nested", [(False, False), (True, False), (False, True)],
+                         ids=["edit", "move-delete", "nested-create"])
+def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, move_and_delete, create_nested):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -369,6 +370,9 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
     (root / "second.txt").chmod(0o640)
     new_path = root / ("moved.txt" if move_and_delete else "first.txt")
     expected_paths = ["moved.txt", "first.txt", "second.txt"] if move_and_delete else ["first.txt", "second.txt"]
+    nested = root / "nested" / "notes" / "third.txt"
+    if create_nested:
+        expected_paths.append(nested.relative_to(root).as_posix())
 
     class Script:
         def __init__(self):
@@ -399,6 +403,8 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                     files[0]["move_to"] = "moved.txt"
                     files[1].pop("edits")
                     files[1]["delete"] = True
+                if create_nested:
+                    files.append({"path": expected_paths[-1], "expected_revision": "absent", "content": "new third\n"})
                 return "review", "patch_files", {"files": files}
             assert step == 3
             declaration, reply = fixture.native_feedback(messages, "review")
@@ -427,6 +433,8 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 assert not new_path.exists()
             else:
                 assert b"+new second" in transcript
+            if create_nested:
+                assert b"+new third" in transcript and not (root / "nested").exists()
             assert (root / "first.txt").read_text() == "old first\n"
             assert (root / "second.txt").read_text() == "old second\n"
             peer.send(b"/allow 1\r")
@@ -437,6 +445,8 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 assert not (root / "first.txt").exists() and not (root / "second.txt").exists()
             else:
                 assert (root / "second.txt").read_text() == "new second\n"
+            if create_nested:
+                assert nested.read_text() == "new third\n"
             if move_and_delete:
                 peer.send(b"/diff\r")
                 peer.terminal(b"u undo preview")
@@ -465,12 +475,13 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 assert (root / "second.txt").read_text() == "operator edit\n"
                 (root / "second.txt").write_text("new second\n")
                 peer.send(b"/undo\r")
-                peer.terminal(b"Reverted patch across 2 files.")
+                peer.terminal(f"Reverted patch across {len(expected_paths)} files.".encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
     assert script.step == 4 and not script.failures
     assert (root / "first.txt").read_text() == "old first\n"
     assert (root / "second.txt").read_text() == "old second\n"
+    assert not nested.exists()
     if move_and_delete:
         assert not new_path.exists()
         assert (root / "first.txt").stat().st_mode & 0o777 == 0o751
@@ -481,4 +492,5 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
     [turn] = journal.streams(str(root), "coding")
     [decision] = [event["body"] for event in journal.events(str(root), "coding", turn["id"])
                   if event["kind"] == "approval.decided"]
-    assert decision["approved"] and [Path(row["path"]).name for row in decision["files"]] == expected_paths
+    assert decision["approved"]
+    assert [Path(row["path"]).relative_to(root).as_posix() for row in decision["files"]] == expected_paths

@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Set
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -55,6 +56,7 @@ class PreparedFile:
     mode: int | None
     installed_mode: int | None = None
     move_to: Path | None = None
+    create_parents: bool = False
 
     @property
     def post_mode(self) -> int | None:
@@ -230,11 +232,15 @@ def _stream_revision(stream) -> str:
     return "absent" if stream is None else "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = False) -> dict[Path, int | None]:
-    parents = {
-        path: cleanup.enter_context(open_canonical_directory(path, create=create))
-        for path in paths
-    }
+def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = False,
+                        allow_missing: Set[Path] = frozenset()) -> dict[Path, int | None]:
+    parents = {}
+    for path in sorted(paths):
+        try:
+            parents[path] = cleanup.enter_context(open_canonical_directory(path, create=create))
+        except FileNotFoundError:
+            if path not in allow_missing:
+                raise
     try:
         import fcntl
     except ImportError:
@@ -415,15 +421,30 @@ def _path(resolve, raw: str) -> Path:
     return target
 
 
-def _read_operand(raw, expected, resolve, seen, root):
+@contextmanager
+def _open_target(path: Path, *, allow_missing_parent: bool = False):
+    with ExitStack() as stack:
+        try:
+            parent = stack.enter_context(open_canonical_directory(path.parent))
+        except FileNotFoundError:
+            if not allow_missing_parent:
+                raise
+            yield None
+        else:
+            yield _Target(path, parent)
+
+
+def _read_operand(raw, expected, resolve, seen, root, *, allow_missing_parent=False):
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("A patch file requires a path")
     path = _path(resolve, str(root / Path(raw).expanduser()) if root is not None else raw)
     if path in seen:
         raise ValueError(f"Duplicate patch target: {path}")
+    if any(path.is_relative_to(prior) or prior.is_relative_to(path) for prior in seen):
+        raise ValueError(f"A patch file cannot also be a parent directory: {path}")
     seen.add(path)
-    with open_canonical_directory(path.parent) as parent:
-        data, mode = _Target(path, parent).read()
+    with _open_target(path, allow_missing_parent=allow_missing_parent) as target:
+        data, mode = (None, None) if target is None else target.read()
     if expected != ("absent" if data is None else byte_revision(data)):
         raise ValueError(f"Stale file revision: {path}")
     return path, data, mode
@@ -457,16 +478,9 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
             allowed += ({"delete"}, {"move_to"}, {"move_to", "edits"})
         if fields not in allowed:
             raise ValueError("Patch entry requires a creation, replacements, a deletion, or a move with optional replacements")
-        try:
-            path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen, root)
-        except FileNotFoundError as exc:
-            if revision != "absent":
-                raise
-            raise ValueError(
-                f"The parent directory of {spec['path']} does not exist. "
-                'Use patch_file with the same path, old_string="", the contents in new_string, '
-                'and expected_revision="absent" to create a file and its parent directories.'
-            ) from exc
+        create_parents = revision == "absent"
+        path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen, root,
+                                           allow_missing_parent=create_parents)
         move_to = None
         if "move_to" in spec:
             move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root)
@@ -499,7 +513,7 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Pat
             raise ValueError(f"Patch affects more than {MAX_FILES} paths")
         if size > MAX_BYTES:
             raise ValueError("Patch exceeds the combined 4 MiB byte limit")
-        prepared.append(PreparedFile(path, before, after, mode, move_to=move_to))
+        prepared.append(PreparedFile(path, before, after, mode, move_to=move_to, create_parents=create_parents))
     return tuple(prepared)
 
 
@@ -519,9 +533,8 @@ def _inspect_locked(manifest: list[dict], token: str | None, resolve) -> list[di
         state = "diverged"
         try:
             path = _path(resolve, receipt["path"])
-            with open_canonical_directory(path.parent) as parent:
-                target = _Target(path, parent)
-                data, mode = target.read()
+            with _open_target(path, allow_missing_parent=receipt["before"] == "absent") as target:
+                data, mode = (None, None) if target is None else target.read()
                 revision = "absent" if data is None else byte_revision(data)
                 if revision == receipt["before"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
                     state = "before"
@@ -529,7 +542,7 @@ def _inspect_locked(manifest: list[dict], token: str | None, resolve) -> list[di
                     data is None or (expected_mode := receipt.get("post_mode", receipt["mode"])) is None or mode == expected_mode
                 ):
                     state = "after"
-                if token is not None:
+                if token is not None and target is not None:
                     staged = _stage_name(token, index)
                     candidate, _ = target.read(staged)
                     if candidate is not None and byte_revision(candidate) == receipt["after"]:
@@ -554,7 +567,24 @@ def apply_prepared_files(
                 if stop.is_set():
                     raise InterruptedError("Patch stopped")
                 paths = [_path(resolve, str(edit.path)) for edit in plan]
-                parents = _open_write_parents({path.parent for path in paths}, stack)
+                directories = {path.parent for path in paths}
+                creatable = {edit.path.parent for edit in plan if edit.create_parents}
+                parents = _open_write_parents(directories, stack, allow_missing=creatable)
+                missing = directories - parents.keys()
+                if missing:
+                    for edit in plan:
+                        if edit.path.parent not in missing:
+                            _Target(edit.path, parents[edit.path.parent]).require_before(edit)
+                        elif not edit.create_parents:
+                            raise StalePatchTarget(f"Patch parent disappeared: {edit.path.parent}")
+                    _enter_file_stage(stop)
+                    if before_install is not None:
+                        before_install()
+                    for edit in plan:
+                        if edit.path.parent in missing:
+                            _check_file_stop(stop)
+                            _path(resolve, str(edit.path))
+                    parents.update(_open_write_parents(missing, stack, create=True))
                 targets = []
                 for edit, path in zip(plan, paths, strict=True):
                     if stop.is_set():
@@ -564,7 +594,8 @@ def apply_prepared_files(
                     if not unchanged:
                         target.require_before(edit)
                     targets.append((target, edit, unchanged))
-                _enter_file_stage(stop)
+                if not missing:
+                    _enter_file_stage(stop)
                 for index, (target, edit, unchanged) in enumerate(targets):
                     _check_file_stop(stop)
                     if not unchanged and edit.after is not None:

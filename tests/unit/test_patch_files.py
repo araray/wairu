@@ -84,16 +84,57 @@ def test_pinned_creation_does_not_overwrite_a_competing_file(tmp_path, monkeypat
     assert not list(target.parent.glob(".wairu-patch-*"))
 
 
-def test_batch_create_explains_how_to_create_a_missing_parent(tmp_path, resolve):
-    target = tmp_path / "nested" / "report.md"
-    with pytest.raises(ValueError, match='parent directory .* patch_file .* old_string=""'):
-        patch_files.prepare_files([{
-            "path": str(target), "expected_revision": "absent", "content": "report\n",
-        }], resolve)
-    assert not target.parent.exists()
+def test_batch_creates_missing_parents_after_admission(tmp_path, resolve):
+    target = tmp_path / "new" / "nested" / "report.md"
+    sibling = target.parent.with_name("other") / "report.md"
+    plan = patch_files.prepare_files([
+        {"path": str(path), "expected_revision": "absent", "content": "report\n"}
+        for path in (target, sibling)
+    ], resolve)
+    manifest = [edit.receipt() for edit in plan]
 
-    patch_files.write_revision(target, b"report\n", "absent", create_parents=True)
-    assert target.read_bytes() == b"report\n"
+    def denied():
+        assert not (tmp_path / "new").exists()
+        raise InterruptedError("Not admitted")
+
+    with patch_files.admit_file_stage(denied):
+        stopped = patch_files.apply_prepared_files(plan, TOKEN, resolve, Event())
+    assert stopped["status"] == "stopped"
+    assert [row["state"] for row in stopped["files"]] == ["before", "before"]
+    assert not (tmp_path / "new").exists()
+    assert [row["state"] for row in patch_files.inspect_patch_files(manifest, TOKEN, resolve)] == ["before", "before"]
+
+    installed = patch_files.apply_prepared_files(plan, TOKEN, resolve, Event())
+    assert installed["status"] == "applied"
+    assert target.read_bytes() == sibling.read_bytes() == b"report\n"
+    assert not list(tmp_path.rglob(".wairu-patch-*"))
+
+
+def test_batch_does_not_create_parents_after_another_preimage_changes(tmp_path, resolve):
+    current = tmp_path / "current.txt"
+    current.write_text("original")
+    new = tmp_path / "nested" / "new.txt"
+    plan = patch_files.prepare_files([
+        {"path": str(new), "expected_revision": "absent", "content": "new"},
+        observed(current, "original", "revised"),
+    ], resolve)
+    current.write_text("operator change")
+
+    stopped = patch_files.apply_prepared_files(plan, TOKEN, resolve, Event())
+
+    assert stopped["status"] == "stopped" and stopped["error_code"] == "stale_target"
+    assert [row["state"] for row in stopped["files"]] == ["before", "diverged"]
+    assert not new.parent.exists() and current.read_text() == "operator change"
+
+
+def test_batch_rejects_an_absent_file_that_is_also_a_parent(tmp_path, resolve):
+    parent = tmp_path / "new"
+    with pytest.raises(ValueError, match="cannot also be a parent directory"):
+        patch_files.prepare_files([
+            {"path": str(path), "expected_revision": "absent", "content": "text"}
+            for path in (parent, parent / "nested" / "child")
+        ], resolve)
+    assert not parent.exists()
 
 
 def test_pinned_write_refuses_to_replace_a_readonly_file(tmp_path):

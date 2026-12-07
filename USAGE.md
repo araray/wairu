@@ -4155,7 +4155,7 @@ reviewed action, **Alt+D** denies it, and **Esc** returns to your draft.
 An attached terminal opens its earliest pending approval with the same keys.
 Read-only attachments can inspect the proposal. Slash commands continue to work.
 
-In a recorded Lite session, ask Wairu to read the target files and propose one `patch_files` call. An existing file carries the exact revision returned by `read_file_lines`. Use `edits` for an ordered list of literal replacements, `delete=true` to remove the file, or `move_to` to move to an absent path. A move can include `edits` and uses two of the 16 allowed paths. Create a new file in an existing directory with `expected_revision="absent"` and `content`. AVUI shows one combined preview and approval. Headless `--record-turn` uses its normal approval policy.
+In a recorded Lite session, ask Wairu to read the target files and propose one `patch_files` call. An existing file carries the exact revision returned by `read_file_lines`. Use `edits` for an ordered list of literal replacements, `delete=true` to remove the file, or `move_to` to move to an absent path. A move can include `edits` and uses two of the 16 allowed paths. Create a new file with `expected_revision="absent"` and `content`. Wairu creates any missing parent directories after approval. AVUI shows one combined preview and approval. Headless `--record-turn` uses its normal approval policy.
 
 Wairu verifies every file before installation. A move installs and verifies its destination before deleting the source, so an interruption can leave both paths present. The result labels each path `before`, `after`, or `diverged`, including after resuming an interrupted turn. Review those states when planning the next edits.
 

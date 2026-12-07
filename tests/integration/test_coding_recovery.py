@@ -5399,6 +5399,36 @@ def test_native_patch_classifies_partial_install_after_process_death(workspace, 
         assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
 
 
+def test_native_patch_recovers_nested_creation_after_first_install(workspace):
+    from wairu.plugins.workspace import resolve_workspace_path
+    from wairu.sessions.undo import UndoManager
+
+    paths = ["package/source/impl.py", "tests/package/test_impl.py"]
+    (workspace / "patch-group.json").write_text(json.dumps({
+        "states": ["after", "before"],
+        "files": [{"path": name, "expected_revision": "absent", "content": "value = 2\n"} for name in paths],
+    }))
+    turn = interrupted(workspace, "patch-first-install")
+    first, second = (workspace / name for name in paths)
+    assert first.read_bytes() == b"value = 2\n"
+    assert not second.exists()
+    [stage] = second.parent.glob(".wairu-patch-*")
+    assert stage.read_bytes() == b"value = 2\n"
+
+    code, payload, _ = run_host(workspace, ["--resume-turn", turn.id])
+
+    assert code == 0 and payload["response"] == "Reported the patch outcomes.", payload
+    turn.load()
+    assert len(turn.approvals) == len(turn.effects) == 1
+    result = turn.results[turn.call_key(0, "batch")]["result"]["result"]
+    assert result["status"] == "stopped" and result["recovery"] == "observed"
+    assert [row["state"] for row in result["files"]] == ["after", "before"]
+    assert not list(workspace.rglob(".wairu-patch-*"))
+    undo = UndoManager(workspace, journal=turn.journal)
+    result = undo.undo_last(resolve_patch=lambda path, *, write: resolve_workspace_path(path, [str(workspace)]))
+    assert result.ok and not first.exists() and not second.exists()
+
+
 def test_native_patch_can_reopen_edit_only_catalog_after_upgrade(workspace):
     (workspace / "historic-edit-only-patch").touch()
     write_patch_group(workspace, ["after", "before"])
