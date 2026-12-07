@@ -9931,6 +9931,13 @@ the original contents becomes an incomplete delivery, with the saved
 checkout available for `swarm follow`. Pair the flag with
 `--draft-check 2=CHECK` when delivery also depends on a passing verifier.
 
+On an edit-focused Lite retry, Wairu offers native editors and the exact
+file reader for the configured opening read rounds. The rest of the turn
+offers only editors. In `[wairu.subagents]`, set
+`required_edit_focus_read_rounds` to change the default of one round.
+Use `0` for editors only or `false` to keep the usual tools. Wairu always
+leaves at least one round for an edit.
+
 Run `wairu swarm run --manifest reviews.json` or `/swarm launch --manifest
 reviews.json` in the owner terminal. Use `wairu swarm resume BATCH --generation
 N --member M` to recover the writer's original assignment. After it settles

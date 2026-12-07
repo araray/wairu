@@ -121,6 +121,7 @@ class RecordedWorker:
     engine: dict | None = None
     required_edit_retry_turns: int = 0
     required_edit_read_limit_turns: int = 0
+    required_edit_focus_read_rounds: int | None = None
 
     @property
     def review_depth(self) -> int:
@@ -210,10 +211,14 @@ class RecordedWorker:
         if self.engine != member_engine(manifest, self.member):
             raise ValueError("The worker's engine differs from admission")
         if self.member in required_edit_members(manifest):
-            edit_policy = (manifest.get("required_edit_retry_turns", 0), manifest.get("required_edit_read_limit_turns", 0))
+            edit_policy = (
+                manifest.get("required_edit_retry_turns", 0), manifest.get("required_edit_read_limit_turns", 0),
+                manifest.get("required_edit_focus_read_rounds"),
+            )
         else:
-            edit_policy = (0, 0)
-        if (self.required_edit_retry_turns, self.required_edit_read_limit_turns) != edit_policy:
+            edit_policy = (0, 0, None)
+        if (self.required_edit_retry_turns, self.required_edit_read_limit_turns,
+                self.required_edit_focus_read_rounds) != edit_policy:
             raise ValueError("The worker's required edit continuation policy differs from admission")
         if self.owner_memory is not None or "member_memory" in manifest:
             from wairu.sessions.swarm_memory import member_memory
@@ -399,6 +404,12 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("compaction") != (self.worker.compaction or {}).get("policy")
             ):
                 raise ValueError("The recorded worker turn differs from its admitted identity")
+            if "edit_focus_read_rounds" in body:
+                allowance = self.worker.required_edit_focus_read_rounds
+                rounds = body["edit_focus_read_rounds"]
+                if (allowance is None or type(rounds) is not int or rounds != min(allowance, body["rounds"] - 1)
+                        or self.iteration < 1 or self.worker.engine is not None or self.worker.checkout is None):
+                    raise ValueError("The focused edit turn differs from its admitted read allowance")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -568,7 +579,7 @@ class RecordedWorkerTurn(CodingReceipts):
         return bool(exists)
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
-                   output_limit=None, response_token_reserve=None) -> None:
+                   output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         context = {}
         if self.worker.compaction:
@@ -607,6 +618,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"pool_name": pool.name} if pool else {}),
             **({"max_output_tokens": output_limit} if output_limit is not None else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
+            **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
             prompt=prompt, system_prompt=system_prompt, rounds=rounds,
             input_pin=input_pin, send_system=send_system,
             **context,

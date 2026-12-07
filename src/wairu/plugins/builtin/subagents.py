@@ -109,6 +109,10 @@ class SubagentsPlugin(WairuPlugin):
         if type(read_limit_turns) is not int or read_limit_turns < 0:
             raise ValueError("Set wairu.subagents.required_edit_read_limit_turns to a nonnegative integer")
         self.required_edit_read_limit_turns = read_limit_turns
+        focus_reads = self.config.get("required_edit_focus_read_rounds", 1)
+        if focus_reads is not False and (type(focus_reads) is not int or focus_reads < 0):
+            raise ValueError("Set wairu.subagents.required_edit_focus_read_rounds to a nonnegative integer or false")
+        self.required_edit_focus_read_rounds = None if focus_reads is False else focus_reads
         settle_grace = self.config.get("member_settle_grace_s", DEFAULT_MEMBER_SETTLE_GRACE_S)
         if type(settle_grace) not in {int, float} or not math.isfinite(settle_grace) or settle_grace < 0:
             raise ValueError("Swarm member settlement grace must be nonnegative and finite")

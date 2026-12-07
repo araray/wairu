@@ -313,11 +313,12 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
 
 
 @pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "select-check", "read-ceiling",
-                                  "disabled", "escalate"])
+                                  "focus-reads", "unfocused", "disabled", "escalate"])
 def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
     from benchmarks import replacement as fixture
 
     stops = case in ("stop", "select-check")
+    focused_read = case == "focus-reads"
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "base.txt").write_text("base\n")
@@ -335,8 +336,18 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
 
         def answer(self, body):
             messages = body["messages"]
-            if fixture.native_feedback(messages, "edit"):
+            names = {tool["function"]["name"] for tool in body.get("tools") or ()}
+            if edit := fixture.native_feedback(messages, "edit"):
+                if focused_read:
+                    assert json.loads(edit[-1][1])["draft_check"]["state"] == "passed"
                 return "Created the file. GOAL_COMPLETE"
+            if fixture.native_feedback(messages, "focus-read"):
+                assert names and names <= {"patch_file", "patch_files", "edit_file"}
+                assert "patch_file" in names
+                return "edit", "patch_file", {
+                    "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
+                    "expected_revision": "absent",
+                }
             if stops and "Add the agreed line now" in messages[-1]["content"]:
                 return "edit", "patch_file", {
                     "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
@@ -344,7 +355,16 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
                 }
             if "Wairu has recorded no successful edit" in messages[-1]["content"]:
                 assert "assigned.txt" in messages[-1]["content"]
-                if case in ("repair", "false-completion", "restart", "read-ceiling"):
+                if case == "unfocused":
+                    assert {"read_file_lines", "grep", "patch_file"} <= names
+                elif case == "read-ceiling":
+                    assert names == names & {"patch_file", "patch_files", "edit_file"}
+                else:
+                    assert {"read_file_lines", "patch_file"} <= names
+                    assert not names.intersection({"read_file_ranges", "glob", "grep"})
+                if focused_read:
+                    return "focus-read", "read_file_lines", {"path": "base.txt", "offset": 1, "limit": 1}
+                if case in ("repair", "false-completion", "restart", "read-ceiling", "unfocused"):
                     return "edit", "patch_file", {
                         "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
                         "expected_revision": "absent",
@@ -370,6 +390,8 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             stream.write(f'\n[wairu.subagents]\nrequired_edit_retry_turns={int(case != "disabled")}\n')
             if case == "read-ceiling":
                 stream.write("max_tool_rounds_per_iteration=1\n")
+            if case in ("restart", "unfocused"):
+                stream.write(f'required_edit_focus_read_rounds={"false" if case == "unfocused" else "1"}\n')
 
         def command(*args):
             code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, 90)
@@ -377,7 +399,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             return json.loads(out)
 
         check_options = draft_options = ()
-        if stops:
+        if stops or focused_read:
             profile = tmp_path / "verify.toml"
             argv = [sys.executable, "-B", "-c",
                     "from pathlib import Path; assert Path('assigned.txt').read_text().splitlines() == ['worker output']"]
@@ -399,20 +421,29 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             )
             assert not expired and code == -signal.SIGKILL, (out + err).decode(errors="replace")
             assert len(script.requests) == 1 and not (checkout / "assigned.txt").exists()
-            config.write_text(config.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0"))
+            config.write_text(config.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0")
+                              .replace("required_edit_focus_read_rounds=1", "required_edit_focus_read_rounds=false"))
             [batch] = command("swarm", "list")
+            [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["retry_unknown"] is False and "before starting its model request" in recovery["reason"]
             roster = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         else:
             roster = command(*launch)
         result = roster["members"][0]["result"]
-        repaired = case in ("repair", "false-completion", "restart", "read-ceiling")
+        repaired = case in ("repair", "false-completion", "restart", "read-ceiling", "focus-reads", "unfocused")
         expected_requests = {"read-ceiling": 6, "repair": 3, "false-completion": 3, "restart": 3,
-                             "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1}
+                             "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1,
+                             "focus-reads": 4, "unfocused": 3}
         assert len(script.requests) == expected_requests[case]
         assert result["worktree_writes"] == int(repaired)
         assert not (origin / "assigned.txt").exists()
         if repaired:
             assert result["ok"] and (checkout / "assigned.txt").read_text() == "worker output\n"
+            if focused_read:
+                assert result["verified_draft"]["state"] == "passed"
+                timeline = command("swarm", "timeline", roster["batch_id"])
+                [focus] = [row for row in timeline["worker_events"] if "edit_focus_read_rounds" in row]
+                assert focus["iteration"] == 1 and focus["edit_focus_read_rounds"] == 1
         else:
             assert not result["ok"] and not (checkout / "assigned.txt").exists()
             if case == "escalate":

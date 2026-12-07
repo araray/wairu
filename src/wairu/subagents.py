@@ -719,6 +719,9 @@ class SubagentRunner:
         edit_recorded = False
         read_limit = self._recorded_worker.required_edit_read_limit_turns if edit_retry_limit else 0
         read_limit_hits = 0
+        focus_reads = self._recorded_worker.required_edit_focus_read_rounds if edit_retry_limit else None
+        if focus_reads is not None:
+            focus_reads = min(focus_reads, self._max_tool_rounds - 1)
 
         while True:
             if breaker is not None:
@@ -747,6 +750,7 @@ class SubagentRunner:
                     turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         protocol=protocol, iteration_limit=iteration_limit,
+                        edit_focus_read_rounds=focus_reads if edit_retries and not edit_recorded else None,
                     )
                     repair_input = None
                 else:
@@ -902,6 +906,15 @@ class SubagentRunner:
                     "Use the file evidence already available and read the exact window only if its revision or anchor is missing. "
                     "Use the returned draft check when supplied. If you are blocked, give the specific reason with NEEDS_ESCALATION."
                 )
+                if focus_reads is not None:
+                    message += " Submit one edit tool call per round. Use patch_files for related changes if it is available."
+                    if focus_reads:
+                        message += (
+                            f" The exact file reader is available for {focus_reads} opening tool round(s)."
+                            " Read only the missing anchor or revision. Use an editor in the remaining rounds."
+                        )
+                    else:
+                        message += " Use the retained source and revision with an editor. This turn has no read tools."
                 continue
             if self._recorded_worker and (complete or escalate or stalled_edit):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
@@ -992,7 +1005,7 @@ class SubagentRunner:
         return session_id, instruction, prefix
 
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
-                                        iteration_limit, repair_input=None, protocol=None):
+                                        iteration_limit, repair_input=None, protocol=None, edit_focus_read_rounds=None):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1016,7 +1029,7 @@ class SubagentRunner:
             if exists:
                 if (receipts.opened["prompt"], receipts.opened["system_prompt"], receipts.opened["rounds"]) != (
                     prompt, system, self._max_tool_rounds,
-                ):
+                ) or receipts.opened.get("edit_focus_read_rounds") != edit_focus_read_rounds:
                     raise UnsettledTurn("contract_changed", "The recorded worker assignment or round limit changed")
                 if receipts.closed is not None:
                     repair = None
@@ -1059,7 +1072,8 @@ class SubagentRunner:
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
-                    output_limit=output_limit, response_token_reserve=reserve)
+                    output_limit=output_limit, response_token_reserve=reserve,
+                    edit_focus_read_rounds=edit_focus_read_rounds)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:

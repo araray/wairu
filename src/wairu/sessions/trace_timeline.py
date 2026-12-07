@@ -392,6 +392,9 @@ def project_coding_timeline(rows, needed=()):
             state = body.get("state")
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
                 entry["recovery_state"] = state
+        elif kind == "turn.opened":
+            if type(read_rounds := body.get("edit_focus_read_rounds")) is int and read_rounds >= 0:
+                entry["edit_focus_read_rounds"] = read_rounds
         elif kind == "turn.closed":
             if evidence := body.get("read_evidence"):
                 from wairu.sessions.swarm_evidence import read_evidence_summary
@@ -967,6 +970,8 @@ def format_timeline_entry(entry):
         lines.append("  Historical text range evidence unavailable")
     if evidence := entry.get("read_evidence"):
         lines.append(f"  Required reads · {evidence['covered']}/{evidence['total']} ranges verified")
+    if "edit_focus_read_rounds" in entry:
+        lines.append(f"  Focused edit · {entry['edit_focus_read_rounds']} opening read rounds")
     if limit := entry.get("tool_round_limit_reached"):
         lines.append(f"  Reached the {limit}-round tool limit.")
     if rejected and (issue := rejected.get("issue")):

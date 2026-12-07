@@ -575,7 +575,7 @@ def operator_admission(body, workspace):
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
-                          "required_edit_retry_turns", "required_edit_read_limit_turns"}:
+                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
@@ -588,7 +588,7 @@ def operator_admission(body, workspace):
 
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
-                          "required_edit_retry_turns", "required_edit_read_limit_turns"}:
+                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -644,6 +644,10 @@ def operator_admission(body, workspace):
         if (type(limit) is not int or not 0 < limit < body["policy"]["iterations"]
                 or "required_edit_retry_turns" not in body):
             raise ValueError("Invalid saved required-edit read ceiling")
+    if "required_edit_focus_read_rounds" in body:
+        focus_reads = body["required_edit_focus_read_rounds"]
+        if type(focus_reads) is not int or focus_reads < 0 or "required_edit_retry_turns" not in body:
+            raise ValueError("Invalid saved read allowance for a focused required edit")
     if "require_edit" in marker:
         bindings = member_worktrees(body)
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1

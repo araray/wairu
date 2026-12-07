@@ -3663,6 +3663,14 @@ class ToolDispatcher:
 
             tool_entries = [(td, source) for td, source in tool_entries if participant_reader(td, source)]
             plan_tool = None
+        focus_reads = worker_turn.opened.get("edit_focus_read_rounds") if worker_turn else None
+        if focus_reads is not None:
+            from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
+
+            focused_tools = WORKTREE_EDITS | {PATCH_FILES}
+            if focus_reads:
+                focused_tools |= {"read_file_lines"}
+            tool_entries = [(td, source) for td, source in tool_entries if td.name in focused_tools]
         schema_budget = 0 if planning or advice_turn else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
         )
@@ -4033,6 +4041,8 @@ class ToolDispatcher:
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
         for _round in range(start, round_limit):
             input_changed = False
+            if focus_reads is not None and _round >= focus_reads and llmcore_tools:
+                llmcore_tools = [tool for tool in llmcore_tools if tool.name != "read_file_lines"] or None
             checkpoint_round = check_reminder_enabled and _round in receipts.checkpoints
             verifier_round = checkpoint_round or _round == check_step
             if check_step is not None and _round >= check_step:
