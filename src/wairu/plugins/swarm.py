@@ -1793,12 +1793,17 @@ class LocalSwarm:
                     routes = await asyncio.to_thread(lambda: [pin_destination(route) for route in routes])
                 engines = None
                 if _operator_submission and _operator_submission.member_engines:
-                    from wairu.sessions.swarm_darwin import admit_darwin_binding
+                    from wairu.sessions.swarm_darwin import DRAFT_CHECK_FEEDBACK, admit_darwin_binding
 
                     if guarded or compaction or not worker_checkpoint:
                         raise ValueError("Darwin workers require separate recorded phase history and direct model routes")
                     binding = admit_darwin_binding(self.dispatcher._llmcore, self._worker_darwin_config, self.runtime)
                     engines = [binding if name == "darwin" else None for name in _operator_submission.member_engines]
+                    for ordinal, engine in enumerate(engines, 1):
+                        if engine is not None and str(ordinal) in fresh_draft_checks:
+                            if not getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False):
+                                raise ValueError("Checked Darwin writers require llmcore portable session imports")
+                            engines[ordinal - 1] = {**engine, "draft_check_feedback": DRAFT_CHECK_FEEDBACK}
                 pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None
                 if fork:
@@ -2809,6 +2814,11 @@ class LocalSwarm:
                 and (result.last_service or {}).get("configured_instance")
             ):
                 try:
+                    worker = recorded_workers[position - 1] if recorded_workers else None
+                    if worker and (worker.engine or {}).get("draft_check_feedback"):
+                        from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
+
+                        result.session_id = await publish_darwin_transcript(self.dispatcher._llmcore, worker, result)
                     result.transcript = await self.plugin.review_transcript(result.to_dict(), output_pin=result.terminal_output_pin)
                 except (ValueError, OSError) as exc:
                     logging.getLogger(__name__).debug(

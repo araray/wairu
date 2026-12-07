@@ -155,13 +155,18 @@ def base_check_prompt(turn, prompt, *, historical):
                 check = base_check_at(db, worker.workspace, turn.id, worker.draft_check, output=True)
             if check is None:
                 raise ValueError("The recorded base check could not be found")
-            output = check.get("diagnostics", {"state": "unconfirmed", "exit_code": None})
-            feedback = _feedback(worker.draft_check, check["run"], check["draft_commit"], output, base=True)
+            feedback = draft_feedback(check, base=True)
         else:
             feedback = _check_round(turn, _BASE_STEP, [])
     except (OSError, ValueError) as exc:
         raise UnsettledTurn("draft_check_unavailable", str(exc)) from exc
     return f"{prompt}\n\nRecorded base check.\n" + json.dumps(feedback, ensure_ascii=False, sort_keys=True)
+
+
+def draft_feedback(check, *, base=False):
+    """Render the same bounded feedback from a verified draft check receipt."""
+    output = check.get("diagnostics", {"state": "unconfirmed", "exit_code": None})
+    return _feedback(check, check["run"], check["draft_commit"], output, base=base)
 
 
 def latest_draft_for_turn(turn):

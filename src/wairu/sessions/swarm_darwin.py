@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_routes import MemberRoute, pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_TOOLS
@@ -29,6 +30,7 @@ _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
 _EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
+DRAFT_CHECK_FEEDBACK = "native_v1"
 
 
 def _valid_edit_evidence(policy):
@@ -43,7 +45,7 @@ def _valid_edit_evidence(policy):
 
 
 def read_darwin_binding(binding):
-    if not isinstance(binding, dict) or set(binding) - {"post_edit_evidence"} != set(_ENGINE_ARGS):
+    if not isinstance(binding, dict) or set(binding) - {"post_edit_evidence", "draft_check_feedback"} != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
     if (
@@ -55,6 +57,7 @@ def read_darwin_binding(binding):
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
         or ("post_edit_evidence" in binding and not _valid_edit_evidence(binding["post_edit_evidence"]))
+        or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
     ):
         raise ValueError("Invalid recorded Darwin worker binding")
     return binding
@@ -106,7 +109,7 @@ def validate_member_engines(opened, worktrees, routes):
     if "member_engines" not in opened:
         return
     for ordinal in range(1, len(opened["items"]) + 1):
-        if member_engine(opened, ordinal) is None:
+        if (engine := member_engine(opened, ordinal)) is None:
             continue
         if (
             not worktrees or not worktrees[ordinal - 1] or not routes
@@ -115,6 +118,8 @@ def validate_member_engines(opened, worktrees, routes):
             or not opened.get("worker_checkpoint") or opened.get("budget_id") or opened.get("worker_compaction")
         ):
             raise ValueError("Darwin needs its own recorded phase history and a direct worktree route")
+        if "draft_check_feedback" in engine and not opened.get("fresh_draft_checks", {}).get(str(ordinal)):
+            raise ValueError("Darwin draft feedback needs an admitted writer check")
 
 
 def phase_identity(request):
@@ -347,6 +352,7 @@ async def run_darwin_worker(dispatcher, receipts):
     await dispatcher.restore_worker_usage(receipts)
 
     recovered_phase = False
+    verifier_failure = None
 
     async def dispatch(request):
         nonlocal phase_usage, recovered_phase
@@ -402,6 +408,7 @@ async def run_darwin_worker(dispatcher, receipts):
         )
 
     async def effect(request):
+        nonlocal verifier_failure
         await asyncio.to_thread(worker.check_worktree_input)
         step = int(request.model_request_id.rsplit("/", 1)[1]) - 1
         proposals = receipts.steps[step]["calls"]
@@ -417,6 +424,19 @@ async def run_darwin_worker(dispatcher, receipts):
             await dispatcher._moderate_model_output(original.text, proposals), advertised_names=names,
             tools_executed=executed, pending_approvals=[],
         )
+        if binding.get("draft_check_feedback") == DRAFT_CHECK_FEEDBACK:
+            from wairu.sessions.swarm_draft_checks import with_draft_check
+
+            historical = step + 1 < len(receipts.steps) or receipts.inflight is not None
+            try:
+                [result] = await asyncio.to_thread(
+                    with_draft_check, receipts, step, proposals, [result], historical=historical,
+                )
+            except StopBeforeDispatch:
+                raise asyncio.CancelledError(MEMBER_STOP) from None
+            except UnsettledTurn as exc:
+                verifier_failure = exc
+                raise HostedToolDeferred("effect_unconfirmed") from None
         # The journal restores object keys in canonical order. Feed the same
         # bytes to Darwin before and after a restart.
         ordered = json.loads(json.dumps(result, sort_keys=True, allow_nan=False))
@@ -430,6 +450,8 @@ async def run_darwin_worker(dispatcher, receipts):
         context=receipts.opened["system_prompt"], provider=route.instance or route.provider, model=route.model,
         tools=tools, request_model=dispatch, request_tool=effect, replay=HostedReplay(save, prior, effect), **policy,
     )
+    if verifier_failure is not None:
+        raise verifier_failure
     if result.status != "returned":
         raise UnsettledTurn(result.status, "The Darwin worker stopped at its last recorded operation")
     return ToolTurnResult(response_text=result.response, tools_executed=executed)

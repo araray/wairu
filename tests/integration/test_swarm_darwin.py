@@ -192,3 +192,133 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             [0, 1] if skip_successful_reflection else []
         )
         assert not model.failures
+
+
+_CUT_DRAFT_WRITER = """
+import os
+import signal
+from pathlib import Path
+
+from llmcore.api import LLMCore
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+
+original_append = SessionJournal.append
+original_import = LLMCore.import_session
+
+def append(self, **options):
+    result = original_append(self, **options)
+    if (os.environ["DARWIN_DRAFT_CUT"] == "check" and options["kind"] == "draft_check.settled"
+            and len(Path(os.environ["DARWIN_DRAFT_COUNT"]).read_text().splitlines()) == 2):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+async def import_session(self, *args, **options):
+    result = await original_import(self, *args, **options)
+    if (os.environ["DARWIN_DRAFT_CUT"] == "transcript"
+            and options.get("destination_metadata", {}).get("schema") == "wairu.swarm.darwin-transcript.v1"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+SessionJournal.append = append
+LLMCore.import_session = import_session
+main()
+"""
+
+
+@pytest.mark.parametrize("boundary", ["check", "transcript"])
+def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    counter = tmp_path / "verifier-calls"
+    verifier = (
+        "from pathlib import Path\n"
+        "text = Path('source.txt').read_text().strip()\n"
+        f"with Path({str(counter)!r}).open('a') as output:\n    output.write(text + '\\n')\n"
+        "if text != 'verified':\n    print('Expected the text verified.')\n    raise SystemExit(9)\n"
+    )
+    argv = json.dumps([sys.executable, "-B", "-c", verifier])
+    profile = tmp_path / "verifier.toml"
+    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\nargv={argv}\n')
+    entry = Path(sys.executable).with_name("wairu")
+    wrapper = tmp_path / "cut-draft-writer"
+    wrapper.write_text(f"#!{sys.executable}\n" + _CUT_DRAFT_WRITER)
+    wrapper.chmod(0o700)
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            phase = len(self.requests)
+            assert "Recorded base check." in text and "Expected the text verified." in text
+            if phase == 1:
+                assert not wire.get("tools")
+                return "Plan:\n1. Read, patch, and check.\nReasoning:\nPrivate draft plan."
+            if phase == 2:
+                return "read-source", "read_file_lines", {"path": "source.txt"}
+            if phase == 3:
+                return "incomplete-edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "incomplete",
+                    "expected_revision": byte_revision(b"original\n"),
+                }
+            [history] = [json.loads(line) for line in text.splitlines() if line.startswith('{"recent_iterations"')]
+            edit = next(iteration["tool_result"] for iteration in reversed(history["recent_iterations"])
+                        if iteration["action"]["name"] == "patch_file")
+            checker = json.loads(edit["content"])["draft_check"]
+            if phase == 4:
+                assert (checker["state"], checker["exit_code"], checker["stdout"]) == (
+                    "failed", 9, "Expected the text verified.\n",
+                )
+                return "repair", "patch_file", {
+                    "path": "source.txt", "old_string": "incomplete", "new_string": "verified",
+                    "expected_revision": byte_revision(b"incomplete\n"),
+                }
+            assert phase == 5 and (checker["state"], checker["exit_code"]) == ("passed", 0)
+            return "Final Answer: The repaired draft passed. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(DARWIN_DRAFT_CUT=boundary, DARWIN_DRAFT_COUNT=str(counter))
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+
+        def command(*args, cut=False):
+            code, expired, stdout, stderr = fixture.invoke(
+                wrapper if cut else entry, [*flags[:2], *args], env, origin, 90,
+            )
+            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            assert not writer.failures, writer.failures
+            return None if cut else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
+                             "--verifier-profile", str(profile))["assignment"]
+        command("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
+                "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--draft-check", "1=candidate",
+                "--check-base", cut=True)
+        assert counter.read_text().splitlines() == (
+            ["original", "incomplete"] if boundary == "check" else ["original", "incomplete", "verified"]
+        )
+        [batch] = command("swarm", "list")
+        roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "1")
+        [member] = roster["members"]
+        assert member["state"] == "completed", member
+        result = member["result"]
+        assert result["worktree_writes"] == 2 and result["verified_draft"]["state"] == "passed"
+        assert result["transcript"]["session_id"] == result["session_id"]
+        assert result["transcript"]["messages"] == 8
+        assert counter.read_text().splitlines() == ["original", "incomplete", "verified"]
+        assert len(writer.requests) == 5 and (checkout / "source.txt").read_text() == "verified\n"
+        assert (origin / "source.txt").read_text() == "original\n"
+        timeline = command("swarm", "timeline", batch["id"], "--member", "1")
+        checks = [event["draft_check"] for event in timeline["worker_events"] if "draft_check" in event]
+        assert [check["state"] for check in checks] == ["failed", "passed"]
+        assert checks[-1] == result["verified_draft"]
