@@ -14,6 +14,7 @@ from wairu.sessions.coding_handoff import (
 from wairu.sessions.headless_compaction import (
     _prepare_cut,
     _worker_tokenizer,
+    rolling_compaction_options,
     valid_rolling_cut,
     worker_rolling_policy,
 )
@@ -316,6 +317,80 @@ async def test_worker_rolling_uses_provider_rendered_counts_and_preserves_pendin
     receipt = {**cut, "step": 2, "store": "a" * 64}
     assert valid_rolling_cut(receipt, rolling, None, worker=True)
     assert not valid_rolling_cut({**receipt, "tokenizer_window": 16_000}, rolling, None, worker=True)
+
+
+@pytest.mark.asyncio
+async def test_steering_only_worker_turn_compacts_with_the_saved_opening_input():
+    import sqlite3
+    from contextlib import closing, nullcontext
+
+    from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
+    from wairu.sessions.swarm_history_inputs import record_input_occurrences
+
+    prior = [Message(role=Role.USER, content="Original assignment"),
+             Message(role=Role.ASSISTANT, content="Prior report")]
+    instruction = Message(role=Role.USER, content="Operator instruction:\nFinish the checked repair.")
+    finished = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+        "id": "reported", "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
+    }])
+    large = Message(role=Role.TOOL, content="Evidence from the finished read. " * 1400, tool_call_id="reported")
+    pending = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+        "id": "pending", "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"},
+    }])
+    feedback = Message(role=Role.TOOL, content="Current read results", tool_call_id="pending")
+    session = ChatSession(name="Steered worker", messages=[*prior, instruction, finished, large, pending])
+    handoff = HistoryHandoff(source_message_ids=tuple(m.id for m in prior), source_digest=history_handoff_digest(prior),
+                             text="Saved report from the previous turn.")
+    policy = {"keep_recent": 1, "threshold_tokens": 1024}
+    options = {"history_handoff": handoff, "extra_messages": [pending, feedback],
+               "required_tool_result_ids": ["pending"]}
+
+    class Client:
+        def get_runtime_config(self, key):
+            return {"type": "json"}
+
+        async def get_session(self, session_id):
+            assert session_id == session.id
+            return session
+
+    with closing(sqlite3.connect(":memory:", check_same_thread=False)) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE events(stream,seq,kind,body);
+            CREATE TABLE swarm_deliveries(message,generation,delivered);
+            INSERT INTO swarm_deliveries VALUES(1,1,1);
+            INSERT INTO events VALUES('turn',2,'attempt.started','{"step":0}');
+        """)
+        record_input_occurrences(db, session.id, "turn", {"worker_generation": 1, "sequence": 2},
+                                 [{"sequence": 1}], instruction)
+        turn = SimpleNamespace(id="turn", journal=SimpleNamespace(transaction=lambda: nullcontext(db)),
+                               opened={"prompt": "", "llmcore_session_id": session.id}, rolling_cut=None,
+                               rolling_skip=None, context_retry=None, provider_attempt=None,
+                               steps={0: {"history": history_receipt(session.messages)["digest"]}})
+
+        async def add(kind, key, **body):
+            assert kind == "context.worker_compacted" and key == "1"
+            assert valid_rolling_cut(body, policy, None, worker=True)
+            turn.rolling_cut = {**body, "sequence": 3}
+
+        turn.add = add
+        before = await _prepare_cut(session, policy, None, "", "Continue.", options, worker=True)
+        assert before is None
+        prepared = await rolling_compaction_options(Client(), turn, 1, "Continue.", options, policy, worker=True)
+        assert instruction.id in prepared["history_handoff"].source_message_ids
+        assert prepared["extra_messages"] == [pending, feedback]
+        assert prepared["request_guidance"].endswith(instruction.content)
+        assert turn.rolling_cut["after_tokens"] < turn.rolling_cut["before_tokens"]
+        assert await rolling_compaction_options(Client(), turn, 1, "Continue.", options, policy, worker=True) == prepared
+
+        db.execute("UPDATE swarm_input_occurrences SET query_digest='different'")
+        with pytest.raises(UnsettledTurn, match="differs from its delivery receipt"):
+            await rolling_compaction_options(Client(), turn, 1, "Continue.", options, policy, worker=True)
+        db.execute("DELETE FROM swarm_input_occurrences")
+        with pytest.raises(UnsettledTurn, match="saved opening instruction is unavailable"):
+            await rolling_compaction_options(Client(), turn, 1, "Continue.", options, policy, worker=True)
+        turn.rolling_cut = None
+        assert await rolling_compaction_options(Client(), turn, 1, "Continue.", options, policy, worker=True) == options
 
 
 def test_tokenizer_deadline_is_pinned_and_pooled_workers_use_local_sizing():

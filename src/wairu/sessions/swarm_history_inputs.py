@@ -30,6 +30,31 @@ def _has_occurrences(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_input_occurrences' AND type='table'").fetchone() is not None
 
 
+def steered_opening_message(turn, messages):
+    """Find the exact saved user message when steering supplied the entire turn."""
+    with turn.journal.transaction() as db:
+        if not _has_occurrences(db):
+            return None
+        rows = db.execute("""SELECT DISTINCT x.query_id,x.query_digest FROM swarm_input_occurrences x
+            JOIN swarm_deliveries d ON d.message=x.message AND d.generation=x.generation AND d.delivered=1
+            JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
+            WHERE x.turn=? AND x.session=? AND json_extract(e.body,'$.step')=0""",
+            (turn.id, turn.opened["llmcore_session_id"])).fetchall()
+    if not rows:
+        return None
+    if len(rows) == 1:
+        query = rows[0]
+        matches = [message for message in messages if message.id == query["query_id"]]
+        if len(matches) == 1:
+            message = matches[0]
+            if (message.role == "user" and isinstance(message.content, str) and message.content
+                    and contract_digest({"text": message.content}) == query["query_digest"]):
+                return message
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    raise UnsettledTurn("worker_input_changed", "The saved opening instruction differs from its delivery receipt")
+
+
 def inherit_input_occurrences(worker, history, original, copied):
     """Map occurrence IDs through the position-verified copy of an admitted prefix."""
     with worker.journal.transaction(write=True) as db:

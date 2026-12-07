@@ -301,17 +301,32 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         raise UnsettledTurn("handoff_changed", "The rolling compaction session store changed")
     retry = receipts.context_retry
     skipped = (receipts.rolling_skip or {}).get("step") == step
-    if (
+    should_measure = (
         options.get("required_tool_result_ids")
         and (not retry or (interactive and retry["step"] < step))
         and not (interactive and skipped)
         and (receipts.provider_attempt or {}).get("step", -1) < step
         and (current is None or current["step"] < step)
-    ):
+    )
+    task = receipts.opened["prompt"]
+    task_id = None
+    session = None
+    if should_measure or (current and worker and not task):
         try:
             session = await client.get_session(receipts.opened["llmcore_session_id"])
         except LLMCoreError as exc:
             raise UnsettledTurn("history_unavailable", "Could not read settled history for rolling compaction") from exc
+        if worker and not task:
+            from wairu.sessions.swarm_history_inputs import steered_opening_message
+
+            opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages)
+            if opening is not None:
+                task, task_id = opening.content, opening.id
+            elif current and current.get("retain_assignment"):
+                raise UnsettledTurn("worker_input_changed", "The saved opening instruction is unavailable")
+            else:
+                should_measure = False
+    if should_measure:
         history = receipts.steps[step - 1]["history"]
         if history_receipt(session.messages)["digest"] != history:
             raise UnsettledTurn("history_changed", "The settled history changed before rolling compaction")
@@ -320,12 +335,13 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         prepare = dict(
             worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
             prior_prompt_tokens=prior_worker_prompt_tokens(receipts, receipts.steps[step - 1], policy) if worker else None,
+            worker_task_id=task_id,
         )
         native = None
         if (worker and policy.get("native_tokenizer")
                 and (receipts.worker_tokenizer_fallback or {}).get("step") != step):
             native = _worker_tokenizer(client, receipts, options)
-        cut_args = (session, policy, current, receipts.opened["prompt"], request, options)
+        cut_args = (session, policy, current, task, request, options)
         if native is not None:
             timeout_ms = policy.get("tokenizer_timeout_ms")
             deadline = asyncio.timeout(timeout_ms / 1000 if timeout_ms is not None else None)
@@ -387,7 +403,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
     if current.get("retain_assignment"):
         from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
-        guidance = _assignment_guidance(options.get("request_guidance"), receipts.opened["prompt"])
+        guidance = _assignment_guidance(options.get("request_guidance"), task)
         if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
             raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
         prepared["request_guidance"] = guidance
@@ -454,7 +470,7 @@ def _replay_bytes(messages):
 
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
                        checkout=None, diagnose_skip=False, receipts=None, reactive_step=None, native_tokenizer=None,
-                       prior_prompt_tokens=None):
+                       prior_prompt_tokens=None, worker_task_id=None):
     from llmcore.context.history_handoff import (
         MAX_HANDOFF_BYTES,
         history_handoff_digest,
@@ -472,7 +488,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
 
     messages = session.messages
     task_positions = (index for index, msg in enumerate(messages)
-                      if msg.role == Role.USER and (msg.content == task or (
+                      if msg.role == Role.USER and (worker_task_id is None or msg.id == worker_task_id)
+                      and (msg.content == task or (
                           worker and isinstance(msg.content, str) and msg.content.startswith(task + "\n\n")
                       )))
     if interactive:
