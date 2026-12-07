@@ -23,6 +23,8 @@ from wairu.sessions.headless_compaction import (
     ROLLING_COMPACTION_EVENTS,
     ROLLING_SKIP_EVENTS,
     WORKER_COMPACTION_EVENT,
+    WORKER_TOKENIZER_FALLBACK_EVENT,
+    WORKER_TOKENIZER_FALLBACK_REASONS,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.hooks import valid_hook_outcome
@@ -115,6 +117,7 @@ _CODING_LABELS = {
     INTERACTIVE_COMPACTION_EVENT: "Active turn history compacted",
     INTERACTIVE_COMPACTION_SKIPPED: "Active turn history compaction skipped",
     WORKER_COMPACTION_EVENT: "Worker history compacted",
+    WORKER_TOKENIZER_FALLBACK_EVENT: "Worker tokenizer fell back to local estimates",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",
     "approval.requested": "Approval requested",
@@ -415,6 +418,10 @@ def project_coding_timeline(rows, needed=()):
                 entry["http_read_timeout"] = timeout
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
+        if kind == WORKER_TOKENIZER_FALLBACK_EVENT:
+            reason = body.get("reason")
+            if isinstance(reason, str) and reason in WORKER_TOKENIZER_FALLBACK_REASONS:
+                entry["reason"] = reason
         if kind == "attempt.started":
             if "step" in entry:
                 model_starts[step] = tail
@@ -988,6 +995,8 @@ def format_timeline_entry(entry):
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
         lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
+    if entry["kind"] == WORKER_TOKENIZER_FALLBACK_EVENT and "reason" in entry:
+        lines.append(f"  Tokenizer · {entry['reason'].replace('_', ' ')}")
     if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
         if entry["kind"] in ROLLING_SKIP_EVENTS and "outcome" in entry:
             lines.append(f"  Outcome · {entry['outcome'].replace('_', ' ')}")
@@ -998,7 +1007,8 @@ def format_timeline_entry(entry):
         for unit in ("tokens", "bytes"):
             for label in ("watermark", "before", "after"):
                 if (field := f"{label}_{unit}") in entry:
-                    lines.append(f"  {label.capitalize()} · {entry[field]} estimated {unit}")
+                    basis = "provider-rendered" if unit == "tokens" and "tokenizer_window" in entry else "estimated"
+                    lines.append(f"  {label.capitalize()} · {entry[field]} {basis} {unit}")
         if "exact_read_pages" in entry:
             lines.append(f"  Exact numbered pages · {entry['exact_read_pages']}")
         if "numbered_read_excerpts" in entry:

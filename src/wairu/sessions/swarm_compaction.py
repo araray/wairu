@@ -17,6 +17,7 @@ WORKTREE_CONTINUATION_EVIDENCE = 1
 DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
+DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
 _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 
@@ -51,6 +52,12 @@ def _base_policy(settings):
         if tokenizer == "provider" and "rolling_threshold_tokens" not in policy:
             raise ValueError("Provider rolling tokenization needs a Swarm rolling token threshold")
         policy["rolling_tokenizer"] = tokenizer
+    if "rolling_tokenizer_timeout_ms" in settings:
+        timeout = settings["rolling_tokenizer_timeout_ms"]
+        if (policy is None or policy.get("rolling_tokenizer") != "provider"
+                or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
+            raise ValueError("rolling_tokenizer_timeout_ms needs a provider tokenizer and a positive millisecond limit")
+        policy["rolling_tokenizer_timeout_ms"] = timeout
     if "rolling_on_reported_pressure" in settings:
         reported = settings["rolling_on_reported_pressure"]
         if type(reported) is not bool or policy is None or "rolling_threshold_tokens" not in policy:
@@ -85,6 +92,8 @@ def worker_compaction_policy(settings):
         raise ValueError("worktree_coalesce_batch_cursors requires a boolean and a positive worktree page allowance")
     if policy is None:
         return None
+    if policy.get("rolling_tokenizer") == "provider":
+        policy.setdefault("rolling_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
     if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
     if policy["auto"] == "literal" and settings.get("worktree_archive_overflow", True):

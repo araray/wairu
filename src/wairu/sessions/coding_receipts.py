@@ -36,6 +36,8 @@ from wairu.sessions.headless_compaction import (
     ROLLING_COMPACTION_EVENTS,
     ROLLING_SKIP_EVENTS,
     WORKER_COMPACTION_EVENT,
+    WORKER_TOKENIZER_FALLBACK_EVENT,
+    WORKER_TOKENIZER_FALLBACK_REASONS,
     prior_worker_prompt_tokens,
     valid_headless_compaction_policy,
     valid_rolling_cut,
@@ -656,6 +658,7 @@ class CodingReceipts(JournalWriter):
         self.headless_context_binding: dict[str, Any] | None = None
         self.rolling_cut: dict[str, Any] | None = None
         self.rolling_skip: dict[str, Any] | None = None
+        self.worker_tokenizer_fallback: dict[str, Any] | None = None
         self.saved_command_refs: dict[str, int] = {}
         self.saved_text_pages: dict[str, dict[str, int]] = {}
 
@@ -1781,7 +1784,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded automatic compaction decision")
             self.context_pressure = {**body, "sequence": sequence}
-        elif kind in (*ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
+        elif kind in (*ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS, WORKER_TOKENIZER_FALLBACK_EVENT):
             if error := self._rolling_event_error(kind, body):
                 raise ValueError(error)
             skipped = kind in ROLLING_SKIP_EVENTS
@@ -1789,7 +1792,9 @@ class CodingReceipts(JournalWriter):
             interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
             policy = (worker_rolling_policy(self.opened) if worker else
                       self.opened.get("interactive_compaction" if interactive else "headless_compaction"))
-            if skipped:
+            if kind == WORKER_TOKENIZER_FALLBACK_EVENT:
+                self.worker_tokenizer_fallback = {**body, "sequence": sequence}
+            elif skipped:
                 self.rolling_skip = {**body, "sequence": sequence}
             else:
                 self.rolling_cut = {**body, "sequence": sequence}
@@ -3033,7 +3038,8 @@ class CodingReceipts(JournalWriter):
 
     def _rolling_event_error(self, kind: str, body: dict[str, Any]) -> str | None:
         """Pure structural validation shared by append-time checks and replay."""
-        worker = kind == WORKER_COMPACTION_EVENT
+        fallback = kind == WORKER_TOKENIZER_FALLBACK_EVENT
+        worker = kind == WORKER_COMPACTION_EVENT or fallback
         interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
         skipped = kind in ROLLING_SKIP_EVENTS
         policy = (worker_rolling_policy(self.opened) if worker else
@@ -3055,7 +3061,20 @@ class CodingReceipts(JournalWriter):
             if not valid_rolling_skip(body, policy, interactive=interactive):
                 return "Invalid rolling context skip receipt"
             return None
+        tokenizer_fallback = self.worker_tokenizer_fallback or {}
+        if fallback:
+            from wairu.sessions.swarm_routes import MemberRoute
+
+            route = self.worker.route
+            reason = body.get("reason")
+            if (body.keys() != {"step", "reason"} or not isinstance(reason, str)
+                    or reason not in WORKER_TOKENIZER_FALLBACK_REASONS or not policy.get("tokenizer_timeout_ms")
+                    or tokenizer_fallback.get("step", -1) >= step
+                    or not isinstance(route, MemberRoute) or not route.instance or not route.destination_revision):
+                return "Invalid worker tokenizer fallback receipt"
+            return None
         if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
+                or ("tokenizer_window" in body and tokenizer_fallback.get("step") == step)
                 or ("prior_provider_prompt_tokens" in body
                     and body["prior_provider_prompt_tokens"] != prior_worker_prompt_tokens(self, prior, policy))
                 or (interactive and (not prior.get("history") or body["history"] != prior["history"]
@@ -3075,6 +3094,8 @@ class CodingReceipts(JournalWriter):
             # projection could never accept. Real journal or cancellation
             # failures below keep their established behavior.
             raise RejectedRollingCut("Invalid rolling context compaction receipt")
+        if kind == WORKER_TOKENIZER_FALLBACK_EVENT and (error := self._rolling_event_error(kind, body)):
+            raise ValueError(error)
 
         if kind == "turn.closed" and self.response_schema is not None:
             self._check_structured_result(body)

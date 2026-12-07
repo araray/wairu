@@ -2025,11 +2025,11 @@ main()
             assert sample == {"value": max(wire) if wire else None, "measured": len(wire), "possible": side["host_requests"]}
 
 
-@pytest.mark.parametrize("mode", ["auto", "tight_window", "safety_margin", "disabled", "failed_comparison"])
+@pytest.mark.parametrize("mode", ["auto", "tight_window", "safety_margin", "disabled", "failed_comparison", "timed_out"])
 def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
 
-    from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+    from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT, WORKER_TOKENIZER_FALLBACK_EVENT
 
     pytest.importorskip("openai")
     workspace = tmp_path / "work"
@@ -2040,6 +2040,7 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
     scripted = DirectReviews(False)
     tokenizer_requests = []
     tokenizer_counts = []
+    release_tokenizer = threading.Event()
     tight = mode in {"tight_window", "safety_margin"}
     expect_cut = mode == "auto" or tight
     prompt_limit = 8192 - 1024 - (512 if mode == "safety_margin" else 0)
@@ -2072,6 +2073,8 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
         assert any(tool["function"]["name"] == "read_file_lines" for tool in body["tools"])
         tokenizer_requests.append(body)
         full = bool(fixture.native_feedback(messages, "old-read"))
+        if not full and mode == "timed_out":
+            release_tokenizer.wait(20)
         if not full and mode == "failed_comparison":
             return fixture.HttpFailure(503, {"message": "fixture tokenizer unavailable"})
         count = 8000 if full else 2500
@@ -2089,13 +2092,12 @@ def test_swarm_provider_rolling_tokenizer_measures_and_replays_a_cut(tmp_path, m
     stop_after_cut = """
 import os
 from wairu.cli.main import main
-from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 record = RecordedWorkerTurn.add
 async def stop(self, kind, *args, **body):
     await record(self, kind, *args, **body)
-    if kind == WORKER_COMPACTION_EVENT:
+    if kind == EVENT:
         os._exit(74)
 
 RecordedWorkerTurn.add = stop
@@ -2108,6 +2110,7 @@ main()
         output = "" if mode == "safety_margin" else 'max_output_tokens=1024\n'
         context = ('\n[context_management]\nreserved_response_tokens=1024\nsafety_margin_tokens=512\n'
                    if mode == "safety_margin" else "")
+        timeout = 'rolling_tokenizer_timeout_ms=1500\n' if mode == "timed_out" else ""
         profile.write_text(profile.read_text().replace(
             "providers.deepseek", "providers.vllm",
         ).replace(
@@ -2116,13 +2119,14 @@ main()
             'thinking="disabled"',
             f'transport="httpx"\nfallback_context_length=32768\nrendered_chat_tokenizer={adapter}',
         ) + output + '[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
-            'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n' + context)
+            'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n' + timeout + context)
         common = [*flags[:2], "swarm"]
         entry = Path(sys.executable).with_name("wairu")
-        launcher = [sys.executable, "-B", "-c", stop_after_cut] if expect_cut else [entry]
+        stop_at = WORKER_TOKENIZER_FALLBACK_EVENT if mode == "timed_out" else WORKER_COMPACTION_EVENT if expect_cut else None
+        launcher = [sys.executable, "-B", "-c", f"EVENT = {stop_at!r}\n{stop_after_cut}"] if stop_at else [entry]
         args = [*common, "run", "--task", "Inspect both evidence files.", "--model", f"vllm:{fixture.MODEL}"]
         code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *args], env, workspace, 45)
-        assert not expired and code == (74 if expect_cut else 0), (out, err, scripted.failures)
+        assert not expired and code == (74 if stop_at else 0), (out, err, scripted.failures)
         saved = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [batch] = saved.streams(str(workspace), "swarm")
         [turn] = saved.streams(str(workspace), "swarm-turn")
@@ -2130,11 +2134,32 @@ main()
         def events():
             return list(saved.replay(str(workspace), "swarm-turn", turn["id"]))
 
+        if mode == "timed_out":
+            try:
+                assert len(scripted.requests) == 2 and len(tokenizer_requests) == 2
+                opening = next(row["body"] for row in events() if row["kind"] == "turn.opened")
+                assert opening["compaction"]["rolling_tokenizer_timeout_ms"] == 1500
+                profile.write_text(profile.read_text().replace("timeout_ms=1500", "timeout_ms=60000"))
+                resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
+                code, expired, out, err = fixture.invoke(entry, resume, env, workspace, 45)
+                assert code == 0 and not expired and not scripted.failures, (out, err, scripted.failures)
+                assert len(tokenizer_requests) == 2
+            finally:
+                release_tokenizer.set()
+
         if not expect_cut:
             assert json.loads(out)["state"] == "completed"
             assert len(scripted.requests) == 3 and not scripted.failures
             assert len(tokenizer_requests) == (0 if mode == "disabled" else 2)
             assert not any(row["kind"] == WORKER_COMPACTION_EVENT for row in events())
+            [fallback] = [row for row in events() if row["kind"] == WORKER_TOKENIZER_FALLBACK_EVENT]
+            reason = {"disabled": "unavailable", "failed_comparison": "provider_error", "timed_out": "timed_out"}[mode]
+            assert fallback["body"] == {"step": 2, "reason": reason}
+            if mode == "timed_out":
+                code, expired, out, err = fixture.invoke(entry, [*common, "timeline", batch["id"]], env, workspace, 30)
+                assert code == 0 and not expired, err
+                [projected] = [row for row in json.loads(out)["worker_events"] if row["kind"] == WORKER_TOKENIZER_FALLBACK_EVENT]
+                assert projected["reason"] == reason and projected["step"] == 2
             return
 
         assert len(scripted.requests) == 2

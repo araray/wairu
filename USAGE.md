@@ -3533,6 +3533,10 @@ vLLM's `rendered_chat_tokenizer = "auto"` mode. The comparison includes
 the tool schemas and uses the lower of the configured threshold and the
 reported context window after reserving output tokens. If either
 measurement is unavailable, Wairu uses local estimates for both.
+Set `rolling_tokenizer_timeout_ms` to change the 5,000 ms default for the
+whole comparison, including any extra candidates. Swarm records a fallback
+in the worker timeline. A resumed step uses local estimates if its fallback
+was already recorded, even if the tokenizer deadline changed.
 Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.

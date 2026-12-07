@@ -28,6 +28,8 @@ HEADLESS_COMPACTION_SKIPPED = "context.headless_compaction_skipped"
 INTERACTIVE_COMPACTION_EVENT = "context.interactive_compacted"
 INTERACTIVE_COMPACTION_SKIPPED = "context.interactive_compaction_skipped"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
+WORKER_TOKENIZER_FALLBACK_EVENT = "context.worker_tokenizer_fallback"
+WORKER_TOKENIZER_FALLBACK_REASONS = frozenset({"timed_out", "unavailable", "provider_error", "inconsistent_window"})
 ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
 ROLLING_SKIP_EVENTS = (HEADLESS_COMPACTION_SKIPPED, INTERACTIVE_COMPACTION_SKIPPED)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -116,6 +118,8 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
                if not reactive and "required_read_excerpt_bytes" in policy else {}),
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
+            **({"tokenizer_timeout_ms": policy["rolling_tokenizer_timeout_ms"]}
+               if not reactive and "rolling_tokenizer_timeout_ms" in policy else {}),
             **({"on_reported_pressure": True} if not reactive and policy.get("rolling_on_reported_pressure") else {}),
             **({"response_token_reserve": opened.get("response_token_reserve", reserves.get("reserved_response_tokens", 0))}
                if not reactive and (reserves or "response_token_reserve" in opened) else {}),
@@ -317,12 +321,31 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
             worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
             prior_prompt_tokens=prior_worker_prompt_tokens(receipts, receipts.steps[step - 1], policy) if worker else None,
         )
-        native = _worker_tokenizer(client, receipts, options) if worker and policy.get("native_tokenizer") else None
-        try:
-            decision = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options,
-                                          native_tokenizer=native, **prepare)
-        except NativeRollingMeasurementUnavailable:
-            decision = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options, **prepare)
+        native = None
+        if (worker and policy.get("native_tokenizer")
+                and (receipts.worker_tokenizer_fallback or {}).get("step") != step):
+            native = _worker_tokenizer(client, receipts, options)
+        cut_args = (session, policy, current, receipts.opened["prompt"], request, options)
+        if native is not None:
+            timeout_ms = policy.get("tokenizer_timeout_ms")
+            deadline = asyncio.timeout(timeout_ms / 1000 if timeout_ms is not None else None)
+            try:
+                async with deadline:
+                    decision = await _prepare_cut(*cut_args, native_tokenizer=native, **prepare)
+            except NativeRollingMeasurementUnavailable as exc:
+                reason = str(exc)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                reason = "timed_out"
+            else:
+                reason = None
+            if reason is not None:
+                if timeout_ms is not None:
+                    await receipts.add(WORKER_TOKENIZER_FALLBACK_EVENT, str(step), step=step, reason=reason)
+                decision = await _prepare_cut(*cut_args, **prepare)
+        else:
+            decision = await _prepare_cut(*cut_args, **prepare)
         if decision and decision["outcome"] == "compacted":
             kind = (INTERACTIVE_COMPACTION_EVENT if interactive else
                     WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT)
@@ -383,10 +406,10 @@ def _worker_tokenizer(client, receipts, options):
 
     from wairu.sessions.coding_pool import checked_destination
     from wairu.sessions.coding_receipts import UnsettledTurn
-    from wairu.sessions.swarm_routes import split_worker_route
+    from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
 
     route = receipts.worker.route
-    if not route or not route.instance or not route.destination_revision:
+    if not isinstance(route, MemberRoute) or not route.instance or not route.destination_revision:
         return None
     try:
         provider = client.get_provider(route.instance)
@@ -526,10 +549,11 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             try:
                 native = await native_tokenizer(inputs)
             except LLMCoreError as exc:
-                raise NativeRollingMeasurementUnavailable from exc
-            if (native is None or not 0 < native.input_tokens < 2**53 or not 0 < native.context_window < 2**53
-                    or (tokenizer_window is not None and tokenizer_window != native.context_window)):
-                raise NativeRollingMeasurementUnavailable
+                raise NativeRollingMeasurementUnavailable("provider_error") from exc
+            if native is None or not 0 < native.input_tokens < 2**53 or not 0 < native.context_window < 2**53:
+                raise NativeRollingMeasurementUnavailable("unavailable")
+            if tokenizer_window is not None and tokenizer_window != native.context_window:
+                raise NativeRollingMeasurementUnavailable("inconsistent_window")
             tokenizer_window = native.context_window
             totals = {"tokens": native.input_tokens}
         else:

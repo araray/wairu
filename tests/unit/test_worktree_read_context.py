@@ -13,6 +13,7 @@ from wairu.sessions.coding_handoff import (
 )
 from wairu.sessions.headless_compaction import (
     _prepare_cut,
+    _worker_tokenizer,
     valid_rolling_cut,
     worker_rolling_policy,
 )
@@ -315,6 +316,21 @@ async def test_worker_rolling_uses_provider_rendered_counts_and_preserves_pendin
     receipt = {**cut, "step": 2, "store": "a" * 64}
     assert valid_rolling_cut(receipt, rolling, None, worker=True)
     assert not valid_rolling_cut({**receipt, "tokenizer_window": 16_000}, rolling, None, worker=True)
+
+
+def test_tokenizer_deadline_is_pinned_and_pooled_workers_use_local_sizing():
+    from wairu.sessions.coding_pool import CodingPool
+
+    settings = {"auto": "literal", "rolling_threshold_tokens": 16000, "rolling_tokenizer": "provider"}
+    admitted = worker_compaction_policy(settings)
+    assert worker_rolling_policy({"compaction": admitted})["tokenizer_timeout_ms"] == 5000
+    legacy = {key: value for key, value in admitted.items() if key != "rolling_tokenizer_timeout_ms"}
+    assert "tokenizer_timeout_ms" not in worker_rolling_policy({"compaction": validate_worker_compaction_policy(legacy)})
+    for invalid in (True, 0, -1, 2**31):
+        with pytest.raises(ValueError, match="rolling_tokenizer_timeout_ms"):
+            worker_compaction_policy({**settings, "rolling_tokenizer_timeout_ms": invalid})
+    pooled = SimpleNamespace(worker=SimpleNamespace(route=CodingPool("review", [], "configured")))
+    assert _worker_tokenizer(object(), pooled, {}) is None
 
 
 @pytest.mark.asyncio

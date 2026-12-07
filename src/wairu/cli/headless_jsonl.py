@@ -16,6 +16,7 @@ from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRE
 from wairu.sessions.context_retry_evidence import project_context_retry_stop
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, ROLLING_SKIP_EVENTS, WORKER_COMPACTION_EVENT,
+    WORKER_TOKENIZER_FALLBACK_EVENT, WORKER_TOKENIZER_FALLBACK_REASONS,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
@@ -373,6 +374,10 @@ class HeadlessJsonl:
             self.emit("swarm.context.pressure", **origin, **context_pressure_fields(body))
         elif kind == WORKER_COMPACTION_EVENT:
             self.emit(f"swarm.{kind}", step=step, **origin, **context_pressure_fields(body))
+        elif kind == WORKER_TOKENIZER_FALLBACK_EVENT:
+            reason = body.get("reason")
+            if isinstance(reason, str) and reason in WORKER_TOKENIZER_FALLBACK_REASONS:
+                self.emit(f"swarm.{kind}", step=step, **origin, reason=reason)
         elif kind == "attempt.started":
             self._worker_requests[key] = at
             self.emit("swarm.model.started", step=step, **origin, **_context_links(body),
