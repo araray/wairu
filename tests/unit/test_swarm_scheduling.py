@@ -1119,7 +1119,8 @@ async def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_acco
             process.kill()
             process.join(8)
             assert not process.is_alive()
-            assert await waiting() == [False, False]
+            # A queued predecessor still blocks the peer on the alias route.
+            assert await waiting() == [False, share_account]
             scheduler.poll("fresh", owner, provider, model)  # clears the four dead tickets
             assert scheduler.poll("fresh", owner, provider, model) == 0
             assert holder.snapshot(dead, 1)[0]["abandoned"] == 4
