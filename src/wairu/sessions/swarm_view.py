@@ -23,6 +23,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
+    SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
@@ -52,6 +53,7 @@ _SAVED_BOUNDARIES = {
     SAVED_READ_CHECK: "required reads pending",
     SAVED_FINDING_CHECK: "required findings pending",
     SAVED_DRAFT_CHECK: "draft check pending",
+    SAVED_DRAFT_REPAIR: "checked draft repair pending",
     SAVED_WORKER_COMPACTION: "compacted context saved",
     SAVED_WORKER_OPENING: "worker turn saved before dispatch",
 }

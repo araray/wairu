@@ -1744,6 +1744,7 @@ main()
     "incomplete", "required-edit", "no-auto-context",
     "partial-repair", "partial-exclusive", "partial-restart", "partial-no-edit", "partial-blocker",
     "partial-cutoff", "partial-cutoff-restart", "partial-cutoff-disabled", "partial-cutoff-last-round",
+    "partial-cutoff-stream", "partial-cutoff-stream-restart",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
@@ -1769,7 +1770,9 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
     follow_failure = case in {"follow", "follow-required"}
     focused_failure = case.startswith("partial-")
     cutoff = case.startswith("partial-cutoff")
+    guarded_cutoff = case.startswith("partial-cutoff-stream")
     limit = 1 if follow_failure or case == "partial-cutoff-last-round" else 3 if focused_failure else 2
+    case_timeout = 90 if cutoff else 45
     clipped_text = "I started the repair. GOAL_COMPLETE"
     if cutoff:
         complete = fixture.completion
@@ -1777,6 +1780,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
         def clipped_reply(body, answer):
             mime, content = complete(body, answer)
             if answer == clipped_text:
+                assert bool(body.get("stream")) is guarded_cutoff
                 content = content.replace('"finish_reason": "stop"', '"finish_reason": "length"')
             return mime, content
 
@@ -1992,14 +1996,19 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
         cli = Path(sys.executable).with_name("wairu")
 
         def run(*args, status=0):
-            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 45)
-            assert code == status and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, case_timeout)
+            assert code == status and not expired and not script.failures, (
+                expired, error.decode(), output.decode(), script.failures,
+            )
             return json.loads(output) if output else error.decode()
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
                          "--verifier-profile", str(profile))["assignment"]
+        budget = (run("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
+                  if guarded_cutoff else None)
         launch = ("swarm", "run", "--task", "Draft the candidate", "--model", f"deepseek:{fixture.MODEL}",
-                  "--worktree", f"1={assignment}", *(("--require-edit", "1") if focused_failure else ()))
+                  "--worktree", f"1={assignment}", *(("--require-edit", "1") if focused_failure else ()),
+                  *(("--budget", budget) if budget else ()))
         assert "no check named missing" in run(*launch, "--draft-check", "1=missing", status=2)
         assert not script.requests and not count.exists()
         request = (*launch, "--draft-check", "1=candidate", *(("--check-base",) if check_base else ()),
@@ -2132,7 +2141,7 @@ main()
             assert len(script.requests) == 4
             started = run("swarm", "resume", interrupted["batch_id"], "--generation", "1", "--member", "1",
                           "--retry-unknown")
-        elif case in ("partial-restart", "partial-cutoff-restart"):
+        elif focused_failure and case.endswith("-restart"):
             cut = """
 import os
 import signal
@@ -2154,7 +2163,7 @@ main()
                     'kind == "turn.closed" and body.get("output_truncated") and body.get("draft_repair")',
                 )
             code, expired, output, error = fixture.invoke(
-                sys.executable, ["-B", "-c", cut, *flags[:2], *request], env, origin, 45,
+                sys.executable, ["-B", "-c", cut, *flags[:2], *request], env, origin, case_timeout,
             )
             assert code == -signal.SIGKILL and not expired and len(script.requests) == 3, (output, error, script.failures)
             assert count.read_text().splitlines() == ["checked"]
@@ -2167,6 +2176,8 @@ main()
             [batch] = run("swarm", "list")
             [recovery] = run("swarm", "recovery", batch["id"])["workers"]
             assert recovery["retry_unknown"] is False
+            if cutoff:
+                assert "next admitted repair iteration" in recovery["reason"]
             started = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         else:
             started = run(*request)
@@ -2174,7 +2185,7 @@ main()
         [opened] = journal.events(str(origin), "swarm", started["batch_id"], limit=1)
         if case == "no-auto-context":
             assert "worker_compaction" not in opened["body"]
-        else:
+        elif budget is None:
             policy = opened["body"]["worker_compaction"]["policy"]
             assert policy["auto"] == "literal" and policy["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
         [member] = started["members"]
@@ -2208,6 +2219,9 @@ main()
                     assert handoff["output_truncated"] is True
                     assert (checkout / "source.txt").read_text() == "verified\n"
                     assert not result.get("output_truncated")
+                    if budget:
+                        charged = run("budget", "show", budget, "--attempts")["attempts"]
+                        assert len(charged) == 5 and all(row["state"] == "settled" for row in charged)
                 if case == "partial-repair":
                     base_args = ("swarm", "recover-draft", started["batch_id"], "1")
                     latest = run(*base_args)

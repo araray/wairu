@@ -46,6 +46,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
     SAVED_DRAFT_CHECK,
+    SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
@@ -557,13 +558,16 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
 
 
 def _saved_worker_boundary(db, worker):
+    from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin
+
     pending = None
     for iteration in count():
         turn = worker.turn(iteration)
         last = db.execute(
             """SELECT e.kind,json_extract(e.body,'$.read_evidence.verified') AS read_evidence_verified,
                       json_extract(e.body,'$.finding_evidence') AS finding_evidence,
-                      json_extract(e.body,'$.tool_stop') AS tool_stop
+                      json_extract(e.body,'$.tool_stop') AS tool_stop,
+                      json_type(e.body,'$.draft_repair') AS draft_repair
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
             (turn.id, worker.workspace, worker.parent),
@@ -576,12 +580,17 @@ def _saved_worker_boundary(db, worker):
                 report = json.loads(last["finding_evidence"])
                 if valid_finding_report(report, worker.finding_policy) and not findings_pass(report):
                     pending = SAVED_FINDING_CHECK
-            if last["tool_stop"] == TOOL_REJECTED:
+            if last["tool_stop"] == TOOL_REJECTED or (worker.checkout and last["draft_repair"] == "object"):
                 try:
                     turn.load_in(db)
+                    if turn.closed.get("draft_repair") and turn.allows_draft_repair():
+                        repair = draft_repair_for_turn(turn, db=db)
+                        if not repair or draft_repair_pin(repair) != turn.closed["draft_repair"]:
+                            return None
+                        pending = SAVED_DRAFT_REPAIR
                 except (KeyError, TypeError, ValueError):
                     return None
-                if turn.boundary_argument_issue():
+                if pending != SAVED_DRAFT_REPAIR and turn.boundary_argument_issue():
                     pending = SAVED_ARGUMENT_REPAIR
             continue
         try:
@@ -661,7 +670,8 @@ def _mark_saved_worker_requests(
             ordinal = member["ordinal"]
             binding = worktrees[ordinal - 1] if worktrees else None
             engine = member_engine(opened, ordinal)
-            if opened.get("worker_transport") and not engine:
+            guarded_writer_repair_only = bool(opened.get("worker_transport") and not engine)
+            if guarded_writer_repair_only and not binding:
                 continue
             worker = RecordedWorker(
                 journal, workspace, opened["session_id"], batch, ordinal,
@@ -686,8 +696,10 @@ def _mark_saved_worker_requests(
                 ),
             )
             if boundary := _saved_worker_boundary(db, worker):
+                if guarded_writer_repair_only and boundary != SAVED_DRAFT_REPAIR:
+                    continue
                 if member["state"] == "started" or boundary in {
-                    SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY,
+                    SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
                 }:
                     member["dispatch_state"] = boundary
 
