@@ -1667,7 +1667,9 @@ def prepare_comparison(
                 if successor_pointer is not None:
                     item["successor_json_pointer"] = successor_pointer.text
             elif item["status"] in {"unchanged", "reanchored"}:
-                successor = span_type(source, revision, item["start"], item["end"], span.text)
+                successor = span if origin == "research" else span_type(
+                    source, revision, item["start"], item["end"], span.text,
+                )
             if successor:
                 if origin == "research":
                     entry = row

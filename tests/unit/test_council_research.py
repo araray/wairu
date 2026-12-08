@@ -13,7 +13,7 @@ from llmcore.research.transport import TransportResponse
 
 from wairu.sessions import council_research
 from wairu.sessions.council_sources import (
-    bind_citations, freeze_evidence, packet_at, scoped_material, select_packet_voters,
+    bind_citations, freeze_evidence, packet_at, prepare_comparison, scoped_material, select_packet_voters,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_submissions import operator_parent
@@ -151,8 +151,65 @@ def test_research_and_file_passages_keep_disjoint_grants(saved_archive, workspac
     }}]
     assert packet_at(events, 1)["order"] == [web_id]
 
+    origins = {seat: ids[0] for seat, ids in packet["seats"].items()}
+    ballots = [{"seat": seat, "status": "voted", "source_basis": [entry_id]} for seat, entry_id in origins.items()]
+    ballots[0]["source_citations"] = bind_citations(
+        [{"entry_id": web_id, "field": "rationale", "quote": "café"}], {web_id: packet["entries"][web_id]},
+    )
+    events[0]["body"].update(source_packet=packet, roster=[{"seat": seat} for seat in origins])
+    events.append({"seq": 2, "kind": "round.sealed", "body": {"round": 1, "decision": {"seats": ballots}}})
+    Path(source).write_text("changed recommendation\n")
+    if not workspace:
+        git("commit", "-qam", "Replace the repository passage")
+    comparison, successor = prepare_comparison(
+        "fixture", events, "workspace" if workspace else "HEAD",
+        [source, f"{'workspace' if workspace else 'git'}:{source}"], 1, [f"{file_id}=1-1"],
+        config_path=config,
+    )
+    assert comparison["review_seats"] == ["observer"]
+    assert comparison["seats"][0]["cited_claims"][0]["in_successor"]
+    assert successor["packet"]["entries"][web_id] == packet["entries"][web_id]
+    assert successor["mapping"][file_id] != file_id
+
     packet["entries"][file_id]["text"] = "CORRUPTED" + packet["entries"][file_id]["text"][9:]
     packet["sha256"] = contract_digest({key: value for key, value in packet.items() if key != "sha256"})
     events[0]["body"]["source_packet"] = packet
     with pytest.raises(ValueError, match="Recorded repository passage differs"):
         packet_at(events, 1)
+
+
+def test_registered_index_and_web_carry_separate_provenance(saved_archive, monkeypatch, tmp_path):
+    chromadb = pytest.importorskip("chromadb")
+    from chromadb.config import Settings
+    from semantiscan import ExactIndexChunk, ExactIndexGeneration, index_exact_generation
+    from semantiscan.adapters import open_local_chroma
+    from semantiscan.adapters.standalone import SimpleEmbedder
+
+    from wairu.sessions.council_index import register_index
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    config, _ = saved_archive
+    store_path = tmp_path / "vectors"
+    chromadb.PersistentClient(path=str(store_path), settings=Settings(anonymized_telemetry=False))
+    generation = ExactIndexGeneration((
+        ExactIndexChunk("decision", "Pinned index observation\n", {
+            "source": "notes.txt", "source_revision": "notes/2",
+        }),
+    ), {"fixture": "research-and-index"})
+    receipt = asyncio.run(index_exact_generation(
+        "mixed-research", generation, storage=open_local_chroma(store_path), embedder=SimpleEmbedder(dim=8),
+    ))
+    export = tmp_path / "index.json"
+    export.write_text(json.dumps({"receipt": asdict(receipt), "manifest": generation.manifest}))
+    index = register_index(export, store_path)["index_id"]
+    packet = freeze_evidence(None, None, [f"observer={index}/decision"], ["reader", "observer"], None,
+                             cite_receipt=[SELECTOR], config_path=config)
+    indexed = scoped_material({}, packet, packet["seats"]["observer"])
+    web = scoped_material({}, packet, packet["seats"]["reader"])
+    assert indexed["source_index"]["id"] == index
+    assert indexed["source_passages"][0]["origin"] == "index"
+    assert indexed["source_passages"][0]["text"] == "Pinned index observation\n"
+    assert "source_index" not in web and web["source_passages"][0]["origin"] == "research"
+    assert packet_at([{"seq": 1, "kind": "council.opened", "body": {
+        "source_packet": packet, "source_protocol": council_research.MIXED_RESEARCH_PROTOCOL,
+    }}], 1) == packet
