@@ -7466,10 +7466,20 @@ selector with `wairu council poll` and its `--preview` and `--expect-plan` flags
 The original `wairu.research.host_store_dir` must be available during
 admission. Wairu uses llmcore to verify the snapshot and extraction locally.
 The sealed Council keeps the granted text and uses passage-relative UTF-8 bytes
-for ballot citations. Research grants use an operator Swarm and a research-only
-source packet. Use `wairu council inspect ID --sealed-sources --json` to
-inspect the binding later. Open a new Council with a new receipt to review
-fresher evidence.
+for ballot citations. Research grants use an operator Swarm. Add a repository
+grant such as `--cite 'reviewer=docs/migration.md:1-20' --source-ref HEAD`
+to review both sources in one Council. Workspace files, registered index chunks
+and code search receipts can also accompany the web grant.
+
+Use `wairu council inspect ID --sealed-sources --json` to inspect the
+binding later. When reviewing a repository change, keep the archived passage
+with `--allow-source research:SNAPSHOT_ID`, using `source` from the evidence
+preview. Use `git:PATH`, `workspace:PATH` or `index:PATH` for the other
+grants in the same comparison. Preview the change with `wairu council sources`
+and submit the approved digest with `wairu council review ID refresh`. Voters
+whose evidence changed receive new requests. An unmodified archive grant
+retains its sealed bytes and citation coordinates. Open a new Council with
+a new receipt to review fresher web evidence.
 
 ### Inspect recorded workspace reads
 
