@@ -231,7 +231,7 @@ def validate_facilitator_input_basis(basis):
     for row in passages:
         if (
             not isinstance(row, dict) or row.keys() != {"origin", "start", "end"}
-            or row["origin"] not in ("git", "workspace", "index") or not _count(row["start"])
+            or row["origin"] not in ("git", "workspace", "index", "research") or not _count(row["start"])
             or not _count(row["end"], 1) or row["start"] >= row["end"]
         ):
             raise ValueError("Invalid facilitator common passage")

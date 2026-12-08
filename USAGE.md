@@ -7444,6 +7444,35 @@ From the original workspace, use
 the equivalent private portable receipt. The direct grant uses the saved
 ranking and verifies the current source bytes.
 
+### Cite an archived web passage from a Swarm
+
+Open `wairu swarm timeline BATCH --member N` in the original workspace and
+copy the worker turn ID and result sequence of a successful `research_read`.
+Grant that exact passage to a Council seat.
+
+```sh
+wairu council run --question 'What does the retained guide support?' \
+  --option 'Adopt the procedure' --option 'Request more evidence' \
+  --seat reader=INSTANCE:MODEL --seat reviewer=INSTANCE:MODEL \
+  --cite-receipt 'reader=research:BATCH/TURN/RESULT' --preview-roster
+```
+
+Preview shows the source IDs, hashes and seat grants. For the run, replace
+`--preview-roster` with `--expect-evidence SHA256`, using
+`evidence_preview.sha256`. Add a grant for every voter if you use
+`--require-citations`. For a named follow-up vote, use the same receipt
+selector with `wairu council poll` and its `--preview` and `--expect-plan` flags.
+
+The original `wairu.research.host_store_dir` must be available during
+admission. Wairu uses llmcore to verify the snapshot and extraction locally.
+The sealed Council keeps the granted text and uses passage-relative UTF-8 bytes
+for ballot citations. Research grants use an operator Swarm and a research-only
+source packet. Use `wairu council inspect ID --sealed-sources --json` to
+inspect the binding later. Open a new Council with a new receipt to review
+fresher evidence.
+
+### Inspect recorded workspace reads
+
 To reopen the historical rows, run `wairu swarm reads BATCH --member 1`,
 then `wairu swarm read BATCH READ_ID --member 1`. In `wairu swarm attach BATCH`,
 select a worker and press `l` to open its reads. In council evidence, select

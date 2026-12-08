@@ -58,7 +58,7 @@ def source_origin(row: dict) -> str:
     if "chunk_id" in row:
         return "index"
     origin = row.get("origin")
-    return origin if origin in {"workspace", "research"} else "git"
+    return origin if origin in ("workspace", "research") else "git"
 
 
 def mixed_sources(packet: dict) -> bool:
@@ -783,11 +783,15 @@ def packet_at(events, through):
                 or contract_digest(body) != (packet or {}).get("sha256")):
             raise ValueError("Recorded research evidence differs from the admitted packet")
         entries, order, grants = body["entries"], body["order"], body["seats"]
-        if (not entries or list(dict.fromkeys(order)) != order or set(order) != entries.keys()
+        if (not isinstance(entries, dict) or not entries or not isinstance(grants, dict)
+                or not isinstance(order, list) or any(not isinstance(key, str) for key in order)
+                or len(order) != len(entries) or set(order) != entries.keys()
+                or any(not isinstance(ids, list) or any(not isinstance(key, str) for key in ids)
+                       or len(set(ids)) != len(ids) for ids in grants.values())
                 or set(order) != {key for ids in grants.values() for key in ids}):
             raise ValueError("Recorded research evidence has invalid seat grants")
         for key, row in entries.items():
-            if source_origin(row) != "research" or row.get("entry_id") != key:
+            if not isinstance(row, dict) or source_origin(row) != "research" or row.get("entry_id") != key:
                 raise ValueError("Recorded passage has an invalid research origin")
             verify_research_entry(row, _restore(row))
         return packet
@@ -1541,7 +1545,7 @@ def prepare_comparison(
             if git_revisions and item["status"] == "unchanged" and "commit" in row and row["commit"] != commit:
                 item["status"] = "reanchored"
             item["entry_id"] = key
-            if mixed or workspace:
+            if mixed or workspace or origin == "research":
                 item["origin"] = origin
             if granted:
                 item["source"] = source
