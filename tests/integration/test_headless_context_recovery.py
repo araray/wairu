@@ -26,6 +26,87 @@ from wairu.sessions.journal import JournalWriter
 routes = sdk_routes
 
 
+@pytest.mark.parametrize(("text", "finish", "cut"), [
+    ("The inspection is complete.", "stop", False),
+    ("I inspected the first", "length", False),
+    ("", "length", True),
+])
+def test_recorded_buffered_finish_survives_recovery(tmp_path, monkeypatch, text, finish, cut):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    complete = fixture.completion
+
+    def buffered_completion(body, answer):
+        mime, payload = complete(body, answer)
+        assert mime == "application/json"
+        reply = json.loads(payload)
+        reply["choices"][0]["finish_reason"] = finish
+        return mime, json.dumps(reply)
+
+    monkeypatch.setattr(fixture, "completion", buffered_completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            return text
+
+    crash = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+async def cut(self, kind, *args, **kwargs):
+    if kind == "attempt.settled":
+        os._exit(74)
+    await original(self, kind, *args, **kwargs)
+CodingReceipts.add = cut
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + 'stream_tools=false\n[wairu.plugins.files]\nallowed_dirs=["."]\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "read_file_lines"]
+        initial = [*common, "--provider", "deepseek", "--model", fixture.MODEL, "--record-turn",
+                   "-p", "Inspect the project and report the result."]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if cut:
+            code, expired, stdout, stderr = fixture.invoke(sys.executable, ["-B", "-c", crash, *initial], env, workspace, 40)
+            assert (code, expired) == (74, False), (stdout, stderr)
+            [stream] = journal.streams(str(workspace), "coding")
+            before = CodingReceipts(journal, str(workspace), stream["id"])
+            before.load()
+            assert before.recoverable_provider_attempt and not before.steps
+            initial = [*common, "--resume-turn", before.id]
+
+        code, expired, stdout, stderr = fixture.invoke(entry, initial, env, workspace, 40)
+        assert (code, expired) == (8 if finish == "length" else 0, False), (stdout, stderr)
+        frames = [json.loads(row) for row in stdout.splitlines()]
+        [settled] = [row for row in frames if row["type"] == "model.settled"]
+        assert settled["finish_reason"] == finish
+        assert settled["recovered"] is cut
+        result = frames[-1]["result"]
+        assert result["response"] == text and result.get("output_truncated", False) is (finish == "length")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+        turn.load()
+        assert turn.steps[0]["buffered_finish_reason"] == finish
+        assert "stream_finish_reason" not in turn.steps[0]
+        reopened = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 40)
+        assert reopened[:2] == (code, False), reopened
+        replay = json.loads(reopened[2].splitlines()[-1])["result"]
+        assert replay == result
+        assert len(script.requests) == 1 and not script.failures
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_recorded_lite_reasoning_limit_survives_a_profile_change(tmp_path, monkeypatch, supported):
     from benchmarks import replacement as fixture

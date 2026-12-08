@@ -1765,7 +1765,7 @@ class WairuAcp:
         ):
             await self._show_background(bridge, receipts.id)
         last = receipts.steps[max(receipts.steps)] if receipts.steps else {}
-        if last.get("stream_finish_reason") == "length":
+        if receipts.closed.get("output_truncated") or last.get("stream_finish_reason") == "length":
             reason = "max_tokens"
         elif not last and response.startswith("Blocked by moderation:"):
             reason = "refusal"

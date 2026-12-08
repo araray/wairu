@@ -89,8 +89,11 @@ VERIFIER_ONLY_SHELL_POLICY = 23
 SYMBOL_SUGGESTION_POLICY = 24
 # Version 25 distinguishes a native range batch with no readable pages from a successful read.
 SOURCE_RANGE_OUTCOME_POLICY = 25
-HOST_TOOL_VALIDATION_POLICY = SOURCE_RANGE_OUTCOME_POLICY
-SYMBOL_SUGGESTION_POLICIES = (SYMBOL_SUGGESTION_POLICY, SOURCE_RANGE_OUTCOME_POLICY)
+# Version 26 records and reports verified buffered output cutoffs in foreground coding turns.
+FOREGROUND_OUTPUT_LIMIT_POLICY = 26
+HOST_TOOL_VALIDATION_POLICY = FOREGROUND_OUTPUT_LIMIT_POLICY
+SOURCE_RANGE_OUTCOME_POLICIES = (SOURCE_RANGE_OUTCOME_POLICY, FOREGROUND_OUTPUT_LIMIT_POLICY)
+SYMBOL_SUGGESTION_POLICIES = (SYMBOL_SUGGESTION_POLICY, *SOURCE_RANGE_OUTCOME_POLICIES)
 VERIFIER_ONLY_SHELL_POLICIES = (VERIFIER_ONLY_SHELL_POLICY, *SYMBOL_SUGGESTION_POLICIES)
 COMPACT_RANGE_FEEDBACK_POLICIES = (COMPACT_RANGE_FEEDBACK_POLICY, *VERIFIER_ONLY_SHELL_POLICIES)
 PYTEST_FAILURE_DETAILS_POLICIES = (PYTEST_FAILURE_DETAILS_POLICY, *COMPACT_RANGE_FEEDBACK_POLICIES)
@@ -469,10 +472,10 @@ def output_limited_answer(step: dict) -> bool:
             and not step.get("tool_round_rejected") and not step.get("tool_rejection"))
 
 
-def empty_tool_synthesis(step: dict, limit: int | None, *, worker_cutoff: bool = False) -> bool:
+def empty_tool_synthesis(step: dict, limit: int | None, *, recognize_cutoff: bool = False) -> bool:
     return (limit is not None and step["step"] >= limit and isinstance(text := step.get("text"), str)
             and not text.strip() and not step.get("calls") and not step.get("tool_round_rejected")
-            and not step.get("tool_rejection") and not (worker_cutoff and output_limited_answer(step)))
+            and not step.get("tool_rejection") and not (recognize_cutoff and output_limited_answer(step)))
 
 
 def worker_synthesis_signal(policy: int | None) -> str | None:
@@ -484,13 +487,13 @@ def worker_synthesis_signal(policy: int | None) -> str | None:
 
 
 def final_redraft_prompt(step: dict, *, output_redraft_policy: int | None, empty_limit: int | None,
-                         worker_signal: str | None = None, worker_cutoff: bool = False) -> str | None:
+                         worker_signal: str | None = None, recognize_cutoff: bool = False) -> str | None:
     if output_limited_answer(step):
         if output_redraft_policy == OUTPUT_LIMIT_REDRAFT_POLICY:
             return OUTPUT_LIMIT_REDRAFT
         if output_redraft_policy == LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY:
             return LEGACY_OUTPUT_LIMIT_REDRAFT
-    if empty_tool_synthesis(step, empty_limit, worker_cutoff=worker_cutoff):
+    if empty_tool_synthesis(step, empty_limit, recognize_cutoff=recognize_cutoff):
         return f"{EMPTY_SYNTHESIS_REDRAFT} {worker_signal}" if worker_signal else EMPTY_SYNTHESIS_REDRAFT
     return None
 

@@ -427,7 +427,8 @@ class HeadlessJsonl:
 
 def _observations(body, context_field):
     return {output: body[receipt] for output, receipt in (
-        ("finish_reason", "stream_finish_reason"), ("usage", "model_usage"), ("context", context_field),
+        ("finish_reason", "buffered_finish_reason"), ("finish_reason", "stream_finish_reason"),
+        ("usage", "model_usage"), ("context", context_field),
     ) if receipt in body}
 
 

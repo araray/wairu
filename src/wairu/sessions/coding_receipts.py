@@ -166,10 +166,10 @@ from wairu.sessions.tool_outcomes import (
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
     PYTEST_FAILURE_DETAILS_POLICIES,
-    SOURCE_RANGE_OUTCOME_POLICY,
+    SOURCE_RANGE_OUTCOME_POLICIES,
     VERIFIER_ONLY_SHELL_POLICIES,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
-    FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
+    FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICY,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
@@ -2025,11 +2025,11 @@ class CodingReceipts(JournalWriter):
             completion = model_attempt.get("completion", {})
             finish = body.get("stream_finish_reason")
             if "buffered_finish_reason" in body and (
-                self.stream_category != "swarm-turn" or not self.opened.get("record_buffered_finish_reason")
+                not self.records_buffered_finish_reason
                 or not completion or completion.get("stream") or "stream_finish_reason" in body
                 or body["buffered_finish_reason"] not in ("stop", "length") or body["calls"]
             ):
-                raise ValueError("Invalid settled buffered worker finish evidence")
+                raise ValueError("Invalid settled buffered finish evidence")
             spending = body.get("spend")
             if self.budget_id:
                 fields = {"attempt", "model", "prompt_tokens", "completion_tokens"}
@@ -2419,8 +2419,8 @@ class CodingReceipts(JournalWriter):
                 if (
                     policy not in COMPACT_RANGE_FEEDBACK_POLICIES
                     or result.get("compact_range_feedback") is not True or result.get("tool_name") != "read_file_ranges"
-                    or (policy == SOURCE_RANGE_OUTCOME_POLICY and result.get("classify_source_ranges") is not True)
-                    or (policy != SOURCE_RANGE_OUTCOME_POLICY and "classify_source_ranges" in result)
+                    or (policy in SOURCE_RANGE_OUTCOME_POLICIES and result.get("classify_source_ranges") is not True)
+                    or (policy not in SOURCE_RANGE_OUTCOME_POLICIES and "classify_source_ranges" in result)
                     or proof != {"local_read": True} or key in self.results or body.get("executed") is not True
                     or body.get("pending") is not None or result.get("success") is not True or "recovery" in result
                     or not call or not isinstance(ranges := call["arguments"].get("ranges"), list)
@@ -2766,7 +2766,7 @@ class CodingReceipts(JournalWriter):
                 self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
                 else TOOL_REJECTED if last or post_rejection_check else None
             )
-            empty = empty_tool_synthesis(final_step, self.empty_synthesis_limit, worker_cutoff=self.worker_reports_output_limit)
+            empty = empty_tool_synthesis(final_step, self.empty_synthesis_limit, recognize_cutoff=self.recognizes_empty_cutoff)
             if not expected_stop and empty:
                 redraft = self.final_redraft
                 if not redraft or redraft[0] > final_step["step"] or body.get("response") != EMPTY_SYNTHESIS_NOTICE:
@@ -3802,7 +3802,7 @@ class CodingReceipts(JournalWriter):
     @property
     def reports_output_limit(self) -> bool:
         return (
-            self.worker_reports_output_limit
+            self.recognizes_empty_cutoff
             or self.opened.get("output_limit_redraft") in OUTPUT_LIMIT_REDRAFT_POLICIES
             or (self.category == "coding" and self.budget_id is not None and self.response_schema is None
                 and self.opened.get("host_tool_validation") in GUARDED_OUTPUT_LIMIT_POLICIES)
@@ -3811,6 +3811,22 @@ class CodingReceipts(JournalWriter):
     @property
     def worker_reports_output_limit(self) -> bool:
         return self.category == "swarm-turn" and self.opened.get("host_tool_validation") in WORKER_OUTPUT_LIMIT_POLICIES
+
+    @property
+    def foreground_reports_output_limit(self) -> bool:
+        return (self.stream_category == "coding" and self.step_scoped and not self.planning
+                and self.response_schema is None
+                and self.opened.get("host_tool_validation") == FOREGROUND_OUTPUT_LIMIT_POLICY)
+
+    @property
+    def recognizes_empty_cutoff(self) -> bool:
+        return self.foreground_reports_output_limit or self.worker_reports_output_limit
+
+    @property
+    def records_buffered_finish_reason(self) -> bool:
+        return self.foreground_reports_output_limit or (
+            self.stream_category == "swarm-turn" and self.opened.get("record_buffered_finish_reason") is True
+        )
 
     @property
     def final_redraft(self) -> tuple[int, str] | None:
@@ -3824,7 +3840,7 @@ class CodingReceipts(JournalWriter):
             if prompt := final_redraft_prompt(
                 step, output_redraft_policy=output_redraft_policy, empty_limit=empty_limit,
                 worker_signal=worker_synthesis_signal(self.opened.get("tool_limit_synthesis")),
-                worker_cutoff=self.worker_reports_output_limit,
+                recognize_cutoff=self.recognizes_empty_cutoff,
             ):
                 return number + 1, prompt
         return None

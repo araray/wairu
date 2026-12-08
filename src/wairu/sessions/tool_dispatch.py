@@ -246,7 +246,7 @@ from wairu.sessions.tool_outcomes import (
     SHELL_TEST_RETRY_POLICIES,
     SHELL_WORKSPACE_FEEDBACK_POLICIES,
     SHELL_WORKSPACE_PATH_POLICIES,
-    SOURCE_RANGE_OUTCOME_POLICY,
+    SOURCE_RANGE_OUTCOME_POLICIES,
     SYMBOL_SUGGESTION_POLICIES,
     TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES,
@@ -3850,7 +3850,7 @@ class ToolDispatcher:
         output_redraft = output_redraft_policy in OUTPUT_LIMIT_REDRAFT_POLICIES
         checked_summary_policy = bool(worker_turn and worker_turn.opened.get("checked_draft_summary_retry"))
         report_output_limit = bool(receipts and receipts.reports_output_limit)
-        worker_cutoff = bool(worker_turn and worker_turn.worker_reports_output_limit)
+        recognize_cutoff = bool(receipts and receipts.recognizes_empty_cutoff)
         if receipts:
             if receipts.compact_feedback and not self._supports_required_feedback():
                 raise UnsettledTurn("contract_changed", "Saved compact feedback requires a compatible llmcore")
@@ -3991,7 +3991,7 @@ class ToolDispatcher:
                 if (cached["calls"] or cached.get("tool_rejection") or worker_turn or follow_input
                         or (check_reminder_enabled and cached.get("history") is not None)
                         or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit,
-                                                         worker_cutoff=worker_cutoff)) and not recovered:
+                                                         recognize_cutoff=recognize_cutoff)) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
                 if worker_turn:
@@ -4345,7 +4345,7 @@ class ToolDispatcher:
             buffered_finish = None
             if cached is not None:
                 buffered_finish = cached.get("buffered_finish_reason")
-            elif (worker_turn and receipts.opened.get("record_buffered_finish_reason") and reply
+            elif (receipts and receipts.records_buffered_finish_reason and reply
                   and not stream_finish and not reply.assistant.tool_calls):
                 reason = getattr(reply.usage, "finish_reason", None)
                 buffered_finish = reason if reason in ("stop", "length") else None
@@ -4506,7 +4506,7 @@ class ToolDispatcher:
             empty_limit = (check_finish_step or limit_reached) if repair_empty else None
             redraft = final_redraft_prompt(
                 candidate, output_redraft_policy=output_redraft_policy, empty_limit=empty_limit, worker_signal=worker_signal,
-                worker_cutoff=worker_cutoff,
+                recognize_cutoff=recognize_cutoff,
             )
             checked_summary = cached.get("checked_draft_summary") if cached else None
             if (not cached and checked_summary_policy
@@ -4786,7 +4786,9 @@ class ToolDispatcher:
                     continue
                 if response_schema:
                     break
-                empty_synthesis = not tool_stall and empty_tool_synthesis(candidate, empty_limit, worker_cutoff=worker_cutoff)
+                empty_synthesis = not tool_stall and empty_tool_synthesis(
+                    candidate, empty_limit, recognize_cutoff=recognize_cutoff,
+                )
                 output_truncated = saw_output_limit and not tool_stall and not empty_synthesis and finish_reason != "stop"
                 break
 
@@ -5595,10 +5597,12 @@ class ToolDispatcher:
                                     owner_retry or streaming or throttle or receipts.opened.get("worker_retry_buffered_once")
                                 ) else {}),
                             )
-                    if (
-                        (worker_turn and not streaming)
-                        or (self._tool_proposal_validator is not None and not streaming)
-                    ):
+                    metered_usage = self._pending_recorded_usage[0] if self._pending_recorded_usage else None
+                    terminal_text = (
+                        completion is not None and receipts.foreground_reports_output_limit
+                        and getattr(metered_usage, "finish_reason", None) in ("stop", "length")
+                    )
+                    if not streaming and (worker_turn or self._tool_proposal_validator is not None or terminal_text):
                         saved = await self._lookup_saved_completion(receipts)
                         if not saved or saved[1].assistant.content != answer:
                             raise UnsettledTurn("provider_outcome_unknown", "The buffered reply lacks a matching receipt")
@@ -8331,7 +8335,7 @@ class ToolDispatcher:
                 elif (receipts.opened.get("host_tool_validation") in COMPACT_RANGE_FEEDBACK_POLICIES
                       and receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") == {"local_read": True}):
                     exec_result["compact_range_feedback"] = True
-                    if receipts.opened["host_tool_validation"] == SOURCE_RANGE_OUTCOME_POLICY:
+                    if receipts.opened["host_tool_validation"] in SOURCE_RANGE_OUTCOME_POLICIES:
                         exec_result["classify_source_ranges"] = True
             if (
                 receipts and tool_source is None and call["name"] == "search_code"
