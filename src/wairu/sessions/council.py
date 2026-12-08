@@ -1620,7 +1620,8 @@ async def deliberate(
 ) -> dict:
     from wairu.sessions.council_consultation import (
         bounded_findings, consultation_round, findings_response_format,
-        prior_finding_refs, require_consultation_packet, retain_verified_findings, scoped_prior_findings, valid_consultation,
+        prior_finding_refs, prompt_finding_format, require_consultation_packet, retain_verified_findings,
+        scoped_prior_findings, valid_consultation,
     )
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -2721,6 +2722,9 @@ async def deliberate(
         previous_by_seat = {record["seat"]: record for record in previous_records} if include_prior_feedback else {}
         for seat in current_seats:
             scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
+            if (consultation and consultation.get("prompt_finding_words")
+                    and not _structured_ballot_for(generation_policy, seat.name)):
+                scoped = {**scoped, "finding_reply_format": prompt_finding_format(consultation)}
             if ballot_length_guidance:
                 scoped = {**scoped, "ballot_length_instruction": " ".join(ballot_length_guidance)}
             if focused_views:

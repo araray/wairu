@@ -521,6 +521,8 @@ council_tool_mode = "decision"
 council_tool_citations = []
 council_tool_search_receipts = []
 council_tool_require_source_citations = false
+# Prompt-only guidance for required citations. Zero leaves the standard prompt in place.
+council_tool_prompt_finding_words = 0
 council_tool_source_ref = "HEAD"
 council_tool_source_bytes = 16384
 

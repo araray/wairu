@@ -184,6 +184,13 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     brief = json.loads(content)
                     [entry] = brief["source_passages"]
                     assert brief["consultation"].get("require_source_citations", False) is strict
+                    if strict:
+                        assert "response_format" not in body
+                        assert brief["consultation"]["prompt_finding_words"] == 20
+                        instructions = brief["finding_reply_format"]
+                        assert "20 words" in instructions["instruction"]
+                        example = instructions["example"]["findings"]["<deliverable>"]
+                        assert example["brief_quote"] == "" and set(example["source_citation"]) == {"entry_id", "line"}
                     assert entry["lines"] == [{"line": 1, "text": source_texts[index]}]
                     assert "Moved HEAD" not in content and source_texts[1 - index] not in content
                     previous = brief.get("previous_findings", [])
@@ -258,19 +265,21 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 f"{seat}={path}#1" for seat, path in zip(("analyst", "reviewer"), ranked_files, strict=True)
             ]) + "\n"
         if strict:
-            sources += "council_tool_require_source_citations=true\n"
+            sources += "council_tool_require_source_citations=true\ncouncil_tool_prompt_finding_words=20\n"
         if tight:
             sources += "council_tool_max_findings=2\n"
         if legacy:
             sources += 'council_tool_source_projection="source-coverage-v1"\n'
         if history and not preserve:
             sources += "council_tool_retain_verified_findings=false\n"
+        structured = "structured_ballots=false\n" if strict else ""
         with config.open("a") as profile:
             if cut_at_settlement:
                 profile.write(f'\n[providers.vllm]\ntype="vllm"\ntransport="httpx"\nbase_url="{endpoint}/v1"\n'
                               f'default_model="{fixture.MODEL}"\nfallback_context_length=65536\n')
             profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                           '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
+                          f'{structured}'
                           f'[wairu.coordination]\ncouncil_tool_mode="{"consultation" if explore else "decision"}"\n'
                           f'{sources}'
                           f'[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\norder="fixed"\n'
@@ -415,9 +424,11 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 assert {row["revision"] for row in packet["entries"].values()} == {original_revision}
         if strict:
             assert turn.opened["private_council_scope"]["require_source_citations"] is True
-            config.write_text(config.read_text().replace(
+            assert turn.opened["private_council_scope"]["prompt_finding_words"] == 20
+            revised_config = config.read_text().replace(
                 "council_tool_require_source_citations=true", "council_tool_require_source_citations=false",
-            ))
+            )
+            config.write_text(revised_config.replace("council_tool_prompt_finding_words=20", "council_tool_prompt_finding_words=0"))
         if tight:
             assert turn.opened["private_council_scope"]["source_projection"] == "source-coverage-v2"
             config.write_text(config.read_text().replace(

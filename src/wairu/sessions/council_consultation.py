@@ -110,18 +110,20 @@ def _verify_workspace_ranked_grants(packet):
 
 def consultation_contract(labels, field_chars: int, max_findings: int, source_sha256=None, *,
                           retain_verified_findings: bool = False, record_prior_findings: bool = False,
-                          require_source_citations: bool = False) -> dict:
+                          require_source_citations: bool = False, prompt_finding_words: int = 0) -> dict:
     return {"deliverables": list(labels), "field_chars": field_chars, "max_findings": max_findings,
             **({"source_sha256": source_sha256} if source_sha256 else {}),
             **({"retain_verified_findings": True} if retain_verified_findings else {}),
             **({"record_prior_findings": True} if record_prior_findings else {}),
-            **({"require_source_citations": True} if require_source_citations else {})}
+            **({"require_source_citations": True} if require_source_citations else {}),
+            **({"prompt_finding_words": prompt_finding_words} if prompt_finding_words else {})}
 
 
 def valid_consultation(contract: object) -> bool:
     if (not isinstance(contract, dict)
             or contract.keys() - {
                 "source_sha256", "retain_verified_findings", "record_prior_findings", "require_source_citations",
+                "prompt_finding_words",
             }
             != {"deliverables", "field_chars", "max_findings"}
             or type(contract["field_chars"]) is not int or contract["field_chars"] < 1
@@ -137,9 +139,35 @@ def valid_consultation(contract: object) -> bool:
         contract["record_prior_findings"] is not True or not contract.get("retain_verified_findings")
     ):
         return False
+    if "prompt_finding_words" in contract and (
+        type(contract["prompt_finding_words"]) is not int or contract["prompt_finding_words"] < 1
+        or not contract.get("require_source_citations")
+    ):
+        return False
     labels = contract["deliverables"]
     return (isinstance(labels, list) and bool(labels) and all(isinstance(label, str) and label.strip() for label in labels)
             and len(labels) == len(set(labels)))
+
+
+def prompt_finding_format(contract):
+    """Show the reply structure without distributing additional evidence."""
+    count = contract["prompt_finding_words"]
+    return {
+        "instruction": (
+            f"Return only the JSON object. Replace the example label with each exact deliverable label in turn. "
+            f"For each required string field other than brief_quote, use one short sentence of at most {count} words, "
+            "within consultation.field_chars. Leave brief_quote empty. Use uncertainty to name missing evidence. "
+            "Replace the citation values with the full supplied entry_id and the supporting integer line."
+        ),
+        "example": {"findings": {"<deliverable>": {
+            "finding": "<an observation>",
+            "uncertainty": "<what is unknown>",
+            "objection": "<an alternative explanation>",
+            "verification": "<a concrete check>",
+            "brief_quote": "",
+            "source_citation": {"entry_id": "<full entry_id from source_passages>", "line": 1},
+        }}},
+    }
 
 
 def findings_response_format(contract: dict, entries=None, *, constrain_lines=False, question=None) -> dict:

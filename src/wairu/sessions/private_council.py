@@ -55,6 +55,9 @@ def private_council_limits(config, preset):
         raise ValueError("council_tool_require_source_citations must be a boolean")
     if require_source_citations and not (citations or search_receipts):
         raise ValueError("Required finding citations need private Council source grants.")
+    prompt_finding_words = limits["council_tool_prompt_finding_words"]
+    if type(prompt_finding_words) is not int or prompt_finding_words < 0:
+        raise ValueError("council_tool_prompt_finding_words must be a nonnegative integer")
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
@@ -102,6 +105,7 @@ async def freeze_private_council_sources(limits, seats, config):
 
 def private_council_source(session_id, budget, preset, roster, limits, consult, generation, *, automatic=False, source_packet=None):
     retain_findings = bool(source_packet and limits["council_tool_retain_verified_findings"])
+    require_citations = limits["council_tool_require_source_citations"]
     admission = CouncilConsultAdmission(
         session_id=session_id, preset_sha256=preset["sha256"], roster_sha256=roster["sha256"], budget_id=budget,
         max_calls=limits["council_tool_calls"], expires_at=monotonic() + limits["council_tool_ttl_seconds"], automatic=automatic,
@@ -114,7 +118,8 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         source_projection=limits["council_tool_source_projection"] if source_packet and not preset.get("seat_memory") else None,
         retain_verified_findings=retain_findings,
         record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"],
-        require_source_citations=limits["council_tool_require_source_citations"],
+        require_source_citations=require_citations,
+        prompt_finding_words=limits["council_tool_prompt_finding_words"] if require_citations else 0,
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     if source_packet is not None:

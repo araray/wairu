@@ -53,6 +53,7 @@ class CouncilConsultAdmission:
     retain_verified_findings: bool = False
     record_prior_findings: bool = False
     require_source_citations: bool = False
+    prompt_finding_words: int = 0
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -81,6 +82,9 @@ class CouncilConsultAdmission:
             raise ValueError("Recording prior Council findings requires verified finding retention.")
         if type(self.require_source_citations) is not bool or (self.require_source_citations and self.source_sha256 is None):
             raise ValueError("Required finding citations need private Council source grants.")
+        if (type(self.prompt_finding_words) is not int or self.prompt_finding_words < 0
+                or (self.prompt_finding_words and not self.require_source_citations)):
+            raise ValueError("Prompt finding word guidance needs required source citations and a nonnegative word count.")
         for value, minimum in (
             (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
@@ -109,6 +113,8 @@ class CouncilConsultAdmission:
             fields.pop("record_prior_findings")
         if not self.require_source_citations:
             fields.pop("require_source_citations")
+        if not self.prompt_finding_words:
+            fields.pop("prompt_finding_words")
         return fields
 
     def consultation(self, labels: tuple[str, ...]) -> dict | None:
@@ -118,6 +124,7 @@ class CouncilConsultAdmission:
                 retain_verified_findings=self.retain_verified_findings,
                 record_prior_findings=self.record_prior_findings,
                 require_source_citations=self.require_source_citations,
+                prompt_finding_words=self.prompt_finding_words,
             )
         return None
 
