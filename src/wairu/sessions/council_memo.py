@@ -705,9 +705,17 @@ def format_council_memo(report: dict) -> str:
                 if finding["brief_quote"]:
                     lines.append(f"- **From the brief** {_md(finding['brief_quote'])}")
                 if citation := finding.get("source_citation"):
-                    source = f"{_md(citation['path'])}:{citation['file_line']}" if "file_line" in citation else _md(citation["path"])
-                    lines.append(f"- **Committed source** {source} at `{citation['commit']}` · "
-                                 f"UTF-8 bytes {citation['start']}–{citation['end']} (end excluded)")
+                    if citation.get("origin") == "research":
+                        lines.append(f"- **Archived web passage** Snapshot `{citation['snapshot_id']}` · "
+                                     f"extraction `{citation['extraction_id']}` · excerpt line {citation['line']} · "
+                                     f"passage UTF-8 bytes {citation['start']}–{citation['end']} (end excluded)")
+                    else:
+                        path = _md(citation["path"])
+                        source = f"{path}:{citation['file_line']}" if "file_line" in citation else path
+                        kind = "Committed source" if "commit" in citation else "Workspace source"
+                        revision = citation.get("commit") or citation["revision"]
+                        lines.append(f"- **{kind}** {source} at `{revision}` · "
+                                     f"UTF-8 bytes {citation['start']}–{citation['end']} (end excluded)")
         return "\n".join(lines) + "\n"
     options = {row["number"]: _md(row.get("label", f"Option {row['number']}")) for row in report["options"]}
     lines = ["# Council decision memo", "", f"**Outcome** {report['status']}"]

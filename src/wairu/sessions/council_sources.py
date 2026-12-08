@@ -777,7 +777,7 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
     return {**body, "sha256": contract_digest(body)}
 
 
-def _verify_research_packet(packet, version):
+def verify_research_packet(packet, version):
     from wairu.sessions.council_research import verify_research_entry
 
     core = {"schema", "commit", "entries", "order", "seats", "sha256"}
@@ -872,7 +872,7 @@ def packet_at(events, through):
     opening = events[0]["body"]
     version = passage_protocol(opening)
     if version in (RESEARCH_PROTOCOL, MIXED_RESEARCH_PROTOCOL) or research_protocol(packet) is not None:
-        return _verify_research_packet(packet, version)
+        return verify_research_packet(packet, version)
     if packet and any(row.get("origin") == "research" for row in packet["entries"].values()):
         raise ValueError("Recorded research evidence requires its admitted source protocol")
     if opening.get("source_protocol") in LINKED_BLIND_SWARM_PROTOCOLS:

@@ -40,6 +40,19 @@ def research_protocol(packet):
     return None
 
 
+def research_passage_reference(entry):
+    """Compact provenance without the archived passage or private Swarm address."""
+    proof = entry["research"]
+    return {
+        "origin": "research",
+        "snapshot_id": proof["snapshot_id"],
+        "extraction_id": proof["extraction_id"],
+        "coordinate_basis": proof["coordinate_basis"],
+        "extraction_text_start": proof["text_start"],
+        "extraction_text_end": proof["text_end"],
+    }
+
+
 def _coordinate(address):
     batch, turn, sequence = address.removeprefix("research:").split("/")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", sequence) or int(sequence) >= 2**63:

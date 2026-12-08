@@ -22,6 +22,7 @@ from wairu.sessions.council_consultation import (
     consultation_source_coverage,
     validate_findings,
 )
+from wairu.sessions.council_research import research_passage_reference, research_protocol
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.session_redaction import redact_known_secrets
 
@@ -240,8 +241,16 @@ class LocalCouncilConsult:
             if admission.source_sha256:
                 packet = self._recorded_launch["source_packet"]
                 fields = ("source", "start", "end") if packet["commit"] else ("source", "start", "end", "revision")
+
+                def review_source(entry_id):
+                    entry = packet["entries"][entry_id]
+                    return {
+                        **{key: entry[key] for key in fields},
+                        **(research_passage_reference(entry) if entry.get("origin") == "research" else {}),
+                    }
+
                 sources = {**({"source_commit": packet["commit"]} if packet["commit"] else {}), "source_grants": {
-                    seat: [{key: packet["entries"][entry][key] for key in fields} for entry in entries]
+                    seat: [review_source(entry) for entry in entries]
                     for seat, entries in packet["seats"].items() if entries
                 }}
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
@@ -261,8 +270,11 @@ class LocalCouncilConsult:
         source_note = ""
         if admission.source_sha256:
             packet = (self._recorded_launch or {}).get("source_packet")
-            kind = "workspace" if packet is not None and packet["commit"] is None else "committed"
-            source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."
+            if research_protocol(packet) is not None:
+                source_note = " The owner has supplied scoped evidence that includes archived web passages."
+            else:
+                kind = "workspace" if packet is not None and packet["commit"] is None else "committed"
+                source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."
             if admission.require_source_citations:
                 source_note += " Each finding requires a verified line citation. Ask for deliverables those excerpts can support."
             if admission.parent_evidence_bytes:

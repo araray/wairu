@@ -6,16 +6,21 @@ import json
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from llmcore.research import FetchRequest, ResearchClient
 from llmcore.research.transport import TransportResponse
 
 from wairu.sessions import council_research
+from wairu.sessions.council_consultation import (
+    consultation_contract, consultation_source_coverage, parse_findings, require_consultation_packet,
+)
 from wairu.sessions.council_sources import (
     bind_citations, freeze_evidence, packet_at, prepare_comparison, scoped_material, select_packet_voters,
 )
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.private_council import freeze_private_council_sources, private_council_limits
 from wairu.sessions.swarm_submissions import operator_parent
 
 SOURCE = "Context: λ café. A new fact follows."
@@ -213,3 +218,60 @@ def test_registered_index_and_web_carry_separate_provenance(saved_archive, monke
     assert packet_at([{"seq": 1, "kind": "council.opened", "body": {
         "source_packet": packet, "source_protocol": council_research.MIXED_RESEARCH_PROTOCOL,
     }}], 1) == packet
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_private_consultation_projects_granted_archive_with_explicit_excerpt_budget(saved_archive, mixed):
+    config, recorded = saved_archive
+    seats = [SimpleNamespace(name="reader"), SimpleNamespace(name="observer")]
+    other_grant = SELECTOR.replace("reader=", "observer=", 1)
+    settings = {
+        "council_tool_mode": "consultation",
+        "council_tool_research_receipts": [SELECTOR] if mixed else [SELECTOR, other_grant],
+        "council_tool_require_source_citations": True,
+    }
+    if mixed:
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                           check=True, capture_output=True)
+
+        Path("migration.txt").write_text("Local migration procedure.\n")
+        git("init", "-q")
+        git("add", "migration.txt")
+        git("commit", "-qm", "Recorded migration procedure")
+        settings["council_tool_citations"] = ["observer=migration.txt:1-1"]
+    preset = {"max_model_calls": 2}
+    limits = private_council_limits(settings, preset)
+    packet = await freeze_private_council_sources(limits, seats, config)
+    [web_id] = packet["seats"]["reader"]
+    web = packet["entries"][web_id]
+    assert web["research"]["snapshot_id"] == recorded["citation"]["snapshot_id"]
+    if mixed:
+        [local_id] = packet["seats"]["observer"]
+        assert web_id != local_id
+
+    contract = consultation_contract(["Migration"], 256, 2, packet["sha256"], require_source_citations=True)
+    question = "Is the migration documented?"
+    payload = {"findings": {"Migration": {
+        "finding": "The archive contains an observation.", "uncertainty": "The snapshot is historical.",
+        "objection": "The local procedure may differ.", "verification": "Compare the records.", "brief_quote": "",
+        "source_citation": {"entry_id": web_id, "line": 1},
+    }}}
+    findings = parse_findings(payload, contract, question, {web_id: web})
+    if mixed:
+        with pytest.raises(ValueError):
+            parse_findings(payload, contract, question, {local_id: packet["entries"][local_id]})
+    records = [{"seat": "reader", "status": "consulted", "findings": findings}]
+    rounds = [{"seats": records}]
+    summary = consultation_source_coverage(records, rounds, contract, packet)["source_coverage"]
+    assert summary["basis"] == ("selected_mixed_ranges" if mixed else "selected_research_passages")
+    assert "parent_evidence" not in summary and web["text"] not in json.dumps(summary, ensure_ascii=False)
+    cited = consultation_source_coverage(records, rounds, contract, packet, parent_evidence_bytes=30)
+    [excerpt] = cited["source_coverage"]["parent_evidence"]["excerpts"]
+    assert excerpt["text"] == web["text"]
+    assert excerpt["untrusted_content"] and (excerpt["start"], excerpt["end"]) == (0, len(web["text"].encode()))
+
+    web["research"]["coordinate_basis"] = "raw-html"
+    packet["sha256"] = contract_digest({key: value for key, value in packet.items() if key != "sha256"})
+    with pytest.raises(ValueError, match="Invalid recorded research provenance"):
+        require_consultation_packet(packet, packet["sha256"])

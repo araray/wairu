@@ -50,14 +50,17 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             if session._tool_dispatcher is not None:
                 session._tool_dispatcher.remove_source(prior)
         return "Private Council tool disabled."
+    from wairu.sessions.council_research import RESEARCH_SELECTOR, research_receipt
+
     usage = (
         "Use /council tool on PRESET --budget ID [--automatic] [--consultation] "
-        "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] [--cite-receipt SEAT=RECEIPT#RANK] "
+        "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] "
+        f"[--cite-receipt SEAT=RECEIPT#RANK or {RESEARCH_SELECTOR}] "
         "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off."
     )
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
         raise ValueError(usage)
-    flags, citations, search_receipts, source_ref = set(), [], [], None
+    flags, citations, receipts, source_ref = set(), [], [], None
     parent_evidence_bytes = None
     remaining = iter(arguments[4:])
     for option in remaining:
@@ -75,7 +78,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             if option == "--cite":
                 citations.append(value)
             elif option == "--cite-receipt":
-                search_receipts.append(value)
+                receipts.append(value)
             else:
                 source_ref = value
         else:
@@ -113,9 +116,14 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         coordination = {**coordination, "council_tool_require_source_citations": True}
     if parent_evidence_bytes is not None:
         coordination = {**coordination, "council_tool_parent_evidence_bytes": parent_evidence_bytes}
-    if citations or search_receipts:
-        coordination = {**coordination, "council_tool_citations": citations, "council_tool_search_receipts": search_receipts}
-        if search_receipts:
+    if citations or receipts:
+        coordination = {
+            **coordination,
+            "council_tool_citations": citations,
+            "council_tool_search_receipts": [spec for spec in receipts if not research_receipt(spec)],
+            "council_tool_research_receipts": [spec for spec in receipts if research_receipt(spec)],
+        }
+        if not citations:
             coordination["council_tool_source_ref"] = "HEAD"
     if source_ref is not None:
         coordination = {**coordination, "council_tool_source_ref": source_ref}
@@ -166,6 +174,14 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     session._agent_council = source
     dispatcher.add_source(source)
     consent = "automatic within this named budget" if automatic else "approve each consultation"
+    source_note = ""
+    if packet:
+        if limits["council_tool_research_receipts"]:
+            source_note = f" Archived web evidence pinned in packet {packet['sha256'][:12]}."
+        elif packet["commit"]:
+            source_note = f" Committed sources pinned at {packet['commit'][:12]}."
+        else:
+            source_note = f" Workspace search evidence pinned at {packet['sha256'][:12]}."
     return (f"Private Council tool enabled · {preset.name} · {source.admission.mode} · "
             f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
             f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off."
@@ -173,5 +189,4 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             + (f" Parent excerpts up to {source.admission.parent_evidence_bytes} bytes."
                if source.admission.parent_evidence_bytes else "")
             + (" Findings stay in the owner's Council report." if source.admission.owner_memory else "")
-            + ((f" Committed sources pinned at {packet['commit'][:12]}." if packet["commit"] else
-                f" Workspace search evidence pinned at {packet['sha256'][:12]}.") if packet else ""))
+            + source_note)
