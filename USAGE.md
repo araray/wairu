@@ -5910,6 +5910,12 @@ rejects a seat's reply if any requested finding lacks a valid citation, and
 the other seats can still deliver. Recovery keeps the original policy.
 By default, a consultation can also return uncited hypotheses.
 
+For seats that use prompt-only replies, set
+`[wairu.coordination] council_tool_prompt_finding_words = 20` to add an
+exact JSON example and ask for short finding fields. This applies when
+citations are required. The word count guides the model, and the existing
+host validation still applies. Set it to `0` to use the standard prompt.
+
 The assistant receives each seat's final outcome and the ranges it was
 granted. A timeout and a returned answer with an invalid citation have
 different outcomes. When the final round has no verified citation for
