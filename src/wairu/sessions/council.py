@@ -347,7 +347,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               constrain_line_citations=None, reserve_output_context=None, prior_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
-                              include_prior_citation_feedback=None):
+                              include_prior_citation_feedback=None, ballot_field_chars=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -358,6 +358,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     preflight = configured["context_preflight"] if context_preflight is None else context_preflight
     structured = configured["structured_ballots"] if structured_ballots is None else structured_ballots
     lines = configured["line_citations"] if line_citations is None else line_citations
+    if ballot_field_chars is None:
+        ballot_field_chars = configured["ballot_field_chars"] if settings is not None else 0
     constrain = constrain_line_citations
     if constrain is None:
         # Journal replay also calls this function. An older admission without
@@ -394,6 +396,8 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
         raise ValueError("Council prior_ballot_field_bytes must be a non-negative integer")
+    if type(ballot_field_chars) is not int or not 0 <= ballot_field_chars < 2**31:
+        raise ValueError("Council ballot_field_chars must be a non-negative 32-bit integer")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
             "context_preflight": preflight, **({"structured_ballots": True} if structured else {}),
             **({"fit_model_output": True} if fit_model else {}),
@@ -405,6 +409,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
             **({"include_prior_ballot_tally": True} if tally else {}),
             **({"include_prior_citation_feedback": True} if feedback else {}),
+            **({"ballot_field_chars": ballot_field_chars} if ballot_field_chars else {}),
             **({"deduplicate_citations": True} if deduplicate else {})}
 
 
@@ -901,14 +906,16 @@ def _ballot(
 
 
 def _ballot_response_format(options, source_ids, *, with_requests, can_assess, line_citations=False,
-                            require_citations=False, line_entries=None, require_quote_citation_array=False):
+                            require_citations=False, line_entries=None, require_quote_citation_array=False,
+                            ballot_field_chars=0):
     string = {"type": "string"}
 
     def object_schema(properties, required):
         return {"type": "object", "properties": properties, "required": list(required),
                 "additionalProperties": False}
 
-    properties = dict.fromkeys(_BALLOT_EXPLANATIONS, string)
+    explanation = {**string, "maxLength": ballot_field_chars} if ballot_field_chars else string
+    properties = dict.fromkeys(_BALLOT_EXPLANATIONS, explanation)
     if source_ids:
         citation_fields = {
             "field": {"type": "string", "enum": list(_BALLOT_EXPLANATIONS)},
@@ -1289,7 +1296,7 @@ def _previous_citation_feedback(record, packet, round_number):
 
 def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False,
           require_citations=False, correct_citation_offsets=False, line_citations=False,
-          deduplicate_citations=False, correct_citation_entries=False) -> dict:
+          deduplicate_citations=False, correct_citation_entries=False, ballot_field_chars=0) -> dict:
     if record["status"] != "returned":
         return record
     try:
@@ -1302,6 +1309,8 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
     except (TypeError, ValueError, RecursionError):
         issue = _completion_issue(record) or {"completion_issue": "invalid_ballot_format"}
         return {**record, "status": "invalid_ballot", **issue}
+    if ballot_field_chars and any(len(ballot[field]) > ballot_field_chars for field in _BALLOT_EXPLANATIONS):
+        return {**record, "status": "invalid_ballot", "completion_issue": "ballot_length_limit"}
     corrections = [] if correct_citation_offsets else None
     entry_corrections = [] if correct_citation_entries else None
     duplicates = [] if deduplicate_citations else None
@@ -1529,6 +1538,7 @@ async def deliberate(
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
     include_prior_citation_feedback: bool | None = None,
+    ballot_field_chars: int | None = None,
     deduplicate_citations: bool | None = None,
     fit_model_output: bool | None = None,
     require_quote_citation_array: bool | None = None,
@@ -1664,7 +1674,7 @@ async def deliberate(
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
         constrain_line_citations, reserve_output_context, prior_ballot_field_bytes, include_prior_ballot_tally,
-        include_prior_citation_feedback,
+        include_prior_citation_feedback, ballot_field_chars,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
     ))
     if previous and generation_requested:
@@ -1677,6 +1687,7 @@ async def deliberate(
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
                                                    include_prior_citation_feedback=include_prior_citation_feedback,
+                                                   ballot_field_chars=ballot_field_chars,
                                                    deduplicate_citations=deduplicate_citations,
                                                    require_citations=require_citations,
                                                    require_quote_citation_array=require_quote_citation_array,
@@ -1685,6 +1696,7 @@ async def deliberate(
                                                    else expected_roster is None)
                          if generation_requested or not expected_roster else None)
     line_citations = (generation_policy or {}).get("line_citations", False)
+    ballot_field_chars = (generation_policy or {}).get("ballot_field_chars", 0)
     if source_packet and (line_citations or consultation):
         from wairu.sessions.council_sources import require_display_windows
 
@@ -2471,6 +2483,7 @@ async def deliberate(
                             options, source_ids, with_requests=evidence_requests, can_assess=can_assess,
                             line_citations=line_citations, require_citations=require_citations, line_entries=line_entries,
                             require_quote_citation_array=generation_policy.get("require_quote_citation_array", False),
+                            ballot_field_chars=ballot_field_chars,
                         )
                 if memory_changed:
                     reply = {"requested": seat.target, "resolved": None, "usage": None, "status": "memory_changed"}
@@ -2522,6 +2535,7 @@ async def deliberate(
                     line_citations=line_citations,
                     deduplicate_citations=(generation_policy or {}).get("deduplicate_citations", False),
                     correct_citation_entries=(generation_policy or {}).get("correct_citation_entries", False),
+                    ballot_field_chars=ballot_field_chars,
                 )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {
@@ -2570,6 +2584,10 @@ async def deliberate(
     prior_ballot_bytes = (generation_policy or {}).get("prior_ballot_field_bytes", 0)
     include_prior_tally = (generation_policy or {}).get("include_prior_ballot_tally", False)
     include_prior_feedback = (generation_policy or {}).get("include_prior_citation_feedback", False)
+    ballot_length_guidance = (
+        f"Keep each of rationale, strongest_objection and verification within {ballot_field_chars} characters."
+        if ballot_field_chars and not consultation else None
+    )
     for number in range(first_round, rounds + 1):
         current_seats = active_seats(decision_method, number, seats)
         if decision_method:
@@ -2579,6 +2597,8 @@ async def deliberate(
         previous_by_seat = {record["seat"]: record for record in previous_records} if include_prior_feedback else {}
         for seat in current_seats:
             scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
+            if ballot_length_guidance:
+                scoped = {**scoped, "ballot_length_instruction": ballot_length_guidance}
             if focused_views:
                 scoped = {**scoped, "review_evidence": focused_views[seat.name]}
             if source_packet:

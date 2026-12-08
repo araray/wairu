@@ -100,6 +100,7 @@ COMPLETION_ISSUES = {
     "citation_required": "Vote omitted a required verified rationale citation",
     "invalid_citation": "Vote included an invalid source citation",
     "invalid_ballot_format": "Reply could not be read as a ballot with the requested fields and choice",
+    "ballot_length_limit": "A ballot explanation exceeded its configured character limit",
     "invalid_findings_format": "Reply did not contain one valid finding for each requested deliverable",
 }
 _CITATION_REJECTIONS = {

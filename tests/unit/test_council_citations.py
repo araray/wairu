@@ -227,6 +227,34 @@ def test_required_quote_array_applies_to_new_structured_councils_and_survives_re
         assert validator.is_valid({**ballot, "choice": None, "citations": []})
 
 
+@pytest.mark.parametrize("field", ["rationale", "strongest_objection", "verification"])
+def test_ballot_field_limit_matches_decoder_without_changing_citation_evidence(field):
+    from jsonschema import Draft202012Validator
+
+    policy = council_generation_policy(structured_ballots=True, settings={"ballot_field_chars": 8})
+    assert policy["ballot_field_chars"] == 8 and council_generation_policy(**policy) == policy
+    assert "ballot_field_chars" not in council_generation_policy(structured_ballots=True, settings={})
+    schema = _ballot_response_format(
+        ["Ship"], ["admitted"], with_requests=False, can_assess=False, ballot_field_chars=policy["ballot_field_chars"],
+    )["json_schema"]["schema"]
+    quote = "exact evidence from the original passage"
+    entries = {"admitted": {"source": "case.txt", "revision": "rev", "start": 0, "end": len(quote), "text": quote}}
+    ballot = {
+        "choice": "Ship", "rationale": "é" * 8, "strongest_objection": "Risk", "verification": "Check",
+        "citations": [{"field": "rationale", "entry_id": "admitted", "offset": 0, "quote": quote}],
+    }
+    validator = Draft202012Validator(schema)
+    assert validator.is_valid(ballot)
+    vote = _vote({"status": "returned", "response": json.dumps(ballot)}, ["Ship"], entries,
+                 require_citations=True, ballot_field_chars=8)
+    assert vote["status"] == "voted" and vote["source_citations"][0]["quote_sha256"] == hashlib.sha256(quote.encode()).hexdigest()
+    over = {**ballot, field: "é" * 9}
+    assert not validator.is_valid(over)
+    record = {"status": "returned", "response": json.dumps(over)}
+    assert _vote(record, ["Ship"], entries, ballot_field_chars=8)["completion_issue"] == "ballot_length_limit"
+    assert _vote(record, ["Ship"], entries)["status"] == "voted"
+
+
 def test_structured_citation_lines_are_scoped_to_the_named_passage():
     from jsonschema import Draft202012Validator
 

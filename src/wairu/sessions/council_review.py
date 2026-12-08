@@ -213,7 +213,7 @@ class CouncilReview:
                     "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight", "structured_ballots",
                     "line_citations", "constrain_line_citations", "reserve_output_context", "prior_ballot_field_bytes",
                     "include_prior_ballot_tally", "deduplicate_citations", "fit_model_output", "require_quote_citation_array",
-                    "correct_citation_entries", "include_prior_citation_feedback",
+                    "correct_citation_entries", "include_prior_citation_feedback", "ballot_field_chars",
                 } or generation != council_generation_policy(**generation)
                 or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
                 or (roster is not None and (roster.get("generation_policy") != generation

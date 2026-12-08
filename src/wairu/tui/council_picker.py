@@ -1334,6 +1334,8 @@ class CouncilPicker:
                 lines.append(f"Separate reasoning where supported · {generation['reasoning_tokens']:,} tokens")
             if field_bytes := generation.get("prior_ballot_field_bytes"):
                 lines.append(f"Prior ballot excerpts · up to {field_bytes:,} bytes per explanation")
+            if field_chars := generation.get("ballot_field_chars"):
+                lines.append(f"Ballot text · up to {field_chars:,} characters per explanation")
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":
