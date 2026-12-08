@@ -481,7 +481,7 @@ minimum_serving_routes = 2
 minimum_model_identities = 2
 # Maximum voting requests in flight within a concurrent round.
 max_parallel = 3
-# Maximum ready live provider checkpoints per durable Council write. Set 1 to write them individually.
+# Maximum ready provider checkpoints per Council write. Set 1 to write them individually.
 provider_checkpoint_batch_size = 8
 # End automatic rounds after every seat loses its provider connection.
 stop_on_transport_failure = true

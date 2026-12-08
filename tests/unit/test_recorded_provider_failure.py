@@ -328,6 +328,83 @@ async def test_grouped_open_checkpoints_keep_newest_evidence_and_preserve_final_
         assert provider_outcomes_in(db, second.id, attempt_sequence=two, step=0)["routes"][0]["model"] == "final"
 
 
+async def test_grouped_council_final_checkpoints_wait_for_commit_on_cancellation(tmp_path, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+
+    from wairu.sessions import recorded_provider as provider
+
+    journal = SessionJournal(tmp_path)
+    writer = JournalWriter(journal, "repo", "owner", "council")
+    starts = [await writer.record(str(n), "seat.started", {"round": 1}) for n in range(2)]
+    loop = asyncio.get_running_loop()
+    queued, before_commit = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    transactions = []
+    transaction = journal.transaction
+
+    @contextmanager
+    def defer_commit(**kwargs):
+        with transaction(**kwargs) as db:
+            yield db
+            if kwargs.get("timeout") == provider._FINAL_CHECKPOINT_TIMEOUT:
+                transactions.append("final")
+                loop.call_soon_threadsafe(before_commit.set)
+                assert release.wait(10)
+
+    async def observe(start):
+        route = dict(request_id=uuid4().hex, attempt_id=uuid4().hex, ordinal=1,
+                     streaming=False, dropped_before=0, provider="fixture", model=f"seat-{start}")
+        async with record_provider_outcomes(writer, 0, start, start_kind="seat.started") as observer:
+            observer.observe(SimpleNamespace(**route, sequence=1, elapsed_ns=0, phase="resolved"))
+            observer.observe(SimpleNamespace(**route, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
+
+    monkeypatch.setattr(journal, "transaction", defer_commit)
+    async with journal.retain_wal(), provider.batch_provider_checkpoints(journal, 4):
+        batch = provider._checkpoint_batch.get()
+        commit_final = batch.commit_final
+        submissions = []
+
+        async def submit_final(key, result, first_text_ns):
+            submissions.append(key.sequence)
+            if len(submissions) == len(starts):
+                queued.set()
+            await commit_final(key, result, first_text_ns)
+
+        run_write = journal.run_write
+
+        async def wait_for_group(operation, *args, **kwargs):
+            if operation.__name__ == "_write_final_batch":
+                await queued.wait()
+            return await run_write(operation, *args, **kwargs)
+
+        monkeypatch.setattr(batch, "commit_final", submit_final)
+        monkeypatch.setattr(journal, "run_write", wait_for_group)
+        first, second = [asyncio.create_task(observe(start)) for start in starts]
+        try:
+            await asyncio.wait_for(before_commit.wait(), 5)
+            first.cancel()
+            await asyncio.sleep(0)
+            assert not first.done() and not second.done()
+            with journal.transaction() as db:
+                for start in starts:
+                    current = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+                    assert current is None or current["capture_open"]
+        finally:
+            queued.set()
+            release.set()
+            cancelled, completed = await asyncio.gather(first, second, return_exceptions=True)
+        assert isinstance(cancelled, asyncio.CancelledError) and completed is None
+
+    assert transactions == ["final"]
+    with journal.transaction() as db:
+        for start in starts:
+            result = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+            assert "capture_open" not in result
+            assert result["routes"][0]["model"] == f"seat-{start}"
+            assert result["routes"][0]["outcome"] == "returned"
+
+
 @pytest.mark.parametrize(("category", "start_kind"), [
     ("coding", "attempt.started"),
     ("council", "seat.started"),
