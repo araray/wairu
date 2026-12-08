@@ -36,7 +36,9 @@ from wairu.sessions.journal import (
     journal_elapsed_us,
 )
 from wairu.sessions.process_usage import format_resource_usage, recorded_shell_usage
-from wairu.sessions.provider_failure import buffered_retry_failure
+from wairu.sessions.provider_failure import (
+    buffered_retry_failure, format_provider_failure, unconfirmed_buffered_failure,
+)
 from wairu.sessions.recorded_provider import (
     provider_diagnostic_lines,
     provider_outcomes_for_turn_in,
@@ -400,6 +402,14 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             state = body.get("state")
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
                 entry["recovery_state"] = state
+            source = body.get("attempt_sequence")
+            failure = body.get("provider_failure")
+            if (
+                state == "provider_outcome_unknown" and _same_model_start(entries, source, step)
+                and model_starts.get(step) == source and unconfirmed_buffered_failure(failure)
+            ):
+                entry["original_attempt_sequence"] = source
+                entry["provider_failure"] = failure
         elif kind == "turn.opened":
             if type(read_rounds := body.get("edit_focus_read_rounds")) is int and read_rounds >= 0:
                 entry["edit_focus_read_rounds"] = read_rounds
@@ -1059,6 +1069,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Job ID · {entry['job_id']}")
     if "recovery_state" in entry:
         lines.append(f"  Recovery · {entry['recovery_state'].replace('_', ' ')}")
+        if unconfirmed_buffered_failure(failure := entry.get("provider_failure")):
+            lines.append(f"  {format_provider_failure(failure)}")
     if stop := entry.get("context_retry_stop"):
         lines.append(f"  {format_context_retry_stop(stop)}")
     if "approval_source" in entry:

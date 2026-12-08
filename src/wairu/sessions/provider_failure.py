@@ -169,13 +169,18 @@ def format_route_transport_failure(record):
     return _TIMEOUT_DETAILS.get(record.get("timeout_scope"), _DETAILS["transport_timeout"])[0]
 
 
-def buffered_retry_failure(record):
-    """Metadata eligible for a configured resend of an unconfirmed buffered request."""
+def unconfirmed_buffered_failure(record):
     return (
         valid_provider_failure(record) and "status_code" not in record
-        and (record["kind"] == "transport_connection" or (
-            record["kind"] == "transport_timeout" and record.get("timeout_scope") in ("connect", "read", "write", "pool")
-        ))
+        and record["kind"] in {"transport_connection", "transport_timeout"}
+        and record.get("timeout_scope") in (None, "connect", "read", "write", "pool")
+    )
+
+
+def buffered_retry_failure(record):
+    """Metadata eligible for a configured resend of an unconfirmed buffered request."""
+    return unconfirmed_buffered_failure(record) and (
+        record["kind"] == "transport_connection" or "timeout_scope" in record
     )
 
 

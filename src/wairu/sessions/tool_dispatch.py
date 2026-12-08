@@ -5074,7 +5074,9 @@ class ToolDispatcher:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
-        from wairu.sessions.provider_failure import buffered_retry_failure, provider_failure_metadata
+        from wairu.sessions.provider_failure import (
+            buffered_retry_failure, format_provider_failure, provider_failure_metadata, unconfirmed_buffered_failure,
+        )
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
         from wairu.sessions.headless_compaction import rolling_compaction_options, worker_rolling_policy
@@ -5658,9 +5660,15 @@ class ToolDispatcher:
                                 if receipts.buffered_retry_scope(failure):
                                     await receipts.authorize_buffered_retry(cursor, failure)
                                     continue
-                        raise UnsettledTurn(
-                            "provider_outcome_unknown", "The buffered provider connection ended without a verified reply",
-                        ) from exc
+                        diagnostic = None
+                        detail = "The buffered provider connection ended without a verified reply"
+                        if unconfirmed_buffered_failure(failure):
+                            diagnostic = {
+                                "provider_failure": failure, "step": step,
+                                "attempt_sequence": receipts.recoverable_provider_attempt["sequence"],
+                            }
+                            detail = f"Buffered reply unconfirmed. {format_provider_failure(failure)}"
+                        raise UnsettledTurn("provider_outcome_unknown", detail, buffered_failure=diagnostic) from exc
                 raise
 
     async def _review_notice_input(self, receipts, step, jobs, options, *, result_reader=False):

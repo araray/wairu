@@ -27,6 +27,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
+from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.headless_compaction import (
@@ -293,9 +294,13 @@ class RejectedRollingCut(ValueError):
 class UnsettledTurn(ValueError):
     """An admitted operation has no conclusive receipt."""
 
-    def __init__(self, state: str, detail: str) -> None:
+    def __init__(self, state: str, detail: str, *, buffered_failure: dict | None = None) -> None:
         self.state = state
+        self.buffered_failure = buffered_failure
         super().__init__(detail)
+
+    def diagnostic(self) -> dict:
+        return {"state": self.state, "detail": str(self), **(self.buffered_failure or {})}
 
 
 class ProgramApprovalRequired(UnsettledTurn):
@@ -2169,6 +2174,15 @@ class CodingReceipts(JournalWriter):
         elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
             self._apply_question_resolution(body, sequence, kind.rsplit(".", 1)[0])
         elif kind == "recovery.blocked":
+            if "provider_failure" in body:
+                attempt = self.recoverable_provider_attempt
+                if (
+                    self.category != "swarm-turn" or body["state"] != "provider_outcome_unknown"
+                    or not attempt or attempt["completion"].get("stream") or self.inflight != attempt["step"]
+                    or body.get("step") != attempt["step"] or body.get("attempt_sequence") != attempt["sequence"]
+                    or not unconfirmed_buffered_failure(body["provider_failure"])
+                ):
+                    raise ValueError("Transport failure must refer to the unconfirmed buffered worker request")
             self.blocked = body
         elif kind == "effect.started":
             if "participant_guidance" in self.opened:
@@ -3203,7 +3217,7 @@ class CodingReceipts(JournalWriter):
             try:
                 yield
             except UnsettledTurn as exc:
-                diagnostic = {"state": exc.state, "detail": str(exc)}
+                diagnostic = exc.diagnostic()
                 if self.opened and not self.closed and self.blocked != diagnostic:
                     asyncio.run(self.add("recovery.blocked", str(self.tail), **diagnostic))
                 raise
@@ -3214,7 +3228,7 @@ class CodingReceipts(JournalWriter):
             try:
                 yield
             except UnsettledTurn as exc:
-                diagnostic = {"state": exc.state, "detail": str(exc)}
+                diagnostic = exc.diagnostic()
                 if self.opened and not self.saved_answer_only and self.blocked != diagnostic:
                     await self.add("recovery.blocked", str(self.tail), **diagnostic)
                 raise

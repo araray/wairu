@@ -728,6 +728,8 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
 def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retry(tmp_path, failure, automatic):
     from benchmarks import replacement
 
+    from wairu.sessions.swarm_timeline import format_swarm_worker_entry
+
     workspace = tmp_path / "work"
     workspace.mkdir()
     (workspace / "evidence.txt").write_text("Archived evidence.\n")
@@ -753,6 +755,7 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
 
     with replacement.serve(script := Review(False)) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         profile = Path(flags[1])
         profile.write_text(profile.read_text().replace(
             '[providers.deepseek]\n', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\ntimeout=2\n',
@@ -845,6 +848,19 @@ main()
             assert member["state"] == "failed" and member["result"]["recovery_state"] == "provider_outcome_unknown"
             assert script.held.is_set() and len(script.requests) == 2
             batch = report["batch_id"]
+            timeline = run("timeline", batch)
+            [blocked] = [row for row in timeline["worker_events"] if row["kind"] == "recovery.blocked"]
+            start = next(row for row in timeline["worker_events"]
+                         if row["sequence"] == blocked["original_attempt_sequence"])
+            assert start["kind"] == "attempt.started" and start["step"] == blocked["step"] == 1
+            if failure == "timeout":
+                assert blocked["provider_failure"] == {"kind": "transport_timeout", "timeout_scope": "read"}
+                detail = "Provider read timed out"
+            else:
+                assert blocked["provider_failure"] == {"kind": "transport_connection"}
+                detail = "Provider connection failed"
+            assert detail in member["result"]["error"] and detail in format_swarm_worker_entry(blocked)
+            assert "Archived evidence" not in json.dumps(blocked)
             [choice] = run("recovery", batch)["workers"]
             assert choice["action"] == "resume" and "saved reply" in choice["reason"]
             observed = run("resume", batch, "--generation", "1", "--member", "1", status=1)
