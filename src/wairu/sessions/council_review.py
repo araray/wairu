@@ -214,7 +214,7 @@ class CouncilReview:
                     "line_citations", "constrain_line_citations", "reserve_output_context", "prior_ballot_field_bytes",
                     "include_prior_ballot_tally", "deduplicate_citations", "fit_model_output", "require_quote_citation_array",
                     "correct_citation_entries", "include_prior_citation_feedback", "ballot_field_chars",
-                    "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes",
+                    "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
                 } or generation != council_generation_policy(**generation)
                 or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
                 or (roster is not None and (roster.get("generation_policy") != generation
@@ -973,7 +973,9 @@ class CouncilReview:
             report["knowledge"] = self.knowledge
         if transport := self.stream_transport:
             report.update(transport=transport, budget_id=self.opened["budget_id"])
-        if (self.pooled or self.managed_openrouter) and self.writer:
+        if (self.pooled or self.managed_openrouter or (
+            self.opened.get("budget_id") and (self.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
+        )) and self.writer:
             report["pending_round_charges"] = self._pending_charges()
             saved_owners = {charge["owner"] for charge in report["pending_round_charges"] if charge.get("completion_saved")}
             saved_starts = {

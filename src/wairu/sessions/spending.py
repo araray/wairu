@@ -491,11 +491,11 @@ class BudgetLedger:
                 params += (len(owner_prefix), owner_prefix)
             records = [_attempt_record(row) for row in db.execute(query + " ORDER BY rowid", params)]
             saved = set()
-            for table in ("openrouter_council_completions", "openrouter_native_completions"):
+            for table in ("openrouter_council_completions", "openrouter_native_completions", "council_verified_text_replies"):
                 if _has_table(db, table):
                     saved.update(row["attempt"] for row in db.execute(f"SELECT attempt FROM {table} WHERE budget=?", (budget,)))
             for record in records:
-                if record["id"] in saved and record["state"] in {"unknown", "settled"}:
+                if record["id"] in saved and record["state"] in {"started", "unknown", "settled"}:
                     record["completion_saved"] = True
             summary["attempts"] = records
         return summary
@@ -950,11 +950,13 @@ class BudgetLedger:
 
     def discard_council_completions(self, db, budget: str, owner: str, *, by_prefix: bool = False) -> None:
         self._budget(db, budget)
-        if _has_table(db, "openrouter_council_completions"):
-            expression = "substr(owner,1,?)=?" if by_prefix else "owner=?"
-            params = (len(owner), owner) if by_prefix else (owner,)
+        expression = "substr(owner,1,?)=?" if by_prefix else "owner=?"
+        params = (len(owner), owner) if by_prefix else (owner,)
+        for table in ("openrouter_council_completions", "council_verified_text_replies"):
+            if not _has_table(db, table):
+                continue
             db.execute(
-                f"""DELETE FROM openrouter_council_completions WHERE budget=? AND attempt IN (
+                f"""DELETE FROM {table} WHERE budget=? AND attempt IN (
                     SELECT attempt FROM spend_attempts WHERE budget=? AND {expression})""", (budget, budget, *params),
             )
 
@@ -1083,6 +1085,7 @@ class BudgetGuard:
         self._settlement_wait_seconds = settlement_wait_seconds
         self.admissions = 0
         self.openrouter_completion_staged = False
+        self.verified_text_reply_staged = False
         self._staged_council_attempt = None
         self.attempt_limit = attempt_limit
         self._check_admission = check_admission
@@ -1095,6 +1098,10 @@ class BudgetGuard:
         if isinstance(exc, SpendUnconfirmed):
             return "budget_unconfirmed"
         return "budget_denied" if isinstance(exc, SpendError) else None
+
+    @property
+    def settlement_wait_seconds(self):
+        return self._settlement_wait_seconds
 
     async def has_unconfirmed(self):
         return bool(self.admissions) and await asyncio.to_thread(self.ledger.has_unconfirmed, self.budget, self.owner)

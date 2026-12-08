@@ -23,10 +23,17 @@ import signal
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.spending import BudgetGuard
 
 boundary = os.environ['WAIRU_FIXTURE_COUNCIL_CUT']
 add = CodingReceipts.add_call
 record = JournalWriter.record
+finish = BudgetGuard.finish
+
+async def finish_attempt(self, *args, **kwargs):
+    if boundary in ('verified.reply', 'verified.tamper') and self.owner.startswith('council/') and kwargs.get('usage') is not None:
+        os.kill(os.getpid(), signal.SIGKILL)
+    await finish(self, *args, **kwargs)
 
 async def add_call(self, kind, step, identifier, **body):
     await add(self, kind, step, identifier, **body)
@@ -53,12 +60,15 @@ async def record_event(self, command, kind, body, **kwargs):
 
 CodingReceipts.add_call = add_call
 JournalWriter.record = record_event
+BudgetGuard.finish = finish_attempt
 main()
 """
 
 
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
                                                (None, "sourced"),
+                                               ("verified.reply", "decision"),
+                                               ("verified.tamper", "decision"),
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
                                                ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory"),
                                                ("effect.started", "sourced"), ("seat.returned", "sourced"),
@@ -67,6 +77,7 @@ main()
                                                ("round.sealed", "sourced-history-previous")])
 def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch, boundary, mode):
     memory = mode == "owner-memory"
+    cut_at_settlement = boundary in {"verified.reply", "verified.tamper"}
     memory_withdrawn = boundary == "memory.withdraw"
     cut_at_seat_return = boundary in {"seat.returned", "memory.withdraw"}
     explore = mode != "decision"
@@ -211,9 +222,10 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
         cards = tmp_path / "cards"
-        (cards / "deepseek").mkdir(parents=True)
-        (cards / "deepseek" / f"{fixture.MODEL}.json").write_text(json.dumps({
-            "provider": "deepseek", "model_id": fixture.MODEL, "model_type": "chat",
+        seat_provider = "vllm" if cut_at_settlement else "deepseek"
+        (cards / seat_provider).mkdir(parents=True)
+        (cards / seat_provider / f"{fixture.MODEL}.json").write_text(json.dumps({
+            "provider": seat_provider, "model_id": fixture.MODEL, "model_type": "chat",
             "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
             "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
         }))
@@ -225,12 +237,15 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         if history and not preserve:
             sources += "council_tool_retain_verified_findings=false\n"
         with config.open("a") as profile:
+            if cut_at_settlement:
+                profile.write(f'\n[providers.vllm]\ntype="vllm"\ntransport="httpx"\nbase_url="{endpoint}/v1"\n'
+                              f'default_model="{fixture.MODEL}"\nfallback_context_length=65536\n')
             profile.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                           '[wairu.council]\nmax_output_tokens=256\nreasoning_tokens=256\n'
                           f'[wairu.coordination]\ncouncil_tool_mode="{"consultation" if explore else "decision"}"\n'
                           f'{sources}'
                           f'[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\norder="fixed"\n'
-                          f'seats=["analyst=deepseek:{fixture.MODEL}","reviewer=deepseek:{fixture.MODEL}"]\n')
+                          f'seats=["analyst={seat_provider}:{fixture.MODEL}","reviewer={seat_provider}:{fixture.MODEL}"]\n')
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(project))
         budget = ledger.create(1_000_000, 256)
@@ -340,8 +355,10 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         assert bool(turn.effects) is (boundary != "approval.decided")
         approval_at = turn.approval_sequences[turn.call_key(0, call["id"])]
         prior = ledger.status(budget, attempts=True)["attempts"]
-        expected_prior = 4 if history else 1 if boundary == "seat.returned" else 0
+        expected_prior = 4 if history else 1 if boundary == "seat.returned" or cut_at_settlement else 0
         assert len(prior) == model.ballots == expected_prior
+        if cut_at_settlement:
+            assert prior[0]["state"] == "started" and prior[0]["completion_saved"] is True
         if sourced:
             source.write_text("Moved HEAD and replaced both source lines.\n")
             fixture.git(project, "commit", "-qam", "replace recovery invariants")
@@ -383,6 +400,14 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         assert len(model.requests) == before_requests
 
         resumed = [*flags[:2], "council", "resume", child, "--parent-turn", parent]
+        if boundary == "verified.tamper":
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE council_verified_text_replies SET reply=json_set(reply, '$.text', 'changed')")
+            error = invoke(cli, resumed, expected=2)
+            assert b"no longer matches" in error and b"attempt" in error
+            assert len(model.requests) == before_requests
+            assert ledger.status(budget, attempts=True)["attempts"] == prior
+            return
         report = invoke(cli, resumed)
         assert report["council_id"] == child
         if explore:
@@ -418,7 +443,13 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 )
         else:
             assert report["votes"] == {"SQLite": 2, "JSON": 0}
-        assert ledger.status(budget, attempts=True)["attempts"][:len(prior)] == prior
+        charges = ledger.status(budget, attempts=True)["attempts"]
+        if cut_at_settlement:
+            assert charges[0]["id"] == prior[0]["id"] and charges[0]["state"] == "settled"
+            assert "completion_saved" not in charges[0]
+            assert report["rounds"][0]["seats"][0]["completion_recovered"] is True
+        else:
+            assert charges[:len(prior)] == prior
         assert len(ledger.status(budget, attempts=True)["attempts"]) == model.ballots == 2 * rounds - memory_withdrawn
         events = journal.events(str(project), "council", child)
         if partial_sources:
@@ -463,7 +494,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 analyst_start["body"].pop("prior_finding_refs")
                 with pytest.raises(ValueError, match="prior findings differ from the scoped sealed selection"):
                     CouncilReview(child, changed)
-        elif not cut_at_seat_return:
+        elif not cut_at_seat_return and not cut_at_settlement:
             assert events[0]["body"]["private_resumed_parent_at"] == effect["seq"]
         else:
             resumed_starts = [event for event in events

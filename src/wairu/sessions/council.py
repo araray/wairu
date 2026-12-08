@@ -349,7 +349,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
                               include_prior_citation_feedback=None, ballot_field_chars=None, ballot_max_citations=None,
-                              constrain_finding_lines=None, constrain_question_quotes=None):
+                              constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -373,6 +373,10 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         constrain_finding_lines = settings is not None and configured["constrain_finding_lines"]
     if constrain_question_quotes is None:
         constrain_question_quotes = settings is not None and configured["constrain_question_quotes"]
+    if verified_reply_max_bytes is None:
+        verified_reply_max_bytes = configured["verified_reply_max_bytes"] if settings is not None else 0
+    if type(verified_reply_max_bytes) is not int or not 0 <= verified_reply_max_bytes < 2**31:
+        raise ValueError("Council verified_reply_max_bytes must be a non-negative 32-bit integer")
     reserve = reserve_output_context
     if reserve is None:
         reserve = settings is not None and configured["reserve_output_context"]
@@ -415,6 +419,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
             **({"constrain_finding_lines": True} if structured and constrain_finding_lines else {}),
             **({"constrain_question_quotes": True} if structured and constrain_question_quotes else {}),
+            **({"verified_reply_max_bytes": verified_reply_max_bytes} if verified_reply_max_bytes else {}),
             **({"require_quote_citation_array": True} if structured and not lines and quote_array else {}),
             **({"correct_citation_entries": True} if not lines and correct_entries else {}),
             **({"reserve_output_context": True} if preflight and reserve else {}),
@@ -1062,7 +1067,7 @@ async def _ask(
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     deadline = asyncio.timeout(seat_seconds)
-    if guarded_stream or seat.openrouter_quote:
+    if guarded_stream or seat.openrouter_quote or getattr(guard, "verified_text_reply_limit", 0):
         record["budget_owner"] = guard.owner
     if seat.pool:
         try:
@@ -1165,12 +1170,16 @@ async def _ask(
         if deadline.expired():
             scope = "route_queue" if schedule and schedule.ended_before_admission else "seat"
         _record_provider_failure(record, exc, observed_failure=True, timeout_scope=scope)
+        if getattr(guard, "verified_text_reply_staged", False) is True:
+            return {**record, "status": "verified_reply_pending"}
         if getattr(guard, "openrouter_completion_staged", False):
             return {**record, "status": "accounting_pending"}
         if guard and await guard.has_unconfirmed():
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
     except Exception as exc:
+        if getattr(guard, "verified_text_reply_staged", False) is True:
+            return {**record, "status": "verified_reply_pending"}
         if getattr(guard, "openrouter_completion_staged", False):
             from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
 
@@ -1546,6 +1555,7 @@ async def deliberate(
     constrain_line_citations: bool | None = None,
     constrain_finding_lines: bool | None = None,
     constrain_question_quotes: bool | None = None,
+    verified_reply_max_bytes: int | None = None,
     reserve_output_context: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
@@ -1687,6 +1697,7 @@ async def deliberate(
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
         constrain_line_citations, constrain_finding_lines, constrain_question_quotes, reserve_output_context,
+        verified_reply_max_bytes,
         prior_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
@@ -1699,6 +1710,7 @@ async def deliberate(
                                                    constrain_line_citations=constrain_line_citations,
                                                    constrain_finding_lines=constrain_finding_lines,
                                                    constrain_question_quotes=constrain_question_quotes,
+                                                   verified_reply_max_bytes=verified_reply_max_bytes,
                                                    reserve_output_context=reserve_output_context,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
@@ -2107,6 +2119,8 @@ async def deliberate(
         if seat and seat.openrouter_quote:
             ledger.discard_council_completions(db, budget_id, record["budget_owner"])
 
+    retain_verified_reply = (generation_policy or {}).get("verified_reply_max_bytes", 0) if budget_id and writer else 0
+
     def original_billed_vote(record):
         if not record.get("carried_from"):
             return record
@@ -2158,7 +2172,16 @@ async def deliberate(
                 record = body.get("record", body)
                 seat = voting_seats[record["seat"]] if kind == "seat.returned" else facilitator
                 before_insert = partial(record_managed_return, record=record, seat=seat)
-            if managed and kind == "council.closed":
+            if retain_verified_reply and kind == "seat.returned" and (owner := body["record"].get("budget_owner")):
+                previous_check = before_insert
+
+                def cleanup_verified_reply(db):
+                    if previous_check:
+                        previous_check(db)
+                    ledger.discard_council_completions(db, budget_id, owner)
+
+                before_insert = cleanup_verified_reply
+            if (managed or retain_verified_reply) and kind == "council.closed":
                 before_insert = partial(
                     ledger.discard_council_completions, budget=budget_id, owner=council_owner_prefix(council_id), by_prefix=True,
                 )
@@ -2462,11 +2485,13 @@ async def deliberate(
             admitted = {key: source_packet["entries"][key] for key in source_ids} if source_packet else None
             role = roles.get(seat.name)
             can_assess = bool(answer_request and answer_request["seat"] == seat.name)
+            retain_reply = bool(retain_verified_reply and guard and seat.destination_revision
+                                and not (seat.pool or seat.openrouter_quote or hosted or memory))
             opening = {
                 "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
                 **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
                 **({"voting_order_sequence": voting_order_sequence} if voting_order_sequence is not None else {}),
-                **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote or hosted else {}),
+                **({"budget_owner": guard.owner} if guarded_stream or seat.openrouter_quote or hosted or retain_reply else {}),
                 **({"engine": "darwin", "engine_sha256": contract_digest(seat.engine_descriptor)} if hosted else {}),
                 **({"source_entries": source_ids} if source_packet else {}),
                 **({"memory_selection": pins} if memory else {}),
@@ -2479,6 +2504,14 @@ async def deliberate(
                 started = await publish(f"start:{number}:{seat.name}", "seat.started", opening) if trace or writer else None
                 if started is False:
                     return None
+                if retain_reply and type(started) is int:
+                    from wairu.sessions.council_text_recovery import retain_seat_reply
+
+                    def check_authority(db):
+                        if private_call:
+                            private_call.require_current(db, writer.workspace)
+
+                    retain_seat_reply(guard, writer, started, seat.record(), retain_verified_reply, check=check_authority)
                 seat_system = system + "\n\n" + role["instructions"] if role else system
                 trace_inputs = None
                 if trace and not memory and trace.captures_council_inputs and type(started) is int:
@@ -2542,7 +2575,7 @@ async def deliberate(
                     reply = {**reply, "status": "memory_changed"}
                 elif memory and reply["status"] == "returned" and not guard.admissions:
                     reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
-            if reply["status"] == "accounting_pending":
+            if reply["status"] in {"accounting_pending", "verified_reply_pending"}:
                 return None
             if not recovered and catalog_policy == VLLM_IDENTITY_POLICY:
                 attach_vllm_identity(reply, seat, catalog_identities)

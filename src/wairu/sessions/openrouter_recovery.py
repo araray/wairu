@@ -133,8 +133,10 @@ class RecoveredCouncilReply:
     reply: dict
 
     def for_start(self, opening: dict, revision: int, attempt: int) -> dict:
-        if self.start["body"] != {**opening, "brief_revision": revision, "attempt": attempt}:
-            raise ValueError("The saved OpenRouter completion belongs to a different council brief")
+        start = {key: value for key, value in self.start["body"].items()
+                 if key not in {"private_resumed_from", "private_resumed_parent_at"}}
+        if start != {**opening, "brief_revision": revision, "attempt": attempt}:
+            raise ValueError("The saved completion belongs to a different council brief")
         return self.reply
 
 

@@ -1759,7 +1759,7 @@ async def resume_options(
 
 
 async def _close_council(
-    writer, report, trace_file, *, trace_context=False, trace_http=False, trace_http_bodies=None, managed_budget=None,
+    writer, report, trace_file, *, trace_context=False, trace_http=False, trace_http_bodies=None, completion_budget=None,
     private_call: PrivateCouncilCall | None = None, deliver=True,
 ):
     trace = TraceRecorder(
@@ -1771,14 +1771,14 @@ async def _close_council(
         if trace:
             await asyncio.to_thread(index_council_capture, writer, trace)
         before_insert = None
-        if managed_budget:
+        if completion_budget:
             from wairu.sessions.council_usage import council_owner_prefix
             from wairu.sessions.spending import BudgetLedger
 
             ledger = BudgetLedger(writer.journal, writer.workspace)
 
             def before_insert(db):
-                ledger.discard_council_completions(db, managed_budget, council_owner_prefix(writer.id), by_prefix=True)
+                ledger.discard_council_completions(db, completion_budget, council_owner_prefix(writer.id), by_prefix=True)
         if private_call:
             await private_call.seal(writer, report, before_insert=before_insert, deliver=deliver)
         else:
@@ -1859,6 +1859,9 @@ async def _continue_council(
                 return saved.inspect()
             private_call = await asyncio.to_thread(admit_owner_resume, writer, saved) if private_effect else None
             managed_budget = saved.opened["budget_id"] if saved.managed_openrouter else None
+            completion_budget = managed_budget
+            if (saved.opened.get("generation_policy") or {}).get("verified_reply_max_bytes"):
+                completion_budget = saved.opened.get("budget_id")
             continuing_pause = bool(
                 control and control["action"] == "continue" and saved.pause
                 and saved.pause["seq"] == control["pause_seq"] and not saved.resolved_pause(control)
@@ -1872,6 +1875,16 @@ async def _continue_council(
                 event["kind"] == "owner.decided" and event["body"]["operation"] == intent["operation"]
                 for event in saved.pending_events()
             )
+            if (saved.opened.get("budget_id") and (saved.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
+                    and not review_unknown and continuing_brief
+                    and ((control is None and saved.pause is None) or continuing_pause)):
+                from wairu.sessions.council_text_recovery import recover_seat_replies
+
+                def check_authority(db):
+                    if private_call:
+                        private_call.require_current(db, writer.workspace)
+
+                await asyncio.to_thread(recover_seat_replies, saved, check=check_authority)
             if (managed_budget and not review_unknown and continuing_brief
                     and ((control is None and saved.pause is None) or continuing_pause)):
                 from wairu.sessions.openrouter_recovery import recover_openrouter_council
@@ -1892,7 +1905,7 @@ async def _continue_council(
                         return await _close_council(
                             writer, replay, trace_file,
                             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
-                            managed_budget=managed_budget,
+                            completion_budget=completion_budget,
                             private_call=private_call, deliver=False,
                         )
                     return replay
@@ -1912,7 +1925,7 @@ async def _continue_council(
                 return await _close_council(
                     writer, report, trace_file, trace_context=trace_context,
                     trace_http=trace_http, trace_http_bodies=trace_http_bodies,
-                    managed_budget=managed_budget,
+                    completion_budget=completion_budget,
                     private_call=private_call, deliver=not ending,
                 )
             if control is None and retry_unknown_at is None and continuing_brief and not saved.undispatched_retry:

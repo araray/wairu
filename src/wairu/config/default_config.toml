@@ -478,6 +478,8 @@ constrain_line_citations = true
 constrain_finding_lines = false
 # Let structured consultation findings quote only literal spans of the admitted question.
 constrain_question_quotes = false
+# Recover a verified direct text reply after a local interruption. Zero disables retention.
+verified_reply_max_bytes = 262144
 # With structured quoted ballots and required citations, require the citation array during decoding.
 require_quote_citation_array = true
 # Correct a wrong entry ID when the exact quote uniquely matches another granted passage of the same revision.
