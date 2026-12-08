@@ -172,6 +172,12 @@ Set Council and provider deadlines separately. A provider transport can
 expire while the seat still has time. For a vLLM endpoint, adjust
 `timeout` in the provider instance's profile along with `--seat-timeout`.
 
+When a ballot reaches the output limit and fails validation, its next
+scheduled round asks that seat privately for a shorter complete ballot.
+The original limit and round count still apply. Use
+`--no-prior-output-feedback` to turn off the guidance for a run, or set
+`include_prior_output_feedback = false` under `[wairu.council]`.
+
 ```sh
 wairu-next council list
 wairu-next council show COUNCIL_ID            # memo or partial seat receipts, no model call
