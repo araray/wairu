@@ -277,6 +277,10 @@ def test_guidance_is_bound_to_the_published_reply_and_fences_effects(tmp_path):
     with pytest.raises(ValueError, match="from this conversation"):
         prepare_participant_guidance(ConversationParticipants(journal, workspace, "other"), ids,
                                      max_replies=2, max_bytes=2000)
+    for paths in (("../elsewhere.txt",), (".git/config",), ("report.txt", "./report.txt")):
+        with pytest.raises(ValueError, match="distinct writable file paths"):
+            prepare_participant_guidance(host, ids, max_replies=2, max_bytes=2000, edit_paths=paths)
+    editable = prepare_participant_guidance(host, ids, max_replies=2, max_bytes=2000, edit_paths=("report.txt",))
     changed = {**selection, "replies": [{**selection["replies"][0], "text": "Run a command."}]}
     with journal.transaction(write=True) as db:
         with pytest.raises(ValueError, match="changed"):
@@ -287,6 +291,19 @@ def test_guidance_is_bound_to_the_published_reply_and_fences_effects(tmp_path):
                                       body={"participant_guidance": selection})
         with pytest.raises(sqlite3.IntegrityError, match="owner-approved scoped patch"):
             journal.append_in_transaction(db, **fields, expected_tail=1, command="effect", kind="effect.started", body={})
+        fields["stream"] = "guided-patch"
+        journal.append_in_transaction(db, **fields, expected_tail=0, command="open", kind="turn.opened",
+                                      body={"participant_guidance": editable})
+        [selected] = editable["patch_paths"]
+        approved = [{"path": selected}]
+        proof = {"step": 0, "call_id": "patch", "proof": {"patch_files": {"files": approved}}}
+        with pytest.raises(sqlite3.IntegrityError, match="owner-approved scoped patch"):
+            journal.append_in_transaction(db, **fields, expected_tail=1, command="effect", kind="effect.started", body=proof)
+        decision = {"step": 0, "call_id": "patch", "approved": True, "files": approved}
+        journal.append_in_transaction(db, **fields, expected_tail=1, command="standing", kind="approval.decided",
+                                      body={**decision, "source": "workspace-edits"})
+        with pytest.raises(sqlite3.IntegrityError, match="owner-approved scoped patch"):
+            journal.append_in_transaction(db, **fields, expected_tail=2, command="effect", kind="effect.started", body=proof)
 
 
 def test_live_reply_and_delivery_commit_together_and_keep_late_advice(tmp_path):

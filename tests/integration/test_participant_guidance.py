@@ -341,7 +341,7 @@ def test_avui_recovers_a_reviewed_participant_patch_with_standing_edits_enabled(
                 assert "explicitly selected by the owner" in denied[-1][1]
                 return [("selected", "patch_files", patch(selected))]
             if denied := fixture.native_feedback(messages, "shell"):
-                assert "not allowed" in denied[-1][1]
+                assert "not permitted" in denied[-1][1]
                 return [("other", "patch_files", patch(other))]
             return [("shell", "run_command", {"command": "touch advised-shell"})]
 
