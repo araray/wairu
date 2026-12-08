@@ -326,6 +326,11 @@ def project_coding_timeline(rows, needed=()):
             model_starts.pop(step, None)
             if (body.get("stream_finish_reason") or body.get("buffered_finish_reason")) == "length":
                 entry["outcome"] = "output limit reached"
+            if draft := body.get("checked_draft_summary"):
+                from wairu.sessions.swarm_draft_checks import valid_draft_check_summary
+
+                if valid_draft_check_summary(draft):
+                    entry["checked_draft_summary"] = draft
             calls = body.get("calls")
             if isinstance(calls, list):
                 identifiers = defaultdict(list)

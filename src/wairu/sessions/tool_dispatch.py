@@ -3792,6 +3792,7 @@ class ToolDispatcher:
                                 and not self.supports_native_tool_feedback())
         start = 0
         output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
+        checked_summary_policy = bool(worker_turn and worker_turn.opened.get("checked_draft_summary_retry"))
         report_output_limit = bool(receipts and receipts.reports_output_limit)
         worker_cutoff = bool(worker_turn and worker_turn.worker_reports_output_limit)
         if receipts:
@@ -4016,7 +4017,7 @@ class ToolDispatcher:
         if response_schema:
             round_limit += 1
         redraft_step = redraft_instruction = None
-        if output_redraft or repair_empty:
+        if output_redraft or repair_empty or checked_summary_policy:
             round_limit += 1
             if receipts and (redraft := receipts.final_redraft) and redraft[0] <= start:
                 redraft_step, redraft_instruction = redraft
@@ -4404,7 +4405,7 @@ class ToolDispatcher:
                 worker_cutoff=worker_cutoff,
             )
             checked_summary = cached.get("checked_draft_summary") if cached else None
-            if (not cached and worker_turn and worker_turn.opened.get("checked_draft_summary_retry")
+            if (not cached and checked_summary_policy
                     and not tool_stall and redraft_step is None and redraft is None
                     and _round + 1 < round_limit and output_limited_answer(candidate)):
                 from wairu.sessions.swarm_draft_checks import checked_draft_for_summary, checked_summary_pin
