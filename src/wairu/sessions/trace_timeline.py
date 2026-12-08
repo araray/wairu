@@ -411,6 +411,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 entry["original_attempt_sequence"] = source
                 entry["provider_failure"] = failure
         elif kind == "turn.opened":
+            if type(opening_reads := body.get("required_edit_opening_read_rounds")) is int and opening_reads >= 0:
+                entry["required_edit_opening_read_rounds"] = opening_reads
             if type(read_rounds := body.get("edit_focus_read_rounds")) is int and read_rounds >= 0:
                 entry["edit_focus_read_rounds"] = read_rounds
             if type(reasoning := body.get("reasoning_tokens")) is int and 0 < reasoning:
@@ -1000,6 +1002,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Required reads · {evidence['covered']}/{evidence['total']} ranges verified")
     if "edit_focus_read_rounds" in entry:
         lines.append(f"  Focused edit · {entry['edit_focus_read_rounds']} opening read rounds")
+    if "required_edit_opening_read_rounds" in entry:
+        lines.append(f"  Focused writer opening · {entry['required_edit_opening_read_rounds']} numbered read rounds")
     if limit := entry.get("tool_round_limit_reached"):
         lines.append(f"  Reached the {limit}-round tool limit.")
     if rejected and (issue := rejected.get("issue")):

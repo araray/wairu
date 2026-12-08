@@ -649,6 +649,9 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 draft_check=admitted_draft_check(opened, ordinal),
                 continued_draft_check=str(ordinal) in opened.get("continued_draft_checks", {}),
                 engine=engine,
+                required_edit_retry_turns=(
+                    opened.get("required_edit_retry_turns", 0) if member.get("required_edit") else 0
+                ),
                 required_edit_focus_read_rounds=(
                     opened.get("required_edit_focus_read_rounds") if member.get("required_edit") else None
                 ),

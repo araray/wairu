@@ -418,8 +418,18 @@ class RecordedWorkerTurn(CodingReceipts):
                 if (allowance is None or type(rounds) is not int or rounds != min(allowance, body["rounds"] - 1)
                         or self.iteration < 1 or self.worker.engine is not None or self.worker.checkout is None):
                     raise ValueError("The focused edit turn differs from its admitted read allowance")
+            if "required_edit_opening_read_rounds" in body:
+                opening_reads = body["required_edit_opening_read_rounds"]
+                if (
+                    type(opening_reads) is not int or not 0 <= opening_reads < body["rounds"]
+                    or self.iteration != 0 or self.worker.engine is not None or self.worker.checkout is None
+                    or "checkpoint" in self.worker.checkout.binding or not self.worker.required_edit_retry_turns
+                    or "edit_focus_read_rounds" in body
+                ):
+                    raise ValueError("The focused opening requires a fresh Lite writer with a required edit")
             if "focused_anchor_read_retry" in body and (
-                body["focused_anchor_read_retry"] is not True or not body.get("edit_focus_read_rounds")
+                body["focused_anchor_read_retry"] is not True
+                or not body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds"))
             ):
                 raise ValueError("A focused anchor read requires an admitted Lite read allowance")
             if "focus_failed_draft" in body and (
@@ -674,11 +684,16 @@ class RecordedWorkerTurn(CodingReceipts):
             return issue
         return None
 
+    @property
+    def focused_edit_read_rounds(self) -> int | None:
+        return self.opened.get("edit_focus_read_rounds", self.opened.get("required_edit_opening_read_rounds"))
+
     def may_offer_focused_anchor_read(self, step: int) -> bool:
         """Reserve the next ordinary slot for a reread, leaving one for the edit."""
+        focus_reads = self.focused_edit_read_rounds
         return bool(
-            self.opened.get("focused_anchor_read_retry")
-            and self.opened["edit_focus_read_rounds"] <= step + 1 < self.ordinary_tool_round_limit - 1
+            self.opened.get("focused_anchor_read_retry") and focus_reads is not None
+            and focus_reads <= step + 1 < self.ordinary_tool_round_limit - 1
             and not any(saved["step"] < step and saved["result"].get("error_code") == FOCUSED_ANCHOR_READ
                         for saved in self.results.values())
         )
@@ -706,7 +721,8 @@ class RecordedWorkerTurn(CodingReceipts):
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False,
-                   retry_argument_at_boundary=False, focused_anchor_read_retry=True) -> None:
+                   retry_argument_at_boundary=False, focused_anchor_read_retry=True,
+                   required_edit_opening_read_rounds=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
@@ -770,7 +786,11 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
-            **({"focused_anchor_read_retry": True} if focused_anchor_read_retry and edit_focus_read_rounds else {}),
+            **({"required_edit_opening_read_rounds": required_edit_opening_read_rounds}
+               if required_edit_opening_read_rounds is not None else {}),
+            **({"focused_anchor_read_retry": True} if (
+                focused_anchor_read_retry and (edit_focus_read_rounds or required_edit_opening_read_rounds)
+            ) else {}),
             **({"focus_failed_draft": True} if (
                 self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None
                 and self.worker.required_edit_focus_read_rounds is not None

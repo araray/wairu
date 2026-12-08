@@ -48,6 +48,8 @@ async def add(self, kind, key, **body):
     if (os.getenv("CUT_ANCHOR_READ") and kind == "tool.result"
         and body["result"].get("error_code") == "focused_anchor_read"):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if os.getenv("CUT_FOCUSED_OPENING") and kind == "turn.opened" and "required_edit_opening_read_rounds" in body:
+        os.killpg(os.getpid(), signal.SIGKILL)
 
 RecordedWorkerTurn.add = add
 
@@ -626,6 +628,81 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                 )
                 assert not expired and code == 2 and b"different --draft-check" in err, err.decode()
                 assert len(script.requests) == requests
+
+
+@pytest.mark.parametrize("opening_reads", [0, 1], ids=["edit-only", "restart-read"])
+def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
+    from benchmarks import replacement as fixture
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "note.txt").write_text("Existing evidence.\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    checkout = tmp_path / "writer"
+
+    class Writer:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            names = {row["function"]["name"] for row in body.get("tools", [])}
+            assert "patch_file" in names and names <= {"read_file_lines", "patch_file", "edit_file", "patch_files"}
+            if step == 0:
+                assert "Start with the scoped file tools" in messages[-1]["content"]
+            assert ("read_file_lines" in names) == (step < opening_reads)
+            if step < opening_reads:
+                return "numbered", "read_file_lines", {"path": "note.txt", "limit": 1}
+            if step == opening_reads:
+                if opening_reads:
+                    _, reply = fixture.native_feedback(messages, "numbered")
+                    assert json.loads(reply[1])["lines"] == ["1|Existing evidence."]
+                return "create", "patch_file", {"path": "output.txt", "old_string": "", "new_string": "Done.\n",
+                                                "expected_revision": "absent"}
+            assert step == opening_reads + 1 and fixture.native_feedback(messages, "create")
+            return "Created output.txt. GOAL_COMPLETE"
+
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    with fixture.serve(script := Writer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + f"required_edit_opening_read_rounds={opening_reads}\n")
+
+        def cli(*args, cut=False):
+            code, expired, output, error = fixture.invoke(
+                host, [*flags[:2], *args], {**env, **({"CUT_FOCUSED_OPENING": "1"} if cut else {})}, origin, 50,
+            )
+            assert not expired and not script.failures, (error.decode(), script.failures, output.decode())
+            return code, json.loads(output) if output else None, error.decode()
+
+        code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "output.txt")
+        assert code == 0, error
+        code, report, error = cli("swarm", "run", "--task", "Create output.txt containing Done.",
+                                  "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                                  "--require-edit", "1", cut=bool(opening_reads))
+        if opening_reads:
+            assert code == -signal.SIGKILL and not script.requests
+            profile.write_text(profile.read_text().replace("required_edit_opening_read_rounds=1",
+                                                           "required_edit_opening_read_rounds=false"))
+            _, [batch], _ = cli("swarm", "list")
+            _, recovery, _ = cli("swarm", "recovery", batch["id"])
+            assert recovery["workers"][0]["retry_unknown"] is False
+            code, report, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        assert code == 0, error
+        [member] = report["members"]
+        assert member["state"] == "completed" and member["result"]["iterations"] == 1
+        assert len(script.requests) == opening_reads + 2
+        assert (checkout / "output.txt").read_text() == "Done.\n"
+        assert not (origin / "output.txt").exists()
+        _, timeline, _ = cli("swarm", "timeline", report["batch_id"])
+        [opened] = [event for event in timeline["worker_events"] if event["kind"] == "turn.opened"]
+        assert opened["required_edit_opening_read_rounds"] == opening_reads
 
 
 @pytest.mark.parametrize("case", ["restart", "patch", "different-path", "disabled"])

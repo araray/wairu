@@ -1080,6 +1080,21 @@ class SubagentRunner:
                     prompt = await asyncio.to_thread(base_check_prompt, receipts, prompt, historical=historical)
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
+            opening_reads = None
+            if exists:
+                opening_reads = receipts.opened.get("required_edit_opening_read_rounds")
+            elif (iteration == 0 and self._recorded_worker.engine is None and self._checkout
+                  and "checkpoint" not in self._checkout.binding and self._recorded_worker.required_edit_retry_turns):
+                configured = (protocol or {}).get("required_edit_opening_read_rounds", False)
+                if configured is not False:
+                    if type(configured) is not int or configured < 0:
+                        raise ValueError("wairu.protocol.required_edit_opening_read_rounds must be a nonnegative integer or false")
+                    opening_reads = min(configured, self._max_tool_rounds - 1)
+            if opening_reads is not None:
+                prompt += (
+                    "\n\nStart with the scoped file tools and make the requested edit in this turn. "
+                    + _focused_edit_guidance(opening_reads)
+                )
             if exists:
                 if (receipts.opened["prompt"], receipts.opened["system_prompt"], receipts.opened["rounds"]) != (
                     prompt, system, self._max_tool_rounds,
@@ -1143,6 +1158,7 @@ class SubagentRunner:
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
+                    required_edit_opening_read_rounds=opening_reads,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),

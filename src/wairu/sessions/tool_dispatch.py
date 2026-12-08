@@ -3694,7 +3694,7 @@ class ToolDispatcher:
 
             tool_entries = [(td, source) for td, source in tool_entries if participant_reader(td, source)]
             plan_tool = None
-        focus_reads = worker_turn.opened.get("edit_focus_read_rounds") if worker_turn else None
+        focus_reads = worker_turn.focused_edit_read_rounds if worker_turn else None
         if focus_reads is not None:
             from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
