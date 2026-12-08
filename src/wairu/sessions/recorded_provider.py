@@ -528,7 +528,7 @@ class _CheckpointKey:
 
 
 class _OpenCheckpointBatch:
-    """One best-effort queue of live projections for a recorded Swarm."""
+    """One best-effort queue of live projections for a recorded coordinator."""
 
     def __init__(self, journal: SessionJournal, limit: int):
         self.journal = journal
@@ -613,8 +613,10 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     activity = previous = None
     batch = _checkpoint_batch.get()
     key = None
-    if (batch is not None and batch.journal is writer.journal and batch.loop is loop
-            and writer.category != "workflow" and start_kind == "attempt.started"):
+    can_batch = (start_kind == "attempt.started" and writer.category != "workflow") or (
+        writer.category == "council" and start_kind in {"seat.started", "seat.phase_started", "facilitator.started"}
+    )
+    if can_batch and batch is not None and batch.journal is writer.journal and batch.loop is loop:
         key = _CheckpointKey(writer.workspace, writer.id, sequence, writer.category, start_kind)
     if start_kind == "attempt.started" and (factory := _activity.get()) is not None:
         previous = await asyncio.to_thread(_previous_prepared_request, writer, sequence)

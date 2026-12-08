@@ -328,7 +328,13 @@ async def test_grouped_open_checkpoints_keep_newest_evidence_and_preserve_final_
         assert provider_outcomes_in(db, second.id, attempt_sequence=two, step=0)["routes"][0]["model"] == "final"
 
 
-def test_process_exit_preserves_final_provider_checkpoint_with_open_group_pending(tmp_path):
+@pytest.mark.parametrize(("category", "start_kind"), [
+    ("coding", "attempt.started"),
+    ("council", "seat.started"),
+    ("council", "seat.phase_started"),
+    ("council", "facilitator.started"),
+])
+def test_process_exit_preserves_final_provider_checkpoint_with_open_group_pending(tmp_path, category, start_kind):
     first_id, second_id = "a" * 32, "b" * 32
     child = """
 import asyncio
@@ -352,9 +358,10 @@ def observe(observer, finish=False):
 
 async def main():
     journal = SessionJournal(Path(sys.argv[1]))
-    first, second = [JournalWriter(journal, "repo", "parent", "coding", key) for key in sys.argv[2:4]]
+    category, start_kind = sys.argv[4:6]
+    first, second = [JournalWriter(journal, "repo", "parent", category, key) for key in sys.argv[2:4]]
     for writer in (first, second):
-        await writer.record("start", "attempt.started", {"step": 0})
+        await writer.record("start", start_kind, {"step": 0, "round": 1, "for_round": 1})
     run_write = journal.run_write
 
     async def hold_open_group(operation, *args, **kwargs):
@@ -364,9 +371,9 @@ async def main():
 
     journal.run_write = hold_open_group
     async with journal.retain_wal(), batch_provider_checkpoints(journal, 4):
-        async with record_provider_outcomes(first, 0, 1) as live:
+        async with record_provider_outcomes(first, 0, 1, start_kind=start_kind) as live:
             observe(live)
-            async with record_provider_outcomes(second, 0, 1) as complete:
+            async with record_provider_outcomes(second, 0, 1, start_kind=start_kind) as complete:
                 observe(complete, finish=True)
             assert [key.stream for key in _checkpoint_batch.get().pending] == [first.id]
             os._exit(71)
@@ -375,7 +382,7 @@ async def main():
 asyncio.run(main())
 """
     run = subprocess.run(
-        [sys.executable, "-B", "-c", child, str(tmp_path), first_id, second_id],
+        [sys.executable, "-B", "-c", child, str(tmp_path), first_id, second_id, category, start_kind],
         timeout=20, capture_output=True,
     )
     assert run.returncode == 71, run.stderr

@@ -66,6 +66,7 @@ async def prepare_print_council(
                     preset=snapshot, expected_roster=grant.roster_sha256, role_selectors=preset.roles,
                     guarded_stream=guarded, order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum,
                     private_call=PrivateCouncilCall(effect, authorize), consultation=consultation, source_packet=packet,
+                    provider_checkpoint_batch_size=settings.get("provider_checkpoint_batch_size"),
                     journal_lifetime=resources,
                     **generation,
                 )

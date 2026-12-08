@@ -1531,6 +1531,7 @@ async def consult_options(
         evidence_requests=evidence_requests, decision_method=decision_method,
         require_citations=require_citations,
         max_parallel=max_parallel,
+        provider_checkpoint_batch_size=(council_config or {}).get("provider_checkpoint_batch_size"),
         consultation=consultation,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
         **({"private_call": private_call} if private_call else {}),

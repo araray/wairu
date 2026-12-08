@@ -203,6 +203,10 @@ class CouncilReview:
             raise ValueError("This council was not opened for owner review")
         if "pause_between_rounds" in self.opened and type(self.opened["pause_between_rounds"]) is not bool:
             raise ValueError("Invalid recorded council round policy")
+        if "provider_checkpoint_batch_size" in self.opened:
+            size = self.opened["provider_checkpoint_batch_size"]
+            if type(size) is not int or size < 1:
+                raise ValueError("Invalid recorded council provider checkpoint batch size")
         if "max_parallel" in self.opened:
             from wairu.sessions.council import council_parallelism
 

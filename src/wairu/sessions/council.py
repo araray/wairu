@@ -89,7 +89,9 @@ from wairu.sessions.council_usage import CouncilUsageObservation, council_budget
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.participant_engine import participant_engine
 from wairu.sessions.provider_failure import provider_failure_metadata
-from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
+from wairu.sessions.recorded_provider import (
+    DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE, batch_provider_checkpoints, observe_provider_options, record_provider_outcomes,
+)
 from wairu.sessions.spending import (
     BudgetGuard, BudgetLedger, council_budget_output_limit, openrouter_accounting_scope, require_guarded_chat,
 )
@@ -1652,6 +1654,7 @@ async def deliberate(
     correct_citation_entries: bool | None = None,
     stop_on_transport_failure: bool | None = None,
     max_parallel: int | None = None,
+    provider_checkpoint_batch_size: int | None = None,
     private_call=None,
     consultation: dict | None = None,
     capacity_owner: JournalWriter | None = None,
@@ -1690,6 +1693,12 @@ async def deliberate(
     max_parallel = council_parallelism(
         previous.opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL) if previous else max_parallel,
     )
+    if previous:
+        provider_checkpoint_batch_size = previous.opened.get("provider_checkpoint_batch_size")
+    if provider_checkpoint_batch_size is None:
+        provider_checkpoint_batch_size = DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE
+    if type(provider_checkpoint_batch_size) is not int or provider_checkpoint_batch_size < 1:
+        raise ValueError("Council provider_checkpoint_batch_size must be a positive integer")
     if previous:
         quorum = previous.opened.get("quorum")
         require_citations = previous.require_citations
@@ -2453,6 +2462,7 @@ async def deliberate(
                     "voter_roles_sha256": contract_digest(roles)} if roles else {}),
                 **({"roster_preview": preview} if preview is not None else {}),
                 **({"max_parallel": max_parallel} if max_parallel != LEGACY_COUNCIL_PARALLEL else {}),
+                **({"provider_checkpoint_batch_size": provider_checkpoint_batch_size} if writer else {}),
                 **({"generation_policy": generation_policy, "generation_output_limit": output_limit}
                    if generation_policy else {}),
                 **({"council_output_token_limit": scoped_budget_limit} if scoped_budget_limit is not None else {}),
@@ -2478,6 +2488,9 @@ async def deliberate(
         )
     if writer and journal_lifetime is not None:
         await journal_lifetime.enter_async_context(writer.journal.retain_wal())
+        await journal_lifetime.enter_async_context(
+            batch_provider_checkpoints(writer.journal, provider_checkpoint_batch_size)
+        )
     if trace and writer and not workflow_effect:
         await asyncio.to_thread(index_council_capture, writer, trace)
     history = []
