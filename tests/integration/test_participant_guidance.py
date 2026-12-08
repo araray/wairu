@@ -548,6 +548,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     aliases = ["reader", "verifier"] if panel else ["reader"]
     tool = "discuss_participants" if panel else "ask_participant"
     arguments = {"aliases": aliases, "question": question, "rounds": 2} if panel else {"alias": "reader", "question": question}
+    barriers = {number: threading.Barrier(2) for number in (1, 2)} if panel and saved_reply else {}
 
     class Model:
         def __init__(self):
@@ -565,7 +566,14 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                     assert release.wait(timeout=15)
                 if topic["round"] == 2:
                     assert [reply["alias"] for reply in topic["previous_round"]] == aliases
-                return f"{topic['speaker']} round {topic['round']}: {advice}"
+                response = f"{topic['speaker']} round {topic['round']}: {advice}"
+                if barrier := barriers.get(topic["round"]):
+                    def finish_round():
+                        barrier.wait(timeout=10)
+                        return response
+
+                    return finish_round
+                return response
             if messages[-1]["content"] == question:
                 assert parent_task not in json.dumps(messages) and not body.get("tools")
                 if not saved_reply:
@@ -618,7 +626,8 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
         }))
         config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
                           f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
-                          "\n[wairu.coordination.participants]\nguidance_max_consults=1\ndiscussion_max_parallel=1\n")
+                          "\n[wairu.coordination.participants]\nguidance_max_consults=1\n"
+                          f"discussion_max_parallel={2 if barriers else 1}\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         host = ConversationParticipants(journal, str(workspace), "owner")
         budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)

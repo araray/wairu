@@ -7,6 +7,7 @@ import pytest
 
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import SessionJournal, contract_digest
+from wairu.sessions.participant_consult import participant_consult_proof, prepare_consult_scope
 from wairu.sessions.participant_discussion import (
     discussion_lease,
     discussion_status,
@@ -29,6 +30,35 @@ from wairu.sessions.participant_memory import (
     propose_participant_lesson,
 )
 from wairu.sessions.participants import ConversationParticipants
+
+
+def test_assistant_discussion_cannot_expand_its_roster_or_rounds(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    host = ConversationParticipants(journal, str(tmp_path), "owner")
+    limits = {"max_members": 3, "ttl_seconds": 60, "calls": 3, "question_chars": 100, "response_chars": 1_000,
+              "discussion_max_rounds": 2, "discussion_max_parallel": 2, "discussion_timeout_seconds": 30,
+              "guidance_max_bytes": 2_000, "guidance_max_consults": 1}
+    members = {alias: host.invite(alias, {"revision": 1}, Seat.from_spec(f"{alias}=fixture:model"),
+                                 "budget", "Advice.", limits) for alias in ("reader", "reviewer", "observer")}
+    selection = live_participant_guidance(max_replies=2, max_bytes=2_000)
+    selection["consult"] = prepare_consult_scope(host, ["reader", "reviewer"], limits)
+    turn = SimpleNamespace(id="guidance", opened={"participant_guidance": selection})
+    arguments = {"aliases": ["reviewer", "reader"], "rounds": 2, "question": "What should we test?"}
+    call = {"id": "call", "name": "discuss_participants", "arguments": arguments}
+    proof = participant_consult_proof(turn, 0, call)
+    assert [slot["alias"] for slot in proof["discussion"]["roster"]] == arguments["aliases"]
+    for change in ({"rounds": 3}, {"aliases": ["reader", "reader"]}, {"aliases": ["reviewer", "observer"]}):
+        with pytest.raises(ValueError, match="admitted participants"):
+            participant_consult_proof(turn, 0, {**call, "arguments": {**arguments, **change}})
+
+    effect = {"step": 0, "call_id": "call", "proof": {"participant_consult": proof}}
+    proof["discussion"]["roster"][1] = {key: members["observer"][key] for key in ("alias", "membership_id")}
+    fields = {"stream": turn.id, "workspace": host.workspace, "category": "coding", "parent": host.conversation}
+    with journal.transaction(write=True) as db:
+        bind_participant_guidance(db, journal, host.workspace, host.conversation, selection)
+        journal.append_in_transaction(db, **fields, expected_tail=0, command="open", kind="turn.opened", body=turn.opened)
+        with pytest.raises(sqlite3.IntegrityError):
+            journal.append_in_transaction(db, **fields, expected_tail=1, command="effect", kind="effect.started", body=effect)
 
 
 def test_discussion_uses_the_same_bounded_prior_round_and_fences_a_stopped_speaker(tmp_path):
