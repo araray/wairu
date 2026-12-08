@@ -3266,8 +3266,11 @@ class WairuAvui:
             worktree_evidence = None
             if draft_args is not None:
                 from wairu.repl.council_draft import parse_council_draft
+                from wairu.sessions.council_decision import validate_council_rounds
 
                 initial = await asyncio.to_thread(parse_council_draft, draft_args)
+                if initial.max_rounds is not None:
+                    validate_council_rounds(initial.max_rounds, section)
                 if initial.worktree is not None:
                     from wairu.repl.council_draft import load_worktree_council
                     from wairu.sessions.worktree_advice import WORKTREE_REVIEW_QUESTION, worktree_council_arguments
@@ -3277,8 +3280,9 @@ class WairuAvui:
                         return
                     if worktree_evidence.get("reviewer_profile_sha256"):
                         if (initial.preset or initial.roster_from or initial.budget or initial.cite or initial.require_citations
+                                or initial.max_rounds is not None or initial.review_between_rounds
                                 or initial.question != WORKTREE_REVIEW_QUESTION):
-                            raise ValueError("The worktree's pinned profile supplies the reviewers, brief, sources and budget.")
+                            raise ValueError("The worktree's pinned profile supplies the reviewers, rounds, brief, sources and budget.")
                         if from_worktree is not None:
                             self._close_turn_diff(from_worktree)
                         command = ["/council", "run", "--preview-roster", *worktree_council_arguments(worktree_evidence)]
@@ -3353,6 +3357,9 @@ class WairuAvui:
                 picker.budget = initial.budget
                 picker.cite = initial.cite
                 picker.require_citations = initial.require_citations
+                if initial.max_rounds is not None:
+                    picker.set_rounds(initial.max_rounds)
+                picker.pause_rounds = initial.review_between_rounds
                 if initial.preset is not None:
                     picker.use_preset(initial.preset)
                     preview_draft = bool(saved_findings or worktree_evidence or initial.cite) and len(initial.options) >= 2

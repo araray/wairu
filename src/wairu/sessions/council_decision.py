@@ -14,6 +14,19 @@ _LEGACY_DIVERSITY_MINIMUM = 2
 DIVERSITY_MINIMA = ("minimum_serving_routes", "minimum_model_identities")
 
 
+def council_round_ceiling(settings: dict | None = None) -> int:
+    ceiling = (settings or {}).get("max_rounds", MAX_COUNCIL_ROUNDS)
+    if type(ceiling) is not int or not 1 <= ceiling <= MAX_COUNCIL_ROUNDS:
+        raise ValueError(f"[wairu.council] max_rounds must be between 1 and {MAX_COUNCIL_ROUNDS}")
+    return ceiling
+
+
+def validate_council_rounds(rounds: int, settings: dict | None = None) -> None:
+    ceiling = council_round_ceiling(settings)
+    if type(rounds) is not int or not 1 <= rounds <= ceiling:
+        raise ValueError(f"This profile allows up to {ceiling} council rounds")
+
+
 def configured_quorum_diversity(settings: dict) -> dict[str, int]:
     result = {}
     for key in DIVERSITY_MINIMA:

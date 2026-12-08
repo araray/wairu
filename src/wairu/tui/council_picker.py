@@ -49,8 +49,8 @@ from wairu.sessions.council import (
 )
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_decision import (
-    DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, METHODS, configured_quorum_diversity, council_quorum, format_quorum,
-    method_rounds, quorum_diversity, validate_method_inputs,
+    DIVERSITY_MINIMA, METHODS, configured_quorum_diversity, council_quorum, council_round_ceiling, format_quorum,
+    method_rounds, quorum_diversity, validate_council_rounds, validate_method_inputs,
 )
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, persona_voter_catalog, role_catalog, voter_system
@@ -278,7 +278,8 @@ class CouncilPicker:
         self.roles = dict(roster.roles)
         self.rounds, self.method = roster.rounds, roster.method
         self.order, self.knowledge = roster.order, roster.knowledge
-        self.pause_rounds, self.guarded_stream = roster.pause_rounds, roster.guarded_stream
+        self.pause_rounds = self.pause_rounds or roster.pause_rounds
+        self.guarded_stream = roster.guarded_stream
         self.require_citations = self.require_citations or roster.require_citations
         quorum = roster.quorum or {}
         self.minimum_votes = quorum.get("minimum_votes")
@@ -421,10 +422,10 @@ class CouncilPicker:
         self.custom()
 
     def choose_rounds(self):
-        ceiling = self.section.get("max_rounds", MAX_COUNCIL_ROUNDS)
-        if type(ceiling) is not int or not 1 <= ceiling <= MAX_COUNCIL_ROUNDS:
-            self.menu("Number of rounds", [("Back", self.custom)],
-                      details=f"Set council max_rounds between 1 and {MAX_COUNCIL_ROUNDS} in the profile.")
+        try:
+            ceiling = council_round_ceiling(self.section)
+        except ValueError as exc:
+            self.menu("Number of rounds", [("Back", self.custom)], details=str(exc))
             return
         self.menu(
             "Number of rounds",
@@ -435,6 +436,7 @@ class CouncilPicker:
     def set_rounds(self, n):
         self.rounds = n
         if n == 1:
+            self.pause_rounds = False
             self.moderator = None
             self.saved_seat_routes.pop(None, None)
             if self.order == "facilitator":
@@ -1208,8 +1210,11 @@ class CouncilPicker:
             if not self.selected:
                 for name, role_id in selectors.items():
                     args.extend(("--seat-role", f"{name}={role_id}"))
-            pause_rounds = method is None and rounds > 1 and self.pause_rounds
+            validate_council_rounds(rounds, self.section)
+            pause_rounds = method is None and self.pause_rounds
             if pause_rounds:
+                if rounds < 2:
+                    raise ValueError("Review between rounds requires at least two rounds")
                 args.append("--review-between-rounds")
             packet = swarm = blind = None
             checked = []

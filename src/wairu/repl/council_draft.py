@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wairu.plugins.workspace import open_canonical_directory
+from wairu.sessions.council_decision import validate_council_rounds
 from wairu.sessions.worktree_advice import WORKTREE_REVIEW_OPTIONS, WORKTREE_REVIEW_QUESTION
 from wairu.workspace_instructions import read_regular_prefix
 
 _MAX_BRIEF_BYTES = 24 * 1024
 _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] '
-          '[--preset NAME | --roster-from ID|latest] '
+          '[--preset NAME | --roster-from ID|latest | --max-rounds N] [--review-between-rounds] '
           '[--cite SEAT=PATH:FIRST-LAST ...] [--require-citations] '
           '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION[#RECEIPT] ...] '
           '[--budget ID]. To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
@@ -24,6 +25,8 @@ DRAFT_OPTIONS = {
     "--option": (1, True, "Add one alternative"),
     "--preset": (1, False, "Choose a saved council roster"),
     "--roster-from": (1, False, "Reuse the roster of a closed council"),
+    "--max-rounds": (1, False, "Set the round limit of a custom roster"),
+    "--review-between-rounds": (0, False, "Pause for the owner after each nonfinal round"),
     "--swarm-evidence": (1, False, "Select completed findings from a saved swarm"),
     "--member": (1, True, "Choose a worker or a saved generation in the selected swarm"),
     "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION[#RECEIPT]"),
@@ -53,6 +56,8 @@ class CouncilDraft:
     verifications: tuple[int, ...] = ()
     cite: tuple[str, ...] = ()
     require_citations: bool = False
+    max_rounds: int | None = None
+    review_between_rounds: bool = False
 
 
 def swarm_council_draft(refs):
@@ -69,6 +74,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
     batch, members, findings = None, (), ()
     worktree, base, head, verifications = None, None, None, ()
     cite, require_citations = (), False
+    max_rounds, review_between_rounds = None, False
     pending_question = False
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -76,7 +82,8 @@ def parse_council_draft(text: str) -> CouncilDraft:
             if arity == 0:
                 parser.add_argument(flag, action="store_true")
             else:
-                parser.add_argument(flag, action="append" if repeat else "store")
+                parser.add_argument(flag, action="append" if repeat else "store",
+                                    type=int if flag == "--max-rounds" else str)
         try:
             args, rest = parser.parse_known_args(shlex.split(text))
         except (argparse.ArgumentError, ValueError) as exc:
@@ -89,6 +96,11 @@ def parse_council_draft(text: str) -> CouncilDraft:
             raise ValueError(_USAGE)
         if args.preset is not None and args.roster_from is not None:
             raise ValueError("Choose either --preset or --roster-from for this council.")
+        max_rounds, review_between_rounds = args.max_rounds, args.review_between_rounds
+        if max_rounds is not None:
+            validate_council_rounds(max_rounds)
+            if args.preset is not None or args.roster_from is not None:
+                raise ValueError("A selected preset or recorded roster supplies its own round limit.")
         batch, members, findings = args.swarm_evidence, tuple(args.member or ()), tuple(args.finding or ())
         if members and (batch is None or findings):
             raise ValueError("Use --member with --swarm-evidence and select --finding separately.")
@@ -132,8 +144,12 @@ def parse_council_draft(text: str) -> CouncilDraft:
         raise ValueError("Council questions and options must contain plain text.")
     if len(question.encode("utf-8")) > _MAX_BRIEF_BYTES:
         raise ValueError("A council brief can be at most 24 KiB.")
-    return CouncilDraft(question, options, preset, budget, roster_from, batch, members, findings,
-                        worktree, base, head, verifications, cite, require_citations)
+    return CouncilDraft(
+        question, options, preset=preset, budget=budget, roster_from=roster_from,
+        swarm_evidence=batch, members=members, findings=findings, worktree=worktree, base=base, head=head,
+        verifications=verifications, cite=cite, require_citations=require_citations,
+        max_rounds=max_rounds, review_between_rounds=review_between_rounds,
+    )
 
 
 def load_worktree_council(draft):

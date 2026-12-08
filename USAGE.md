@@ -6232,8 +6232,16 @@ with `/model save NAME` for a voter or facilitator. The saved provider binding
 is checked when you select it and again when you preview the roster.
 Custom seats also work when the chat's default provider could not start.
 Selecting a seat leaves the chat route in place. A custom roster needs at least
-two distinct seat names. For a second or third round, you can also select a facilitator
-and pause after each nonfinal round for an owner decision.
+two distinct seat names. For a council with two or more rounds, you can
+select a facilitator and pause after each nonfinal round for an owner decision.
+
+To open the custom roster with a round limit and owner pauses already set, use
+`/council ask --question "Which rollout?" --option Stage --option Switch --max-rounds 10 --review-between-rounds`.
+Add `--finding BATCH:MEMBER@GENERATION#RECEIPT` to carry an exact Swarm result.
+The roster still needs preview and confirmation. The profile's
+`[wairu.council] max_rounds` setting limits the number of rounds and defaults
+to 50. A preset or reused roster supplies its own round limit and must fit
+within the active profile's ceiling.
 
 On the command line, use a seat such as
 `--seat 'reviewer=deepseek:deepseek-v4-pro?effort=max'`, or a facilitator such as

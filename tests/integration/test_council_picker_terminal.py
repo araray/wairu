@@ -797,6 +797,96 @@ def test_avui_asks_a_saved_council_using_a_frozen_file_brief(tmp_path, council_h
     assert memo["preset"]["name"] == "pair" and memo["votes"] == {"A": 1, "B": 1}
 
 
+def test_avui_stages_a_fifty_round_council_from_a_saved_swarm_receipt(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.journal import SessionJournal
+
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    batch = "b" * 32
+    scope = {"stream": batch, "workspace": str(tmp_path), "parent": "fixture", "category": "swarm"}
+    summary = "Keep the previous implementation until the migration check passes."
+    for sequence, (kind, body) in enumerate((
+        ("batch.opened", {"version": 1, "session_id": "fixture", "description": "Files to inspect",
+                          "items": ["Private worker assignment"]}),
+        ("member.started", {"ordinal": 1}),
+        ("member.result", {"ordinal": 1, "result": {"ok": True, "summary": summary}}),
+        ("batch.closed", {"state": "completed"}),
+    )):
+        journal.append(**scope, expected_tail=sequence, command=str(sequence), kind=kind, body=body)
+
+    command = (f"/council ask --question 'Which rollout?' --option A --option B --finding {batch}:1@1#3 "
+               "--max-rounds 50 --review-between-rounds")
+    down, enter = b"\x1b[B", b"\r"
+
+    def vote():
+        assert not council_http.calls
+        assert council_http.cli("council", "list") == []
+        return down + enter
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", command.encode() + enter),
+            ((b"Council seats", b"Rounds \xc2\xb7 50"), enter),
+            (b"aa-kimi", enter),
+            (b"model on", enter),
+            (b"Name the seat", b"reader\r"),
+            (b"Add voting seat", down + enter),
+            (b"ab-deep", down + enter),
+            (b"model on", enter),
+            (b"Name the seat", b"critic\r"),
+            (b"Use this roster", down * 3 + enter),
+            ((b"Council brief", b"pause for owner"), down * 6 + enter),
+            ((b"Start recorded vote", b"50 round(s)"), vote),
+            (b"Awaiting owner after round 1", b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(45, 132), line_input=False,
+    )
+    [row] = council_http.cli("council", "list")
+    events = journal.replay(str(tmp_path), "council", row["id"])
+    opening = events[0]["body"]
+    assert opening["round_limit"] == 50 and opening["pause_between_rounds"] is True
+    [finding] = opening["blind_swarm"]["members"]
+    assert (finding["generation"], finding["result_sequence"]) == (1, 3)
+    assert [event["body"]["round"] for event in events if event["kind"] == "round.sealed"] == [1]
+    assert len(council_http.calls) == 2
+    for _, wire in council_http.calls:
+        content = wire["messages"][-1]["content"]
+        assert "Private worker assignment" not in content and batch not in content
+        assert [finding["summary"] for finding in json.loads(content)["review_evidence"]["findings"]] == [summary]
+
+
+def test_avui_applies_the_profile_round_ceiling_before_preview(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write('\n[wairu.council]\nmax_rounds=2\n'
+                      '[wairu.council.presets.prior]\nrevision=1\nmax_rounds=3\n'
+                      'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n')
+    down, enter = b"\x1b[B", b"\r"
+    prefix = b"/council ask --question Q --option A --option B "
+    error = b"This profile allows up to 2 council rounds"
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", prefix + b"--max-rounds 3\r"),
+            (error, prefix + b"--preset prior\r"),
+            ((b"Council brief", b"Preview council"), down * 6 + enter),
+            (error, b"\x1b"),
+            (b"Enter sends", b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    assert not council_http.calls
+    assert council_http.cli("council", "list") == []
+
+
 def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_path, council_http):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

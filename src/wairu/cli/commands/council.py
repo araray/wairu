@@ -41,7 +41,7 @@ from wairu.sessions.council_decision import (
     TRANSPORT_FAILURE_STOP,
     TRANSPORT_FAILURE_STOP_TEXT,
     DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, configured_quorum_diversity, council_quorum, format_quorum, method_rounds,
-    quorum_diversity, terminal_seal, validate_method_inputs,
+    quorum_diversity, terminal_seal, validate_council_rounds, validate_method_inputs,
 )
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_findings import checked_finding_grants, checked_quotation_rows, has_checked_grants
@@ -1291,11 +1291,7 @@ async def consult_options(
             if rounds < 2:
                 raise ValueError("--facilitator requires at least two rounds")
             moderator = Seat.from_spec("facilitator=" + facilitator)
-    round_ceiling = (council_config or {}).get("max_rounds", MAX_COUNCIL_ROUNDS)
-    if type(round_ceiling) is not int or not 1 <= round_ceiling <= MAX_COUNCIL_ROUNDS:
-        raise ValueError(f"[wairu.council] max_rounds must be between 1 and {MAX_COUNCIL_ROUNDS}")
-    if not 1 <= rounds <= round_ceiling:
-        raise ValueError(f"This profile allows up to {round_ceiling} council rounds")
+    validate_council_rounds(rounds, council_config)
     order = selected.order if selected else council_order("concurrent" if order is None else order, moderator, rounds)
     knowledge = selected.knowledge if selected else council_knowledge(
         "previous-round" if knowledge is None else knowledge, order,

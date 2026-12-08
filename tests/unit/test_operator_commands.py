@@ -186,6 +186,18 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     assert parse_council_draft("--finding a:1@2 --finding b:3@4") == (
         CouncilDraft("", findings=("a:1@2", "b:3@4"))
     )
+    assert parse_council_draft("--question Q --finding a:1@2 --max-rounds 50 --review-between-rounds") == (
+        CouncilDraft("Q", findings=("a:1@2",), max_rounds=50, review_between_rounds=True)
+    )
+    assert parse_council_draft("--question Q --preset pair --review-between-rounds") == (
+        CouncilDraft("Q", preset="pair", review_between_rounds=True)
+    )
+    for draft in ("--question Q --max-rounds 0", "--question Q --max-rounds 51"):
+        with pytest.raises(ValueError, match="allows up to 50 council rounds"):
+            parse_council_draft(draft)
+    for roster in ("--preset pair", "--roster-from latest"):
+        with pytest.raises(ValueError, match="supplies its own round limit"):
+            parse_council_draft(f"--question Q {roster} --max-rounds 2")
     with pytest.raises(ValueError, match="Use /council ask"):
         parse_council_draft('--question "" --finding a:1@2')
     with pytest.raises(ValueError, match="Use --member with --swarm-evidence"):
