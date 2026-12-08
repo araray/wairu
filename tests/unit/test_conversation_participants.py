@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,41 @@ from wairu.sessions.participant_memory import (
     propose_participant_lesson,
 )
 from wairu.sessions.participants import ConversationParticipants
+
+
+async def test_cancelling_participant_during_start_records_the_committed_request(tmp_path, monkeypatch):
+    from wairu.sessions import participants
+
+    host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    limits = {"max_members": 1, "ttl_seconds": 30, "calls": 1, "question_chars": 100, "response_chars": 100}
+    member = host.invite("reader", {"revision": 1}, Seat.from_spec("reader=fixture:model"), "budget", "Advice.", limits)
+    committed, release = threading.Event(), threading.Event()
+    start = host.start
+
+    def wait_after_commit(*args, **kwargs):
+        request = start(*args, **kwargs)
+        committed.set()
+        assert release.wait(timeout=5)
+        return request
+
+    def unexpected_spend(*args, **kwargs):
+        pytest.fail("A cancelled request reached spend admission.")
+
+    monkeypatch.setattr(host, "start", wait_after_commit)
+    monkeypatch.setattr(participants, "require_guarded_chat", lambda client: None)
+    monkeypatch.setattr(participants.BudgetLedger, "bind", unexpected_spend)
+    task = asyncio.create_task(host.ask(None, member, "Verify the migration.", check_persona=lambda: None))
+    try:
+        assert await asyncio.to_thread(committed.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    state = host.snapshot()
+    [request_id] = state.requests
+    assert state.outcomes[request_id]["status"] == "cancelled" and state.outcomes[request_id]["text"] is None
 
 
 def test_assistant_discussion_cannot_expand_its_roster_or_rounds(tmp_path):
