@@ -1114,6 +1114,12 @@ class SubagentRunner:
                 reserve = dispatcher.worker_response_token_reserve(
                     output_limit, protocol, default_reserve=defaults.get("reserved_response_tokens"),
                 )
+                retry_buffered = (protocol or {}).get("worker_retry_buffered_once", False)
+                if retry_buffered is True and receipts.supports_buffered_retry():
+                    from llmcore.providers.vllm_provider import VLLMProvider
+
+                    instance = route.instance or route.provider
+                    retry_buffered = isinstance(self._llmcore.get_provider(instance), VLLMProvider)
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
@@ -1123,7 +1129,7 @@ class SubagentRunner:
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
                     native_argument_repair_scope=(protocol or {}).get("native_argument_repair_scope", "selected"),
-                    retry_buffered_once=(protocol or {}).get("worker_retry_buffered_once", False))
+                    retry_buffered_once=retry_buffered)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:

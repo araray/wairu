@@ -3852,6 +3852,10 @@ class ToolDispatcher:
             if worker_turn and worker_turn.opened.get("native_argument_repair_scope"):
                 runtime["native_argument_repair_scope"] = worker_turn.opened["native_argument_repair_scope"]
             if worker_turn and worker_turn.opened.get("worker_retry_buffered_once"):
+                from llmcore.providers.vllm_provider import VLLMProvider
+
+                if not isinstance(active_provider, VLLMProvider):
+                    raise UnsettledTurn("contract_changed", "The saved buffered retry requires its original vLLM adapter")
                 runtime["worker_retry_buffered_once"] = True
             if repair_tools:
                 runtime["tool_proposal_repair"] = 3 if schema_fields else 2 if schema_limits else 1

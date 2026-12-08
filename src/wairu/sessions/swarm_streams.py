@@ -1083,7 +1083,7 @@ class RecordedWorkerTurn(CodingReceipts):
         worker = self.worker
         return (
             worker.engine is None and not (worker.guarded or worker.native_stream)
-            and isinstance(worker.route, MemberRoute) and worker.route.provider == "vllm"
+            and isinstance(worker.route, MemberRoute) and worker.route.destination_revision is not None
         )
 
     def buffered_retry_scope(self, failure) -> bool:
