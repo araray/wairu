@@ -289,7 +289,7 @@ def archive_change(ctx: typer.Context, change: str, upstream: str | None = typer
                    apply: str | None = typer.Option(None, "--apply", help="Apply or resume the original preview digest."),
                    timeout: int = typer.Option(45, "--timeout", min=1),
                    json_output: bool = typer.Option(False, "--json")):
-    """Preview or apply a stock archive using the installed OpenSpec CLI."""
+    """Preview or apply an archive using the installed OpenSpec CLI."""
     import sqlite3
 
     from wairu.spec_archive import archive
@@ -304,6 +304,8 @@ def archive_change(ctx: typer.Context, change: str, upstream: str | None = typer
     else:
         plan = result["plan"]
         typer.echo(f"Archive {change} · OpenSpec {plan['upstream_version']} · {plan['root']}")
+        if schema_name := plan.get("schema_name"):
+            typer.echo(f"Schema · {schema_name}")
         for path in plan["targets"]:
             typer.echo(f"  {path}")
         if plan["tasks"] is not None:
@@ -330,7 +332,10 @@ def sync_change(ctx: typer.Context, change: str, upstream: str | None = typer.Op
     if json_output or result["state"] != "ready":
         typer.echo(emit_json(result))
     else:
-        for change in result["plan"]["specs"]:
+        plan = result["plan"]
+        if schema_name := plan.get("schema_name"):
+            typer.echo(f"Schema · {schema_name}")
+        for change in plan["specs"]:
             typer.echo(change["path"])
         typer.echo(f"Apply the reviewed sync with --apply {result['sha256']}.")
     if result["state"] == "check_patch":

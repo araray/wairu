@@ -14205,9 +14205,9 @@ Add `--trace-http` with `--trace-file` to inspect supported provider
 exchanges. `--trace-http-bodies MINUTES` retains the private wire bodies
 for the selected time.
 
-OpenSpec 2.3.0 can optionally validate and merge the same stock artifacts
-through Wairu. Point `--upstream` to the installed executable or use the
-configured shell PATH for sync and archive.
+OpenSpec 2.3.0 can optionally validate and merge stock or repository-local
+custom schema changes through Wairu. Point `--upstream` to the installed
+executable or use the shell PATH for sync and archive.
 
 ```bash
 wairu spec validate openspec service-health --upstream /path/to/openspec --json
@@ -14216,9 +14216,11 @@ wairu spec archive service-health --upstream /path/to/openspec
 ```
 
 Sync previews canonical spec edits while retaining the change. Archive
-previews the move and any spec updates. Repeat the chosen command with its
-displayed `--apply` digest. Bulk archive reports overlapping canonical
-targets so you can review those changes individually.
+previews the move and any spec updates. A nested delta such as
+`specs/network/health/spec.md` keeps the same layout under `openspec/specs`.
+Repeat the chosen command with its displayed `--apply` digest. A custom
+schema's files and templates are part of that reviewed input. Bulk archive
+reports overlapping canonical targets so you can review those changes individually.
 
 If `spec sync` is interrupted, repeat `wairu spec sync CHANGE --apply DIGEST`
 using the digest you approved. Wairu reuses the saved merge, keeps any

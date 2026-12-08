@@ -1,4 +1,4 @@
-"""Review stock OpenSpec merges and publish them in the selected workspace."""
+"""Review OpenSpec merges and publish them in the selected workspace."""
 
 from __future__ import annotations
 
@@ -23,7 +23,13 @@ from wairu.plugins.patch_files import (
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.patch_undo import PatchUndo
 from wairu.spec_archive_move import directory_identity, move_directory
-from wairu.specflow import BASELINES, SpecError, SpecSettings, resolve_project
+from wairu.specflow import BASELINES, SpecError, SpecSettings, parse_metadata, resolve_project
+
+
+_CONFIG = Path("openspec/config.yaml")
+_SPECS = Path("openspec/specs")
+_SCHEMAS = Path("openspec/schemas")
+_STOCK_SCHEMA = _SCHEMAS / "spec-driven/schema.yaml"
 
 
 def _digest(data: bytes | None) -> str | None:
@@ -57,12 +63,13 @@ def validate_with_openspec(cwd: Path, settings: SpecSettings, change: str | None
                            executable: str, timeout: int = 45) -> dict:
     project = resolve_project(cwd, settings, "openspec")
     item = project.select_item(change)
-    if problems := project.compatibility(item)["unsupported"]:
-        raise SpecError("unsupported_config", "Use the stock repository-local OpenSpec profile.",
-                        candidates=problems)
+    snapshot = _capture_inputs(project, item)
     cli = _pinned_program(executable, project.root, timeout)
-    result = _invoke([str(cli), "validate", "--type", "change", "--strict", "--json", "--", item.name],
-                     project.root, timeout)
+    with TemporaryDirectory(prefix="wairu-spec-validate-") as temporary:
+        private = Path(temporary)
+        _stage_inputs(project, snapshot, private)
+        result = _invoke([str(cli), "validate", "--type", "change", "--strict", "--json", "--", item.name],
+                         private, timeout)
     try:
         upstream = json.loads(result.stdout)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -74,9 +81,10 @@ def validate_with_openspec(cwd: Path, settings: SpecSettings, change: str | None
             "valid": result.returncode == 0, "upstream": upstream}
 
 
-def _change_files(project, item: Path, *, directories=None) -> dict[str, str]:
-    paths = [item]
+def _tree(project, root: Path) -> tuple[dict[str, str], list[str]]:
+    paths = [root]
     files = {}
+    directories = []
     visited = 0
     while paths:
         path = paths.pop()
@@ -85,28 +93,68 @@ def _change_files(project, item: Path, *, directories=None) -> dict[str, str]:
                 for entry in entries:
                     visited += 1
                     if visited > project.settings.max_items:
-                        raise SpecError("item_limit", "The archive change tree exceeds the configured entry limit.")
+                        raise SpecError("item_limit", f"{root} exceeds the configured tree entry limit.")
                     source = path / entry.name
                     kind = entry.stat(follow_symlinks=False).st_mode
                     if stat.S_ISDIR(kind):
                         paths.append(source)
-                        if directories is not None:
-                            directories.append(source.relative_to(item).as_posix())
+                        directories.append(source.relative_to(root).as_posix())
                     elif stat.S_ISREG(kind):
                         data = project.read(source)
                         if data is None:
-                            raise SpecError("revision_conflict", "The archive input changed during inspection.")
+                            raise SpecError("revision_conflict", f"{source} changed during inspection.")
                         files[source.as_posix()] = _digest(data)
                     else:
-                        raise SpecError("unreadable_artifact", f"Archive requires a regular change tree at {source}.")
-    return files
+                        raise SpecError("unreadable_artifact", f"OpenSpec requires a regular tree at {source}.")
+    return files, sorted(directories)
+
+
+def _capture_inputs(project, item: Path, *, skip_specs=False):
+    files, directories = _tree(project, item)
+    config = project.read(_CONFIG)
+    metadata_path = item / ".openspec.yaml"
+    local = project.read(metadata_path)
+    if _digest(local) != files.get(metadata_path.as_posix()):
+        raise SpecError("revision_conflict", f"{metadata_path} changed during inspection.")
+    metadata = parse_metadata(_CONFIG, config)
+    schema_name = parse_metadata(metadata_path, local).get("schema", metadata.get("schema", "spec-driven"))
+    inventory = project.inventory(item)
+    if inventory["schema_name"] != schema_name:
+        raise SpecError("revision_conflict", "The selected OpenSpec schema changed during inspection.")
+    if problems := inventory["unsupported"]:
+        raise SpecError("unsupported_config", "Use a stock or repository-local OpenSpec schema and store.",
+                        candidates=problems)
+    graph = inventory.get("artifact_graph")
+    schema_tree = None
+    if graph:
+        schema_file = Path(graph["path"])
+        schema_files, schema_dirs = _tree(project, schema_file.parent)
+        if schema_files.get(graph["path"]) != graph["sha256"]:
+            raise SpecError("revision_conflict", "The selected OpenSpec schema changed during inspection.")
+        schema_tree = {"name": graph["name"], "path": graph["path"], "files": schema_files, "dirs": schema_dirs}
+    targets = {}
+    if not skip_specs:
+        # Match the pinned CLI's recursive discovery. A root spec.md and dot entries are ignored.
+        base = item / "specs"
+        for name in sorted(files):
+            path = Path(name)
+            if path.name != "spec.md" or not path.is_relative_to(base):
+                continue
+            tail = path.relative_to(base)
+            if len(tail.parts) < 2 or any(part.startswith(".") for part in tail.parts):
+                continue
+            target = _sync_target((_SPECS / tail).as_posix())
+            targets[target.as_posix()] = _digest(project.read(target))
+    snapshot = {"item": item.as_posix(), "targets": targets, "change_files": files,
+                "change_dirs": directories, "project_config": _digest(config),
+                "schema_tree": schema_tree, "tasks": inventory["tasks"]}
+    _check_merge_inputs(project, snapshot, ())
+    return snapshot
 
 
 def _archive_basis(project, change, *, executable, skip_specs, timeout):
     item = project.select_item(change)
-    if problems := project.compatibility(item)["unsupported"]:
-        raise SpecError("unsupported_config", "Use the stock repository-local OpenSpec profile.",
-                        candidates=problems)
+    snapshot = _capture_inputs(project, item, skip_specs=skip_specs)
     archive_root = Path("openspec/changes/archive")
     try:
         with project._directory(archive_root):
@@ -118,25 +166,15 @@ def _archive_basis(project, change, *, executable, skip_specs, timeout):
     if (project.root / destination).exists() or (project.root / destination).is_symlink():
         raise SpecError("archive_exists", f"{destination.as_posix()} already exists.")
     executable_path = _pinned_program(executable, project.root, timeout)
-    targets = {}
-    if not skip_specs:
-        for name in project.directories(item / "specs"):
-            target = Path("openspec/specs") / name / "spec.md"
-            targets[target.as_posix()] = _digest(project.read(target))
     command = [str(executable_path), "archive", "--yes", "--json"]
     if skip_specs:
         command.append("--skip-specs")
     command.extend(("--", item.name))
     with executable_path.open("rb") as program:
         program_revision = hashlib.file_digest(program, "sha256").hexdigest()
-    directories = []
-    files = _change_files(project, item, directories=directories)
-    return {"root": str(project.root), "item": item.as_posix(), "argv": command,
-            "upstream_version": BASELINES["openspec"], "targets": targets,
-            "destination": destination.as_posix(), "program_revision": program_revision,
-            "change_files": files, "change_dirs": sorted(directories),
-            "project_config": _digest(project.read(Path("openspec/config.yaml"))),
-            "tasks": project.inventory(item)["tasks"]}
+    return {**snapshot, "root": str(project.root), "argv": command,
+            "upstream_version": BASELINES["openspec"], "destination": destination.as_posix(),
+            "program_revision": program_revision}
 
 
 def _merge_events(journal, workspace, stream, category):
@@ -153,8 +191,8 @@ def _merge_events(journal, workspace, stream, category):
 
 def _sync_target(name):
     path = Path(name)
-    if (len(path.parts) != 4 or path.parts[:2] != ("openspec", "specs") or path.name != "spec.md"
-            or path.parts[2] == ".." or path.as_posix() != name):
+    if (len(path.parts) < 4 or path.parts[:2] != _SPECS.parts or path.name != "spec.md"
+            or any(part.startswith(".") for part in path.parts[2:]) or path.as_posix() != name):
         raise SpecError("invalid_sync", f"Invalid canonical spec path: {name}.")
     return path
 
@@ -201,12 +239,22 @@ def _check_merge_inputs(project, basis, effects, *, archive_plan=None):
         with project._directory(observed) as (directory, handle):
             if directory_identity(directory, handle) != archive_plan["change_identity"]:
                 raise SpecError("archive_path_changed", "The approved change directory was replaced.")
-    directories = []
-    observed_files = _change_files(project, observed, directories=directories)
+    observed_files, directories = _tree(project, observed)
     files = {(item / Path(name).relative_to(observed)).as_posix(): digest for name, digest in observed_files.items()}
-    if (files != basis["change_files"] or ("change_dirs" in basis and sorted(directories) != basis["change_dirs"])
-            or _digest(project.read(Path("openspec/config.yaml"))) != basis["project_config"]):
+    if (files != basis["change_files"] or ("change_dirs" in basis and directories != basis["change_dirs"])
+            or _digest(project.read(_CONFIG)) != basis["project_config"]):
         raise SpecError("revision_conflict", "The approved change artifacts or configuration changed.")
+    if "schema_tree" in basis:
+        schema = basis["schema_tree"]
+        if schema is None:
+            schema_changed = project.read(_STOCK_SCHEMA) is not None
+        else:
+            try:
+                schema_changed = _tree(project, Path(schema["path"]).parent) != (schema["files"], schema["dirs"])
+            except FileNotFoundError:
+                schema_changed = True
+        if schema_changed:
+            raise SpecError("revision_conflict", "The approved OpenSpec schema tree changed.")
     for name in basis["targets"].keys() - {effect["path"] for effect in effects}:
         if _digest(project.read(_sync_target(name))) != basis["targets"][name]:
             raise SpecError("revision_conflict", f"An unchanged canonical spec changed at {name}.")
@@ -300,27 +348,39 @@ def _resume_merge(project, journal, stream, saved, change, apply, mode, *, skip_
     return _apply_merge(project, journal, stream, record, basis, edits, mode=mode, resume=True)
 
 
+def _stage_inputs(project, snapshot, private):
+    _check_merge_inputs(project, snapshot, ())
+    targets = snapshot["targets"]
+    sources = {**snapshot["change_files"], **targets, _CONFIG.as_posix(): snapshot["project_config"]}
+    (private / _SPECS).mkdir(parents=True)
+    root = private / snapshot["item"]
+    root.mkdir(parents=True)
+    for name in snapshot["change_dirs"]:
+        (root / name).mkdir(parents=True, exist_ok=True)
+    if schema := snapshot["schema_tree"]:
+        sources.update(schema["files"])
+        root = private / Path(schema["path"]).parent
+        for name in schema["dirs"]:
+            (root / name).mkdir(parents=True, exist_ok=True)
+    before = {}
+    for name, expected in sources.items():
+        data = project.read(Path(name))
+        if _digest(data) != expected:
+            raise SpecError("revision_conflict", f"OpenSpec input changed at {name}.")
+        if data is not None:
+            target = private / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        if name in targets:
+            before[name] = data
+    return before
+
+
 def _forecast_merge(project, snapshot, timeout):
     targets = snapshot["targets"]
-    sources = {**snapshot["change_files"], **targets, "openspec/config.yaml": snapshot["project_config"]}
-    before = {}
     with TemporaryDirectory(prefix="wairu-spec-merge-") as temporary:
         private = Path(temporary)
-        (private / "openspec/specs").mkdir(parents=True)
-        item = private / snapshot["item"]
-        item.mkdir(parents=True)
-        for name in snapshot["change_dirs"]:
-            (item / name).mkdir(parents=True, exist_ok=True)
-        for name, expected in sources.items():
-            data = project.read(Path(name))
-            if _digest(data) != expected:
-                raise SpecError("revision_conflict", f"Merge input changed at {name}.")
-            if data is not None:
-                target = private / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
-            if name in targets:
-                before[name] = data
+        before = _stage_inputs(project, snapshot, private)
         with Path(snapshot["argv"][0]).open("rb") as program:
             if hashlib.file_digest(program, "sha256").hexdigest() != snapshot["program_revision"]:
                 raise SpecError("revision_conflict", "The OpenSpec executable changed while preparing the merge.")
@@ -332,6 +392,10 @@ def _forecast_merge(project, snapshot, timeout):
         if result.returncode or not isinstance(payload, dict) or not payload.get("archive"):
             raise SpecError("merge_preview_failed", "OpenSpec refused the isolated merge. Run upstream validation on the change.")
         staged_project = resolve_project(private, project.settings, "openspec")
+        observed, _ = _tree(staged_project, _SPECS)
+        if unexpected := observed.keys() - targets.keys():
+            raise SpecError("unexpected_merge_target", "OpenSpec wrote an undeclared canonical file.",
+                            candidates=sorted(unexpected))
         after = {name: staged_project.read(Path(name)) for name in targets}
     paths = [name for name in targets if before[name] != after[name]]
     if len(paths) > MAX_FILES:
@@ -347,6 +411,8 @@ def _preview_merge(project, change, *, executable, skip_specs, timeout, mode):
     effects, before, after, payload = _forecast_merge(project, snapshot, timeout)
     preview = {"root": str(project.root), "item": snapshot["item"], "archive_preview": contract_digest(snapshot),
                "specs": effects}
+    if schema := snapshot["schema_tree"]:
+        preview["schema_name"] = schema["name"]
     if mode == "archive":
         with project._directory(Path(snapshot["item"])) as (directory, handle):
             identity = directory_identity(directory, handle)

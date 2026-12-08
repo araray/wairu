@@ -428,6 +428,98 @@ def test_bulk_archive_preflight_refuses_overlapping_targets(tmp_path, monkeypatc
     assert [application for _, application in calls] == [None, None, None, None]
 
 
+@pytest.mark.parametrize(("operation", "settled"), [("sync", "synced"), ("archive", "archived")])
+def test_custom_openspec_merge_pins_schema_tree_and_recovers_nested_output(tmp_path, monkeypatch, operation, settled):
+    from wairu import spec_archive
+    from wairu.plugins.patch_files import _Target
+    from wairu.sessions.journal import SessionJournal
+
+    root = tmp_path / "project"
+    item, schema = write_custom_openspec(root)
+    (root / schema / "empty").mkdir()
+    delta = "specs/transport/exchange/spec.md"
+    canonical = root / "openspec" / delta
+    write(root, f"{item}/{delta}", "delta\n")
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(spec_archive, "default_journal", lambda: journal)
+
+    def openspec(command, cwd, timeout):
+        if command[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout=b"2.3.0\n")
+        assert cwd != root
+        assert (cwd / item / delta).read_text() == "delta\n"
+        assert (cwd / schema / "templates/contract.md").read_text() == "# Contract template\n"
+        assert (cwd / schema / "empty").is_dir()
+        if command[1] == "validate":
+            return SimpleNamespace(returncode=0, stdout=b'{"ok":true}')
+        write(cwd, f"openspec/{delta}", "canonical\n")
+        return SimpleNamespace(returncode=0, stdout=b'{"archive":"workflow-check"}')
+
+    monkeypatch.setattr(spec_archive, "_invoke", openspec)
+    args = root, SpecSettings(), "workflow-check"
+    options = {"executable": "/bin/true"}
+    assert spec_archive.validate_with_openspec(*args, **options)["valid"]
+    merge = getattr(spec_archive, operation)
+    preview = merge(*args, **options)
+    assert preview["plan"]["schema_name"] == "contract-led"
+    assert [row["path"] for row in preview["plan"]["specs"]] == [f"openspec/{delta}"]
+    assert not canonical.exists() and (root / item).is_dir()
+
+    native_install = _Target.install
+
+    def interrupted(target, stage, edit):
+        native_install(target, stage, edit)
+        raise SystemExit("after one write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Target, "install", interrupted)
+        with pytest.raises(SystemExit, match="after one write"):
+            merge(*args, **options, apply=preview["sha256"])
+    assert canonical.read_text() == "canonical\n"
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("Prepared plans must resume without upstream")
+
+    monkeypatch.setattr(spec_archive, "_invoke", unavailable)
+    template = root / schema / "templates/contract.md"
+    original = template.read_bytes()
+    template.write_text("new template\n")
+    with pytest.raises(SpecError, match="schema tree changed"):
+        merge(*args, apply=preview["sha256"])
+    template.write_bytes(original)
+    (root / schema / "empty").rmdir()
+    with pytest.raises(SpecError, match="schema tree changed"):
+        merge(*args, apply=preview["sha256"])
+    (root / schema / "empty").mkdir()
+
+    resumed = merge(*args, apply=preview["sha256"])
+    assert resumed["state"] == settled
+    assert (root / item).is_dir() == (operation == "sync")
+    if operation == "archive":
+        assert (root / preview["plan"]["destination"] / delta).read_text() == "delta\n"
+    template.write_text("new template after settlement\n")
+    assert merge(*args, apply=preview["sha256"]) == resumed
+
+
+def test_openspec_merge_rejects_unreviewed_upstream_output(tmp_path, monkeypatch):
+    from wairu import spec_archive
+
+    item, _ = write_custom_openspec(tmp_path)
+    write(tmp_path, f"{item}/specs/transport/exchange/spec.md", "delta\n")
+
+    def openspec(command, cwd, timeout):
+        if command[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout=b"2.3.0\n")
+        write(cwd, "openspec/specs/other/spec.md", "unreviewed\n")
+        return SimpleNamespace(returncode=0, stdout=b'{"archive":"workflow-check"}')
+
+    monkeypatch.setattr(spec_archive, "_invoke", openspec)
+    with pytest.raises(SpecError, match="undeclared canonical file") as error:
+        spec_archive.sync(tmp_path, SpecSettings(), "workflow-check", executable="/bin/true")
+    assert error.value.code == "unexpected_merge_target"
+    assert not (tmp_path / "openspec/specs").exists()
+
+
 @pytest.mark.asyncio
 async def test_open_spec_sync_recovers_exact_images_and_replays_its_settlement(tmp_path, monkeypatch, capsys):
     from wairu import spec_archive
