@@ -382,10 +382,16 @@ def test_fixed_council_kill_keeps_settled_voter_and_queues_later_seats(workspace
 
 @pytest.mark.parametrize("boundary", ["round.sealed", "two", "last-seal"])
 def test_automatic_recorded_council_recovers_without_owner_round_pauses(workspace, monkeypatch, boundary):
+    from contextlib import asynccontextmanager
+
+    from wairu.sessions import council
     from wairu.sessions.journal import default_journal
 
+    profile = workspace / "automatic.toml"
+    profile.write_text("[wairu.council]\nprovider_checkpoint_batch_size = 1\n")
+    config = ["--config", str(profile)]
     command = [
-        "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
+        *config, "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
         "--seat", "lead=alpha/one", "--seat", "reviewer=beta/two", "--max-rounds", "3", "--record",
     ]
     journal = default_journal()
@@ -411,7 +417,19 @@ def test_automatic_recorded_council_recovers_without_owner_round_pauses(workspac
     before = events()
     expected_sealed = 3 if boundary == "last-seal" else 1
     assert [e["body"]["round"] for e in before if e["kind"] == "round.sealed"] == list(range(1, expected_sealed + 1))
-    resume = ["council", "resume", identifier]
+    assert before[0]["body"]["provider_checkpoint_batch_size"] == 1
+    profile.write_text("[wairu.council]\nprovider_checkpoint_batch_size = 4\n")
+    observed_sizes = []
+    batch_checkpoints = council.batch_provider_checkpoints
+
+    @asynccontextmanager
+    async def observe_size(journal, limit):
+        observed_sizes.append(limit)
+        async with batch_checkpoints(journal, limit):
+            yield
+
+    monkeypatch.setattr(council, "batch_provider_checkpoints", observe_size)
+    resume = [*config, "council", "resume", identifier]
     if boundary == "two":
         invoke(resume, error="unconfirmed")
         assert events() == before
@@ -441,6 +459,8 @@ def test_automatic_recorded_council_recovers_without_owner_round_pauses(workspac
         assert reviewer[1] == reviewer[2]
     assert invoke(["council", "resume", identifier]) == memo
     assert events() == after
+    expected_resumes = {"round.sealed": 1, "two": 2, "last-seal": 0}
+    assert observed_sizes == [1] * expected_resumes[boundary]
 
 
 def wait_for_trace(path, kind):
