@@ -437,8 +437,9 @@ class RecordedWorkerTurn(CodingReceipts):
             if "native_argument_repair_scope" in body and (
                 body["native_argument_repair_scope"] != "selected"
                 or body.get("native_argument_repair_hint") is not True or self.worker.checkout is None
+                or self.worker.peer_effects
             ):
-                raise ValueError("A selected native repair catalog requires a Lite worktree writer with repair hints")
+                raise ValueError("Invalid selected native argument repair policy for this worker")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -695,7 +696,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"native_argument_repair_hint": True} if native_argument_repair_hint and self.worker.engine is None else {}),
             **({"native_argument_repair_scope": "selected"} if (
                 native_argument_repair_scope == "selected" and native_argument_repair_hint
-                and self.worker.engine is None and self.worker.checkout is not None
+                and self.worker.engine is None and self.worker.checkout is not None and not self.worker.peer_effects
             ) else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
