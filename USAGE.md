@@ -5492,6 +5492,11 @@ the buffered request size before transport, the HTTP status, observed response
 bytes and whether the HTTP reader reached end of body. It keeps a captured
 prefix visible when an interrupted attempt has no terminal observation.
 
+`trace show FILE --tree` and `swarm timeline BATCH --tree` show a known
+connection or timeout diagnosis on the affected route, including one
+followed by a successful retry. Use the HTTP exchange to see whether
+response headers arrived and whether the body completed.
+
 The OpenAI adapter records Chat Completions and Responses over the SDK and
 direct HTTP transports. OpenRouter Chat Completions works with the
 OpenAI-compatible SDK, direct HTTP and the native OpenRouter SDK. DeepSeek and
