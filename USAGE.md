@@ -11950,7 +11950,10 @@ wairu-next --resume-turn TURN --allowed-tools agent_swarm --output-format jsonl 
 ```
 
 Include `--retry-unknown` inside the selection if you authorize another send
-for a worker whose provider outcome remains unconfirmed.
+for a worker whose provider outcome remains unconfirmed. For a recorded
+buffered worker with an unconfirmed reply, the recovery report offers a
+saved-reply lookup and a separate explicit resend. Both commands carry the
+same worker, generation and journal cursor.
 
 ### Require a recorded shell check
 

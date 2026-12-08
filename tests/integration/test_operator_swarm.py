@@ -66,6 +66,14 @@ def test_operator_swarm_resends_exact_feedback_with_request_read_timeout(tmp_pat
         batch = initial["batch_id"]
         assert len(script.requests) == 2
         assert initial["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
+        recovery = run("recovery", batch)
+        [worker] = recovery["workers"]
+        assert worker["pending_buffered_reply"]
+        lookup, resend = recovery["choices"]
+        assert lookup["members"] == resend["members"] == [1]
+        assert not lookup["retry_unknown"] and resend["retry_unknown"]
+        assert resend["command"] == lookup["command"] + " --retry-unknown"
+        assert len(script.requests) == 2
         generation = "1"
         if pending_retry:
             cut = """

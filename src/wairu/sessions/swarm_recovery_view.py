@@ -75,6 +75,7 @@ def _worker_action(roster, member):
             reason = "A result is already saved for this worker."
         return {**row, "action": None, "reason": reason}
     pending = member.get("pending_guarded_reply")
+    pending_buffered = False
     if needs_fresh_reader(roster, member):
         action = "restart"
         reason = "Saved reads need fresh evidence. Start a new child session."
@@ -94,8 +95,8 @@ def _worker_action(roster, member):
         reason = "The retry is authorized. Resume to continue from the saved request."
     elif (member.get("result") or {}).get("recovery_state") == "provider_outcome_unknown":
         action = "resume"
-        reason = ("The provider reply is unconfirmed. Resume to look for the saved reply. "
-                  "Use --retry-unknown to authorize sending the request again.")
+        pending_buffered = bool(roster.get("worker_checkpoint"))
+        reason = "The provider reply is unconfirmed. Check for the saved reply before authorizing another send."
     elif (member.get("result") or {}).get("recovery_state") == WORKER_FEEDBACK_PENDING:
         action = "resume"
         reason = "The worker saved its reads before the journal became busy. Resume to deliver that feedback."
@@ -142,7 +143,12 @@ def _worker_action(roster, member):
         action = "resume"
         reason = "The original worker attempt can be recovered."
     return {**row, "action": action, "reason": reason, "retry_unknown": needs_replay_authority(member),
-            **({"pending_guarded_reply": pending} if pending else {})}
+            **({"pending_guarded_reply": pending} if pending else {}),
+            **({"pending_buffered_reply": True} if pending_buffered else {})}
+
+
+def _can_check_saved_reply(worker):
+    return bool(worker.get("pending_guarded_reply") or worker.get("pending_buffered_reply"))
 
 
 def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict:
@@ -208,11 +214,11 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
 
         for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
             matches = [worker for worker in workers if worker["action"] == action and (
-                worker["retry_unknown"] == unknown or (action == "resume" and unknown and worker.get("pending_guarded_reply"))
+                worker["retry_unknown"] == unknown or (action == "resume" and unknown and _can_check_saved_reply(worker))
             )]
             groups = [[worker["ordinal"] for worker in matches]]
             if action == "resume" and not unknown:
-                groups = [[worker["ordinal"] for worker in matches if bool(worker.get("pending_guarded_reply")) == pending]
+                groups = [[worker["ordinal"] for worker in matches if _can_check_saved_reply(worker) == pending]
                           for pending in (False, True)]
             for ordinals in filter(None, groups):
                 fresh = ordinals if action == "restart" else []
@@ -226,7 +232,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                 choices.append({"action": "follow", "members": [worker["ordinal"]], "retry_unknown": False,
                                 "command": command})
         actionable = [worker for worker in workers if worker["action"] in {"resume", "restart"}
-                      and not worker.get("pending_guarded_reply")]
+                      and not _can_check_saved_reply(worker)]
         fresh = [worker["ordinal"] for worker in actionable if worker["action"] == "restart"]
         if 0 < len(fresh) < len(actionable):
             ordinals = [worker["ordinal"] for worker in actionable]
@@ -255,11 +261,11 @@ def format_swarm_recovery(report: dict) -> str:
     lines.extend(_BLOCKERS[code] for code in report["blockers"])
     for worker in report["workers"]:
         action = f" · {worker['action']}" if worker["action"] else ""
-        pending = " · guarded reply unconfirmed" if worker.get("pending_guarded_reply") else ""
+        pending = " · provider reply unconfirmed" if _can_check_saved_reply(worker) else ""
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
-    pending_members = {worker["ordinal"] for worker in report["workers"] if worker.get("pending_guarded_reply")}
+    pending_members = {worker["ordinal"] for worker in report["workers"] if _can_check_saved_reply(worker)}
     for choice in report["choices"]:
         if choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
