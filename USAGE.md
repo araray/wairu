@@ -10371,6 +10371,12 @@ turn. A repair that makes no new edit leaves the failed draft available
 for a checked follow-up. The original iteration and time limits still
 apply.
 
+An output-limited Lite reply can also hand off an exact failed check.
+The next admitted iteration uses the saved diagnostics to repair that
+same checkout. The capped reply stays visible in `swarm timeline`.
+Set `repair_failed_draft_after_cutoff = false` in `[wairu.protocol]`
+to disable this for newly opened worker turns.
+
 Run `wairu swarm run --manifest reviews.json` or `/swarm launch --manifest
 reviews.json` in the owner terminal. Use `wairu swarm resume BATCH --generation
 N --member M` to recover the writer's original assignment. After it settles
