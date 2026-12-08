@@ -63,10 +63,16 @@ _DEFAULT_NATIVE_SEARCH_MODE: str = "auto"
 # Host-native research bounds (only consulted when a client is injected).
 _HOST_ROUTE: str = "host_research"
 _OWNED_STORE_METHODS = {
-    "research_read": "read_verified_passage", "research_report_page": "read_report_page",
-    "research_revalidate": "revalidate_source",
-    "research_recheck_citation": "recheck_citation",
-    "research_admit_source": "admit_revalidated_source",
+    "research_read": ("read_verified_passage",),
+    "research_report_page": ("read_report_page",),
+    "research_revalidate": ("revalidate_source",),
+    "research_recheck_citation": ("recheck_citation",),
+    "research_admit_source": ("admit_revalidated_source",),
+    "research_start": ("job_progress", "create_job"),
+    "research_job_status": ("job_progress",),
+    "research_resume": ("job_progress", "resume"),
+    "research_pause": ("job_progress", "pause"),
+    "research_cancel": ("job_progress", "cancel"),
 }
 _HOST_TOOL_NAMES = frozenset({"research_collect", "research_report", "research_quote", *_OWNED_STORE_METHODS})
 HOST_RESEARCH_TOOLS = _HOST_TOOL_NAMES | {"web_search", "web_fetch"}
@@ -216,7 +222,10 @@ class WebPlugin(WairuPlugin):
             return [t for t in tools if t.name not in _HOST_TOOL_NAMES]
         return [
             t for t in tools if t.name not in _OWNED_STORE_METHODS or (
-                self._owns_research_store and callable(getattr(self._host_research, _OWNED_STORE_METHODS[t.name], None))
+                self._owns_research_store and all(
+                    callable(getattr(self._host_research, method, None))
+                    for method in _OWNED_STORE_METHODS[t.name]
+                )
             )
         ]
 
@@ -510,6 +519,80 @@ class WebPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "job_id": job_id, "error": _safe_research_error(exc)}
         return await self._host_report(client, job_id, job_status=str(job_status))
+
+    @tool(
+        description=(
+            "Save a durable research job from queries or public seed URLs. Returns its job ID before any network "
+            "requests. Repeat with the same request ID and inputs to recover the job, then use research_resume to run it."
+        ),
+        risk_level="low",
+        idempotent=True,
+    )
+    async def research_start(
+        self, request_id: str, queries: list[str] | None = None, seeds: list[str] | None = None,
+    ) -> dict[str, Any]:
+        client = self._host_research
+        if not self._owns_research_store or not callable(getattr(client, "job_progress", None)):
+            return {"status": "error", "error": "Saved research jobs are unavailable in this session"}
+        if not isinstance(request_id, str):
+            return {"status": "error", "error": "Supply a research request id"}
+        try:
+            tasks = self._collection_tasks(queries, seeds)
+            job_id = await asyncio.to_thread(client.create_job, tasks, request_id=request_id)
+        except Exception as exc:
+            return {"status": "error", "error": _safe_research_error(exc)}
+        return await self._research_job_progress(job_id)
+
+    @tool(
+        description="Inspect a saved research job by ID without running tasks. Shows pending, finished and leased tasks.",
+        risk_level="low",
+        idempotent=True,
+    )
+    async def research_job_status(self, job_id: str) -> dict[str, Any]:
+        return await self._research_job_progress(job_id)
+
+    @tool(
+        description=(
+            "Run available tasks in a saved research job, or continue a paused job, using its original policy "
+            "and the current policy. Returns progress. If leases are still active, inspect their expiration before retrying."
+        ),
+        risk_level="medium",
+        idempotent=True,
+    )
+    async def research_resume(self, job_id: str) -> dict[str, Any]:
+        return await self._research_job_progress(job_id, "resume")
+
+    @tool(
+        description="Pause a saved research job so no new tasks are admitted. An in-flight attempt may still settle.",
+        risk_level="medium",
+        idempotent=True,
+    )
+    async def research_pause(self, job_id: str) -> dict[str, Any]:
+        return await self._research_job_progress(job_id, "pause")
+
+    @tool(
+        description="Cancel a saved research job. Already settled evidence remains available in its draft report.",
+        risk_level="medium",
+        idempotent=True,
+    )
+    async def research_cancel(self, job_id: str) -> dict[str, Any]:
+        return await self._research_job_progress(job_id, "cancel")
+
+    async def _research_job_progress(self, job_id: str, action: str | None = None) -> dict[str, Any]:
+        client = self._host_research
+        inspect = getattr(client, "job_progress", None)
+        control = getattr(client, action, None) if action else None
+        if not self._owns_research_store or not callable(inspect) or (action and not callable(control)):
+            return {"status": "error", "error": "Saved research job control is unavailable in this session"}
+        if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+            return {"status": "error", "error": "Supply a valid research job id"}
+        try:
+            progress = await control(job_id) if control else None
+            if progress is None:
+                progress = await inspect(job_id)
+        except Exception as exc:
+            return {"status": "error", "job_id": job_id, "error": _safe_research_error(exc)}
+        return {"status": "success", **asdict(progress)}
 
     @tool(
         description=(

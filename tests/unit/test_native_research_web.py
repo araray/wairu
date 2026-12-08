@@ -7,7 +7,7 @@ import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from llmcore.research import PassageAnchor, PassagePage, ReportPage
@@ -150,6 +150,50 @@ async def test_refreshed_source_admission_is_scoped_to_the_private_store_and_job
         admit.assert_awaited_once_with(*args)
         assert result["status"] == "success" and result["untrusted_content"] is True
         assert {key: result[key] for key in source} == source
+    finally:
+        await web.shutdown()
+
+
+async def test_saved_research_job_start_and_control_require_a_compatible_owned_store():
+    from llmcore.research import JobProgress, TaskSpec
+
+    web = WebPlugin({})
+    await web.initialize()
+    progress = JobProgress(JOB_A, "running", {"pending": 1}, None)
+    resumed = JobProgress(JOB_A, "completed", {"succeeded": 1}, None)
+    client = SimpleNamespace(
+        create_job=Mock(return_value=JOB_A), job_progress=AsyncMock(return_value=progress),
+        resume=AsyncMock(return_value=resumed), pause=AsyncMock(return_value=None), cancel=AsyncMock(return_value=None),
+    )
+    controls = {"research_start", "research_job_status", "research_resume", "research_pause", "research_cancel"}
+    try:
+        web.set_host_research(SimpleNamespace(cancel=client.cancel), owns_store=True)
+        assert not controls & _tool_names(web)
+        web.set_host_research(client)
+        assert not controls & _tool_names(web)
+        assert (await web.research_start("guide", queries=[" q "]))["status"] == "error"
+        assert (await web.research_resume(JOB_A))["status"] == "error"
+        web.set_host_research(client, owns_store=True)
+        assert controls <= _tool_names(web)
+        assert (await web.research_start(None, queries=["q"]))["status"] == "error"
+        assert (await web.research_resume("../bad"))["status"] == "error"
+        client.create_job.assert_not_called()
+        client.resume.assert_not_awaited()
+
+        result = await web.research_start("guide", queries=[" q "])
+        client.create_job.assert_called_once_with((TaskSpec("search", "q"),), request_id="guide")
+        client.resume.assert_not_awaited()
+        assert result == await web.research_job_status(JOB_A)
+        assert result["job_id"] == JOB_A and result["task_counts"] == {"pending": 1}
+
+        client.job_progress.reset_mock()
+        assert (await web.research_resume(JOB_A))["job_status"] == "completed"
+        client.resume.assert_awaited_once_with(JOB_A)
+        client.job_progress.assert_not_awaited()
+        await web.research_pause(JOB_A)
+        await web.research_cancel(JOB_A)
+        client.pause.assert_awaited_once_with(JOB_A)
+        client.cancel.assert_awaited_once_with(JOB_A)
     finally:
         await web.shutdown()
 
