@@ -34,6 +34,30 @@ class FileEffectAdmission:
         if self.authorize is not None:
             self.authorize(db)
 
+    def _retry_start(self, record):
+        admitted_new = False
+        refusal = None
+
+        def admit(db):
+            nonlocal admitted_new
+            self._check(db)
+            admitted_new = True
+
+        with self.turn.journal.transaction(write=True) as db:
+            sequence = self.turn.journal.append_in_transaction(db, **record, before_insert=admit)
+            tail = db.execute("SELECT tail FROM streams WHERE id=?", (self.turn.id,)).fetchone()[0]
+            if tail != sequence:
+                raise JournalConflict("The file write start is outside the current turn boundary")
+            if not admitted_new:
+                # Project the existing receipt even if its physical write is now refused.
+                try:
+                    self._check(db)
+                except (OSError, sqlite3.Error, ValueError, StopBeforeDispatch) as exc:
+                    refusal = exc
+        self.sequence = sequence
+        if refusal is not None:
+            raise refusal
+
     def _start(self):
         turn = self.turn
         if self.sequence is not None:
@@ -49,15 +73,7 @@ class FileEffectAdmission:
             except sqlite3.OperationalError as exc:
                 if not _is_contention(exc):
                     raise
-                # An already committed receipt bypasses append's before_insert
-                # callback. Recheck authority even on that recovery path.
-                with turn.journal.transaction(write=True) as db:
-                    self._check(db)
-                    sequence = turn.journal.append_in_transaction(db, **record)
-                    tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn.id,)).fetchone()[0]
-                    if tail != sequence:
-                        raise JournalConflict("The file write start is outside the current turn boundary")
-                self.sequence = sequence
+                self._retry_start(record)
         except (OSError, sqlite3.Error, ValueError, StopBeforeDispatch) as exc:
             self.failure = exc
             raise InterruptedError("File write admission failed") from exc
