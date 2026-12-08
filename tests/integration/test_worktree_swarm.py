@@ -1212,7 +1212,9 @@ main()
         assert measured["total_tokens"] == 25
 
 
-@pytest.mark.parametrize("case", ["restart", "steered", "exhausted", "disabled", "failed-check", "tool-offer"])
+@pytest.mark.parametrize("case", [
+    "restart", "steered", "exhausted", "disabled", "failed-check", "tool-offer", "follow-cutoff",
+])
 def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
 
@@ -1228,6 +1230,7 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
 
     truncated = "An incomplete reply. GOAL_COMPLETE"
     steering = "Confirm the existing check result in a fresh reply."
+    failed_check = case in {"failed-check", "follow-cutoff"}
     original_completion = fixture.completion
 
     def completion(body, answer):
@@ -1252,10 +1255,12 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
 
         def answer(self, body):
             messages = body["messages"]
+            if case == "follow-cutoff" and len(self.requests) == 1:
+                return "Inspected the assignment. GOAL_COMPLETE"
             proposal = {"path": "assigned.txt", "old_string": "", "new_string": "verified output\n",
                         "expected_revision": "absent"}
             if "previous answer was cut off" in messages[-1]["content"]:
-                assert not body.get("tools") and case not in {"failed-check", "disabled"}
+                assert not body.get("tools") and not failed_check and case != "disabled"
                 assert steering not in messages[-1]["content"]
                 assert "sdk-values passed after your edit" in messages[-1]["content"]
                 assert fixture.native_feedback(messages, "edit")
@@ -1266,7 +1271,7 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
                 assert case == "steered" and body.get("tools")
                 return "The existing check passed. GOAL_COMPLETE"
             if edit := fixture.native_feedback(messages, "edit"):
-                assert json.loads(edit[-1][1])["draft_check"]["state"] == ("failed" if case == "failed-check" else "passed")
+                assert json.loads(edit[-1][1])["draft_check"]["state"] == ("failed" if failed_check else "passed")
                 return truncated
             return "edit", "patch_file", proposal
 
@@ -1284,7 +1289,7 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         checks = tmp_path / "checks.toml"
         check_log = tmp_path / "check.log"
         code = f"from pathlib import Path\nwith Path({str(check_log)!r}).open('a') as log: log.write('checked\\n')\n"
-        code += "assert Path('assigned.txt').read_text() == " + repr("incorrect" if case == "failed-check" else "verified output\n")
+        code += "assert Path('assigned.txt').read_text() == " + repr("incorrect" if failed_check else "verified output\n")
         checks.write_text('version=1\n[[checks]]\nname="sdk-values"\ntimeout_seconds=25\n'
                           f'argv={json.dumps([sys.executable, "-B", "-c", code])}\n')
 
@@ -1312,11 +1317,19 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
                 command("swarm", "steer", batch["id"], steering, "--member", "1", "--generation", "1",
                         "--parent", existing["session_id"])
             report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        elif case == "follow-cutoff":
+            seed = command("swarm", "run", "--task", "Inspect the assignment.", "--model", f"deepseek:{fixture.MODEL}",
+                           "--worktree", f"1={assignment}")
+            [member] = seed["members"]
+            assert member["state"] == "completed"
+            report = command("swarm", "follow", member["agent_id"], "Write assigned.txt.", "--require-edit",
+                             "--draft-check", "sdk-values")
+            assert report["members"][0]["agent_id"] == member["agent_id"]
         else:
             report = command(*launch)
         result = report["members"][0]["result"]
         retried = case in {"restart", "steered", "exhausted", "tool-offer"}
-        assert len(script.requests) == 2 + int(retried) + int(case == "steered")
+        assert len(script.requests) == 2 + int(retried) + int(case == "steered") + int(case == "follow-cutoff")
         assert result["iterations"] == iterations and result["worktree_writes"] == 1
         assert check_log.read_text().splitlines() == ["checked"]
         assert (checkout / "assigned.txt").read_text() == "verified output\n"
@@ -1330,7 +1343,7 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
             assert not result.get("output_truncated")
         else:
             assert not result["ok"] and "verified_draft" not in result
-            if case == "failed-check":
+            if failed_check:
                 assert result["failed_draft"]["failure"]["state"] == "failed"
             else:
                 assert result["incomplete_draft"]["verification"]["state"] == "passed"

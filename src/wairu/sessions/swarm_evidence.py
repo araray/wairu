@@ -224,6 +224,7 @@ def _valid_range_evidence(result, requirement):
 def verify_member_read_result(db, receipt, body):
     """Bind required reads and output cutoffs to the member's closed native turn."""
     from wairu.sessions.signals import strip_worker_control_tokens
+    from wairu.sessions.swarm_continuations import continuation_records
     from wairu.sessions.swarm_findings import finding_summary, findings_pass, valid_finding_report
     from wairu.sessions.swarm_streams import RecordedWorker
     from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_NOTICE
@@ -236,7 +237,7 @@ def verify_member_read_result(db, receipt, body):
     if not (result.get("ok") or cutoff or finding_report is not None):
         return
     opening = db.execute(
-        """SELECT json_extract(body,?) AS ranges, json_extract(body,?) AS finding_policy,
+        """SELECT body AS manifest, json_extract(body,?) AS ranges, json_extract(body,?) AS finding_policy,
                   json_extract(body,?) AS engine
            FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'""",
         (f"$.member_required_reads[{ordinal - 1}]", f"$.member_required_findings[{ordinal - 1}]",
@@ -253,11 +254,14 @@ def verify_member_read_result(db, receipt, body):
         "SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
         (receipt.id, f"{receipt.generation}:start-{ordinal}"),
     ).fetchone()
-    if started is None or type(result.get("iterations")) is not int or result["iterations"] <= 0:
+    if opening is None or started is None or type(result.get("iterations")) is not int or result["iterations"] <= 0:
         raise ValueError("Required read evidence needs a recorded worker start and turn")
     origin = json.loads(started["body"])["stream_origin"]
+    manifest = json.loads(opening["manifest"])
+    sources = continuation_records(manifest)
+    forked = ordinal <= len(sources) if sources else bool(manifest.get("fork"))
     worker = RecordedWorker(receipt.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
-                            receipt.generation, origin, None, None)
+                            receipt.generation, origin, None, None, forked=forked)
     turn = worker.turn_id(result["iterations"] - 1)
     closed = db.execute(
         """SELECT e.body FROM events e JOIN streams s ON s.id=e.stream
