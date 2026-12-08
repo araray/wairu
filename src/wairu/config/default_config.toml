@@ -276,6 +276,7 @@ tool_loop = "coding"
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries
+# native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction
 
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.

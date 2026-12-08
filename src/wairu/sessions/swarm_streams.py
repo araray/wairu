@@ -434,6 +434,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["native_argument_repair_hint"] is not True or self.worker.engine is not None
             ):
                 raise ValueError("A native argument repair hint requires a Lite worker")
+            if "native_argument_repair_scope" in body and (
+                body["native_argument_repair_scope"] != "selected"
+                or body.get("native_argument_repair_hint") is not True or self.worker.checkout is None
+            ):
+                raise ValueError("A selected native repair catalog requires a Lite worktree writer with repair hints")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -639,12 +644,15 @@ class RecordedWorkerTurn(CodingReceipts):
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
-                   reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True) -> None:
+                   reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True,
+                   native_argument_repair_scope="selected") -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         if type(native_argument_repair_hint) is not bool:
             raise ValueError("wairu.protocol.native_argument_repair_hint must be a boolean")
+        if native_argument_repair_scope not in ("selected", "full"):
+            raise ValueError("wairu.protocol.native_argument_repair_scope must be selected or full")
         context = {}
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
@@ -685,6 +693,10 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
             **({"checked_draft_summary_retry": True} if retry_checked_summary and self.can_retry_checked_summary() else {}),
             **({"native_argument_repair_hint": True} if native_argument_repair_hint and self.worker.engine is None else {}),
+            **({"native_argument_repair_scope": "selected"} if (
+                native_argument_repair_scope == "selected" and native_argument_repair_hint
+                and self.worker.engine is None and self.worker.checkout is not None
+            ) else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
             **({"focus_failed_draft": True} if (

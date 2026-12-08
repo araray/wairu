@@ -3849,6 +3849,8 @@ class ToolDispatcher:
                 runtime["tool_limit_synthesis"] = synthesis_policy
             if host_validation_policy:
                 runtime["host_tool_validation"] = host_validation_policy
+            if worker_turn and worker_turn.opened.get("native_argument_repair_scope"):
+                runtime["native_argument_repair_scope"] = worker_turn.opened["native_argument_repair_scope"]
             if repair_tools:
                 runtime["tool_proposal_repair"] = 3 if schema_fields else 2 if schema_limits else 1
             if output_redraft:
@@ -4012,6 +4014,7 @@ class ToolDispatcher:
         tool_rejection = None
         proposal_rejections = ({number: step["tool_rejection"] for number, step in receipts.steps.items()
                                 if "tool_rejection" in step} if receipts else {})
+        select_argument_repair_tool = bool(worker_turn and worker_turn.opened.get("native_argument_repair_scope"))
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if steering_enabled else 0)
         if live_advice:
             round_limit += live_advice["max_replies"]
@@ -4100,6 +4103,20 @@ class ToolDispatcher:
                 )
                 withdrawn = peers.tool_names - current
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
+            repair_catalog = None
+            if select_argument_repair_tool and llmcore_tools and not verifier_round:
+                # Rebuild the one-request catalog from the settled rejection on replay.
+                rejection = proposal_rejections.get(_round - 1, {})
+                issue = rejection.get("issue", {})
+                violations = issue.get("violations", ())
+                if rejection.get("repair") and violations and all(
+                    item["rule"] == "required" and len(item["path"]) == 1 for item in violations
+                ):
+                    name = issue["tool"]
+                    selected = next((tool for tool in llmcore_tools if tool.name == name), None)
+                    definition, _ = self._resolve_tool(name, tool_entries)
+                    if selected is not None and local_edit(definition):
+                        repair_catalog, llmcore_tools = llmcore_tools, [selected]
             if guarded_peers:
                 names = [tool.name for tool in llmcore_tools or [] if tool.name in peers.tool_names]
                 if peer_input is not None and peer_input["tools"] != names:
@@ -4566,6 +4583,8 @@ class ToolDispatcher:
                 if (saved or deferred_check_text) and tool_calls and finish_reason == "tool_calls" and response_text:
                     await self._emit_token(response_text)
             if not tool_calls:
+                if repair_catalog is not None:
+                    llmcore_tools = repair_catalog
                 if tool_rejection:
                     proposal_rejections[_round] = tool_rejection
                 recent_reads.clear()
@@ -4789,6 +4808,8 @@ class ToolDispatcher:
                     linkage = {"tool_stall_at": receipts.tool_stall["sequence"]} if after_stall else {}
                     await receipts.add("check.reminder", str(check_step), step=check_step, **linkage)
 
+            if repair_catalog is not None:
+                llmcore_tools = repair_catalog
             if checkpoint_round:
                 llmcore_tools, exclusive = ordinary_tools, ordinary_exclusive
 
