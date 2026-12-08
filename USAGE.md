@@ -11924,6 +11924,12 @@ reviewers. For example, set `auto = "literal"` and
 records the selected policy with the parent before the model starts its
 Swarm. A resumed parent and its saved Swarm retain that policy.
 
+Set `rolling_tokenizer = "provider"` in the same section to count rendered
+worker requests on a supported route. When the parent supplies an explicit
+provider instance and model, Wairu can pin that same destination for its
+headless reviewers before their first requests. A saved worker cut reports
+whether the measurement came from the provider.
+
 Add `--trace-file review.jsonl --trace-workers --trace-context --trace-http`
 to capture each worker's prepared inputs, tool interactions, and provider
 exchanges. Worker captures are private files in `review.jsonl.workers/`. Use

@@ -5,6 +5,7 @@ import shlex
 import signal
 import stat
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -396,6 +397,89 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             request = json.loads(body_file.read_bytes())
             assert request in [row["body"] for row in script.requests]
             assert next(iter(ITEMS)) in json.dumps(request) and any(row["role"] == "system" for row in request["messages"])
+
+
+def test_headless_swarm_measures_context_on_the_inherited_route(tmp_path):
+    from benchmarks import replacement as fixture
+
+    from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+
+    pytest.importorskip("openai")
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "old.txt").write_text("earlier evidence " * 650 + "\n")
+    (workspace / "current.txt").write_text("current evidence\n")
+    probes = []
+
+    class Model:
+        lock = threading.Lock()
+        requests = []
+        failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            names = {tool["function"]["name"] for tool in body.get("tools", [])}
+            if "agent_swarm" in names:
+                if feedback := fixture.native_feedback(messages, "review"):
+                    assert json.loads(feedback[-1][1])["ok"]
+                    return "Both reviews finished."
+                return "review", "agent_swarm", {
+                    "description": "Review two evidence scopes",
+                    "prompt_template": "Review {{item}} against both files.",
+                    "items": ["first scope", "second scope"],
+                }
+            if fixture.native_feedback(messages, "current-read"):
+                assert not fixture.native_feedback(messages, "old-read")
+                assert any((row.get("content") or "").startswith("Handoff from settled conversation history")
+                           for row in messages)
+                return "Verified both sources. GOAL_COMPLETE"
+            if fixture.native_feedback(messages, "old-read"):
+                return "current-read", "read_file_lines", {"path": "current.txt", "limit": 1}
+            return "old-read", "read_file_lines", {"path": "old.txt", "limit": 1}
+
+    def tokenize(body):
+        messages = body["messages"]
+        current = bool(fixture.native_feedback(messages, "current-read"))
+        old = bool(fixture.native_feedback(messages, "old-read"))
+        probes.append((body["model"], current, old))
+        return {"count": 8000 if current and old else 2400, "max_model_len": 8192}
+
+    script = Model()
+    with fixture.serve(script, tokenize=tokenize) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="review-local"',
+        ).replace("providers.deepseek", "providers.review-local").replace(
+            'thinking="disabled"', 'type="vllm"\ntransport="httpx"\nrendered_chat_tokenizer=true\n'
+            'fallback_context_length=32768',
+        ) + '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
+            'rolling_threshold_tokens=16000\nrolling_tokenizer="provider"\n')
+        cli = Path(sys.executable).with_name("wairu")
+        common = [*flags[:2], "--provider", "review-local", "--model", fixture.MODEL,
+                  "--allowed-tools", "agent_swarm", "--output-format", "json"]
+        code, expired, out, err = fixture.invoke(
+            cli, [*common, "--print", "Use a swarm to review both files.", "--swarm"], env, workspace, 120,
+        )
+        assert code == 0 and not expired and not script.failures, (out, err, script.failures)
+        report = json.loads(out)
+        assert report["response"] == "Both reviews finished."
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        opened = next(journal.replay(str(workspace), "swarm", batch["id"]))
+        for route in opened["body"]["member_routes"]:
+            assert route["instance"] == "review-local" and len(route["destination_revision"]) == 64
+        turns = journal.streams(str(workspace), "swarm-turn")
+        assert len(turns) == 2
+        for turn in turns:
+            [cut] = [row["body"] for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
+                     if row["kind"] == WORKER_COMPACTION_EVENT]
+            assert (cut["before_tokens"], cut["after_tokens"], cut["tokenizer_window"]) == (8000, 2400, 8192)
+        assert probes.count((fixture.MODEL, True, True)) >= 2
+        requests = len(script.requests), len(probes)
+        code, expired, out, err = fixture.invoke(cli, [*common, "--resume-turn", report["turn_id"]], env, workspace, 120)
+        assert code == 0 and not expired and json.loads(out) == report, (out, err)
+        assert (len(script.requests), len(probes)) == requests
 
 
 @pytest.mark.parametrize("profile", ["unrecorded", "buffered", "guarded"])

@@ -47,7 +47,7 @@ from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.spending import BudgetGuard
-from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route
+from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS, WORKTREE_SEARCHES, WORKTREE_TOOLS
 from wairu.sessions.usage import nonnegative_usd
@@ -395,6 +395,13 @@ class SubagentsPlugin(WairuPlugin):
             hooks=hooks,
             delegation=delegation,
         )
+
+    def preview_inherited_worker_route(self) -> MemberRoute | None:
+        """Use the same explicit instance and model as the normal child launch."""
+        if not self._provider or not self._model:
+            return None
+        route = self.preview_member_route(worker_grant(self._provider, self._model, None), None)
+        return route if isinstance(route, MemberRoute) and route.instance == self._provider else None
 
     def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:
         from llmcore.exceptions import ConfigError

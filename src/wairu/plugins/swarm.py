@@ -1101,6 +1101,16 @@ class LocalSwarm:
             pinned.append(route)
         return pinned
 
+    def _inherited_tokenizer_route(self) -> MemberRoute | None:
+        from llmcore.exceptions import ConfigError
+
+        try:
+            route = self.plugin.preview_inherited_worker_route()
+            [pinned] = self._pin_direct_worker_destinations([route])
+        except (ConfigError, ValueError):
+            return None
+        return pinned if isinstance(pinned, MemberRoute) and pinned.destination_revision else None
+
     def _bind_worker_default(self, grant, routes, preset, budget, guarded, *, listed_effort=False) -> MemberRoute:
         grant = canonical_worker_route(grant)
         instance, _, _ = split_worker_route(grant)
@@ -1603,6 +1613,11 @@ class LocalSwarm:
                     worker_store = self.plugin.buffered_worker_store()
                 if _operator_submission and not (guarded or worker_store):
                     raise ValueError("Operator swarms require a persistent llmcore session store for recovery")
+                if (worker_store and _parent_effect and not routes and not requests
+                        and (self.worker_compaction or {}).get("rolling_tokenizer") == "provider"):
+                    inherited = await asyncio.to_thread(self._inherited_tokenizer_route)
+                    if inherited is not None:
+                        routes = [inherited] * len(items)
                 index_reader = None
                 if self.code_index:
                     if not (guarded or worker_store) or workflow_review or nested_parent or _wake_request:
