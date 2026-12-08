@@ -451,6 +451,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["native_argument_repair_hint"] is not True or self.worker.engine is not None
             ):
                 raise ValueError("A native argument repair hint requires a Lite worker")
+            if "native_argument_nested_repair_hint" in body and (
+                body["native_argument_nested_repair_hint"] is not True or body.get("native_argument_repair_hint") is not True
+            ):
+                raise ValueError("A nested argument repair hint requires an admitted native argument repair hint")
             if "retry_argument_at_boundary" in body and (
                 body["retry_argument_at_boundary"] is not True or self.worker.engine is not None
                 or body.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY
@@ -720,6 +724,7 @@ class RecordedWorkerTurn(CodingReceipts):
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True,
+                   native_argument_nested_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False,
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True,
                    required_edit_opening_read_rounds=None) -> None:
@@ -728,6 +733,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         if type(native_argument_repair_hint) is not bool:
             raise ValueError("wairu.protocol.native_argument_repair_hint must be a boolean")
+        if type(native_argument_nested_repair_hint) is not bool:
+            raise ValueError("wairu.protocol.native_argument_nested_repair_hint must be a boolean")
         if native_argument_repair_scope not in ("selected", "full"):
             raise ValueError("wairu.protocol.native_argument_repair_scope must be selected or full")
         if type(retry_buffered_once) is not bool:
@@ -776,6 +783,9 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
             **({"checked_draft_summary_retry": True} if retry_checked_summary and self.can_retry_checked_summary() else {}),
             **({"native_argument_repair_hint": True} if native_argument_repair_hint and self.worker.engine is None else {}),
+            **({"native_argument_nested_repair_hint": True} if (
+                native_argument_repair_hint and native_argument_nested_repair_hint and self.worker.engine is None
+            ) else {}),
             **({"retry_argument_at_boundary": True} if (
                 retry_argument_at_boundary and can_continue and self.worker.engine is None
             ) else {}),

@@ -282,6 +282,7 @@ tool_loop = "coding"
 # worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries
+# native_argument_nested_repair_hint = true  # include declared objects and arrays implicated by a native argument rejection
 # worker_retry_argument_at_boundary = true  # a settled argument rejection may use the next admitted Lite iteration
 # native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction
 # focused_anchor_read_retry = true  # reopen one bounded read of the rejected edit's file in a focused Lite turn

@@ -1474,11 +1474,13 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
-@pytest.mark.parametrize("repair", ["resume", "correct", "full", "disabled"])
+@pytest.mark.parametrize("repair", ["resume", "correct", "full", "disabled", "nested-edit", "nested-batch", "nested-legacy"])
 def test_rejected_swarm_writer_recovers_its_exact_checkout_and_can_be_followed(tmp_path, repair):
     from benchmarks import replacement as fixture
 
-    correct = repair in {"correct", "full"}
+    nested = repair.startswith("nested-")
+    correct = nested or repair in {"correct", "full"}
+    tool_name = "patch_files" if repair == "nested-batch" else "edit_file" if nested else "patch_file"
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
@@ -1524,6 +1526,12 @@ main()
                     prompt = messages[-1]["content"]
                     assert "new_string" in prompt
                     assert ("exact top-level JSON argument names" in prompt) == (repair != "disabled")
+                if repair == "nested-batch":
+                    return f"discarded-{step}", tool_name, {"files": "never applied"}
+                if nested:
+                    return f"discarded-{step}", tool_name, {
+                        "path": "source.txt", "edits": [{"old_string": "never applied", "new_string": "never applied"}],
+                    }
                 return f"discarded-{step}", "patch_file", {"path": "source.txt", "edits": ["never applied"]}
             if step == (3 if correct else 4):
                 evidence = fixture.native_feedback(messages, "original-read")
@@ -1533,19 +1541,35 @@ main()
                 if correct:
                     offered = [tool["function"]["name"] for tool in body["tools"]]
                     if repair == "correct":
-                        assert offered == ["patch_file"]
+                        assert offered == [tool_name]
                     else:
-                        assert "patch_file" in offered and "edit_file" in offered
-                    assert "Required `new_string` (string), `old_string` (string), `path` (string)." in prompt
-                    assert "Optional `expected_revision` (string)." in prompt
-                    assert "`edits`" not in prompt
+                        assert "patch_file" in offered and tool_name in offered
+                    if repair == "nested-batch":
+                        assert "`files` must be a JSON array using brackets." in prompt
+                        assert "At `files[]`, supply a JSON object. Required `expected_revision` (string), `path` (string)." in prompt
+                        assert "At `files[].edits[]`, supply a JSON object. Required `new` (string), `old` (string)." in prompt
+                    elif nested:
+                        assert ("At `edits[]`, supply a JSON object." in prompt) == (repair == "nested-edit")
+                        if repair == "nested-edit":
+                            assert "Required `old` (string). Optional `new` (string)." in prompt
+                    else:
+                        assert "Required `new_string` (string), `old_string` (string), `path` (string)." in prompt
+                        assert "Optional `expected_revision` (string)." in prompt
+                        assert "`edits`" not in prompt
                     assert (checkout / "source.txt").read_text() == "original\n"
                 else:
                     assert any("Tool round rejected" in str(message.get("content")) for message in messages)
                     assert "Finish the original edit" in prompt
-                return "verified-edit", "patch_file", {
+                revision = json.loads(evidence[-1][1])["revision"]
+                if nested:
+                    arguments = {
+                        "path": "source.txt", "edits": [{"old": "original", "new": "verified"}],
+                        "expected_revision": revision,
+                    }
+                    return "verified-edit", tool_name, {"files": [arguments]} if repair == "nested-batch" else arguments
+                return "verified-edit", tool_name, {
                     "path": "source.txt", "old_string": "original", "new_string": "verified",
-                    "expected_revision": json.loads(evidence[-1][1])["revision"],
+                    "expected_revision": revision,
                 }
             assert step == (4 if correct else 5)
             if correct:
@@ -1558,6 +1582,7 @@ main()
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         if repair == "disabled":
             config.write_text(config.read_text().replace(
                 "[wairu.protocol]\n", "[wairu.protocol]\nnative_argument_repair_hint=false\n",
@@ -1565,6 +1590,10 @@ main()
         if repair == "full":
             config.write_text(config.read_text().replace(
                 "[wairu.protocol]\n", '[wairu.protocol]\nnative_argument_repair_scope="full"\n',
+            ))
+        if repair == "nested-legacy":
+            config.write_text(config.read_text().replace(
+                "[wairu.protocol]\n", "[wairu.protocol]\nnative_argument_nested_repair_hint=false\n",
             ))
         with config.open("a") as stream:
             stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
@@ -1591,8 +1620,12 @@ main()
                 config.write_text(config.read_text().replace(
                     "[wairu.protocol]\n", "[wairu.protocol]\nnative_argument_repair_hint=false\n",
                 ))
-            else:
+            elif repair == "full":
                 config.write_text(config.read_text().replace('native_argument_repair_scope="full"\n', ""))
+            else:
+                config.write_text(config.read_text().replace(
+                    "[wairu.protocol]\n", "[wairu.protocol]\nnative_argument_nested_repair_hint=false\n",
+                ) if repair != "nested-legacy" else config.read_text().replace("native_argument_nested_repair_hint=false\n", ""))
             [batch] = command("swarm", "list")
             [member] = command(
                 "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown",

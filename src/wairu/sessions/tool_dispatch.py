@@ -261,6 +261,7 @@ from wairu.sessions.tool_outcomes import (
     empty_tool_synthesis,
     failed_tool_round,
     final_redraft_prompt,
+    format_nested_tool_argument_contract,
     format_tool_argument_contract,
     format_tool_proposal_issue,
     local_read_round,
@@ -3882,6 +3883,8 @@ class ToolDispatcher:
                 runtime["host_tool_validation"] = host_validation_policy
             if worker_turn and worker_turn.opened.get("native_argument_repair_scope"):
                 runtime["native_argument_repair_scope"] = worker_turn.opened["native_argument_repair_scope"]
+            if worker_turn and worker_turn.opened.get("native_argument_nested_repair_hint"):
+                runtime["native_argument_nested_repair_hint"] = True
             if worker_turn and worker_turn.opened.get("worker_retry_buffered_once"):
                 from llmcore.providers.vllm_provider import VLLMProvider
 
@@ -4686,6 +4689,9 @@ class ToolDispatcher:
                                 if tool.name == issue["tool"]:
                                     if hint := format_tool_argument_contract(tool.parameters):
                                         request_text += "\n" + hint
+                                    if worker_turn.opened.get("native_argument_nested_repair_hint"):
+                                        if nested := format_nested_tool_argument_contract(tool.parameters, issue["violations"]):
+                                            request_text += "\n" + nested
                                     break
                         continue
                     if response_schema:

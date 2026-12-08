@@ -277,6 +277,17 @@ def format_tool_proposal_issue(issue: dict) -> str:
 
 def format_tool_argument_contract(schema: dict) -> str | None:
     """Describe a small native argument object without copying values or descriptions."""
+    fields = _tool_argument_fields(schema)
+    if fields is None:
+        return None
+    return (
+        "To retry this tool, build a fresh native call. Use these exact top-level JSON argument names. "
+        + fields
+        + " Use the matching saved tool results for values and omit other keys."
+    )
+
+
+def _tool_argument_fields(schema):
     properties = schema.get("properties")
     required = schema.get("required", [])
     if (not isinstance(properties, dict) or not 1 <= len(properties) <= 12
@@ -293,15 +304,38 @@ def format_tool_argument_contract(schema: dict) -> str | None:
         label = f"`{name}` ({field_type})" if field_type in json_types else f"`{name}`"
         groups[name in required].append(label)
 
-    fields = [
+    return " ".join(
         f"{label} {', '.join(group)}."
         for label, group in (("Required", groups[True]), ("Optional", groups[False])) if group
-    ]
-    return (
-        "To retry this tool, build a fresh native call. Use these exact top-level JSON argument names. "
-        + " ".join(fields)
-        + " Use the matching saved tool results for values and omit other keys."
     )
+
+
+def _nested_argument_fields(schema, path, depth):
+    if not isinstance(schema, dict) or depth > 4:
+        return
+    if schema.get("type") == "array":
+        yield f"`{path}` must be a JSON array using brackets."
+        yield from _nested_argument_fields(schema.get("items"), path + "[]", depth + 1)
+    elif schema.get("type") == "object" and (fields := _tool_argument_fields(schema)):
+        yield f"At `{path}`, supply a JSON object. {fields}"
+        for name, field in sorted(schema["properties"].items()):
+            yield from _nested_argument_fields(field, f"{path}.{name}", depth + 1)
+
+
+def format_nested_tool_argument_contract(schema: dict, violations: list[dict]) -> str | None:
+    """Describe the declared containers implicated by the rejection."""
+    if _tool_argument_fields(schema) is None:
+        return None
+    names = {row["path"][0] for row in violations if row["path"] and isinstance(row["path"][0], str)}
+    parts = []
+    remaining = 1000
+    for name in sorted(names & schema["properties"].keys()):
+        for line in _nested_argument_fields(schema["properties"][name], name, 1):
+            remaining -= len(line) + 1
+            if remaining < 0:
+                return " ".join(parts) or None
+            parts.append(line)
+    return " ".join(parts) or None
 
 
 def max_tool_rounds_from_config(section: object) -> int:
