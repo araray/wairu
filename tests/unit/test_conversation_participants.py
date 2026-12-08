@@ -285,7 +285,7 @@ def test_guidance_is_bound_to_the_published_reply_and_fences_effects(tmp_path):
         fields = {"stream": "guided", "workspace": workspace, "category": "coding", "parent": "owner"}
         journal.append_in_transaction(db, **fields, expected_tail=0, command="open", kind="turn.opened",
                                       body={"participant_guidance": selection})
-        with pytest.raises(sqlite3.IntegrityError, match="read-only"):
+        with pytest.raises(sqlite3.IntegrityError, match="owner-approved scoped patch"):
             journal.append_in_transaction(db, **fields, expected_tail=1, command="effect", kind="effect.started", body={})
 
 

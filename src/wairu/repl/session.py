@@ -1082,7 +1082,8 @@ class REPLSession:
                         with_sources = ("sources" in participant_guidance or
                                         participant_guidance.get("live", {}).get("with_sources"))
                         source_flag = "--with-sources " if with_sources else ""
-                        message = f"/participants use {source_flag}{reply_ids} {message}"
+                        edits = "".join(f"--edit {shlex.quote(path)} " for path in participant_guidance.get("patch_paths", ()))
+                        message = f"/participants use {edits}{source_flag}{reply_ids} {message}"
                     if self.can_edit_terminal_draft:
                         self._next_prompt_draft = message
                     elif restore := getattr(self._ui, "restore_unsent_draft", None):
@@ -2125,6 +2126,10 @@ class REPLSession:
             if version := self._interactive_question_version(planning):
                 questions = {"interactive_questions": True, "question_version": version}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
+            if (participant_guidance or {}).get("patch_paths") and (
+                planning or editor_guard or getattr(self._ui, "requires_editor_edit_handoff", False) is True
+            ):
+                raise UnsettledTurn("participant_patch_scope", "Use a direct workspace turn to review participant patches.")
             editor_reader = self._tool_dispatcher.editor_reader_admission(receipts.workspace) if editor_guard else None
             editor_patch = self._tool_dispatcher.editor_patch_admission(receipts.workspace) if editor_guard and not planning else None
             program_profile = None if planning or restricted else await self._tool_dispatcher.program_admission(receipts.workspace)
@@ -2222,7 +2227,9 @@ class REPLSession:
                     label += " · committed sources attached"
                 elif participant_guidance.get("live", {}).get("with_sources"):
                     label += " · committed sources enabled"
-                self._recorded_notice(f"{label} · read-only workspace review")
+                access = (f"reviewed patches to {len(paths)} selected files only"
+                          if (paths := participant_guidance.get("patch_paths")) else "read-only workspace review")
+                self._recorded_notice(f"{label} · {access}")
             tracked, self._tracked_context = self._tracked_context, None
             if tracked is not None and not tracked.matches(
                 (receipts.workspace, self.session_id, self.llmcore_session_id),

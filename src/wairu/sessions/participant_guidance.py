@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from wairu.sessions.batch_patch import MAX_FILES, bound_patch
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.session_plans import trusted_plan_read
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
@@ -55,19 +56,23 @@ def validate_reply_ids(identifiers, max_replies):
         raise ValueError(f"Select up to {max_replies} distinct participant reply IDs from /participants history.")
 
 
-def prepare_participant_guidance(host, identifiers, *, max_replies, max_bytes, with_sources=False):
+def prepare_participant_guidance(host, identifiers, *, max_replies, max_bytes, with_sources=False, edit_paths=()):
     validate_reply_ids(identifiers, max_replies)
     selection = select_participant_replies(host.snapshot(), identifiers, with_sources=with_sources)
     if with_sources and "sources" not in selection:
         raise ValueError("Choose at least one participant reply with recorded source evidence.")
+    if edit_paths:
+        workspace = Path(host.workspace)
+        selection["patch_paths"] = sorted(str((workspace / path).resolve()) for path in edit_paths)
+        validate_patch_paths(selection["patch_paths"], workspace)
     max_bytes = min(max_bytes, MAX_GUIDANCE_BYTES)
     if len(render_participant_guidance(selection).encode()) > max_bytes:
         raise ValueError(f"The selected participant advice exceeds the configured {max_bytes}-byte allowance.")
     return selection
 
 
-def validate_participant_guidance(selection):
-    if (not isinstance(selection, dict) or selection.keys() - {"live", "sources"} != {"version", "replies"}
+def validate_participant_guidance(selection, *, workspace=None):
+    if (not isinstance(selection, dict) or selection.keys() - {"live", "sources", "patch_paths"} != {"version", "replies"}
             or type(selection["version"]) is not int or selection["version"] != 1
             or not isinstance(selection["replies"], list) or not (selection["replies"] or selection.get("live"))):
         raise ValueError("Invalid recorded participant guidance.")
@@ -76,11 +81,31 @@ def validate_participant_guidance(selection):
         if (not isinstance(limits, dict) or limits.keys() - {"with_sources"} != {"max_replies", "max_bytes"}
                 or any(type(limits[key]) is not int or limits[key] < 1 for key in ("max_replies", "max_bytes"))
                 or ("with_sources" in limits and limits["with_sources"] is not True)
-                or limits["max_bytes"] > MAX_GUIDANCE_BYTES or selection["replies"] or "sources" in selection):
+                or limits["max_bytes"] > MAX_GUIDANCE_BYTES or selection["replies"]
+                or {"sources", "patch_paths"} & selection.keys()):
             raise ValueError("Invalid recorded live participant limits.")
     if "sources" in selection:
         validate_source_packets(selection["sources"])
+    if "patch_paths" in selection:
+        validate_patch_paths(selection["patch_paths"], workspace)
     validate_reply_inputs(selection["replies"], sources=selection.get("sources"))
+
+
+def validate_patch_paths(paths, workspace):
+    error = f"Choose 1 to {MAX_FILES} distinct writable file paths inside this workspace."
+    if not isinstance(paths, list) or not 0 < len(paths) <= MAX_FILES or workspace is None:
+        raise ValueError(error)
+    for value in paths:
+        if not isinstance(value, str) or not value.isprintable():
+            raise ValueError(error)
+        path = Path(value)
+        if not path.is_absolute() or str(path) != value or not path.is_relative_to(workspace):
+            raise ValueError(error)
+        parts = path.relative_to(workspace).parts
+        if not parts or set(parts) & {"..", ".git", ".wairu"}:
+            raise ValueError(error)
+    if paths != sorted(set(paths)):
+        raise ValueError(error)
 
 
 def validate_source_packets(sources):
@@ -130,23 +155,48 @@ def bind_participant_guidance(db, journal, workspace, conversation, selection):
     saved = select_participant_replies(
         state, [reply["request_id"] for reply in selection["replies"]], with_sources="sources" in selection,
     )
-    if {key: value for key, value in selection.items() if key != "live"} != saved:
+    if {key: value for key, value in selection.items() if key not in {"live", "patch_paths"}} != saved:
         raise ValueError("The selected participant replies or source evidence changed. Select them again.")
+    validate_participant_guidance(selection, workspace=workspace)
     if "live" in selection:
         from wairu.sessions.participant_inbox import install_participant_inbox
 
         install_participant_inbox(db)
-    # Old clients can't turn a read-only advice opening into a writable turn.
+    if db.execute("""SELECT 1 FROM sqlite_schema WHERE name='protect_participant_guidance'
+                     AND instr(sql,'participant_guidance.patch_paths')=0""").fetchone():
+        db.execute("DROP TRIGGER protect_participant_guidance")
     db.execute("""CREATE TRIGGER IF NOT EXISTS protect_participant_guidance BEFORE INSERT ON events
                   WHEN NEW.kind='effect.started' AND EXISTS (
-                      SELECT 1 FROM events WHERE stream=NEW.stream AND seq=1
-                      AND json_type(body,'$.participant_guidance')='object'
-                  ) BEGIN SELECT RAISE(ABORT,'Participant advice turns are read-only'); END""")
+                      SELECT 1 FROM events AS opening WHERE opening.stream=NEW.stream AND opening.seq=1
+                      AND json_type(opening.body,'$.participant_guidance')='object'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events AS decision WHERE decision.stream=NEW.stream
+                          AND decision.kind='approval.decided'
+                          AND json_extract(decision.body,'$.step')=json_extract(NEW.body,'$.step')
+                          AND json_extract(decision.body,'$.call_id')=json_extract(NEW.body,'$.call_id')
+                          AND json_type(decision.body,'$.approved')='true'
+                          AND json_type(decision.body,'$.source') IS NULL
+                          AND json_type(opening.body,'$.participant_guidance.patch_paths')='array'
+                          AND json_type(NEW.body,'$.proof.patch_files.files')='array'
+                          AND json_array_length(NEW.body,'$.proof.patch_files.files')>0
+                          AND json_extract(decision.body,'$.files')=json_extract(NEW.body,'$.proof.patch_files.files')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM json_each(NEW.body,'$.proof.patch_files.files') AS file
+                              WHERE NOT EXISTS (
+                                  SELECT 1 FROM json_each(opening.body,'$.participant_guidance.patch_paths') AS path
+                                  WHERE path.value=json_extract(file.value,'$.path')
+                              )
+                          )
+                      )
+                  ) BEGIN SELECT RAISE(ABORT,'Participant advice requires an owner-approved scoped patch'); END""")
 
 
 def render_participant_guidance(selection):
     body = {"participant_replies": selection["replies"]}
     guidance = _GUIDANCE
+    if paths := selection.get("patch_paths"):
+        body["owner_patch_paths"] = paths
+        guidance += "Propose patches to these files for the owner's task. Each patch requires the owner's approval.\n"
     if sources := selection.get("sources"):
         body["discussion_sources"] = sources
         guidance += (
@@ -159,6 +209,27 @@ def render_participant_guidance(selection):
 
 def participant_reader(definition, source):
     return source is None and definition.name in _READERS and trusted_plan_read(definition)
+
+
+def participant_patch(definition, source, selection):
+    return bool(selection.get("patch_paths") and source is None and definition.requires_approval and bound_patch(definition))
+
+
+def participant_patch_error(arguments, workspace, paths):
+    files = arguments.get("files")
+    if not isinstance(files, list):
+        return "Supply native patch file entries for the selected participant review paths."
+    for file in files:
+        if not isinstance(file, dict):
+            return "Supply native patch file entries for the selected participant review paths."
+        for path in (file[key] for key in ("path", "move_to") if key in file):
+            try:
+                if str((Path(workspace) / path).resolve()) in paths:
+                    continue
+            except (TypeError, OSError, RuntimeError, ValueError):
+                pass
+            return "Patch targets must be explicitly selected by the owner with --edit."
+    return None
 
 
 def participant_read_error(definition, source, arguments, workspace):

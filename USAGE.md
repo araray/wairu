@@ -6861,6 +6861,19 @@ committed excerpts when a delivered reply cites them. Multiple replies
 can share one packet, and the excerpts count against the review's byte
 allowance. Turn status shows the exact commit and reply links.
 
+#### Review a patch with saved participant advice
+
+```text
+/participants use --edit 'src/old reader.py' --edit tests/test_reader.py REPLY_ID Preserve compatibility while migrating the reader.
+```
+
+Repeat `--edit` for each file the assistant may propose changing. You can
+also use `--with-sources` before the reply IDs to attach source excerpts.
+Wairu shows the native patch diff and asks for your approval. A standing
+`/permission workspace-edits` grant does not approve it. Readers still
+operate inside the workspace. Use the built-in patch tool for file changes.
+The guided turn keeps its selected files and any pending review on resume.
+
 #### Run a discussion between invited personas
 
 ```text

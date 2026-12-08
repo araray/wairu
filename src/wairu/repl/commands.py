@@ -2503,6 +2503,7 @@ class REPLCommandHandler:
               "@NAME [--deliver] [--reply-to REPLY_ID] QUESTION    Ask an invited persona for advice\n"
               "/participants history [@NAME]    Reopen attributed replies\n"
               "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Use advice in a read-only assistant turn\n"
+              "/participants use --edit PATH [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Review patches to selected files\n"
               "/participants use --live QUESTION    Accept advice during a read-only assistant turn\n"
               "/participants deliver REPLY_ID[,REPLY_ID...]    Send saved advice to the active live turn\n"
               "/participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION    Discuss a bounded topic\n"

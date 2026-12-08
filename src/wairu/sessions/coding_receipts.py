@@ -456,7 +456,8 @@ def local_edit(definition: Any) -> bool:
 def workspace_edit_review(turn, request) -> bool:
     """Check the recorded preview before granting a local workspace edit."""
     if (not turn.interactive or not turn.step_scoped or turn.stream_category != "coding"
-            or turn.planning or turn.opened.get("editor_buffer_guard") or turn.opened.get("editor_edit_handoff")):
+            or turn.planning or turn.opened.get("editor_buffer_guard") or turn.opened.get("editor_edit_handoff")
+            or "participant_guidance" in turn.opened):
         return False
     if request["tool"] == PATCH_FILES:
         files = request.get("files")
@@ -581,6 +582,9 @@ class CodingReceipts(JournalWriter):
     def allows_patch_targets(self, files: list[dict]) -> bool:
         if self.stream_category != "coding":
             return False
+        if selection := self.opened.get("participant_guidance"):
+            paths = selection.get("patch_paths", ())
+            return bool(files) and all(file["path"] in paths for file in files)
         if not self.opened.get("editor_buffer_guard"):
             return True
         return self.opened.get("editor_patch") in ("buffer", "handoff") and all(
@@ -695,8 +699,12 @@ class CodingReceipts(JournalWriter):
                         or body.get("version") not in _INTERACTIVE_VERSIONS
                         or {"spec_workflow_scope", "swarm_scope", "private_council_scope", "program_profile",
                             "task_policy", "required_check"} & body.keys()):
-                    raise ValueError("Participant guidance requires a recorded read-only conversation turn.")
-                validate_participant_guidance(body["participant_guidance"])
+                    raise ValueError("Participant guidance requires a recorded Lite conversation turn.")
+                validate_participant_guidance(body["participant_guidance"], workspace=self.workspace)
+                if body["participant_guidance"].get("patch_paths") and any(body.get(key) for key in (
+                    "editor_buffer_guard", "editor_edit_handoff", "editor_patch", "plan_policy",
+                )):
+                    raise ValueError("Reviewed participant patches require a direct workspace turn.")
             if "headless_local_stall" in body and (
                 self.stream_category != "coding" or self.parent or body.get("parent_session") or "response_schema" in body
                 or type(body["headless_local_stall"]) is not int or body["headless_local_stall"] != HEADLESS_LOCAL_STALL_POLICY
@@ -2104,6 +2112,12 @@ class CodingReceipts(JournalWriter):
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
             request = self.requests.get(key)
+            if self.opened.get("participant_guidance", {}).get("patch_paths") and (
+                not request or request["tool"] != PATCH_FILES or self._reviewed_call(request) is None
+                or key in self.approvals or not self._matches_review_decision(request, body, sequence)
+                or body.get("source") not in {None, OPERATOR_DENIAL_SOURCE}
+            ):
+                raise ValueError("A participant patch needs the owner's exact review decision.")
             if self.opened.get("headless_review") and (request or "request_id" in body):
                 if (not request or key in self.approvals or not self._matches_review_decision(request, body, sequence)):
                     raise ValueError("The recorded approval differs from its reviewed proposal")
@@ -2189,8 +2203,6 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Transport failure must refer to the unconfirmed buffered worker request")
             self.blocked = body
         elif kind == "effect.started":
-            if "participant_guidance" in self.opened:
-                raise ValueError("Participant advice turns are read-only.")
             key = self.call_key(body.get("step"), body["call_id"])
             proof = body.get("proof")
             request = self.requests.get(key) or {}
@@ -2200,6 +2212,11 @@ class CodingReceipts(JournalWriter):
                 key in self.effects or key in self.results or not matches_local_shell(self, body.get("step"), key, proof)
             ):
                 raise ValueError("Local shell effect differs from its approved invocation")
+            if "participant_guidance" in self.opened and not (
+                self.opened["participant_guidance"].get("patch_paths") and isinstance(proof, dict)
+                and set(proof) == {"patch_files"}
+            ):
+                raise ValueError("Participant advice requires an owner-approved scoped patch.")
             if isinstance(proof, dict) and ("undo_token" in proof or "patch_files" in proof):
                 self.check_native_file_effect(body)
             if (self.opened.get("editor_edit_handoff") and request.get("tool") in MUTATING_FILE_TOOLS
@@ -4571,6 +4588,7 @@ class CodingReceipts(JournalWriter):
                  if key in row}
                 for row in self.opened["participant_guidance"]["replies"]
             ]} if "participant_guidance" in self.opened else {}),
+            **({"participant_patch_paths": paths} if (paths := participant_guidance.get("patch_paths")) else {}),
             **({"participant_sources": [
                 {"sha256": digest, "commit": packet["commit"], "addresses": [row["address"] for row in packet["passages"]]}
                 for digest, packet in participant_sources.items()

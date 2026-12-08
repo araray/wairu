@@ -3693,9 +3693,13 @@ class ToolDispatcher:
             tool_entries = [(scoped_shell if td is shell else td, source) for td, source in tool_entries]
         # Keep blocked definitions available for diagnosis if a model invents a call.
         if advice_turn:
-            from wairu.sessions.participant_guidance import participant_reader
+            from wairu.sessions.participant_guidance import participant_patch, participant_reader
 
-            tool_entries = [(td, source) for td, source in tool_entries if participant_reader(td, source)]
+            selection = receipts.opened["participant_guidance"]
+            tool_entries = [(td, source) for td, source in tool_entries
+                            if participant_reader(td, source) or participant_patch(td, source, selection)]
+            if selection.get("patch_paths") and not any(bound_patch(td) for td, _ in tool_entries):
+                raise UnsettledTurn("contract_changed", "Reviewed participant edits need the built-in workspace patch tool.")
             plan_tool = None
         focus_reads = worker_turn.focused_edit_read_rounds if worker_turn else None
         if focus_reads is not None:
@@ -7267,17 +7271,22 @@ class ToolDispatcher:
                 continue
 
             name = call["name"]
-            participant_read = bool(receipts and receipts.opened.get("participant_guidance"))
+            advice = receipts.opened.get("participant_guidance") if receipts else None
+            participant_read = bool(advice)
             if not self._is_tool_allowed(name):
                 blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
             elif self._tool_catalog_permission is not None and not self._tool_catalog_permission(tool_def):
                 blocked = f"Tool {name!r} requires approval unavailable in this headless run"
             elif advertised_names is not None and name not in advertised_names:
                 blocked = TOOL_NOT_ALLOWED_ERROR.format(name=name)
-            elif participant_read:
-                from wairu.sessions.participant_guidance import participant_read_error
+            elif advice:
+                from wairu.sessions.participant_guidance import participant_patch, participant_patch_error, participant_read_error
 
-                blocked = participant_read_error(tool_def, tool_source, call["arguments"], receipts.workspace)
+                participant_read = not participant_patch(tool_def, tool_source, advice)
+                if participant_read:
+                    blocked = participant_read_error(tool_def, tool_source, call["arguments"], receipts.workspace)
+                else:
+                    blocked = participant_patch_error(call["arguments"], receipts.workspace, advice["patch_paths"])
             else:
                 blocked = spec_call_error(
                     name, call["arguments"], workspace=receipts.workspace if receipts is not None else Path.cwd(),
@@ -7629,7 +7638,7 @@ class ToolDispatcher:
                     context.recorded_review = True
                     shell_profile = None
                     workspace_edits = (
-                        self._workspace_edit_permission is not None
+                        not advice and self._workspace_edit_permission is not None
                         and tool_source is None and (batch is not None or (expected_post and local_edit(tool_def)))
                         and preview is not None and preview.error is None
                         and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
