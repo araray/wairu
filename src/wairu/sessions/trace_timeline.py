@@ -1073,6 +1073,8 @@ def format_timeline_entry(entry):
             lines.append(f"  Reused batch reread pointers · {entry['batch_cursor_aliases']}")
         if "saved_text_read_count" in entry:
             lines.append(f"  Saved text reads · {entry['saved_text_read_count']}")
+        if "research_references" in entry:
+            lines.append(f"  Saved research references · {entry['research_references']}")
     if ranges := entry.get("source_ranges"):
         lines.append(f"  Source ranges · {format_source_range_summary(ranges)}")
     if "job_id" in entry:

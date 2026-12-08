@@ -60,7 +60,7 @@ def _request_row(event, observation, provider_usage, cut):
         "provider_usage": {key: provider_usage[key] for key in ("prompt_tokens", "completion_tokens", "reported_cost_usd")
                            if key in provider_usage} if provider_usage else None,
         "rolling_cut": {key: cut[key] for key in ("sequence", "before_tokens", "after_tokens", "before_bytes",
-                                                 "after_bytes", "watermark_bytes") if key in cut} if cut else None,
+                                                 "after_bytes", "watermark_bytes", "research_references") if key in cut} if cut else None,
     }
 
 
