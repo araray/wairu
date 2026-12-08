@@ -195,7 +195,9 @@ def bind_participant_guidance(db, journal, workspace, conversation, selection):
                       AND json_type(opening.body,'$.participant_guidance')='object'
                       AND NOT EXISTS (
                           SELECT 1 FROM json_each(opening.body,'$.participant_guidance.consult.members') AS member
-                          WHERE member.key=json_extract(NEW.body,'$.proof.participant_consult.alias')
+                          WHERE json_type(NEW.body,'$.proof.participant_consult')='object'
+                          AND (SELECT count(*) FROM json_each(NEW.body,'$.proof'))=1
+                          AND member.key=json_extract(NEW.body,'$.proof.participant_consult.alias')
                           AND member.value=json_extract(NEW.body,'$.proof.participant_consult.membership_id')
                       )
                       AND NOT EXISTS (

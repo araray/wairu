@@ -153,6 +153,8 @@ def _reply_text(result):
     if lessons := result.get("memory_admitted"):
         suffix += "\nRecalled lessons · " + ", ".join(f"{item['id']}@{item['revision']}" for item in lessons)
     relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
+    if "assistant_call" in result:
+        relation += " · asked by assistant"
     if "discussion_round" in result:
         relation += f" · discussion round {result['discussion_round']}"
     return f"{label}\nReply {result['request_id']}{relation}\n{result['text']}{suffix}"

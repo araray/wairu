@@ -6828,6 +6828,8 @@ class ToolDispatcher:
 
                 if not bound_participant_consult(definition, source) or self._participant_check is None:
                     raise UnsettledTurn("contract_changed", "The recorded participant consultation is unavailable here.")
+                if receipts.budget_id:
+                    await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
                 result = {"tool_name": call["name"], "call_id": call_id, **await call_participant(
                     receipts, self._llmcore, step, call, participant, self._participant_check,
                 )}
@@ -7338,6 +7340,8 @@ class ToolDispatcher:
                 except ValueError as exc:
                     result = tool_failure("denied", str(exc))
                 else:
+                    if receipts.budget_id:
+                        await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
                     await receipts.add_call("effect.started", step, call["id"], call_id=call["id"],
                                             proof={"participant_consult": proof})
                     if recorder:

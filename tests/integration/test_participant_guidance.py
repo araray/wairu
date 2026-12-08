@@ -524,7 +524,8 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
         assert not model.failures and len(model.requests) == 3
 
 
-def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saved_reply", [True, False], ids=["saved-reply", "unconfirmed-request"])
+def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply):
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
@@ -541,6 +542,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     question = "Which property should a compatibility test exercise?"
     advice = "Read one recorded exchange with the previous reader."
     parent_task = "Design a smoke check for the old reader."
+    entered, release = threading.Event(), threading.Event()
 
     class Model:
         def __init__(self):
@@ -552,6 +554,9 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
             messages = body["messages"]
             if messages[-1]["content"] == question:
                 assert parent_task not in json.dumps(messages) and not body.get("tools")
+                if not saved_reply:
+                    entered.set()
+                    assert release.wait(timeout=15)
                 return advice
             names = {tool["function"]["name"] for tool in body.get("tools", ())}
             if "Ordinary next prompt." in messages[-1]["content"]:
@@ -562,7 +567,10 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                 assert "consultation allowance" in denied[-1][1]
                 return "Review complete with one compatibility check."
             if result := fixture.native_feedback(messages, "first"):
-                assert advice in result[-1][1] and '"actor": "persona"' in result[-1][1]
+                if saved_reply:
+                    assert advice in result[-1][1] and '"actor": "persona"' in result[-1][1]
+                else:
+                    assert "has no confirmed reply" in result[-1][1] and advice not in result[-1][1]
                 return [("second", "ask_participant", {"alias": "reader", "question": question})]
             return [("first", "ask_participant", {"alias": "reader", "question": question})]
 
@@ -611,12 +619,21 @@ main()
 """
         env |= {"TERM": "xterm-256color"}
         invite = f"/participants invite reader persona:{persona.persona_id} --route deepseek:{fixture.MODEL} --budget {budget}\r"
-        with Peer([sys.executable, "-B", "-c", cut, *flags], env, workspace, 45, tmp_path / "cut.log") as peer:
-            peer.terminal(b"Enter sends")
-            peer.send(invite.encode())
-            peer.terminal(b"Invited @reader")
-            peer.send(f"/participants use --consult @reader --live {parent_task}\r".encode())
-            assert peer.process.wait(timeout=30) == -signal.SIGKILL
+        cli = [str(Path(sys.executable).with_name("wairu")), *flags]
+        original = [sys.executable, "-B", "-c", cut, *flags] if saved_reply else cli
+        try:
+            with Peer(original, env, workspace, 45, tmp_path / "cut.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(invite.encode())
+                peer.terminal(b"Invited @reader")
+                peer.send(f"/participants use --consult @reader --live {parent_task}\r".encode())
+                if saved_reply:
+                    assert peer.process.wait(timeout=30) == -signal.SIGKILL
+                else:
+                    assert entered.wait(timeout=15)
+                    peer.kill()
+        finally:
+            release.set()
 
         [stream] = journal.streams(str(workspace), "coding")
         turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
@@ -624,10 +641,14 @@ main()
         [effect] = turn.effects.values()
         key = effect["proof"]["participant_consult"]["request_id"]
         state = host.snapshot()
-        assert state.requests[key]["actor"] == "assistant" and state.outcomes[key]["text"] == advice
+        assert state.requests[key]["actor"] == "assistant"
+        if saved_reply:
+            assert state.outcomes[key]["text"] == advice
+        else:
+            assert key not in state.outcomes
         assert len(model.requests) == 2 and not turn.results
 
-        with Peer([str(Path(sys.executable).with_name("wairu")), *flags], env, workspace, 45, tmp_path / "resumed.log") as peer:
+        with Peer(cli, env, workspace, 45, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/resume-turn\r")
             peer.terminal(b"Review complete with one compatibility check.")
@@ -638,7 +659,8 @@ main()
 
         turn.load()
         assert turn.closed and len(turn.effects) == 1 and len(turn.results) == 2
-        assert len(host.snapshot().requests) == len(BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]) == 1
+        [attempt] = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
+        assert len(host.snapshot().requests) == 1 and attempt["state"] == ("settled" if saved_reply else "started")
         assert not model.failures and len(model.requests) == 5
 
 

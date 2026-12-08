@@ -42,7 +42,12 @@ def validate_participant_question(member, question):
 
 
 def check_participant_persona(catalog, member):
-    current = catalog.get_persona(member["persona"]["id"])
+    from grimoire.exceptions import GrimoireError
+
+    try:
+        current = catalog.get_persona(member["persona"]["id"])
+    except GrimoireError as exc:
+        raise ValueError(f"The persona for @{member['alias']} is no longer available.") from exc
     if catalog.origin != member["persona"]["origin"] or current.retired:
         raise ValueError(f"The persona for @{member['alias']} is no longer available.")
 
