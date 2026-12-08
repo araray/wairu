@@ -104,6 +104,56 @@ async def test_revalidate_requires_a_private_store_and_keeps_old_snapshot_identi
         await web.shutdown()
 
 
+async def test_recheck_citation_binds_revalidation_and_exact_original_quote():
+    from llmcore.research import CitationRecheck
+
+    web = WebPlugin({})
+    await web.initialize()
+    original = PassageAnchor("a" * 64, "b" * 64, 1, 6, (), "quote", "", "", "c" * 64)
+    receipt = "d" * 64
+    comparison = AsyncMock(return_value=CitationRecheck(receipt, original, "ambiguous", reason="multiple_exact_matches"))
+    client = SimpleNamespace(recheck_citation=comparison)
+    args = (original.snapshot_id, original.extraction_id, 1, 6, original.quote_sha256, receipt)
+    try:
+        web.set_host_research(client)
+        assert "research_recheck_citation" not in _tool_names(web)
+        assert (await web.research_recheck_citation(*args))["status"] == "error"
+        web.set_host_research(client, owns_store=True)
+        assert "research_recheck_citation" in _tool_names(web)
+        assert (await web.research_recheck_citation(*args[:2], True, *args[3:]))["status"] == "error"
+        comparison.assert_not_awaited()
+        result = await web.research_recheck_citation(*args)
+        comparison.assert_awaited_once_with(*args)
+        assert result["outcome"] == "ambiguous" and result["citation"] is None
+        assert result["original"]["snapshot_id"] == original.snapshot_id and result["untrusted_content"]
+    finally:
+        await web.shutdown()
+
+
+async def test_refreshed_source_admission_is_scoped_to_the_private_store_and_job():
+    web = WebPlugin({})
+    await web.initialize()
+    original_id, refreshed_id, receipt_id = "a" * 64, "b" * 64, "d" * 64
+    source = {"snapshot_id": refreshed_id, "revalidated_from": original_id, "revalidation_id": receipt_id}
+    admit = AsyncMock(return_value=source)
+    client = SimpleNamespace(admit_revalidated_source=admit)
+    args = (JOB_A, original_id, receipt_id)
+    try:
+        web.set_host_research(client)
+        assert "research_admit_source" not in _tool_names(web)
+        assert (await web.research_admit_source(*args))["status"] == "error"
+        web.set_host_research(client, owns_store=True)
+        assert "research_admit_source" in _tool_names(web)
+        assert (await web.research_admit_source(original_id, original_id, receipt_id))["status"] == "error"
+        admit.assert_not_awaited()
+        result = await web.research_admit_source(*args)
+        admit.assert_awaited_once_with(*args)
+        assert result["status"] == "success" and result["untrusted_content"] is True
+        assert {key: result[key] for key in source} == source
+    finally:
+        await web.shutdown()
+
+
 async def test_report_page_retains_whole_rows_and_uses_actual_feedback_byte_cap():
     web = WebPlugin({"research_max_report_items": 2, "research_report_page_bytes": 650})
     await web.initialize()

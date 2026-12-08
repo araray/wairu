@@ -65,6 +65,8 @@ _HOST_ROUTE: str = "host_research"
 _OWNED_STORE_METHODS = {
     "research_read": "read_verified_passage", "research_report_page": "read_report_page",
     "research_revalidate": "revalidate_source",
+    "research_recheck_citation": "recheck_citation",
+    "research_admit_source": "admit_revalidated_source",
 }
 _HOST_TOOL_NAMES = frozenset({"research_collect", "research_report", "research_quote", *_OWNED_STORE_METHODS})
 HOST_RESEARCH_TOOLS = _HOST_TOOL_NAMES | {"web_search", "web_fetch"}
@@ -808,6 +810,54 @@ class WebPlugin(WairuPlugin):
             "untrusted_content": True,
             "content_trust": _UNTRUSTED_NOTE,
         }
+
+    @tool(
+        description=(
+            "Check a verified quote against a saved source revalidation by its original offsets and quote digest. "
+            "Returns a verified candidate for a unique match. Uses archived evidence."
+        ),
+        risk_level="low",
+        idempotent=True,
+    )
+    async def research_recheck_citation(
+        self, snapshot_id: str, extraction_id: str, text_start: int, text_end: int,
+        quote_sha256: str, revalidation_id: str,
+    ) -> dict[str, Any]:
+        check = getattr(self._host_research, "recheck_citation", None)
+        if not self._owns_research_store or not callable(check):
+            return {"status": "error", "error": "Citation comparison is unavailable in this session"}
+        ids = snapshot_id, extraction_id, quote_sha256, revalidation_id
+        if not all(isinstance(value, str) and _ARTIFACT_ID_RE.fullmatch(value) for value in ids):
+            return {"status": "error", "error": "Supply valid citation and revalidation ids"}
+        if type(text_start) is not int or type(text_end) is not int or not 0 <= text_start < text_end:
+            return {"status": "error", "error": "Supply valid original citation offsets"}
+        try:
+            result = await check(snapshot_id, extraction_id, text_start, text_end, quote_sha256, revalidation_id)
+        except Exception as exc:
+            return {"status": "error", "error": _safe_research_error(exc)}
+        return {
+            "status": "success", **asdict(result),
+            "untrusted_content": True, "content_trust": _UNTRUSTED_NOTE,
+        }
+
+    @tool(
+        description="Add a verified changed source to the same research job as its original snapshot. Existing claims remain historical.",
+        risk_level="low",
+        idempotent=True,
+    )
+    async def research_admit_source(self, job_id: str, snapshot_id: str, revalidation_id: str) -> dict[str, Any]:
+        admit = getattr(self._host_research, "admit_revalidated_source", None)
+        if not self._owns_research_store or not callable(admit):
+            return {"status": "error", "error": "Refreshed source admission is unavailable in this session"}
+        if (not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id)
+                or not all(isinstance(value, str) and _ARTIFACT_ID_RE.fullmatch(value)
+                           for value in (snapshot_id, revalidation_id))):
+            return {"status": "error", "error": "Supply valid job, snapshot and revalidation ids"}
+        try:
+            source = await admit(job_id, snapshot_id, revalidation_id)
+        except Exception as exc:
+            return {"status": "error", "error": _safe_research_error(exc)}
+        return {"status": "success", **source, "untrusted_content": True, "content_trust": _UNTRUSTED_NOTE}
 
     async def _host_web_fetch(self, client: Any, url: str, cap: int) -> dict[str, Any]:
         try:
