@@ -6797,6 +6797,9 @@ or Swarm personas. A persona can bind a different role for each purpose.
 /participants invite auditor persona:ID@SHA256 --route INSTANCE:MODEL --budget ID
 @auditor Which part of this migration needs a rollback test?
 /participants history @auditor
+/participants suspend @auditor
+/participants list
+/participants resume @auditor
 /participants leave @auditor
 ```
 
@@ -6809,6 +6812,14 @@ this conversation. Use `/participants list` to check who can answer
 and how many requests remain. The `[wairu.coordination.participants]`
 settings control membership lifetime, request count, deadlines and the
 limits for the question, reply and context preflight.
+
+Use `/participants suspend @NAME` to pause an invitation, including
+during an active consultation or discussion. Paused participants still
+occupy their roster slots and appear as suspended in `/participants list`.
+`/participants resume @NAME` restores the invitation for new work with
+the same role, engine, route, expiry, budget and remaining calls. The
+original topic or request stays closed. Use `/participants leave @NAME`
+to remove a suspended invitation altogether.
 
 Add `--engine darwin` to run a participant's advice through Darwin. A
 discussion can mix Darwin and Lite invitations. Each Darwin phase uses
@@ -6951,9 +6962,10 @@ records the stop, interrupts its active requests, and preserves their spending
 records. A provider may still finish work it already received. Configure
 `discussion_max_rounds`, `discussion_timeout_seconds`, `discussion_stop_poll_ms`,
 and `guidance_max_bytes` in `[wairu.coordination.participants]`.
-`/participants leave @NAME` also interrupts requests that rely on that
-invitation. An active discussion closes when a member of its recorded roster
-leaves. Already published replies remain available.
+`/participants leave @NAME` and `/participants suspend @NAME` interrupt
+requests that rely on that invitation. An active discussion closes when
+a member of its recorded roster leaves or is suspended. Already published
+replies remain available.
 Set `discussion_max_parallel` there to choose the maximum number of active
 speakers per round. The default is four. Set it to one for sequential
 delivery. Wairu records the effective limit when a discussion opens.

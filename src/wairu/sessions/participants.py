@@ -61,6 +61,7 @@ class ParticipantState:
     members: dict = field(default_factory=dict)
     invitations: dict = field(default_factory=dict)
     closed: set = field(default_factory=set)
+    suspended: set = field(default_factory=set)
     requests: dict = field(default_factory=dict)
     outcomes: dict = field(default_factory=dict)
     memory_admissions: dict = field(default_factory=dict)
@@ -68,9 +69,17 @@ class ParticipantState:
     discussions: dict = field(default_factory=dict)
     stopped_discussions: set = field(default_factory=set)
 
-    def active(self, alias, now):
+    def admitted(self, alias, now):
         member = self.members.get(alias)
-        if member and member["membership_id"] not in self.closed and now < member["expires_at"]:
+        if member and now < member["expires_at"]:
+            identity = member["membership_id"]
+            if identity not in self.closed or identity in self.suspended:
+                return member
+        return None
+
+    def active(self, alias, now):
+        member = self.admitted(alias, now)
+        if member and member["membership_id"] not in self.suspended:
             return member
         return None
 
@@ -99,11 +108,20 @@ class ConversationParticipants:
         for event in self.journal.replay_in(db, self.workspace, _CATEGORY, self.stream):
             state.tail = event["seq"]
             body = event["body"]
-            if event["kind"] == "participant.invited":
+            if event["kind"] in {"participant.invited", "participant.resumed"}:
                 state.members[body["alias"]] = body
                 state.invitations[body["membership_id"]] = body
+                if event["kind"] == "participant.resumed":
+                    previous = body["resumed_from"]
+                    state.suspended.discard(previous)
+                    state.calls[body["membership_id"]] = state.calls[previous]
             elif event["kind"] == "participant.left":
-                state.closed.add(body["membership_id"])
+                identity = body["membership_id"]
+                state.closed.add(identity)
+                if body.get("suspended") is True:
+                    state.suspended.add(identity)
+                else:
+                    state.suspended.discard(identity)
             elif event["kind"] == "participant.asked":
                 state.requests[body["request_id"]] = body
                 state.calls[body["membership_id"]] += 1
@@ -138,9 +156,9 @@ class ConversationParticipants:
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
             now = self.clock()
-            if state.active(alias, now):
+            if state.admitted(alias, now):
                 raise ValueError(f"@{alias} is already invited. Use /participants leave @{alias} first.")
-            if sum(bool(state.active(name, now)) for name in state.members) >= limits["max_members"]:
+            if sum(bool(state.admitted(name, now)) for name in state.members) >= limits["max_members"]:
                 raise ValueError("This conversation reached its participant limit.")
             membership = {
                 "version": 1, "membership_id": uuid4().hex, "alias": alias,
@@ -160,11 +178,33 @@ class ConversationParticipants:
     def leave(self, alias):
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
+            member = state.admitted(alias, self.clock())
+            if member is None:
+                raise ValueError(f"@{alias} has no active invitation.")
+            identity = member["membership_id"]
+            command = f"discard/{identity}" if identity in state.suspended else f"leave/{identity}"
+            self._append(db, state, command, "participant.left", {"membership_id": identity})
+
+    def suspend(self, alias):
+        with self.journal.transaction(write=True) as db:
+            state = self._read(db)
             member = state.active(alias, self.clock())
             if member is None:
                 raise ValueError(f"@{alias} has no active invitation.")
             identity = member["membership_id"]
-            self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity})
+            self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity, "suspended": True})
+
+    def resume(self, alias):
+        """Preserve the invitation's limits and spend while fencing its prior generation."""
+        with self.journal.transaction(write=True) as db:
+            state = self._read(db)
+            member = state.admitted(alias, self.clock())
+            if member is None or member["membership_id"] not in state.suspended:
+                raise ValueError(f"@{alias} has no suspended invitation to resume.")
+            identity = member["membership_id"]
+            resumed = {**member, "membership_id": uuid4().hex, "resumed_from": identity}
+            self._append(db, state, f"resume/{identity}", "participant.resumed", resumed)
+            return resumed
 
     def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None, assistant_call=None,
               patch_review=None):
@@ -280,7 +320,7 @@ class ConversationParticipants:
         state = self._read(db)
         self._current(state, member)
         key = call["request_id"]
-        if state.requests.get(key) != call or key in state.outcomes:
+        if state.requests.get(key) != call or call["membership_id"] != member["membership_id"] or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
         if review := call.get("patch_review"):
             from wairu.sessions.participant_review import require_patch_review
@@ -314,7 +354,7 @@ class ConversationParticipants:
         with self.journal.transaction(write=True) as db:
             state = self._read(db)
             key = call["request_id"]
-            if state.requests.get(key) != call or key in state.outcomes:
+            if state.requests.get(key) != call or call["membership_id"] != member["membership_id"] or key in state.outcomes:
                 raise ValueError("The participant request already settled or was replaced.")
             status = record.get("status", "failed")
             reply, clipped = None, False

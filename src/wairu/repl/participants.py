@@ -38,7 +38,8 @@ from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
-    "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
+    "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION\n"
+    "/participants suspend @NAME | resume @NAME | leave @NAME\n"
     "/participants review @NAME [--veto]\n"
     "/participants use [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION\n"
     "/participants use [--edit PATH ...] [--consult @NAME ...] --live [--with-sources] QUESTION\n"
@@ -206,7 +207,8 @@ def live_participant_command(text):
     if fields[0:2] == ["/participants", "deliver"] or (fields[0:2] == ["/participants", "ask"]
                                                         and fields[3:4] == ["--deliver"]):
         return text.split(maxsplit=1)[1]
-    if len(fields) >= 2 and fields[0] == "/participants" and (fields[1] in {"leave", "review"} or fields[1] in _DISCUSSION_COMMANDS):
+    if len(fields) >= 2 and fields[0] == "/participants" and (fields[1] in {"leave", "review", "suspend", "resume"}
+                                                             or fields[1] in _DISCUSSION_COMMANDS):
         return text.split(maxsplit=1)[1]
     if text.startswith("@") and fields[1:2] == ["--deliver"]:
         return "ask " + text
@@ -465,6 +467,14 @@ async def participants_command(session, arguments):
         alias = participant_alias(rest.strip())
         await asyncio.to_thread(participants.leave, alias)
         return f"@{alias} left this conversation."
+    if verb == "suspend":
+        alias = participant_alias(rest.strip())
+        await asyncio.to_thread(participants.suspend, alias)
+        return f"Suspended @{alias}. Use /participants resume @{alias} to restore the invitation."
+    if verb == "resume":
+        alias = participant_alias(rest.strip())
+        await asyncio.to_thread(participants.resume, alias)
+        return f"Resumed @{alias} with the original limits."
     if verb == "review":
         from wairu.sessions.participant_review import prepare_patch_review, record_patch_veto, review_decision, review_request_id
 
@@ -504,11 +514,13 @@ async def participants_command(session, arguments):
 
     state = await asyncio.to_thread(participants.snapshot)
     if verb in {"", "list"} and not rest:
+        now = participants.clock()
         return "\n".join(
             f"@{alias} · {member['persona']['name']} · revision {member['persona']['revision']} "
             f"· {member.get('engine', 'lite').capitalize()} · {member['limits']['calls'] - state.calls[member['membership_id']]} calls left"
             + (f" · private memory {member['memory_space']}" if "memory_space" in member else "")
-            for alias in sorted(state.members) if (member := state.active(alias, participants.clock()))
+            + (" · suspended" if member["membership_id"] in state.suspended else "")
+            for alias in sorted(state.members) if (member := state.admitted(alias, now))
         ) or "No invited participants. Use /participants personas to list available personas."
     if verb == "history":
         alias = participant_alias(rest.strip()) if rest.strip() else None

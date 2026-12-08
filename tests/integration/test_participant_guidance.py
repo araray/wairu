@@ -560,9 +560,10 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
 
 @pytest.mark.parametrize("saved_reply,panel,control_action",
                          [(True, False, None), (False, False, None), (True, True, None), (False, True, None),
-                          (False, True, "stop"), (False, True, "leave"), (False, False, "leave")],
+                          (False, True, "stop"), (False, True, "leave"), (False, False, "leave"),
+                          (False, True, "suspend"), (False, False, "suspend")],
                          ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel",
-                              "stopped-panel", "revoked-panel", "revoked-reply"])
+                              "stopped-panel", "revoked-panel", "revoked-reply", "suspended-panel", "suspended-reply"])
 def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel, control_action):
     from wairu.sessions.participant_discussion import inspect_discussion
 
@@ -572,6 +573,8 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     question = "Which property should a compatibility test exercise?"
+    fresh_question = "What should the next compatibility check verify?"
+    fresh_advice = "Compare the reader against one additional archived exchange."
     advice = "Read one recorded exchange with the previous reader."
     parent_task = "Design a smoke check for the old reader."
     entered, release = threading.Event(), threading.Event()
@@ -617,6 +620,9 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
             if messages[-1]["content"] == question:
                 assert parent_task not in json.dumps(messages) and not body.get("tools")
                 return advice if saved_reply else hold_response(advice)
+            if messages[-1]["content"] == fresh_question:
+                assert not body.get("tools")
+                return fresh_advice
             names = {tool["function"]["name"] for tool in body.get("tools", ())}
             if "Ordinary next prompt." in messages[-1]["content"]:
                 assert not {"ask_participant", "discuss_participants"} & names
@@ -627,7 +633,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                 return closing.decode()
             if result := fixture.native_feedback(messages, "first"):
                 if control_action:
-                    status = {"stop": "stopped", "leave": "invitation_closed"}[control_action]
+                    status = "stopped" if control_action == "stop" else "invitation_closed"
                     expected = f'"status": "{status}"' if panel else f"ended as {status}"
                     assert expected in result[-1][1] and advice not in result[-1][1]
                 elif panel:
@@ -678,6 +684,13 @@ main()
             peer.send(b"/quit --after-turn\r")
             assert peer.process.wait(timeout=10) == 0
 
+        def control_invitation(peer):
+            peer.send(f"/participants {control_action} @{revoked_alias}\r".encode())
+            if control_action == "suspend":
+                peer.terminal(f"Suspended @{revoked_alias}".encode())
+            else:
+                peer.terminal(f"@{revoked_alias} left this conversation.".encode())
+
         try:
             with Peer(original, env, workspace, 45, tmp_path / "cut.log") as peer:
                 peer.terminal(b"Enter sends")
@@ -695,9 +708,8 @@ main()
                         if panel:
                             [identifier] = host.snapshot().discussions
                             peer.terminal(f"Discussion {identifier}".encode())
-                        if control_action == "leave" and panel:
-                            peer.send(f"/participants leave @{revoked_alias}\r".encode())
-                            peer.terminal(f"@{revoked_alias} left this conversation.".encode())
+                        if control_action != "stop" and panel:
+                            control_invitation(peer)
                         else:
                             with Peer(cli, env, workspace, 26, tmp_path / "controller.log") as control:
                                 control.terminal(b"Enter sends")
@@ -705,8 +717,7 @@ main()
                                     control.send(f"/participants stop-discussion {identifier}\r".encode())
                                     control.terminal(b"stopped")
                                 else:
-                                    control.send(f"/participants leave @{revoked_alias}\r".encode())
-                                    control.terminal(f"@{revoked_alias} left this conversation.".encode())
+                                    control_invitation(control)
                                 control.send(b"/quit\r")
                                 assert control.process.wait(timeout=10) == 0
                         finish_conversation(peer)
@@ -736,6 +747,32 @@ main()
                 if panel:
                     assert state.active("reader", host.clock()) and identifier not in state.stopped_discussions
             assert not model.failures and len(model.requests) == 5
+            if control_action == "suspend":
+                original_member = state.admitted(revoked_alias, host.clock())
+                identity = original_member["membership_id"]
+                assert identity in state.suspended
+                with Peer(cli, env, workspace, 35, tmp_path / "reactivated.log") as peer:
+                    peer.terminal(b"Enter sends")
+                    peer.send(b"/participants list\r")
+                    peer.terminal(" · suspended".encode())
+                    peer.send(f"/participants resume @{revoked_alias}\r".encode())
+                    peer.terminal(f"Resumed @{revoked_alias} with the original limits.".encode())
+                    peer.send(f"@{revoked_alias} {fresh_question}\r".encode())
+                    peer.terminal(fresh_advice.encode())
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+                refreshed = host.snapshot()
+                member = refreshed.active(revoked_alias, host.clock())
+                assert member["resumed_from"] == identity and member["budget"] == budget
+                assert member["expires_at"] == original_member["expires_at"]
+                assert refreshed.calls[member["membership_id"]] == state.calls[identity] + 1
+                assert refreshed.outcomes[request["request_id"]] == reply
+                if panel:
+                    assert inspect_discussion(host, refreshed, refreshed.discussions[identifier])["status"] == "invitation_closed"
+                assert len(refreshed.requests) == 2 and len(refreshed.outcomes) == 2
+                attempts = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
+                assert sorted(row["state"] for row in attempts) == sorted((attempt["state"], "settled"))
+                assert not model.failures and len(model.requests) == 6
             return
 
         [stream] = journal.streams(str(workspace), "coding")

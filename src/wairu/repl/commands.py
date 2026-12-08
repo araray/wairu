@@ -2496,7 +2496,8 @@ class REPLCommandHandler:
     @command(
         "participants",
         options=("ask", "deliver", "discuss", "discussion", "discussions", "history", "invite", "leave", "list", "memory",
-                 "personas", "resume-discussion", "review", "skip-discussion-slot", "stop-discussion", "use"),
+                 "personas", "resume", "resume-discussion", "review", "skip-discussion-slot", "stop-discussion",
+                 "suspend", "use"),
         help=("Invite and address read-only personas in this conversation.\n"
               "/participants personas    List conversation personas\n"
               "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
@@ -2513,6 +2514,7 @@ class REPLCommandHandler:
               "/participants resume-discussion ID | stop-discussion ID    Control a saved discussion\n"
               "/participants skip-discussion-slot ID REQUEST_ID    Close an uncertain discussion slot without resending it\n"
               "/participants memory help    Manage private lessons across sessions\n"
+              "/participants suspend @NAME | resume @NAME    Pause or restore an invitation under its original limits\n"
               "/participants leave @NAME    Close an invitation"),
     )
     async def _cmd_participants(self, args: str) -> bool:

@@ -29,13 +29,18 @@ def test_veto_receipt_cannot_approve_or_transfer_to_another_offer():
     assert not valid_veto_decision({**offer, "diff": "+replacement patch"}, decision)
 
 
-def test_a_reinvitation_cannot_apply_a_revoked_review(tmp_path):
+@pytest.mark.parametrize("action", ["reinvite", "resume"])
+def test_a_new_generation_cannot_apply_a_revoked_review(tmp_path, action):
     host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
     seat = Seat.from_spec("reader=fixture:model")
     limits = {"max_members": 1, "ttl_seconds": 60, "calls": 1, "question_chars": 100, "response_chars": 100}
     original = host.invite("reader", {"revision": 1}, seat, "budget", "Advice.", limits)
-    host.leave("reader")
-    host.invite("reader", {"revision": 2}, seat, "budget", "Advice.", limits)
+    if action == "resume":
+        host.suspend("reader")
+        host.resume("reader")
+    else:
+        host.leave("reader")
+        host.invite("reader", {"revision": 2}, seat, "budget", "Advice.", limits)
 
     with pytest.raises(ValueError, match="has closed"):
         record_patch_veto(host, original, {"veto": True}, "a" * 32, check_persona=lambda: None)

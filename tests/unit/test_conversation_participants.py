@@ -304,6 +304,56 @@ def test_participant_admission_and_reply_are_fenced_to_the_live_membership(tmp_p
         resumed.start(second, "What about a late question?")
 
 
+def test_suspended_invitation_keeps_limits_across_reactivation(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    now = 10
+    host = ConversationParticipants(journal, str(tmp_path), "owner", clock=lambda: now)
+    persona = {"revision": 1}
+    seat = Seat.from_spec("reviewer=fixture:model")
+    limits = {"max_members": 1, "ttl_seconds": 50, "calls": 2, "question_chars": 60, "response_chars": 80}
+    initial = host.invite("reviewer", persona, seat, "budget", "Advice.", limits)
+    call = host.start(initial, "Review the migration.")
+    host.suspend("reviewer")
+    assert host.snapshot().active("reviewer", now) is None
+    with pytest.raises(ValueError, match="already invited"):
+        host.invite("reviewer", persona, seat, "budget", "Advice.", limits)
+    with pytest.raises(ValueError, match="participant limit"):
+        host.invite("reader", persona, seat, "budget", "Advice.", limits)
+    with pytest.raises(ValueError, match=r"invitation.*closed"):
+        host.start(initial, "Review the rollback.")
+
+    # A new process sees the same suspended invitation and the earlier request.
+    host = ConversationParticipants(journal, str(tmp_path), "owner", clock=lambda: now)
+    now += 5
+    resumed = host.resume("reviewer")
+    assert resumed["membership_id"] != initial["membership_id"]
+    assert resumed["resumed_from"] == initial["membership_id"]
+    assert {key: resumed[key] for key in initial if key != "membership_id"} == {
+        key: value for key, value in initial.items() if key != "membership_id"
+    }
+    with journal.transaction(write=True) as db, pytest.raises(ValueError, match="no longer current"):
+        host.permit(db, resumed, call)
+    withheld = host.finish(initial, call, {"status": "returned", "response": "Late advice."})
+    assert withheld["status"] == "invitation_closed" and withheld["text"] is None
+    fresh = host.start(resumed, "Review the rollback.")
+    assert host.finish(resumed, fresh, {"status": "returned", "response": "New advice."})["text"] == "New advice."
+    host.suspend("reviewer")
+    last = host.resume("reviewer")
+    with pytest.raises(ValueError, match="request allowance"):
+        host.start(last, "Ask beyond the original limit.")
+
+    host.suspend("reviewer")
+    now = initial["expires_at"]
+    with pytest.raises(ValueError, match="no suspended invitation"):
+        host.resume("reviewer")
+    replacement = host.invite("reviewer", persona, seat, "budget", "Advice.", limits)
+    host.suspend("reviewer")
+    host.leave("reviewer")
+    assert replacement["membership_id"] not in host.snapshot().suspended
+    with pytest.raises(ValueError, match="no suspended invitation"):
+        host.resume("reviewer")
+
+
 def test_participant_does_not_record_credentials_or_duplicate_reply(tmp_path):
     host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
     seat = Seat.from_spec("reviewer=fixture:model")
