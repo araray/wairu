@@ -169,5 +169,5 @@ def artifact_graph(project, item, name):
                          "ready" if satisfied.issuperset(row["requires"]) else "blocked")
     apply["missing"] = [identity for identity in apply["requires"] if identity not in satisfied]
     apply["tracking_files"] = resolve_outputs(project, item, apply["tracks"], candidates=files) if apply["tracks"] else []
-    return {"name": name, "version": schema["version"], "path": path.as_posix(),
+    return {"name": name, "version": schema["version"], "path": path.as_posix(), "skip_specs": skip_specs,
             "sha256": hashlib.sha256(raw).hexdigest(), "artifacts": list(rows.values()), "apply": apply}

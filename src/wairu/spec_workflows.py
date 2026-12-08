@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from wairu.spec_scope import scope_for_admission
-from wairu.specflow import SpecError, SpecSettings, emit_json, resolve_project
+from wairu.specflow import SpecError, SpecSettings, emit_json, parse_metadata, resolve_project
 
 _SLUG = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 _SEQUENTIAL_FEATURE = re.compile(r"^(?![0-9]{8}-[0-9]{6}-)([0-9]{3,})-")
@@ -107,9 +107,15 @@ def _new_item(project, selector: str | None, request: str) -> Path:
 
 def _schema_basis(project, item, graph):
     basis = [{"path": graph["path"], "sha256": graph["sha256"]}]
-    for name in ("openspec/config.yaml", (item / ".openspec.yaml").as_posix()):
-        raw = project.read(Path(name))
-        basis.append({"path": name, "sha256": sha256(raw).hexdigest() if raw is not None else None})
+    paths = (Path("openspec/config.yaml"), item / ".openspec.yaml")
+    contents = [project.read(path) for path in paths]
+    config, change = [parse_metadata(path, raw) for path, raw in zip(paths, contents, strict=True)]
+    if (change.get("schema", config.get("schema", "spec-driven")) != graph["name"]
+            or (change.get("skip_specs") is True) != graph["skip_specs"]
+            or any(config.get(key) for key in ("store", "lifecycle", "planningHome"))):
+        raise SpecError("revision_conflict", "The OpenSpec selector changed during preparation. Inspect the current change.")
+    basis.extend({"path": path.as_posix(), "sha256": sha256(raw).hexdigest() if raw is not None else None}
+                 for path, raw in zip(paths, contents, strict=True))
     return basis
 
 

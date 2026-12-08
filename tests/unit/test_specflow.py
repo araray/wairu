@@ -119,6 +119,25 @@ def test_custom_apply_distinguishes_required_artifacts_and_verifier_only_schemas
     assert "task_completion" not in ready["scope"]["verification_item"]
 
 
+def test_custom_apply_rejects_selector_changed_during_preparation(tmp_path, monkeypatch):
+    from wairu.specflow import SpecProject
+
+    item, schema = write_custom_openspec(tmp_path)
+    manifest = tmp_path / schema / "schema.yaml"
+    manifest.write_text(manifest.read_text() + "apply:\n  requires: [contract]\n  tracks: null\n")
+    write(tmp_path, f"{item}/contracts/exchange.md", "# Archive contract\n")
+    inventory = SpecProject.inventory
+
+    def change_selector(project, path):
+        result = inventory(project, path)
+        write(project.root, f"{item}/.openspec.yaml", "schema: spec-driven\n")
+        return result
+
+    monkeypatch.setattr(SpecProject, "inventory", change_selector)
+    with pytest.raises(SpecError, match="selector changed during preparation"):
+        prepare(tmp_path, SpecSettings(), workflow_for("openspec", "apply"), "Apply the change")
+
+
 def test_spec_board_publishes_the_new_board_and_graph_atomically(tmp_path, monkeypatch):
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_tasks import read_board

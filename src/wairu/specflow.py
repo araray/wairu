@@ -87,6 +87,20 @@ def _relative(root: Path, raw: str | Path) -> Path:
     return candidate
 
 
+def parse_metadata(path: Path, raw: bytes | None) -> dict:
+    if raw is None:
+        return {}
+    try:
+        value = json.loads(raw) if path.suffix == ".json" else yaml.safe_load(raw)
+    except (ValueError, yaml.YAMLError, RecursionError) as exc:
+        raise SpecError("invalid_metadata", f"Could not parse {path.as_posix()}.") from exc
+    if value is None and path.suffix != ".json":
+        return {}
+    if not isinstance(value, dict):
+        raise SpecError("invalid_metadata", f"{path.as_posix()} must contain a mapping.")
+    return value
+
+
 @dataclass(frozen=True)
 class SpecProject:
     framework: str
@@ -138,18 +152,7 @@ class SpecProject:
             raise SpecError("unreadable_artifact", f"Cannot inspect {relative.as_posix()}.") from exc
 
     def metadata(self, path: Path) -> dict:
-        raw = self.read(path)
-        if raw is None:
-            return {}
-        try:
-            value = json.loads(raw) if path.suffix == ".json" else yaml.safe_load(raw)
-        except (ValueError, yaml.YAMLError, RecursionError) as exc:
-            raise SpecError("invalid_metadata", f"Could not parse {path.as_posix()}.") from exc
-        if value is None and path.suffix != ".json":
-            return {}
-        if not isinstance(value, dict):
-            raise SpecError("invalid_metadata", f"{path.as_posix()} must contain a mapping.")
-        return value
+        return parse_metadata(path, self.read(path))
 
     def item_paths(self, *, archived: bool = False) -> list[Path]:
         if self.framework == "speckit":
