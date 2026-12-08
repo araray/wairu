@@ -30,10 +30,17 @@ def _unique_object(pairs):
 
 
 def _brief_identity(brief):
-    if (not isinstance(brief, dict) or not isinstance(brief.get("question"), str)
-            or not isinstance(brief.get("options"), list)):
+    if not isinstance(brief, dict) or not isinstance(brief.get("question"), str):
         raise ValueError("Missing council brief identity")
-    return {key: brief[key] for key in ("question", "options", "source_round") if key in brief}
+    if isinstance(brief.get("options"), list) and "consultation" not in brief:
+        scope = "options"
+    elif isinstance(consultation := brief.get("consultation"), dict) and "options" not in brief:
+        if not isinstance(consultation.get("deliverables"), list):
+            raise ValueError("Missing council consultation deliverables")
+        scope = "consultation"
+    else:
+        raise ValueError("Missing council brief identity")
+    return {key: brief[key] for key in ("question", scope, "source_round") if key in brief}
 
 
 def _entry_id(row, field):

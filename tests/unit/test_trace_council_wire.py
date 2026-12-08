@@ -113,6 +113,24 @@ def test_grant_scope_checks_briefs_with_no_admitted_passages():
                                              "positions": list(range(1, len(actual) + 1))}
 
 
+def test_consultation_wire_uses_the_admitted_deliverables_and_source_terms():
+    contract = {"deliverables": ["Test"], "max_findings": 1, "field_chars": 128}
+    passage = {"entry_id": "first", "text": "quoted passage"}
+    brief = {"question": "Which check is needed?", "consultation": contract, "source_passages": [passage]}
+    probe = wire_probe(brief, 1)
+
+    def observe(material):
+        body = {"messages": [{"role": "user", "content": json.dumps(material)}]}
+        return probe(json.dumps(body).encode())[WIRE_PASSAGES]
+
+    assert observe(brief) == {"state": "observed", "wire_count": 1, "passages": [{"position": 1, "status": "matched"}]}
+    assert observe({**brief, "source_passages": [{**passage, "text": "different passage"}]})["passages"] == [
+        {"position": 1, "status": "changed"},
+    ]
+    assert observe({**brief, "consultation": {**contract, "deliverables": ["Different"]}}) == {"state": "unrecognized_brief"}
+    assert observe({**brief, "options": ["Yes", "No"]}) == {"state": "unsupported_request"}
+
+
 def test_wire_findings_handle_duplicate_identity_and_independent_passage_failures():
     first, second = ({"id": f"finding-{i}", "summary": "private"} for i in (1, 2))
     brief = {"question": "Proceed?", "options": ["yes", "no"], "review_evidence": {"findings": [first, second]}}

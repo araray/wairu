@@ -79,6 +79,9 @@ def _verify_workspace_ranked_grants(packet):
                 raise ValueError("Invalid private Council search rank")
     for entry_id, row in packet["entries"].items():
         try:
+            required = {"source", "revision", "start", "end", "text", "entry_id", "content_sha256", "origin"}
+            if row.keys() - {"first_line", "last_line"} != required:
+                raise ValueError
             _relative_source(row["source"])
             passage = _restore(row)
             if (row["origin"] != "workspace" or not re.fullmatch(r"sha256:[0-9a-f]{64}", passage.revision)

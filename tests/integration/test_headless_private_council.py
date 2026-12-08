@@ -67,7 +67,7 @@ main()
 
 
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
-                                               (None, "sourced"),
+                                               (None, "sourced"), (None, "ranked"),
                                                ("verified.reply", "decision"),
                                                ("verified.tamper", "decision"),
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
@@ -360,6 +360,22 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             assert sum(row["kind"] == "provider.observation" and row["phase"] == "finished"
                        for row in rows) == model.ballots
             assert any(row["kind"] == "provider.transport" for row in rows)
+            if sourced:
+                from wairu.sessions.trace import inspect_trace
+                from wairu.sessions.trace_council_inputs import inspect_local_council_inputs
+
+                captured = inspect_trace(capture, include_context=True)
+                assert len(captured["provider_attempts"]) == 2 * rounds
+                for attempt in captured["provider_attempts"]:
+                    report = inspect_local_council_inputs(
+                        captured, attempt["provider_attempt"], journal=journal, workspace=project,
+                    )
+                    expected = [{"status": "matched", "position": 1}]
+                    assert report["adapter_passages"]["passages"] == expected
+                    [wire] = report["wire_exchanges"]
+                    assert wire["passages"] == expected and wire["grant_scope"]["unadmitted_count"] == 0
+                    if ranked:
+                        assert report["code_search_ranks"] == [{"ordinal": 1, "rank_count": 1, "ranks": [1]}]
             assert rows[-1]["kind"] == "run.closed" and rows[-1]["exit_code"] == 0
             timeline = invoke(cli, [*flags[:2], "council", "timeline", child, "--recorded-captures"])
             [indexed] = timeline["captures"]
