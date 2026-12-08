@@ -3856,3 +3856,101 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                 "--council", council["council_id"], reason="council did not review this exact worktree evidence",
             )
             assert len(script.council_packets) == 2
+
+
+def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path):
+    from benchmarks import replacement as fixture
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    profile = tmp_path / "verifier.toml"
+    check_log = tmp_path / "checks.log"
+    checks = {
+        "smoke": "Path('test-cache').write_text('a local build artifact')",
+        "acceptance": (
+            "assert not Path('test-cache').exists(), 'different snapshot required'\n"
+            "assert Path('source.txt').read_text() == 'verified\\n', 'expected verified'"
+        ),
+    }
+    entries = ["version=1"]
+    for name, body in checks.items():
+        script = (
+            "from pathlib import Path\n"
+            f"with Path({str(check_log)!r}).open('a') as log: log.write({name + chr(10)!r})\n"
+            + body
+        )
+        entries.extend(("[[checks]]", f'name="{name}"', "timeout_seconds=10",
+                        f"argv={json.dumps([sys.executable, '-B', '-c', script])}"))
+    profile.write_text("\n".join(entries) + "\n")
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.after_recovery = False
+
+        def answer(self, body):
+            messages = body["messages"]
+            expected = ["passed", "passed" if self.after_recovery else "failed"]
+            if edit := fixture.native_feedback(messages, "edit"):
+                evidence = json.loads(edit[-1][1])["draft_check"]
+                assert evidence["check"] == "@all"
+                assert [row["state"] for row in evidence["checks"]] == expected
+                if not self.after_recovery:
+                    assert "expected verified" in evidence["stderr"]
+                return "Delivered the assignment. GOAL_COMPLETE"
+            if read := fixture.native_feedback(messages, "read"):
+                copied = json.loads(read[-1][1])
+                return "edit", "patch_file", {
+                    "path": "source.txt", "old_string": "partial" if self.after_recovery else "original",
+                    "new_string": "verified" if self.after_recovery else "partial",
+                    "expected_revision": copied["revision"],
+                }
+            assert "expected verified" in messages[-1]["content"]
+            return "read", "read_file_lines", {"path": "source.txt"}
+
+    cli = Path(sys.executable).with_name("wairu")
+    script = Writer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["XDG_DATA_HOME"] = str(tmp_path / "data")
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        with Path(flags[1]).open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+
+        def run(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 70)
+            assert not expired and code == 0 and not script.failures, (error.decode(), output.decode(), script.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(tmp_path / "writer"), "--target", "main",
+                         "--owns", "source.txt", "--require-verification",
+                         "--verifier-profile", str(profile))["assignment"]
+
+        def launch(assignment):
+            return run("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
+                       "--worktree", f"1={assignment}", "--require-edit", "1",
+                       "--draft-check", "1=@all", "--check-base")
+
+        first = launch(assignment)
+        [member] = first["members"]
+        assert member["state"] == "failed"
+        assert "verified_draft" not in member["result"]
+        recovery = run("swarm", "recover-draft", first["batch_id"], "1", "--output",
+                       "--worktree", str(tmp_path / "recovered"))
+        assert recovery["worktree"]["draft_check"] == "@all"
+        assert recovery["check"]["state"] == "failed"
+        script.after_recovery = True
+        repaired = launch(recovery["worktree"]["assignment"])
+        [member] = repaired["members"]
+        assert member["state"] == "completed"
+        assert member["result"]["verified_draft"]["checks"] == [
+            {"name": "smoke", "state": "passed", "exit_code": 0},
+            {"name": "acceptance", "state": "passed", "exit_code": 0},
+        ]
+        assert check_log.read_text().splitlines() == ["smoke", "acceptance"] * 3
+        assert not (tmp_path / "recovered" / "test-cache").exists()

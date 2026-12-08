@@ -16,6 +16,7 @@ VERIFIER_STARTED = "worktree.verification_started"
 VERIFIER_FINISHED = "worktree.verification_finished"
 _PROFILE_FILE_LIMIT = 32_768
 _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+ALL_DRAFT_CHECKS = "@all"
 COUNTER_REPORT = "counters-v1"
 COUNTER_REPORT_ENV = "WAIRU_VERIFIER_REPORT"
 GOAL_DIAGNOSTICS = "diagnostics"
@@ -35,6 +36,16 @@ _NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MU
 
 def valid_check_name(name: object) -> bool:
     return isinstance(name, str) and _CHECK_NAME.fullmatch(name) is not None
+
+
+def valid_draft_check_name(name: object) -> bool:
+    return valid_check_name(name) or (isinstance(name, str) and name == ALL_DRAFT_CHECKS)
+
+
+def profile_has_draft_check(profile, selection):
+    return profile is not None and (
+        selection == ALL_DRAFT_CHECKS or any(check["name"] == selection for check in profile["checks"])
+    )
 
 
 def valid_verifier_counters(counters):
@@ -337,6 +348,13 @@ def _profile_check(manifest, name):
     if profile is None:
         raise ValueError("A draft check requires a pinned verifier profile on the selected worktree")
     validate_profile(profile)
+    if name == ALL_DRAFT_CHECKS:
+        checks = profile["checks"]
+        return profile["sha256"], {
+            "name": name,
+            "profile_checks": checks,
+            "diagnostic_bytes": max(check.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES) for check in checks),
+        }
     check = next((item for item in profile["checks"] if item["name"] == name), None)
     if check is None:
         raise ValueError(f"The pinned verifier profile has no check named {name}")
@@ -374,7 +392,7 @@ def valid_profile_draft_pin(pin):
     return (isinstance(pin, dict) and pin.keys() - {"check_base"} == {"assignment", "base", "head", "check", "profile_sha256"}
             and pin.get("check_base", True) is True
             and ("check_base" not in pin or pin["base"] == pin["head"])
-            and valid_check_name(pin["check"])
+            and valid_draft_check_name(pin["check"])
             and all(isinstance(pin[key], str) and re.fullmatch(pattern, pin[key])
                     for key, pattern in (("assignment", r"[0-9a-f]{32}"), ("base", r"[0-9a-f]{40}|[0-9a-f]{64}"),
                                          ("head", r"[0-9a-f]{40}|[0-9a-f]{64}"),

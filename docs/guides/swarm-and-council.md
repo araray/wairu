@@ -146,6 +146,12 @@ directories that change the managed checkout's seal. If the checkout
 has changed, use `swarm recover-draft BATCH_ID MEMBER --worktree DIR` to
 continue from the retained checked draft in a fresh assignment.
 
+Use `swarm run --draft-check 1=@all` to require every command from
+position 1's pinned verifier profile. Each runs in a fresh snapshot of
+the same draft. The worker sees every outcome and the first failing
+command's detailed diagnostic. Add `--check-base` to check the starting
+commit as well. A named `--draft-check 1=NAME` selects just that command.
+
 ## 2. Consult a council
 
 A council needs a question, two or more options, and at least two

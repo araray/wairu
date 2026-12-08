@@ -34,7 +34,7 @@ from wairu.sessions.swarm_routes import (
 from wairu.sessions.swarm_source import reviewed_commits, valid_review_commits
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees, validate_required_edit_baselines
 from wairu.sessions.tool_outcomes import max_output_tokens_from_config
-from wairu.sessions.worktree_verifiers import valid_check_name, valid_failure_pin, valid_profile_draft_pin
+from wairu.sessions.worktree_verifiers import valid_draft_check_name, valid_failure_pin, valid_profile_draft_pin
 
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids", "resume_verifications", "resume_draft_check",
@@ -172,7 +172,7 @@ def worktree_options(count: int, options: list[str]) -> list[str | None]:
 
 
 def draft_check_options(count: int, options: list[str]) -> list[str | None]:
-    return _positioned_options(count, options, "draft check", "--draft-check POSITION=CHECK", valid_check_name)
+    return _positioned_options(count, options, "draft check", "--draft-check POSITION=CHECK", valid_draft_check_name)
 
 
 def required_edit_options(options):
@@ -338,7 +338,7 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
     if "member_draft_checks" in args:
         checks, worktrees = args["member_draft_checks"], args.get("member_worktrees")
         if (not isinstance(checks, list) or not worktrees or len(checks) != len(items) or not any(checks)
-                or any(check is not None and (not worktree or not valid_check_name(check))
+                or any(check is not None and (not worktree or not valid_draft_check_name(check))
                        for check, worktree in zip(checks, worktrees, strict=True))):
             raise ValueError("Draft checks require a named profile check for a fresh writable assignment")
     if "check_base" in args:
@@ -354,7 +354,7 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         if not args["require_edit"]:
             args.pop("require_edit")
     if "resume_draft_check" in args and (
-        not valid_check_name(args["resume_draft_check"]) or items or len(instructions) != 1
+        not valid_draft_check_name(args["resume_draft_check"]) or items or len(instructions) != 1
         or args.get("resume_verifications")
     ):
         raise ValueError("Select a named draft check for one saved writer without separate verifier feedback")
@@ -754,7 +754,7 @@ def operator_admission(body, workspace):
     if "resume_draft_check" in marker:
         selection = marker["resume_draft_check"]
         pin = body.get("continued_draft_checks", {}).get("1", {})
-        if (not valid_check_name(selection) or marker["version"] != 4 or len(body["items"]) != 1
+        if (not valid_draft_check_name(selection) or marker["version"] != 4 or len(body["items"]) != 1
                 or len(continuation_records(body)) != 1 or pin.get("check") != selection):
             raise ValueError("The saved writer's draft check differs from the operator selection")
     if marker["version"] == 3:

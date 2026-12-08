@@ -54,6 +54,7 @@ from wairu.sessions.worktree_verifiers import (
     check_profile_receipts,
     failed_check,
     failure_pin,
+    profile_has_draft_check,
     profile_rounds,
     round_summary,
     validate_profile,
@@ -371,7 +372,7 @@ class Worktrees:
             recovered = manifest["recovered_draft"]
             if (version < 3 or not _valid_recovered_draft(recovered) or recovered["draft_commit"] != manifest["base"]
                     or recovered["assignment"] == assignment
-                    or recovered["check"] not in {item["name"] for item in manifest["verification_profile"]["checks"]}):
+                    or not profile_has_draft_check(manifest["verification_profile"], recovered["check"])):
                 raise ValueError("Invalid recovered worktree draft provenance")
         if version >= 4:
             policy = manifest["reviewer_profile"]
@@ -585,9 +586,7 @@ class Worktrees:
             source = self._events(source_id)[0]["body"]
             policy = {key: source[key] for key in ("require_verification", "verification_profile", "reviewer_profile",
                                                    "review_limits", "review_pin_wait_seconds") if key in source}
-            if "verification_profile" not in policy or provenance["check"] not in {
-                check["name"] for check in policy["verification_profile"]["checks"]
-            }:
+            if not profile_has_draft_check(policy.get("verification_profile"), provenance["check"]):
                 raise ValueError("The source verifier is not in the original assignment's pinned profile")
             base = provenance["draft_commit"]
             review_base = source.get("recovered_draft", {}).get("review_base", source["base"])

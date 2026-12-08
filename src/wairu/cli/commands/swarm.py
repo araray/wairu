@@ -345,8 +345,10 @@ def run_swarm(
                                     help="Use a common route, or repeat once per assignment."),
     worktree: list[str] = typer.Option([], "--worktree", metavar="POSITION=ASSIGNMENT_ID",
                                        help="Give a numbered --task or --item an existing managed worktree."),
-    draft_check: list[str] = typer.Option([], "--draft-check", metavar="POSITION=CHECK",
-                                          help="Run a pinned verifier check after edits by the selected fresh writer."),
+    draft_check: list[str] = typer.Option(
+        [], "--draft-check", metavar="POSITION=CHECK",
+        help="Run a pinned verifier check after edits, or use POSITION=@all for the full profile.",
+    ),
     require_edit: list[str] = typer.Option([], "--require-edit", metavar="POSITION",
                                            help="Require a native edit and changed draft from this fresh writer. Repeat for others."),
     check_base: bool = typer.Option(False, "--check-base",
@@ -510,7 +512,8 @@ def follow_worker(
         False, "--recheck", help="Run the selected check after edit rounds in a detached draft checkout under your account.",
     ),
     draft_check: str | None = typer.Option(
-        None, "--draft-check", metavar="NAME", help="Run this check from the original worktree profile after edits.",
+        None, "--draft-check", metavar="NAME",
+        help="Run this check from the original profile after edits, or use @all for every check.",
     ),
     require_edit: bool = typer.Option(False, "--require-edit", help="Require a recorded edit and a changed writer checkout."),
     engine: str | None = typer.Option(None, "--engine", help="Choose lite or retain the original darwin worker."),
