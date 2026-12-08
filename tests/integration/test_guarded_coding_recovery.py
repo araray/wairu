@@ -647,12 +647,20 @@ def test_direct_vllm_service_advisory_defers_new_dispatch_and_keeps_unknown_spen
                     assert waiting.poll() is None and time.monotonic() < deadline
                     time.sleep(.025)
                 [second] = [row for row in journal.streams(workspace, "coding") if row["id"] != turn["id"]]
-                harness.cli("turn", "cancel", second["id"], "--at", str(second["tail"]))
+                stop = harness.cli("turn", "cancel", second["id"], "--at", str(second["tail"]))
                 assert waiting.wait(timeout=8) != 0
             finally:
                 if waiting.poll() is None:
                     waiting.kill()
         assert len(harness.calls) == 1
+        [cancelled] = [event for event in journal.events(workspace, "coding", second["id"])
+                       if event["kind"] == "turn.cancelled"]
+        assert cancelled["body"]["command_id"] == stop["command_id"]
+        with journal.transaction() as db:
+            queued = db.execute(
+                "SELECT state,started_at FROM swarm_slots WHERE workspace=? AND batch=?", (workspace, second["id"]),
+            ).fetchone()
+        assert tuple(queued) == ("cancelled", None)
         spending = harness.cli("budget", "show", budget, "--attempts")
         [charge] = spending["attempts"]
         assert charge["state"] == "unknown" and spending["held"] == charge["ceiling"] > 0
