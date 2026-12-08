@@ -96,6 +96,30 @@ def stop_discussion(host, identifier):
         return current
 
 
+def skip_discussion_slot(host, identifier, request_id):
+    try:
+        with discussion_lease(host, identifier).claim(), host.journal.transaction(write=True) as db:
+            state = host._read(db)
+            call = state.requests.get(request_id)
+            if call is None or call.get("discussion_id") != identifier:
+                raise ValueError("Choose a recorded request from this participant discussion.")
+            if outcome := state.outcomes.get(request_id):
+                if outcome["status"] == "skipped_by_owner":
+                    return outcome
+                raise ValueError("That discussion request already settled.")
+            member = state.invitations[call["membership_id"]]
+            outcome = {
+                "request_id": request_id, "actor": "owner", "persona": member["persona"],
+                "membership_id": call["membership_id"], "alias": call["alias"], "audience": call["audience"],
+                "discussion_id": identifier, "discussion_round": call["discussion_round"],
+                "status": "skipped_by_owner", "text": None, "truncated": False,
+            }
+            host._append(db, state, f"reply/{request_id}", "participant.discussion_slot_skipped", outcome)
+            return outcome
+    except CoordinatorBusy:
+        raise ValueError("That discussion has an active coordinator. Retry after it exits.") from None
+
+
 def _roster_active(state, discussion, now):
     return all((member := state.active(slot["alias"], now)) and member["membership_id"] == slot["membership_id"]
                for slot in discussion["roster"])
@@ -154,6 +178,7 @@ def bind_discussion_call(state, member, question, discussion_id, number, now, de
 def discussion_status(state, discussion, now):
     replies = []
     empty_round = False
+    current_round, slots = None, []
     for number in range(1, discussion["rounds"] + 1):
         this_round = _round_results(state, discussion, number)
         replies.extend(reply for reply in this_round if reply is not None)
@@ -161,6 +186,12 @@ def discussion_status(state, discussion, now):
             empty_round = True
             break
         if any(reply is None for reply in this_round):
+            current_round = number
+            for member, reply in zip(discussion["roster"], this_round, strict=True):
+                if reply is None:
+                    key = discussion_request_id(discussion, number, member)
+                    slots.append({"alias": member["alias"], "request_id": key,
+                                  "status": "unconfirmed" if key in state.requests else "unstarted"})
             break
     expected = discussion["rounds"] * len(discussion["roster"])
     if discussion["id"] in state.stopped_discussions:
@@ -173,21 +204,20 @@ def discussion_status(state, discussion, now):
         status = "no_replies"
     elif not _roster_active(state, discussion, now):
         status = "invitation_closed"
-    elif any(call.get("discussion_id") == discussion["id"] and key not in state.outcomes
-             for key, call in state.requests.items()):
+    elif any(slot["status"] == "unconfirmed" for slot in slots):
         status = "unsettled"
     else:
         status = "ready"
-    return {"status": status, "expected": expected, "replies": replies}
+    return {"status": status, "expected": expected, "replies": replies, "round": current_round, "open_slots": slots}
 
 
-def discussion_lease(host, discussion):
-    return JournalWriter(host.journal, host.workspace, host.conversation, "participant-discussion", discussion["id"])
+def discussion_lease(host, identifier):
+    return JournalWriter(host.journal, host.workspace, host.conversation, "participant-discussion", identifier)
 
 
 def inspect_discussion(host, state, discussion):
     report = discussion_status(state, discussion, host.clock())
-    if report["status"] in {"ready", "unsettled"} and discussion_lease(host, discussion).claimed():
+    if report["status"] in {"ready", "unsettled"} and discussion_lease(host, discussion["id"]).claimed():
         report["status"] = "running"
     return report
 
@@ -210,16 +240,17 @@ async def _ask_round(host, client, discussion, number, members, check_persona):
 
 async def run_discussion(host, client, discussion, check_persona):
     try:
-        with discussion_lease(host, discussion).claim():
+        with discussion_lease(host, discussion["id"]).claim():
             for number in range(1, discussion["rounds"] + 1):
                 state = await asyncio.to_thread(host.snapshot)
                 status = discussion_status(state, discussion, host.clock())
-                if status["status"] != "ready":
+                if status["status"] not in {"ready", "unsettled"} or status["round"] < number:
                     return status
-                members = [state.members[slot["alias"]] for slot in discussion["roster"]
-                           if discussion_request_id(discussion, number, slot) not in state.outcomes]
-                if not members:
+                if status["round"] > number:
                     continue
+                members = [state.members[slot["alias"]] for slot in status["open_slots"] if slot["status"] == "unstarted"]
+                if not members:
+                    return status
                 try:
                     async with asyncio.timeout(discussion["deadline"] - host.clock()):
                         results = await _ask_round(host, client, discussion, number, members, check_persona)

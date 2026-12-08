@@ -8,9 +8,11 @@ import pytest
 from wairu.sessions.council import Seat
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.participant_discussion import (
+    discussion_lease,
     discussion_status,
     open_discussion,
     run_discussion,
+    skip_discussion_slot,
     stop_discussion,
 )
 from wairu.sessions.participant_guidance import (
@@ -93,7 +95,7 @@ def test_discussion_uses_the_same_bounded_prior_round_and_fences_a_stopped_speak
     assert discussion_status(host.snapshot(), opening, host.clock())["status"] == "stopped"
 
 
-async def test_discussion_resume_preserves_an_unconfirmed_slot(tmp_path):
+async def test_discussion_resume_preserves_an_unconfirmed_slot(tmp_path, monkeypatch):
     host = ConversationParticipants(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
     limits = {"max_members": 2, "ttl_seconds": 60, "calls": 2, "question_chars": 100,
               "response_chars": 500, "discussion_max_rounds": 2, "discussion_timeout_seconds": 30,
@@ -106,13 +108,35 @@ async def test_discussion_resume_preserves_an_unconfirmed_slot(tmp_path):
     state = host.snapshot()
     call = host.start(state.members["reader"], opening["question"], discussion=(opening["id"], 1))
     reopened = ConversationParticipants(host.journal, host.workspace, host.conversation)
-    assert (await run_discussion(reopened, None, opening, None))["status"] == "unsettled"
-    assert list(reopened.snapshot().requests) == [call["request_id"]]
-    host.finish(state.members["reader"], call, {"status": "failed"})
-    last = host.start(state.members["reviewer"], opening["question"], discussion=(opening["id"], 1))
-    host.finish(state.members["reviewer"], last, {"status": "failed"})
-    assert (await run_discussion(reopened, None, opening, None))["status"] == "no_replies"
-    assert len(reopened.snapshot().requests) == 2
+    calls = []
+
+    async def answer(client, member, question, *, check_persona, discussion, delivery_turn):
+        request = reopened.start(member, question, discussion=discussion, delivery_turn=delivery_turn)
+        calls.append((member["alias"], request["discussion_round"]))
+        reply = "Compare the recorded evidence."
+        if request["discussion_round"] == 2:
+            assert [row["alias"] for row in request["previous_round"]] == ["reviewer"]
+        reopened.finish(member, request, {"status": "returned", "response": reply})
+
+    monkeypatch.setattr(reopened, "ask", answer)
+    for _ in range(2):
+        report = await run_discussion(reopened, None, opening, lambda member: None)
+        assert report["status"] == "unsettled"
+        assert report["open_slots"] == [{"alias": "reader", "request_id": call["request_id"], "status": "unconfirmed"}]
+    assert calls == [("reviewer", 1)]
+    with discussion_lease(host, opening["id"]).claim(), pytest.raises(ValueError, match="active coordinator"):
+        skip_discussion_slot(reopened, opening["id"], call["request_id"])
+    with pytest.raises(ValueError, match="already settled"):
+        skip_discussion_slot(reopened, opening["id"], report["replies"][0]["request_id"])
+    skipped = skip_discussion_slot(reopened, opening["id"], call["request_id"])
+    assert skipped["actor"] == "owner" and skipped["status"] == "skipped_by_owner" and skipped["text"] is None
+    assert skip_discussion_slot(reopened, opening["id"], call["request_id"]) == skipped
+    with pytest.raises(ValueError, match="already settled"):
+        host.finish(state.members["reader"], call, {"status": "returned", "response": "Late advice."})
+    report = await run_discussion(reopened, None, opening, lambda member: None)
+    assert report["status"] == "partial" and not report["open_slots"]
+    assert calls == [("reviewer", 1), ("reader", 2), ("reviewer", 2)]
+    assert report["replies"][0] == skipped and len(reopened.snapshot().requests) == 4
 
 
 async def test_discussion_fills_a_free_seat_without_waiting_for_its_sibling(tmp_path, monkeypatch):

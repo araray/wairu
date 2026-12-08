@@ -23,6 +23,7 @@ from wairu.sessions.participant_discussion import (
     inspect_discussion,
     open_discussion,
     run_discussion,
+    skip_discussion_slot,
     stop_discussion,
 )
 from wairu.sessions.participant_engine import participant_engine
@@ -42,8 +43,10 @@ _HELP = (
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
     "/participants discuss [--deliver] @NAME,@NAME ROUNDS [--cite PATH:FIRST-LAST] [--source-ref REF] QUESTION\n"
     "/participants discussions | discussion ID | resume-discussion ID | stop-discussion ID\n"
+    "/participants skip-discussion-slot ID REQUEST_ID\n"
     "/participants memory help"
 )
+_DISCUSSION_COMMANDS = {"discuss", "discussion", "discussions", "resume-discussion", "skip-discussion-slot", "stop-discussion"}
 _MEMORY_HELP = (
     "/participants memory create persona:ID\n"
     "/participants memory list SPACE_ID\n"
@@ -179,8 +182,7 @@ def live_participant_command(text):
     if fields[0:2] == ["/participants", "deliver"] or (fields[0:2] == ["/participants", "ask"]
                                                         and fields[3:4] == ["--deliver"]):
         return text.split(maxsplit=1)[1]
-    if (len(fields) >= 2 and fields[0] == "/participants"
-            and fields[1] in {"discuss", "discussion", "discussions", "resume-discussion", "stop-discussion"}):
+    if len(fields) >= 2 and fields[0] == "/participants" and fields[1] in _DISCUSSION_COMMANDS:
         return text.split(maxsplit=1)[1]
     if text.startswith("@") and fields[1:2] == ["--deliver"]:
         return "ask " + text
@@ -328,12 +330,18 @@ def _discussion_text(opening, report, *, include_replies=True):
     roster = ", ".join(f"@{slot['alias']}" for slot in opening["roster"])
     header = f"Discussion {opening['id']} · {roster}"
     status = report["status"].replace("_", " ")
-    summary = (f"{status} · {len(report['replies'])}/{report['expected']} settled replies"
+    summary = (f"{status} · {len(report['replies'])}/{report['expected']} settled slots"
                f" · {opening['rounds']} rounds · {opening.get('max_parallel', 1)} speakers at a time")
     if evidence := opening.get("source_evidence"):
         addresses = ", ".join(row["address"] for row in evidence["passages"])
         header += f"\nSource {evidence['commit'][:12]} · {addresses}"
     replies = [_reply_text(reply) for reply in report["replies"]] if include_replies else []
+    if include_replies and report["open_slots"]:
+        label = "awaiting outcome" if report["status"] == "running" else "unconfirmed"
+        for slot in report["open_slots"]:
+            first = f"@{slot['alias']} · round {report['round']}"
+            replies.append(f"{first} · {label} · {slot['request_id']}" if slot["status"] == "unconfirmed"
+                           else f"{first} · unstarted")
     return "\n\n".join([header, *replies, summary]) if replies else f"{header}\n{summary}"
 
 
@@ -392,13 +400,23 @@ async def _discussion_command(session, host, verb, rest):
                 _discussion_text(row, inspect_discussion(host, state, row), include_replies=False)
                 for row in tuple(state.discussions.values())[-limit:]
             ) or "No participant discussions recorded."
-        opening = state.discussions.get(rest.strip())
+        identifier = rest.strip()
+        if verb == "skip-discussion-slot":
+            fields = rest.split()
+            if len(fields) != 2:
+                raise ValueError("Use /participants skip-discussion-slot ID REQUEST_ID.")
+            identifier, request_id = fields
+        opening = state.discussions.get(identifier)
         if opening is None:
             raise ValueError("Choose a discussion from /participants discussions.")
         if verb == "discussion":
             return _discussion_text(opening, inspect_discussion(host, state, opening))
         if verb == "stop-discussion":
             return _discussion_text(opening, await asyncio.to_thread(stop_discussion, host, opening["id"]), include_replies=False)
+        if verb == "skip-discussion-slot":
+            outcome = await asyncio.to_thread(skip_discussion_slot, host, identifier, request_id)
+            return (f"@{outcome['alias']} · round {outcome['discussion_round']} · skipped by owner · {request_id}\n"
+                    f"Use /participants resume-discussion {identifier} to continue.")
         client = _client(session)
         catalog = persona_catalog(_runtime(session))
     report = await run_discussion(host, client, opening, lambda member: _check_persona(catalog, member))
@@ -413,7 +431,7 @@ async def participants_command(session, arguments):
         await participant_main_turn(session, rest)
         return None
     participants = _conversation(session)
-    if verb in {"discuss", "discussions", "discussion", "resume-discussion", "stop-discussion"}:
+    if verb in _DISCUSSION_COMMANDS:
         return await _discussion_command(session, participants, verb, rest)
     if verb == "memory":
         return await _memory_command(session, participants, rest)

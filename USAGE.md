@@ -6879,10 +6879,15 @@ independently. In later rounds each speaker sees the same bounded set of
 attributed replies from the preceding round, in roster order.
 
 AVUI runs the discussion alongside the main composer. Use the same commands
-to inspect or stop it. The saved discussion skips settled requests on resume.
-If an interrupted request has an uncertain outcome, Wairu shows it in the
-discussion and waits. Stopping fences future requests and publication of late
-replies. Configure `discussion_max_rounds`, `discussion_timeout_seconds`,
+to inspect or stop it. On resume, Wairu continues the unstarted speakers in
+the interrupted round and keeps all recorded outcomes. `/participants discussion ID`
+shows each unconfirmed request ID. A later round needs the prior round to
+settle. If a request cannot be recovered, use
+`/participants skip-discussion-slot ID REQUEST_ID` after the old coordinator
+exits, then resume. Wairu records an owner skip and keeps that request's
+spending receipt. Later speakers receive only the substantive replies that
+returned from the prior round. Stopping fences future requests and publication
+of late replies. Configure `discussion_max_rounds`, `discussion_timeout_seconds`,
 and `guidance_max_bytes` in `[wairu.coordination.participants]`.
 Set `discussion_max_parallel` there to choose the maximum number of active
 speakers per round. The default is four. Set it to one for sequential

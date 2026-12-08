@@ -93,7 +93,7 @@ class ConversationParticipants:
             elif event["kind"] == "participant.asked":
                 state.requests[body["request_id"]] = body
                 state.calls[body["membership_id"]] += 1
-            elif event["kind"] == "participant.replied":
+            elif event["kind"] in {"participant.replied", "participant.discussion_slot_skipped"}:
                 state.outcomes[body["request_id"]] = body
             elif event["kind"] == "participant.memory_admitted":
                 state.memory_admissions[body["request_id"]] = body["lessons"]

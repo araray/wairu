@@ -17,8 +17,8 @@ from wairu.sessions.participants import ConversationParticipants
 from wairu.sessions.spending import BudgetLedger
 
 
-@pytest.mark.parametrize("mixed_engines", [False, True])
-def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(tmp_path, mixed_engines):
+@pytest.mark.parametrize("mixed_engines, interrupted", [(False, False), (True, False), (False, True)])
+def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(tmp_path, monkeypatch, mixed_engines, interrupted):
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
@@ -40,6 +40,8 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
     revision = fixture.git(workspace, "rev-parse", "HEAD").strip()
     question = "What should GlassBox's regression verify?"
     replies = {"maintainer": "Keep older readers compatible.", "verifier": "Replay a persisted exchange receipt."}
+    entered, release = threading.Event(), threading.Event()
+    parallel = 1 if interrupted else len(replies)
 
     class Model:
         def __init__(self):
@@ -48,7 +50,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             self.failures = []
             self.discussion = []
             self.plans = []
-            self.round_barriers = {number: threading.Barrier(len(replies)) for number in (1, 2)}
+            self.round_barriers = {number: threading.Barrier(parallel) for number in (1, 2)}
 
         def answer(self, body):
             query = body["messages"][-1]["content"]
@@ -89,10 +91,14 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
                 assert data["previous_round"] == []
                 answer = replies[alias]
             else:
-                assert [row["text"] for row in data["previous_round"]] == list(replies.values())
+                prior = [replies["verifier"]] if interrupted else list(replies.values())
+                assert [row["text"] for row in data["previous_round"]] == prior
                 answer = f"Refined {alias}: {replies[alias]}" + "\n\nA recorded receipt makes the comparison repeatable." * 12
 
             def overlapping_answer():
+                if interrupted and (alias, number) == ("maintainer", 1):
+                    entered.set()
+                    assert release.wait(timeout=15)
                 self.round_barriers[number].wait(timeout=10)
                 return f"Final Answer: {answer}" if darwin else answer
 
@@ -135,7 +141,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
         ).replace(f'default_model="{fixture.MODEL}"\nthinking="disabled"', 'default_model="qwen4"')
         config.write_text(profile + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
                           f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
-                          "\n[wairu.coordination.participants]\ndiscussion_max_parallel=2\ndarwin_planning_mode=\"first\"\n")
+                          f"\n[wairu.coordination.participants]\ndiscussion_max_parallel={parallel}\ndarwin_planning_mode=\"first\"\n")
 
         def use_replies():
             state = host.snapshot()
@@ -143,12 +149,37 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             assert len(identifiers) == 2
             return f"/participants use --with-sources {','.join(identifiers)} Compare the second-round advice.\r".encode()
 
+        command = [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--tui-backend", "avui",
+                   "--engine", "lite", "--session", "owner", "--record-turns"]
+        discuss = f"/participants discuss @maintainer,@verifier 2 --cite 'storage contract.txt:2-2' -- {question}\r".encode()
+        actions = [(b"Enter sends", invites[0]), (b"Invited @maintainer", invites[1]), (b"Invited @verifier", discuss)]
+        if interrupted:
+            monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+            from replacement_interactive import Peer
+
+            try:
+                with Peer(command, env | {"TERM": "xterm-256color"}, workspace, 32, tmp_path / "cut.log") as peer:
+                    for marker, response in actions:
+                        peer.terminal(marker)
+                        peer.send(response)
+                    assert entered.wait(timeout=10)
+                    peer.process.kill()
+                    assert peer.process.wait(timeout=10) == -signal.SIGKILL
+            finally:
+                release.set()
+            state = host.snapshot()
+            [identifier] = state.discussions
+            [pending] = state.requests
+            assert not state.outcomes and len(model.requests) == 1
+            [orphan] = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
+            assert orphan["owner"].endswith(f"/{pending}") and orphan["state"] in {"started", "unknown"}
+            resume = f"/participants resume-discussion {identifier}\r".encode()
+            skip = f"/participants skip-discussion-slot {identifier} {pending}\r".encode()
+            actions = [(b"Enter sends", resume), ((b"1/4 settled slots", b"unconfirmed", pending.encode()), skip),
+                       (b"skipped by owner", resume)]
         run_terminal_case(
-            [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--tui-backend", "avui",
-             "--engine", "lite", "--session", "owner", "--record-turns"], env,
-            [(b"Enter sends", invites[0]), (b"Invited @maintainer", invites[1]),
-             (b"Invited @verifier", f"/participants discuss @maintainer,@verifier 2 --cite 'storage contract.txt:2-2' -- {question}\r".encode()),
-             (b"4/4 settled replies", use_replies),
+            command, env,
+            [*actions, (b"4/4 settled slots", use_replies),
              (b"Keep the old reader and verify one recovered exchange.", b"Continue without the selected advice.\r"),
              (b"Continuing with the ordinary conversation.", b"/quit --after-turn\r")],
             cwd=workspace, dimensions=(39, 132), line_input=False,
@@ -159,6 +190,13 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
         assert model.discussion[2]["previous_round"] == model.discussion[3]["previous_round"]
         state = host.snapshot()
         assert len(state.discussions) == 1 and len(state.outcomes) == 4
+        if interrupted:
+            assert state.outcomes[pending]["status"] == "skipped_by_owner"
+            assert state.outcomes[pending]["actor"] == "owner"
+            assert [entry["speaker"] for entry in model.discussion[:2]] == ["maintainer", "verifier"]
+            attempts = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
+            assert attempts[0] == orphan
+            assert [attempt["state"] for attempt in attempts[1:]] == ["settled"] * 3
         if mixed_engines:
             assert state.members["maintainer"]["engine"] == "lite"
             assert state.members["verifier"]["engine_descriptor"]["context"] == "supplied_only"
@@ -172,13 +210,13 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
             attempts = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
             assert len(attempts) == 6
         opening = next(iter(state.discussions.values()))
-        assert opening["max_parallel"] == 2
+        assert opening["max_parallel"] == parallel
         assert opening["source_evidence"] == model.discussion[0]["source_evidence"]
         assert all(call["source_evidence_sha256"] == contract_digest(opening["source_evidence"])
                    and "source_evidence" not in call for call in state.requests.values())
         digest = contract_digest(opening["source_evidence"])
-        assert all(row["source_evidence_sha256"] == digest
-                   for row in state.outcomes.values())
+        returned = [row for row in state.outcomes.values() if row["status"] == "returned"]
+        assert all(row["source_evidence_sha256"] == digest for row in returned)
         assert fixture.git(workspace, "rev-parse", "HEAD").strip() != revision
         coding = [CodingReceipts(journal, str(workspace), row["id"], parent="owner")
                   for row in journal.streams(str(workspace), "coding")]
@@ -191,7 +229,7 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
         assert main.status()["participant_sources"] == [
             {"sha256": digest, "commit": revision, "addresses": ["storage contract.txt:2-2"]}
         ]
-        assert all(reply["actor"] == "persona" and reply["audience"] == "conversation" for reply in state.outcomes.values())
+        assert all(reply["actor"] == "persona" and reply["audience"] == "conversation" for reply in returned)
 
 
 def test_avui_main_assistant_uses_selected_persona_replies_without_effect_authority(tmp_path):
