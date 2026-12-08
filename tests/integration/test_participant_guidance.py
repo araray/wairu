@@ -401,6 +401,123 @@ def test_avui_recovers_a_reviewed_participant_patch_with_standing_edits_enabled(
         assert not model.failures and len(model.requests) == 4 and turn.closed
 
 
+def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, monkeypatch):
+    from wairu.sessions.participant_discussion import freeze_discussion_evidence, open_discussion
+
+    monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    selected = workspace / "reader.txt"
+    original = "reader = legacy\n"
+    selected.write_text(original)
+    revision = "sha256:" + hashlib.sha256(original.encode()).hexdigest()
+    source = workspace / "contract.txt"
+    evidence = "Historical exchanges must remain readable."
+    source.write_text(evidence + "\n")
+    fixture.git(workspace, "init", "-qb", "main")
+    fixture.git(workspace, "add", source.name)
+    fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "record compatibility contract")
+    with monkeypatch.context() as current:
+        current.chdir(workspace)
+        packet = freeze_discussion_evidence(["contract.txt:1-1"], "HEAD")
+    source.write_text("The live file is outside the evidence grant.\n")
+    early = "Use a compatibility reader."
+    late = "Keep the original exchange fixture available."
+    entered, release = threading.Event(), threading.Event()
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            text = json.dumps(messages)
+            assert str(selected) in text
+            assert "owner_patch_paths" in text and "patch_files" in {tool["function"]["name"] for tool in body["tools"]}
+            if len(self.requests) == 1:
+                assert early not in text and late not in text and evidence not in text
+                entered.set()
+                assert release.wait(timeout=15)
+                return "Waiting for compatibility advice."
+            assert text.count(early) == text.count(evidence) == 1
+            if len(self.requests) == 2:
+                assert late not in text
+                return [("reader", "patch_files", {"files": [{"path": selected.name, "expected_revision": revision,
+                         "edits": [{"old": "legacy", "new": "compatible"}]}]})]
+            assert len(self.requests) == 3 and text.count(late) == 1
+            assert '"status": "applied"' in fixture.native_feedback(messages, "reader")[-1][1]
+            return "Compatibility patch applied with both reviews."
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        limits = {"max_members": 2, "ttl_seconds": 120, "calls": 1, "question_chars": 100, "response_chars": 500,
+                  "discussion_max_rounds": 1, "discussion_timeout_seconds": 120, "guidance_max_bytes": 8_000}
+        members = [host.invite(alias, {"name": alias, "revision": 1}, Seat.from_spec(f"{alias}=deepseek:{fixture.MODEL}"),
+                               "fixture", "Advice.", limits) for alias in ("maintainer", "reviewer")]
+        question = "What should the compatibility patch preserve?"
+        opening = open_discussion(host, ["maintainer", "reviewer"], 1, question, limits, source_evidence=packet)
+        replies = []
+        for member, advice in zip(members, (early, late), strict=True):
+            call = host.start(member, question, discussion=(opening["id"], 1))
+            replies.append(host.finish(member, call, {"status": "returned", "response": advice}))
+        deliveries = [f"/participants deliver {reply['request_id']}\r".encode() for reply in replies]
+        command = [str(Path(sys.executable).with_name("wairu")), *flags[:2], "run", "--tui-backend", "avui",
+                   "--engine", "lite", "--session", "owner", "--record-turns"]
+        env |= {"TERM": "xterm-256color"}
+        try:
+            with Peer(command, env, workspace, 45, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/permission workspace-edits\r")
+                peer.terminal("Tool permission · workspace-edits".encode())
+                peer.send(b"/participants use --edit reader.txt --live --with-sources Update the compatibility reader.\r")
+                assert entered.wait(timeout=10)
+                peer.send(deliveries[0])
+                peer.terminal(b"Queued 1 participant replies.")
+                release.set()
+                peer.terminal("patch_files · /allow 1".encode())
+                peer.send(deliveries[1])
+                peer.terminal(b"Queued 1 participant replies.")
+                assert selected.read_text() == original
+                [stream] = journal.streams(str(workspace), "coding")
+                turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
+                turn.load()
+                [offer] = turn.pending_approval_requests()
+                peer.kill()
+        finally:
+            release.set()
+
+        with Peer(command, env, workspace, 45, tmp_path / "reopened.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            peer.terminal("patch_files · /allow 1".encode())
+            assert selected.read_text() == original and len(model.requests) == 2
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"Compatibility patch applied with both reviews.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        turn.load()
+        [decision] = turn.approvals.values()
+        [effect] = turn.effects.values()
+        assert decision["request_id"] == offer["request_id"] and decision["approved"] and "source" not in decision
+        assert effect["proof"]["patch_files"]["files"] == offer["files"]
+        assert {step: [row["request_id"] for row in rows] for step, rows in turn.participant_steps.items()} == {
+            0: [], 1: [replies[0]["request_id"]], 2: [replies[1]["request_id"]],
+        }
+        assert turn.participant_source_steps == {1: {contract_digest(packet): packet}}
+        assert turn.status()["participant_patch_paths"] == [str(selected)]
+        assert turn.closed and selected.read_text() == "reader = compatible\n"
+        assert not model.failures and len(model.requests) == 3
+
+
 @pytest.mark.parametrize("restart, with_sources", [(False, False), (True, False), (True, True)])
 def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatch, restart, with_sources):
     workspace = tmp_path / "workspace"

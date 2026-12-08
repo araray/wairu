@@ -2504,7 +2504,7 @@ class REPLCommandHandler:
               "/participants history [@NAME]    Reopen attributed replies\n"
               "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Use advice in a read-only assistant turn\n"
               "/participants use --edit PATH [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Review patches to selected files\n"
-              "/participants use --live QUESTION    Accept advice during a read-only assistant turn\n"
+              "/participants use [--edit PATH ...] --live [--with-sources] QUESTION    Accept advice during the turn\n"
               "/participants deliver REPLY_ID[,REPLY_ID...]    Send saved advice to the active live turn\n"
               "/participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION    Discuss a bounded topic\n"
               "/participants discussions | discussion ID    Inspect saved discussion progress\n"

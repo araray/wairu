@@ -1473,7 +1473,8 @@ class CodingReceipts(JournalWriter):
                 self.steering_steps[step] = steering
             elif "steering" in body:
                 raise ValueError("Steering is unavailable for this turn profile")
-            if limits := self.opened.get("participant_guidance", {}).get("live"):
+            advice = self.opened.get("participant_guidance", {})
+            if limits := advice.get("live"):
                 from wairu.sessions.participant_guidance import (
                     render_participant_guidance,
                     validate_reply_inputs,
@@ -1499,9 +1500,11 @@ class CodingReceipts(JournalWriter):
                 messages = [item for number, rows in self.participant_steps.items() if number < step for item in rows]
                 messages.extend(current)
                 validate_reply_inputs(messages, sources=sources)
-                if (len(messages) > limits["max_replies"] or
-                        messages and len(render_participant_guidance({"replies": messages, "sources": sources}).encode())
-                        > limits["max_bytes"]):
+                if len(messages) > limits["max_replies"] or (
+                    (messages or advice.get("patch_paths")) and len(render_participant_guidance({
+                        **advice, "replies": messages, "sources": sources,
+                    }).encode()) > limits["max_bytes"]
+                ):
                     raise ValueError("Recorded participant input exceeds the admitted limit")
                 self.participant_steps[step] = current
                 if new_sources:

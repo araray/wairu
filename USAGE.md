@@ -6874,6 +6874,18 @@ Wairu shows the native patch diff and asks for your approval. A standing
 operate inside the workspace. Use the built-in patch tool for file changes.
 The guided turn keeps its selected files and any pending review on resume.
 
+To accept advice while editing, select the files before starting the turn.
+
+```text
+/participants use --edit 'src/old reader.py' --live --with-sources Update the reader while preserving compatibility.
+/participants deliver REPLY_ID
+```
+
+AVUI can queue replies during a model request or while a patch waits for
+approval. The next model request receives the new advice. An outstanding
+diff stays exactly as proposed, and you can allow or deny it separately.
+The selected paths, delivered replies and queued replies survive a restart.
+
 #### Run a discussion between invited personas
 
 ```text

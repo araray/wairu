@@ -40,7 +40,7 @@ _HELP = (
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
     "/participants use [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION\n"
-    "/participants use --live [--with-sources] QUESTION\n"
+    "/participants use [--edit PATH ...] --live [--with-sources] QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
     "/participants discuss [--deliver] @NAME,@NAME ROUNDS [--cite PATH:FIRST-LAST] [--source-ref REF] QUESTION\n"
     "/participants discussions | discussion ID | resume-discussion ID | stop-discussion ID\n"
@@ -177,15 +177,15 @@ async def participant_main_turn(session, arguments):
             with_sources = True
             fields[1] = option[1] if len(option) == 2 else ""
     if len(fields) != 2 or not fields[1] or fields[1].startswith(("/", "!")):
-        raise ValueError("Use /participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION or use --live [--with-sources] QUESTION.")
-    if edit_paths and fields[0] == "--live":
-        raise ValueError("Select saved participant replies when authorizing reviewed file patches with --edit.")
+        raise ValueError("Use /participants use [--edit PATH ...] [--with-sources] REPLY_IDS|--live QUESTION.")
     limits = _limits(session)
     allowance = {"max_replies": limits["guidance_max_replies"], "max_bytes": limits["guidance_max_bytes"]}
-    guidance = (live_participant_guidance(with_sources=with_sources, **allowance) if fields[0] == "--live" else await asyncio.to_thread(
-        prepare_participant_guidance, _conversation(session), fields[0].split(","), with_sources=with_sources,
-        edit_paths=edit_paths, **allowance,
-    ))
+    conversation = _conversation(session)
+    options = {**allowance, "with_sources": with_sources, "edit_paths": edit_paths}
+    if fields[0] == "--live":
+        guidance = await asyncio.to_thread(live_participant_guidance, workspace=conversation.workspace, **options)
+    else:
+        guidance = await asyncio.to_thread(prepare_participant_guidance, conversation, fields[0].split(","), **options)
     return await session._chat(fields[1], participant_guidance=guidance)
 
 

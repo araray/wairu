@@ -5314,10 +5314,11 @@ class ToolDispatcher:
                     prior = [item for number, rows in receipts.participant_steps.items() if number < step for item in rows]
                     sources = receipts.participant_sources_before(step) | participant_inputs.get("participant_sources", {})
                     selection = {
+                        **selection,
                         "replies": [*prior, *participant_inputs["participant_input"]],
                         "sources": sources,
                     }
-                if selection["replies"]:
+                if selection["replies"] or selection.get("patch_paths"):
                     participant_text = render_participant_guidance(selection)
                     if prior_guidance := prepared_options.get("request_guidance"):
                         participant_text = f"{prior_guidance}\n\n{participant_text}"

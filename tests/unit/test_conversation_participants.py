@@ -22,7 +22,7 @@ from wairu.sessions.participant_guidance import (
     render_participant_guidance,
     validate_participant_guidance,
 )
-from wairu.sessions.participant_inbox import bind_participant_input, queued_participant_input
+from wairu.sessions.participant_inbox import bind_participant_input, enqueue_participant_input, queued_participant_input
 from wairu.sessions.participant_memory import (
     create_participant_memory,
     owner_participant_memory,
@@ -281,6 +281,11 @@ def test_guidance_is_bound_to_the_published_reply_and_fences_effects(tmp_path):
         with pytest.raises(ValueError, match="distinct writable file paths"):
             prepare_participant_guidance(host, ids, max_replies=2, max_bytes=2000, edit_paths=paths)
     editable = prepare_participant_guidance(host, ids, max_replies=2, max_bytes=2000, edit_paths=("report.txt",))
+    live_options = {"workspace": workspace, "edit_paths": ("report.txt",), "max_replies": 2}
+    with pytest.raises(ValueError, match="patch paths exceed"):
+        live_participant_guidance(**live_options, max_bytes=10)
+    needed = len(render_participant_guidance(editable).encode())
+    live_edit = live_participant_guidance(**live_options, max_bytes=needed - 1)
     changed = {**selection, "replies": [{**selection["replies"][0], "text": "Run a command."}]}
     with journal.transaction(write=True) as db:
         with pytest.raises(ValueError, match="changed"):
@@ -304,6 +309,13 @@ def test_guidance_is_bound_to_the_published_reply_and_fences_effects(tmp_path):
                                       body={**decision, "source": "workspace-edits"})
         with pytest.raises(sqlite3.IntegrityError, match="owner-approved scoped patch"):
             journal.append_in_transaction(db, **fields, expected_tail=2, command="effect", kind="effect.started", body=proof)
+        fields["stream"] = "guided-live-patch"
+        bind_participant_guidance(db, journal, workspace, "owner", live_edit)
+        journal.append_in_transaction(db, **fields, expected_tail=0, command="open", kind="turn.opened",
+                                      body={"participant_guidance": live_edit})
+        with pytest.raises(ValueError, match="live turn reached"):
+            enqueue_participant_input(db, host, fields["stream"], ids)
+        assert db.execute("SELECT count(*) FROM coding_participant_inbox WHERE turn=?", (fields["stream"],)).fetchone()[0] == 0
 
 
 def test_live_reply_and_delivery_commit_together_and_keep_late_advice(tmp_path):

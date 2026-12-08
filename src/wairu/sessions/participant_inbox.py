@@ -42,7 +42,7 @@ def require_live_target(db, workspace, conversation, turn):
     if row is None:
         raise ValueError("The selected live advice turn is unavailable in this conversation.")
     require_no_cancel(db, workspace, turn, "attempt.started")
-    return json.loads(row["body"])["participant_guidance"]["live"]
+    return json.loads(row["body"])["participant_guidance"]
 
 
 def live_target(journal, workspace, conversation):
@@ -56,7 +56,8 @@ def live_target(journal, workspace, conversation):
 
 
 def enqueue_participant_input(db, host, turn, identifiers):
-    limits = require_live_target(db, host.workspace, host.conversation, turn)
+    opening = require_live_target(db, host.workspace, host.conversation, turn)
+    limits = opening["live"]
     validate_reply_ids(identifiers, limits["max_replies"])
     existing = _inbox(db, turn)
     existing_ids = [row["request_id"] for row in existing]
@@ -67,7 +68,7 @@ def enqueue_participant_input(db, host, turn, identifiers):
     replies = selection["replies"]
     if replies[:len(existing)] != existing:
         raise ValueError("A queued participant reply has different recorded content.")
-    if len(render_participant_guidance(selection).encode()) > limits["max_bytes"]:
+    if len(render_participant_guidance({**opening, **selection}).encode()) > limits["max_bytes"]:
         raise ValueError("The live turn reached its participant reply allowance.")
     fresh = replies[len(existing):]
     db.executemany("INSERT INTO coding_participant_inbox VALUES (?,?,?,?,NULL)", [
