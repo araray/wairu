@@ -38,8 +38,7 @@ from wairu.sessions.swarm_inbox import (
 )
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evidence
-from wairu.sessions.signals import worker_completion
-from wairu.sessions.swarm_findings import check_findings, member_finding_policy, valid_finding_report
+from wairu.sessions.swarm_findings import check_findings, finding_completion, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
 from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
@@ -329,7 +328,7 @@ class RecordedWorker:
         turn = self.turn(iterations - 1)
         if not turn.load_if_started() or not turn.closed or (
             turn.closed.get("read_evidence") != evidence or turn.closed.get("output_truncated")
-            or turn.closed.get("tool_stop") or worker_completion(turn.closed["response"]) is None
+            or turn.closed.get("tool_stop") or finding_completion(turn.closed["response"], self.finding_policy) is None
         ):
             raise ValueError("The failed worker result differs from its sealed read evidence")
         return iterations
@@ -527,7 +526,7 @@ class RecordedWorkerTurn(CodingReceipts):
             report = body.get("finding_evidence")
             should_check = (self.worker.finding_policy is not None and not body.get("tool_stop")
                             and not body.get("output_truncated") and body.get("read_evidence", {}).get("verified")
-                            and worker_completion(body["response"]) is not None)
+                            and finding_completion(body["response"], self.worker.finding_policy) is not None)
             if ((should_check and not valid_finding_report(report, self.worker.finding_policy, body["response"]))
                     or (not should_check and "finding_evidence" in body)):
                 raise ValueError("Invalid required finding evidence in the worker turn")

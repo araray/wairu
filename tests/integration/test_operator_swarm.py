@@ -1590,7 +1590,7 @@ main()
         assert len(script.requests) == 6 and not script.failures
 
 
-@pytest.mark.parametrize("mode", ["reject-inaccurate", "recover-correction", "budget-exhausted"])
+@pytest.mark.parametrize("mode", ["reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope"])
 def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, monkeypatch):
     from benchmarks import replacement
     from wairu.sessions.swarm_findings import finding_counts
@@ -1599,6 +1599,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     pytest.importorskip("semantiscan.indexing.passages")
     recover = mode != "reject-inaccurate"
     guarded = mode == "budget-exhausted"
+    prose = mode == "prose-envelope"
     workspace = tmp_path / "work"
     workspace.mkdir()
     source = workspace / "api.txt"
@@ -1607,6 +1608,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     contract = tmp_path / "findings.json"
     contract.write_text(json.dumps({
         "correction_excerpt_bytes": 1024,
+        **({"allow_surrounding_prose": True} if prose else {}),
         "checks": [
             {"id": "default", "question": "What is the default limit?", "ranges": [1], "literal": "100"},
             {"id": "ceiling", "question": "What is the largest limit?", "ranges": [1], "literal": "500"},
@@ -1653,6 +1655,8 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                           finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
             report = json.dumps({"findings": result})
             if step == 3:
+                if prose:
+                    return "The stale note says 50.\n\n" + report + "\n\nGOAL_COMPLETE: Rechecked the saved lines."
                 return "The stale note says 50.\n```json\n" + report + "\n```\nGOAL_COMPLETE"
             return report + "\nGOAL_COMPLETE"
 

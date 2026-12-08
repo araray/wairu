@@ -10,6 +10,8 @@ from wairu.sessions.swarm_findings import (
     MAX_QUOTE,
     _binding,
     _complete_row,
+    _report,
+    finding_completion,
     finding_prompt,
     findings_pass,
     valid_finding_report,
@@ -54,6 +56,24 @@ def test_repairs_project_checked_answers_and_remove_rejected_model_text():
 
     assert _saved_checks(prompt) == [accepted, {"id": "other", "issue": "literal_not_verified"}]
     assert "private receipt" not in prompt and "private digest" not in prompt and _INJECTED not in prompt
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+@pytest.mark.parametrize("note", [False, True])
+def test_finding_envelope_with_preface_and_completion_note_requires_admission(fenced, note):
+    policy = {**_POLICY, "allow_surrounding_prose": True}
+    finding = {"id": "limit", "claim": "The limit is 100.", "value": "100",
+               "citation": {"range": 2, "line": 40, "quote": "limit = 100"}}
+    body = json.dumps({"findings": [finding]})
+    block = f"```json\r\n{body}\r\n```" if fenced else body
+    marker = "GOAL_COMPLETE: Captured the declaration." if note else "GOAL_COMPLETE"
+    answer = f"I read the requested source.\r\n\r\n{block}\r\n\r\n{marker}"
+    # Legacy fenced reports already tolerate a preface on LF. Old requests
+    # do not gain the new plaintext or completion-note envelope.
+    assert _report(answer, _POLICY) is None
+    assert _report(answer, policy) == {"limit": finding}
+    assert finding_completion(answer + "\nNEEDS_ESCALATION: check the source", policy) is None
+    assert _report(f"{answer}\nUnexpected trailing text", policy) is None
 
 
 def test_finding_row_can_be_rebuilt_from_overlapping_confirmed_fragments():

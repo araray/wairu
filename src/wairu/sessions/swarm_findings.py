@@ -8,7 +8,7 @@ from collections import defaultdict
 from hashlib import sha256
 
 from wairu.sessions.journal import contract_bytes, contract_digest
-from wairu.sessions.signals import GOAL_COMPLETE, worker_completion
+from wairu.sessions.signals import GOAL_COMPLETE, strip_think_blocks, worker_completion
 
 MAX_FINDINGS = 16
 MAX_QUOTE = 512
@@ -16,6 +16,7 @@ MAX_EXCERPT_BYTES = 16_384
 MAX_REPORT_BYTES = 32_768
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 _FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n(.*?)\n```\Z", re.MULTILINE | re.DOTALL)
+_COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
 
 
 def _text(value, maximum):
@@ -31,7 +32,8 @@ def validate_member_findings(value, reads):
     for policy, ranges in zip(value, reads, strict=True):
         if policy is None:
             continue
-        if (not isinstance(policy, dict) or set(policy) != {"checks", "correction_excerpt_bytes"}
+        if (not isinstance(policy, dict) or policy.keys() - {"allow_surrounding_prose"} != {"checks", "correction_excerpt_bytes"}
+                or type(policy.get("allow_surrounding_prose", False)) is not bool
                 or type(cap := policy["correction_excerpt_bytes"]) is not int or not 0 <= cap <= MAX_EXCERPT_BYTES
                 or not isinstance(checks := policy["checks"], list) or not 1 <= len(checks) <= MAX_FINDINGS):
             raise ValueError("Each finding policy needs checks and a bounded correction_excerpt_bytes")
@@ -102,14 +104,31 @@ def finding_prompt(policy, ranges, review=None):
     return "\n".join(lines)
 
 
-def _report(response):
+def finding_completion(response, policy):
+    """Parse an end marker for a worker whose report will also be checked locally."""
+    result = worker_completion(response)
+    if result is not None or not (policy or {}).get("allow_surrounding_prose"):
+        return result
+    visible = strip_think_blocks(response)
+    note = _COMPLETION_NOTE.search(visible)
+    return visible[:note.start()].rstrip() if note else None
+
+
+def _report(response, policy=None):
     from wairu.sessions.response_schema import _json
 
-    text = worker_completion(response)
+    text = finding_completion(response, policy)
     if text is None or len(text.encode()) > MAX_REPORT_BYTES:
         return None
+    allow_prose = (policy or {}).get("allow_surrounding_prose")
+    if allow_prose:
+        text = text.replace("\r\n", "\n")
     if fenced := _FENCED_REPORT.search(text):
         text = fenced[1]
+    elif allow_prose and not text.startswith("{"):
+        # A plain JSON object must occupy the final paragraph in full. The
+        # verified projection never carries forward the preceding prose.
+        text = text.rsplit("\n\n", 1)[-1].strip()
     try:
         value = _json(text)
     except (ValueError, RecursionError):
@@ -286,7 +305,7 @@ def _binding(source_type, finding, check, ranges, available):
 def check_findings(db, policy, ranges, proofs, response):
     from wairu.sessions.council_sources import passage_type
 
-    report = _report(response)
+    report = _report(response, policy)
     checks = policy["checks"]
     available = _read_rows(db, ranges, proofs)
     if report is None or report.keys() - {check["id"] for check in checks}:

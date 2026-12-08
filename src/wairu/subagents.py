@@ -59,7 +59,6 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.signals import (
     strip_worker_control_tokens,
-    worker_completion,
     worker_can_continue_after_tool_limit,
     worker_escalation,
     worker_requested_file_edit_access,
@@ -67,7 +66,7 @@ from wairu.sessions.signals import (
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.stream_idle import stream_idle_seconds_from_config
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
-from wairu.sessions.swarm_findings import finding_prompt, finding_summary, findings_pass
+from wairu.sessions.swarm_findings import finding_completion, finding_prompt, finding_summary, findings_pass
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING
@@ -860,7 +859,7 @@ class SubagentRunner:
                 if turn.tool_stop in TOOL_STALL_CONTINUATIONS:
                     result.terminal_output_pin = worker_output
                 break
-            completion = worker_completion(text)
+            completion = finding_completion(text, finding_policy)
             summary_retried = turn.checked_summary_finish is not None
             final_answer = turn.checked_summary_finish in (None, "stop")
             complete = completion is not None and final_answer
@@ -1156,7 +1155,7 @@ class SubagentRunner:
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 evidence = None
                 complete = (not result.output_truncated and not result.tool_stop
-                            and worker_completion(result.response_text) is not None)
+                            and finding_completion(result.response_text, self._recorded_worker.finding_policy) is not None)
                 if self._recorded_worker.required_reads and (complete or result.output_truncated):
                     evidence = await asyncio.to_thread(receipts.read_evidence)
                     result.read_evidence = evidence
