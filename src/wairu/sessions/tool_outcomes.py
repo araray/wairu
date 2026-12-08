@@ -193,11 +193,19 @@ CONTINUABLE_WORKER_SYNTHESIS_SIGNAL = (
     f"Use {NEEDS_ESCALATION}: <reason> only for a blocker that another iteration cannot resolve."
 )
 EMPTY_SYNTHESIS_NOTICE = "The model returned no final text after the tool round limit. Saved tool results are available."
-OUTPUT_LIMIT_REDRAFT_POLICY = 1
-OUTPUT_LIMIT_REDRAFT = (
+LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY = 1
+OUTPUT_LIMIT_REDRAFT_POLICY = 2
+OUTPUT_LIMIT_REDRAFT_POLICIES = (LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_REDRAFT_POLICY)
+LEGACY_OUTPUT_LIMIT_REDRAFT = (
     "The previous answer was cut off by the model's output limit. "
     "Write a shorter, complete answer using the settled results already in this conversation. "
     "Do not repeat any action. State what remains unfinished or unverified."
+)
+OUTPUT_LIMIT_REDRAFT = (
+    "The previous answer was cut off by the model's output limit. "
+    "Write a shorter, complete answer to the original request using the settled results. "
+    "Keep the user's requested format and required fields. If the request allows only JSON or another specific format, "
+    "return only that format. Express remaining uncertainty within that format where allowed. Do not repeat any action."
 )
 OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is incomplete."
 TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
@@ -430,10 +438,13 @@ def worker_synthesis_signal(policy: int | None) -> str | None:
     return None
 
 
-def final_redraft_prompt(step: dict, *, output_redraft: bool, empty_limit: int | None,
+def final_redraft_prompt(step: dict, *, output_redraft_policy: int | None, empty_limit: int | None,
                          worker_signal: str | None = None, worker_cutoff: bool = False) -> str | None:
-    if output_redraft and output_limited_answer(step):
-        return OUTPUT_LIMIT_REDRAFT
+    if output_limited_answer(step):
+        if output_redraft_policy == OUTPUT_LIMIT_REDRAFT_POLICY:
+            return OUTPUT_LIMIT_REDRAFT
+        if output_redraft_policy == LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY:
+            return LEGACY_OUTPUT_LIMIT_REDRAFT
     if empty_tool_synthesis(step, empty_limit, worker_cutoff=worker_cutoff):
         return f"{EMPTY_SYNTHESIS_REDRAFT} {worker_signal}" if worker_signal else EMPTY_SYNTHESIS_REDRAFT
     return None

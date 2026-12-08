@@ -172,7 +172,7 @@ from wairu.sessions.tool_outcomes import (
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
-    OUTPUT_LIMIT_REDRAFT_POLICY,
+    OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
@@ -1225,7 +1225,7 @@ class CodingReceipts(JournalWriter):
             if "output_limit_redraft" in body and (
                 version not in (*_INTERACTIVE_VERSIONS, *_HEADLESS_CODING_VERSIONS)
                 or type(body["output_limit_redraft"]) is not int
-                or body["output_limit_redraft"] != OUTPUT_LIMIT_REDRAFT_POLICY
+                or body["output_limit_redraft"] not in OUTPUT_LIMIT_REDRAFT_POLICIES
                 or "plan_policy" in body or "response_schema" in body
             ):
                 raise ValueError("Invalid output limit redraft policy")
@@ -2045,7 +2045,7 @@ class CodingReceipts(JournalWriter):
             if "truncated_tool_stream" in body and (
                 body["truncated_tool_stream"] is not True or finish != "length" or body["calls"]
                 or not completion.get("tool_stream") or not self.opened.get("max_output_tokens")
-                or self.opened.get("output_limit_redraft") != OUTPUT_LIMIT_REDRAFT_POLICY
+                or self.opened.get("output_limit_redraft") not in OUTPUT_LIMIT_REDRAFT_POLICIES
             ):
                 raise ValueError("Invalid recorded native tool cutoff")
             if kind == "attempt.reconciled":
@@ -3737,7 +3737,7 @@ class CodingReceipts(JournalWriter):
     def reports_output_limit(self) -> bool:
         return (
             self.worker_reports_output_limit
-            or self.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY
+            or self.opened.get("output_limit_redraft") in OUTPUT_LIMIT_REDRAFT_POLICIES
             or (self.category == "coding" and self.budget_id is not None and self.response_schema is None
                 and self.opened.get("host_tool_validation") in GUARDED_OUTPUT_LIMIT_POLICIES)
         )
@@ -3750,13 +3750,13 @@ class CodingReceipts(JournalWriter):
     def final_redraft(self) -> tuple[int, str] | None:
         if self.tool_stall:
             return None
-        output_redraft = self.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY
+        output_redraft_policy = self.opened.get("output_limit_redraft")
         empty_limit = self.empty_synthesis_limit
-        if not output_redraft and empty_limit is None:
+        if output_redraft_policy not in OUTPUT_LIMIT_REDRAFT_POLICIES and empty_limit is None:
             return None
         for number, step in self.steps.items():
             if prompt := final_redraft_prompt(
-                step, output_redraft=output_redraft, empty_limit=empty_limit,
+                step, output_redraft_policy=output_redraft_policy, empty_limit=empty_limit,
                 worker_signal=worker_synthesis_signal(self.opened.get("tool_limit_synthesis")),
                 worker_cutoff=self.worker_reports_output_limit,
             ):

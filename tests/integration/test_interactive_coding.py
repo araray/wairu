@@ -64,6 +64,7 @@ BACKGROUND_RESULT = "The background note was applied."
 PROVIDER_TOOL_PROMPT = "Look up the fixture using the provider search tool."
 PROVIDER_TOOL_FINAL = "The provider search returned the fixture."
 SHELL_REVIEW_PROMPT = "Run the shell approval fixture: "
+REDRAFT_JSON_SUFFIX = " Return only a JSON object with the boolean field verified."
 
 
 def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False, mock_prompt=True):
@@ -334,20 +335,27 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return await respond(context=context, **kwargs)
 
     async def reply(*, context, **kwargs):
-        from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_REDRAFT
+        from wairu.sessions.tool_outcomes import LEGACY_OUTPUT_LIMIT_REDRAFT, OUTPUT_LIMIT_REDRAFT
 
         output_limit = root / "output-limit"
         query = next(m.content for m in reversed(context) if m.role == "user")
-        if output_limit.is_file() and query == OUTPUT_LIMIT_REDRAFT:
+        if output_limit.is_file() and query in (LEGACY_OUTPUT_LIMIT_REDRAFT, OUTPUT_LIMIT_REDRAFT):
+            case = output_limit.read_text()
+            assert query == (LEGACY_OUTPUT_LIMIT_REDRAFT if case == "legacy" else OUTPUT_LIMIT_REDRAFT)
             assert kwargs.get("stream") and not kwargs.get("tools")
             assert any(m.role == "assistant" and m.content == "Clipped first answer." for m in context)
             assert any(m.role == "tool" and "file checked" in m.content for m in context)
+            if case == "json":
+                assert any(m.role == "user" and m.content.endswith(REDRAFT_JSON_SUFFIX) for m in context)
+                assert "Keep the user's requested format" in query
             with (root / "requests").open("a") as log:
                 log.write("redraft\n")
 
             async def redraft():
-                truncated = output_limit.read_text() == "twice"
+                truncated = case == "twice"
                 text = "Clipped compact answer." if truncated else "The edit was applied and the verifier passed."
+                if case == "json":
+                    text = '{"verified":true}'
                 yield {"choices": [{"index": 0, "delta": {"content": text},
                                     "finish_reason": "length" if truncated else "stop"}]}
 
@@ -2953,28 +2961,38 @@ def test_recorded_output_limit_redraft_reuses_the_settled_tools_after_restart(wo
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4 + ["redraft"]
 
 
-@pytest.mark.parametrize("repeated", [False, True], ids=["redrafted", "still-incomplete"])
-def test_headless_jsonl_replays_streamed_tools_and_repairs_clipped_output(workspace, repeated):
+@pytest.mark.parametrize("case", ["json", "twice", "legacy"])
+def test_headless_jsonl_replays_streamed_tools_and_repairs_clipped_output(workspace, case):
     from llmcore.api import LLMCore
 
+    from wairu.sessions.tool_outcomes import LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_REDRAFT_POLICY
+
+    repeated = case == "twice"
     if not hasattr(LLMCore, "can_record_tool_stream"):
         pytest.skip("requires llmcore native stream receipts")
-    (workspace / "output-limit").write_text("twice" if repeated else "once")
+    (workspace / "output-limit").write_text(case)
     with (workspace / "fixture.toml").open("a") as config:
         config.write("\n[wairu.protocol]\nstream_tools=true\n")
     repo = str(Path(__file__).resolve().parents[2])
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (repo, os.environ.get("PYTHONPATH"))))}
-    program = """\
+    program = f"""\
 import sys
 from pathlib import Path
 from threading import Event
+from tests.integration import test_coding_recovery
+case = Path("output-limit").read_text()
+if case == "json":
+    test_coding_recovery.PROMPT += {REDRAFT_JSON_SUFFIX!r}
+if case == "legacy" and sys.argv[1]:
+    from wairu.cli.commands import print_cmd
+    print_cmd.OUTPUT_LIMIT_REDRAFT_POLICY = {LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY}
 from tests.integration.test_interactive_coding import _interactive_host
 _interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], Event(), None, False, terminal=True)
 """
     entry = [sys.executable, "-B", "-c", program]
     options = ["--engine", "lite", "--allowed-tools", "patch_file,run_command", "--output-format", "jsonl"]
     process = subprocess.Popen(
-        [*entry, "output-limit-settled", *options, "--record-turn", "-p", PROMPT],
+        [*entry, "output-limit-settled", *options, "--record-turn", "-p", PROMPT + (REDRAFT_JSON_SUFFIX if case == "json" else "")],
         env=env, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
@@ -2997,6 +3015,9 @@ _interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], Event(), None, False, t
                    and event["seq"] < settled["seq"] for event in first)
     previous = _turn(workspace)
     assert previous.steps[3]["stream_finish_reason"] == "length" and previous.closed is None
+    assert previous.opened["output_limit_redraft"] == (
+        LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY if case == "legacy" else OUTPUT_LIMIT_REDRAFT_POLICY
+    )
     assert (workspace / "checks").read_text() == "file checked\n"
 
     def resume():
@@ -3009,9 +3030,9 @@ _interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], Event(), None, False, t
     assert events[-1]["status"] == ("incomplete" if repeated else "ok")
     assert events[-1]["result"].get("output_truncated", False) is repeated
     assert not events[-1]["replayed"]
-    assert events[-1]["result"]["response"] == (
-        "Clipped compact answer." if repeated else "The edit was applied and the verifier passed."
-    )
+    expected = {"json": '{"verified":true}', "twice": "Clipped compact answer.",
+                "legacy": "The edit was applied and the verifier passed."}
+    assert events[-1]["result"]["response"] == expected[case]
     assert all(event["replayed"] for event in events if event["type"] == "tool.proposed")
     assert [event["finish_reason"] for event in events if event["type"] == "model.settled"] == [
         "tool_calls", "tool_calls", "tool_calls", "length", "length" if repeated else "stop",

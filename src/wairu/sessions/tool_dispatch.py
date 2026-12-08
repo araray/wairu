@@ -229,7 +229,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     NAMED_EDIT_FIELDS_POLICIES,
-    OUTPUT_LIMIT_REDRAFT_POLICY,
+    OUTPUT_LIMIT_REDRAFT_POLICIES,
     ObservedToolArguments,
     PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_FAILURE_DETAILS_POLICIES,
     REPEATED_TOOL_FAILURE_POLICIES,
@@ -3792,7 +3792,8 @@ class ToolDispatcher:
         repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
                                 and not self.supports_native_tool_feedback())
         start = 0
-        output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
+        output_redraft_policy = receipts.opened.get("output_limit_redraft") if receipts else None
+        output_redraft = output_redraft_policy in OUTPUT_LIMIT_REDRAFT_POLICIES
         checked_summary_policy = bool(worker_turn and worker_turn.opened.get("checked_draft_summary_retry"))
         report_output_limit = bool(receipts and receipts.reports_output_limit)
         worker_cutoff = bool(worker_turn and worker_turn.worker_reports_output_limit)
@@ -3860,7 +3861,7 @@ class ToolDispatcher:
             if repair_tools:
                 runtime["tool_proposal_repair"] = 3 if schema_fields else 2 if schema_limits else 1
             if output_redraft:
-                runtime["output_limit_redraft"] = OUTPUT_LIMIT_REDRAFT_POLICY
+                runtime["output_limit_redraft"] = output_redraft_policy
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
             if receipts.budget_id:
@@ -4425,7 +4426,7 @@ class ToolDispatcher:
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
             empty_limit = (check_finish_step or limit_reached) if repair_empty else None
             redraft = final_redraft_prompt(
-                candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker_signal=worker_signal,
+                candidate, output_redraft_policy=output_redraft_policy, empty_limit=empty_limit, worker_signal=worker_signal,
                 worker_cutoff=worker_cutoff,
             )
             checked_summary = cached.get("checked_draft_summary") if cached else None
@@ -5446,7 +5447,7 @@ class ToolDispatcher:
                     if (
                         transport == "tools" and prepared_options.get("tools") and self._spend_guard is None
                         and receipts.opened.get("max_output_tokens")
-                        and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY
+                        and receipts.opened.get("output_limit_redraft") in OUTPUT_LIMIT_REDRAFT_POLICIES
                         and _accepts_kwarg(self._llmcore.chat, "accept_truncated_tool_stream")
                     ):
                         prepared_options = {**prepared_options, "route_options": {
