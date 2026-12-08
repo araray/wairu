@@ -147,6 +147,9 @@ def valid_provider_failure(record):
         return False
     if "retry_after_ms" not in record:
         return True
+    interval = record["retry_after_ms"]
+    return (type(interval) is int and 0 <= interval <= _MAX_RETRY_AFTER_SECONDS * 1_000
+            and _supports_retry_interval(record["kind"], record.get("status_code")))
 
 
 def buffered_retry_failure(record):
@@ -157,9 +160,6 @@ def buffered_retry_failure(record):
             record["kind"] == "transport_timeout" and record.get("timeout_scope") in ("connect", "read", "write", "pool")
         ))
     )
-    interval = record["retry_after_ms"]
-    return (type(interval) is int and 0 <= interval <= _MAX_RETRY_AFTER_SECONDS * 1_000
-            and _supports_retry_interval(record["kind"], record.get("status_code")))
 
 
 def provider_failure_advice(record):
