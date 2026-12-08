@@ -838,8 +838,11 @@ class SubagentRunner:
                 and turn_admission.get("record_buffered_finish_reason")
                 and edit_retries < edit_retry_limit and turns < iteration_limit
             )
-            text = "" if retry_cutoff else turn.response_text or ""
-            if turn.output_truncated and not retry_cutoff:
+            repair_cutoff = bool(
+                turn.output_truncated and turn.draft_repair and turn_admission.get("repair_failed_draft_after_cutoff")
+            )
+            text = "" if retry_cutoff or repair_cutoff else turn.response_text or ""
+            if turn.output_truncated and not (retry_cutoff or repair_cutoff):
                 result.summary = strip_worker_control_tokens(text)
                 result.error = OUTPUT_LIMIT_NOTICE
                 result.output_truncated = True
@@ -1162,6 +1165,7 @@ class SubagentRunner:
                     required_edit_opening_read_rounds=opening_reads,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
+                    repair_failed_draft_after_cutoff=(protocol or {}).get("repair_failed_draft_after_cutoff", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
                     native_argument_nested_repair_hint=(protocol or {}).get("native_argument_nested_repair_hint", True),
                     native_argument_repair_scope=(protocol or {}).get("native_argument_repair_scope", "selected"),
@@ -1214,8 +1218,11 @@ class SubagentRunner:
                         result.tool_stop == TOOL_REJECTED and result.tool_rejection_code == "exclusive_tool"
                     ))
                 )
+                repair_cutoff = (result.output_truncated and not result.tool_stop
+                                 and receipts.can_repair_output_cutoff())
                 if (not result.darwin_host_handoff and receipts.allows_draft_repair() and iteration + 1 < iteration_limit
-                        and (complete or capped or focus_partial or self._recorded_worker.engine is not None)):
+                        and (complete or capped or focus_partial or repair_cutoff
+                             or self._recorded_worker.engine is not None)):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                     result.focus_draft_repair = bool(result.draft_repair and receipts.opened.get("focus_failed_draft"))
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,

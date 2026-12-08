@@ -1743,8 +1743,9 @@ main()
     "follow", "follow-required", "automatic", "base", "watch", "resume", "target-advanced", "draft-blocked", "inherit", "inherit-rebased",
     "incomplete", "required-edit", "no-auto-context",
     "partial-repair", "partial-exclusive", "partial-restart", "partial-no-edit", "partial-blocker",
+    "partial-cutoff", "partial-cutoff-restart", "partial-cutoff-disabled", "partial-cutoff-last-round",
 ])
-def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
+def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_compaction import DEFAULT_WORKTREE_ROLLING_TOKENS
@@ -1767,7 +1768,19 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     follow_failure = case in {"follow", "follow-required"}
     focused_failure = case.startswith("partial-")
-    limit = 1 if follow_failure else 3 if focused_failure else 2
+    cutoff = case.startswith("partial-cutoff")
+    limit = 1 if follow_failure or case == "partial-cutoff-last-round" else 3 if focused_failure else 2
+    clipped_text = "I started the repair. GOAL_COMPLETE"
+    if cutoff:
+        complete = fixture.completion
+
+        def clipped_reply(body, answer):
+            mime, content = complete(body, answer)
+            if answer == clipped_text:
+                content = content.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+            return mime, content
+
+        monkeypatch.setattr(fixture, "completion", clipped_reply)
     diagnostic_source = follow_failure or case == "resume"
     verbose_failure = case == "resume"
     location = "source.txt:1: expected verified"
@@ -1875,6 +1888,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                     return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                     "new_string": "verified", "expected_revision": edit["revision"]}
                 if focused_failure:
+                    if cutoff:
+                        return clipped_text
                     if case == "partial-blocker":
                         return "NEEDS_ESCALATION: The owner must choose the expected output."
                     if case == "partial-exclusive":
@@ -1970,6 +1985,10 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, case):
                           f"\n[wairu.subagents]\nmax_iterations_per_child={limit}\n"
                           + ("max_tool_rounds_per_iteration=3\n" if case == "partial-exclusive" else "")
                           + ('\n[wairu.swarm_compaction]\nauto=false\n' if case == "no-auto-context" else ""))
+        if case == "partial-cutoff-disabled":
+            config.write_text(config.read_text().replace(
+                '[wairu.protocol]\n', '[wairu.protocol]\nrepair_failed_draft_after_cutoff=false\n',
+            ))
         cli = Path(sys.executable).with_name("wairu")
 
         def run(*args, status=0):
@@ -2113,7 +2132,7 @@ main()
             assert len(script.requests) == 4
             started = run("swarm", "resume", interrupted["batch_id"], "--generation", "1", "--member", "1",
                           "--retry-unknown")
-        elif case == "partial-restart":
+        elif case in ("partial-restart", "partial-cutoff-restart"):
             cut = """
 import os
 import signal
@@ -2129,12 +2148,22 @@ async def stop_after_open(self, kind, key, **body):
 RecordedWorkerTurn.add = stop_after_open
 main()
 """
+            if cutoff:
+                cut = cut.replace(
+                    'kind == "turn.opened" and "still fails on the latest edited draft" in body["prompt"]',
+                    'kind == "turn.closed" and body.get("output_truncated") and body.get("draft_repair")',
+                )
             code, expired, output, error = fixture.invoke(
                 sys.executable, ["-B", "-c", cut, *flags[:2], *request], env, origin, 45,
             )
             assert code == -signal.SIGKILL and not expired and len(script.requests) == 3, (output, error, script.failures)
             assert count.read_text().splitlines() == ["checked"]
-            config.write_text(config.read_text() + "required_edit_focus_read_rounds=false\n")
+            if cutoff:
+                config.write_text(config.read_text().replace(
+                    '[wairu.protocol]\n', '[wairu.protocol]\nrepair_failed_draft_after_cutoff=false\n',
+                ))
+            else:
+                config.write_text(config.read_text() + "required_edit_focus_read_rounds=false\n")
             [batch] = run("swarm", "list")
             [recovery] = run("swarm", "recovery", batch["id"])["workers"]
             assert recovery["retry_unknown"] is False
@@ -2155,15 +2184,18 @@ main()
             timeline = run("swarm", "timeline", started["batch_id"])
             plans = [row["draft_repair"] for row in timeline["worker_events"] if "draft_repair" in row]
             result = member["result"]
-            if case in ("partial-no-edit", "partial-blocker"):
+            if case in ("partial-no-edit", "partial-blocker", "partial-cutoff-disabled", "partial-cutoff-last-round"):
                 assert member["state"] == "failed" and result["worktree_writes"] == 1
                 assert result["failed_draft"]["failure"]["run"] == script.failed["run"]
                 assert count.read_text().splitlines() == ["checked"]
                 if case == "partial-no-edit":
                     assert len(script.requests) == 4 and "focused repair made no native edit" in result["error"]
                     assert plans == [result["failed_draft"]["failure"]]
-                else:
+                elif case == "partial-blocker":
                     assert len(script.requests) == 3 and result["error"] == "subagent requested escalation"
+                    assert not plans
+                else:
+                    assert len(script.requests) == 3 and result["output_truncated"] is True
                     assert not plans
             else:
                 [plan] = plans
@@ -2171,6 +2203,11 @@ main()
                 assert member["state"] == "completed" and result["worktree_writes"] == 2
                 assert result["verified_draft"]["state"] == "passed"
                 assert len(script.requests) == 5 and count.read_text().splitlines() == ["checked", "checked"]
+                if cutoff:
+                    [handoff] = [row for row in timeline["worker_events"] if "draft_repair" in row]
+                    assert handoff["output_truncated"] is True
+                    assert (checkout / "source.txt").read_text() == "verified\n"
+                    assert not result.get("output_truncated")
                 if case == "partial-repair":
                     base_args = ("swarm", "recover-draft", started["batch_id"], "1")
                     latest = run(*base_args)

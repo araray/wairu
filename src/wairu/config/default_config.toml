@@ -281,6 +281,7 @@ tool_loop = "coding"
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
+# repair_failed_draft_after_cutoff = true  # use the failed check in the next admitted Lite worker iteration
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries
 # native_argument_nested_repair_hint = true  # include declared objects and arrays implicated by a native argument rejection
 # worker_retry_argument_at_boundary = true  # a settled argument rejection may use the next admitted Lite iteration

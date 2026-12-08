@@ -368,7 +368,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                     raise ValueError("Draft repair has no matching edit in the worker timeline")
                 if any(repair[key] != value for key, value in check.items() if key not in {"timing", "source_excerpt_count"}):
                     raise ValueError("Draft repair differs from the worker timeline's selected check")
-                draft_repairs[row["seq"]] = (repair, row["body"].get("darwin_host_handoff"))
+                draft_repairs[row["seq"]] = (repair, row["body"].get("darwin_host_handoff"),
+                                             row["body"].get("output_truncated"))
             if row["kind"] == "turn.closed" and (report := row["body"].get("finding_evidence")):
                 if not worker.finding_policy or not valid_finding_report(report, worker.finding_policy, row["body"]["response"]):
                     raise ValueError("Invalid required findings in the worker timeline")
@@ -492,10 +493,12 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         if count := check.pop("source_excerpt_count", 0):
             entries[sequence]["draft_check_source_excerpts"] = count
         entries[sequence]["draft_check"] = check
-    for sequence, (repair, host_handoff) in draft_repairs.items():
+    for sequence, (repair, host_handoff, output_truncated) in draft_repairs.items():
         entries[sequence]["draft_repair"] = repair
         if host_handoff:
             entries[sequence]["darwin_host_handoff"] = True
+        if output_truncated:
+            entries[sequence]["output_truncated"] = True
     for sequence, report in findings.items():
         entries[sequence]["required_findings"] = report
     fresh = manifest.get("fresh_draft_checks", {}).get(str(worker.member), {})
@@ -1040,6 +1043,8 @@ def format_swarm_worker_entry(entry):
         details += f"\n  Checked draft {check['draft_commit']} · run {check['run']}"
     if repair := entry.get("draft_repair"):
         action = "Repair handoff" if entry.get("darwin_host_handoff") else "Repair planned"
+        if entry.get("output_truncated"):
+            action = "Output cutoff · " + action
         details += ("\n" if details else "") + f"  {action} · failed {repair['check']} · edit #{repair['edit_receipt']}"
     if report := entry.get("required_findings"):
         details += ("\n" if details else "") + (

@@ -169,7 +169,7 @@ from wairu.sessions.tool_outcomes import (
     SOURCE_RANGE_OUTCOME_POLICIES,
     VERIFIER_ONLY_SHELL_POLICIES,
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
-    FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICIES, STRUCTURED_OUTPUT_LIMIT_POLICY,
+    FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICIES, STRUCTURED_OUTPUT_LIMIT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
@@ -3829,7 +3829,7 @@ class CodingReceipts(JournalWriter):
     def structured_reports_output_limit(self) -> bool:
         return (self.stream_category == "coding" and self.step_scoped
                 and self.response_schema is not None
-                and self.opened.get("host_tool_validation") == STRUCTURED_OUTPUT_LIMIT_POLICY)
+                and self.opened.get("host_tool_validation") in STRUCTURED_OUTPUT_LIMIT_POLICIES)
 
     @property
     def recognizes_empty_cutoff(self) -> bool:

@@ -37,6 +37,7 @@ _REVIEWED: dict[tuple[str, ...], _BoundedInt | _Enum | tuple[str]] = {
     ("wairu", "protocol", "tool_role"): ("enum", frozenset({"auto", "off"})),
     ("wairu", "protocol", "tool_loop"): ("enum", frozenset({"coding", "legacy"})),
     ("wairu", "protocol", "stream_tools"): ("bool",),
+    ("wairu", "protocol", "repair_failed_draft_after_cutoff"): ("bool",),
     ("wairu", "protocol", "max_tool_rounds"): ("int", 0, 64),
     # Interactive launch and recording (wairu.interactive).
     ("wairu", "interactive", "tui"): ("bool",),
