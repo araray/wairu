@@ -74,6 +74,36 @@ async def test_research_read_requires_owned_store_and_bounds_the_verified_page()
         await web.shutdown()
 
 
+async def test_revalidate_requires_a_private_store_and_keeps_old_snapshot_identity():
+    from llmcore.research import SourceRevalidation
+
+    web = WebPlugin({})
+    await web.initialize()
+    snapshot_id, replacement_id, extraction_id = "a" * 64, "b" * 64, "c" * 64
+    receipt = SourceRevalidation(
+        "d" * 64, snapshot_id, datetime(2026, 12, 8, tzinfo=UTC), "changed",
+        200, "https://example.test/guide", (), "If-None-Match", replacement_id,
+    )
+    current = SimpleNamespace(extraction=SimpleNamespace(extraction=SimpleNamespace(extraction_id=extraction_id)))
+    check = AsyncMock(return_value=SimpleNamespace(receipt=receipt, current=current))
+    client = SimpleNamespace(revalidate_source=check)
+    try:
+        web.set_host_research(client)
+        assert "research_revalidate" not in _tool_names(web)
+        assert (await web.research_revalidate(snapshot_id))["status"] == "error"
+        web.set_host_research(client, owns_store=True)
+        assert "research_revalidate" in _tool_names(web)
+        assert (await web.research_revalidate("https://example.test"))["status"] == "error"
+        check.assert_not_awaited()
+        projected = await web.research_revalidate(snapshot_id)
+        check.assert_awaited_once_with(snapshot_id)
+        assert projected["snapshot_id"] == snapshot_id and projected["new_snapshot_id"] == replacement_id
+        assert projected["outcome"] == "changed" and projected["extraction_id"] == extraction_id
+        assert projected["untrusted_content"] is True
+    finally:
+        await web.shutdown()
+
+
 async def test_report_page_retains_whole_rows_and_uses_actual_feedback_byte_cap():
     web = WebPlugin({"research_max_report_items": 2, "research_report_page_bytes": 650})
     await web.initialize()

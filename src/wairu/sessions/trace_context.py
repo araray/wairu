@@ -7,7 +7,7 @@ from collections import Counter, defaultdict, deque
 
 # Catalog extensions may carry local or service-specific names.
 PUBLIC_WEB_TOOLS = frozenset({
-    "web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read",
+    "web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_revalidate",
     "research_report_page",
 })
 PUBLIC_TOOLS = frozenset({

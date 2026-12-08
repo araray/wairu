@@ -62,7 +62,10 @@ _DEFAULT_NATIVE_SEARCH_MODE: str = "auto"
 
 # Host-native research bounds (only consulted when a client is injected).
 _HOST_ROUTE: str = "host_research"
-_OWNED_STORE_METHODS = {"research_read": "read_verified_passage", "research_report_page": "read_report_page"}
+_OWNED_STORE_METHODS = {
+    "research_read": "read_verified_passage", "research_report_page": "read_report_page",
+    "research_revalidate": "revalidate_source",
+}
 _HOST_TOOL_NAMES = frozenset({"research_collect", "research_report", "research_quote", *_OWNED_STORE_METHODS})
 HOST_RESEARCH_TOOLS = _HOST_TOOL_NAMES | {"web_search", "web_fetch"}
 _MAX_COLLECT_QUERIES: int = 5
@@ -780,6 +783,31 @@ class WebPlugin(WairuPlugin):
         if "reported_credits" in outcome:
             result["reported_credits"] = outcome["reported_credits"]
         return result
+
+    @tool(
+        description="Check a saved host-native source for changes. An old citation remains tied to its archived bytes.",
+        risk_level="low",
+    )
+    async def research_revalidate(self, snapshot_id: str) -> dict[str, Any]:
+        check = getattr(self._host_research, "revalidate_source", None)
+        if not self._owns_research_store or not callable(check):
+            return {"status": "error", "error": "Source revalidation is unavailable in this session"}
+        if not isinstance(snapshot_id, str) or not _ARTIFACT_ID_RE.fullmatch(snapshot_id):
+            return {"status": "error", "error": "Supply a valid snapshot id"}
+        try:
+            checked = await check(snapshot_id)
+        except Exception as exc:
+            return {"status": "error", "error": _safe_research_error(exc)}
+        receipt = checked.receipt
+        page = checked.current.extraction if checked.current is not None else None
+        return {
+            "status": "success",
+            **asdict(receipt),
+            "checked_at": _isoformat(receipt.checked_at),
+            **({"extraction_id": page.extraction.extraction_id} if page is not None else {}),
+            "untrusted_content": True,
+            "content_trust": _UNTRUSTED_NOTE,
+        }
 
     async def _host_web_fetch(self, client: Any, url: str, cap: int) -> dict[str, Any]:
         try:
