@@ -207,12 +207,13 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     citation = {"source_citation": {"entry_id": entry["entry_id"], "line": line}}
                 elif self.ballots > 2:
                     assert all(term in content for term in ('"previous_findings"', '"analyst"', '"reviewer"'))
-                return json.dumps({"findings": {name: {"finding": statement,
+                reply = json.dumps({"findings": {name: {"finding": statement,
                                                        "uncertainty": "Disk guarantees vary.", "objection": "More dependencies.",
                                                        "verification": "Test recovery.", "brief_quote": "storage format",
                                                        **({"source_citation": None}
                                                           if tight and name == "Failure mode" else citation)}
                                                 for name in deliverables}})
+                return reply + "}" if strict and self.ballots == 1 else reply
             return json.dumps({"choice": "SQLite", "rationale": "Stable transactional writes.",
                                "strongest_objection": "More dependencies.", "verification": "Test recovery."})
 
@@ -481,6 +482,11 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 "partial" if memory_withdrawn else "consulted", "partial" if partial_sources else "consulted",
             ]
             assert [row["status"] for row in report["rounds"]] == statuses
+            if strict:
+                [corrected] = [seat for round_ in report["rounds"] for seat in round_["seats"]
+                               if seat.get("finding_format_correction")]
+                assert corrected["seat"] == "analyst"
+                assert corrected["finding_format_correction"] == "single_trailing_brace"
             exported = invoke(cli, [*flags[:2], "council", "memo", child, "--format", "json"])
             assert exported["source"]["id"] == child
             counts = [4, 2, 4] if history else [

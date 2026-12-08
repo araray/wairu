@@ -5914,7 +5914,10 @@ For seats that use prompt-only replies, set
 `[wairu.coordination] council_tool_prompt_finding_words = 20` to add an
 exact JSON example and ask for short finding fields. This applies when
 citations are required. The word count guides the model, and the existing
-host validation still applies. Set it to `0` to use the standard prompt.
+host validation still applies. With this guidance enabled, Wairu can
+remove one redundant closing brace from an otherwise valid reply. The
+saved seat record keeps the original reply and records the correction.
+Set the word count to `0` to use the standard prompt.
 
 The assistant receives each seat's final outcome and the ranges it was
 granted. A timeout and a returned answer with an invalid citation have
