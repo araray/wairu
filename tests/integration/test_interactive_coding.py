@@ -2974,7 +2974,10 @@ def test_headless_jsonl_replays_streamed_tools_and_repairs_clipped_output(worksp
     with (workspace / "fixture.toml").open("a") as config:
         config.write("\n[wairu.protocol]\nstream_tools=true\n")
     repo = str(Path(__file__).resolve().parents[2])
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (repo, os.environ.get("PYTHONPATH"))))}
+    env = {
+        **os.environ, "XDG_DATA_HOME": str(workspace / ".local/share"),
+        "PYTHONPATH": os.pathsep.join(filter(None, (repo, os.environ.get("PYTHONPATH")))),
+    }
     program = f"""\
 import sys
 from pathlib import Path

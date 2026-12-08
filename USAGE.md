@@ -150,8 +150,11 @@ redraft. If the reply is still blank, Wairu flags the turn as incomplete
 
 When llmcore saves a native stream with an output-limit ending in a recorded
 Lite text conversation, Wairu asks once for a shorter answer using the
-settled tool results. Tools are disabled for that request, and restarting
-between replies preserves the original effects and verifier results. If
+settled tool results. The retry asks the model to keep the requested
+format and required fields. Use `--response-schema PATH` if the headless
+answer must pass JSON Schema validation. Tools are disabled for the
+redraft. Restarting between replies preserves the effects and verifier
+results. If
 the redraft still lacks a verified normal ending, Wairu shows the saved
 answer as incomplete and pauses queued follow-ups. The turn journal and
 `/trace` retain both endings.
