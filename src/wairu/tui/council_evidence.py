@@ -95,7 +95,9 @@ class CouncilEvidence:
         self.pinned_claim = pair[0] if pair else None
         self.claim_pair = None
         title = f"Council evidence · round {snapshot['round']} · seal {snapshot['seal_seq']}"
-        if snapshot.get("mixed_sources"):
+        if snapshot.get("research_sources"):
+            title += " · archived web evidence"
+        elif snapshot.get("mixed_sources"):
             title += " · Git and index"
         elif snapshot.get("original_index"):
             title += " · indexed source"
@@ -147,7 +149,9 @@ class CouncilEvidence:
         for index, row in enumerate(self.rows):
             field = _FIELDS.get(row.get("field"), "Passage")
             outcome = row.get("claim_status", row["entry_status"])
-            origin = {"git": "Git", "workspace": "Workspace", "index": "Index"}.get(row.get("origin"))
+            origin = {"git": "Git", "workspace": "Workspace", "index": "Index", "research": "Web archive"}.get(
+                row.get("origin")
+            )
             rank = ", ".join(f"rank {hit['rank']}" for hit in row.get("search_hits", []))
             findings = "Linked finding" if row.get("blind_findings") else ""
             marker = "Pinned" if self.pinned_claim and self.pinned_claim == row.get("claim_id") else ""
@@ -290,7 +294,10 @@ class CouncilEvidence:
         for hit in row.get("code_receipts", []):
             details.append(f"Code receipt {hit['sha256']} · hit #{hit['rank']}")
         if original := row.get("original"):
-            if original.get("chunk_id") is not None:
+            if proof := original.get("research"):
+                details.append(f"Archived research · {proof['batch']}/{proof['turn']}/#{proof['result']}")
+                details.append(f"Snapshot {proof['snapshot_id']} · extraction [{proof['text_start']}, {proof['text_end']})")
+            elif original.get("chunk_id") is not None:
                 details.append(f"Index chunk {original['chunk_id']}")
                 details.append(f"Verified selection {original['selection_sha256']}")
                 if index := self.snapshot.get("original_index"):

@@ -75,7 +75,7 @@ from wairu.sessions.council_review import (
 )
 from wairu.sessions.council_roles import facilitator_system as render_facilitator_system
 from wairu.sessions.council_roles import voter_roles, voter_system
-from wairu.sessions.council_research import RESEARCH_PROTOCOL, RESEARCH_SCHEMA
+from wairu.sessions.council_research import research_protocol
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY,
@@ -1781,7 +1781,8 @@ async def deliberate(
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
     git_revisions = bool(source_packet and source_packet["schema"] == GIT_REVISIONS_SCHEMA)
-    research_sources = bool(source_packet and source_packet["schema"] == RESEARCH_SCHEMA)
+    research_version = research_protocol(source_packet)
+    research_sources = research_version is not None
     citation_offset_policy = (previous.opened.get("citation_offset_policy") if previous else
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
@@ -2387,8 +2388,8 @@ async def deliberate(
             review_version = WORKSPACE_SOURCE_PROTOCOL
         if git_revisions:
             review_version = GIT_REVISIONS_PROTOCOL
-        if research_sources:
-            review_version = RESEARCH_PROTOCOL
+        if research_version is not None:
+            review_version = research_version
         if managed:
             base_version = MANAGED_OPENROUTER_STREAM_VERSION if guarded_stream else MANAGED_OPENROUTER_VERSION
         elif workflow_owned:
@@ -3038,6 +3039,10 @@ async def deliberate(
                 decision["source_commits"] = passage_commits(source_packet["entries"].values())
             if source_packet["schema"] == WORKSPACE_SCHEMA:
                 decision["source_workspace"] = True
+            if research_protocol(source_packet) is not None:
+                decision["research_sources"] = True
+                if source_packet.get("research"):
+                    decision["mixed_research_sources"] = True
             decision["source_packet_sha256"] = source_packet["sha256"]
         if require_citations:
             decision["citation_policy"] = RATIONALE_CITATION_POLICY

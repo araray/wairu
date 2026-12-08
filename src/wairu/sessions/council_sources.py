@@ -18,7 +18,9 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.council_findings import CheckedFindingGrant, inspect_checked_fragment
 from wairu.sessions.council_json import JsonPointer, JsonSelectionError, locate_json_values
-from wairu.sessions.council_research import RESEARCH_PROTOCOL, RESEARCH_SCHEMA, research_receipt
+from wairu.sessions.council_research import (
+    MIXED_RESEARCH_PROTOCOL, RESEARCH_PROTOCOL, RESEARCH_SCHEMA, research_protocol, research_receipt,
+)
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
 
@@ -639,17 +641,15 @@ def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
     cite_json=None, cite_receipt=None, required_reads=(), checked_findings=(), include_line_ranges=False,
 ):
-    """Resolve both sources before any provider or council admission."""
+    """Resolve all explicitly granted sources before model admission."""
     file_specs = cite or cite_read or cite_json or required_reads or checked_findings
-    if any(research_receipt(spec) for spec in cite_receipt or ()):
-        from wairu.sessions.council_research import research_entries
-
-        if (file_specs or cite_index or cite_search or source_ref is not None or workspace
-                or not all(research_receipt(spec) for spec in cite_receipt)):
-            raise ValueError("Research receipt grants require a research-only source packet.")
-        entries, grants = research_entries(cite_receipt, seats, config_path, stop=stop)
-        return _packet(None, list(entries), entries, grants, schema=RESEARCH_SCHEMA)
-    if cite_receipt and file_specs and not workspace:
+    research_specs = [spec for spec in cite_receipt or () if research_receipt(spec)]
+    code_specs = [spec for spec in cite_receipt or () if not research_receipt(spec)]
+    if source_ref is not None and code_specs:
+        raise ValueError("Code search receipts select working-tree bytes. Omit --source-ref.")
+    if research_specs and ((source_ref is not None and not file_specs) or (workspace and not (file_specs or code_specs))):
+        raise ValueError("Use --source-ref or --source-workspace with file evidence.")
+    if code_specs and file_specs and not workspace:
         raise ValueError("Use --source-workspace to combine search receipts with other file passages.")
     files = (
         freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
@@ -657,23 +657,38 @@ def freeze_evidence(
                        checked_findings=checked_findings, include_line_ranges=include_line_ranges)
         if file_specs else None
     )
-    if cite_receipt:
+    if code_specs:
         max_mib = _source_max_mib(config_path, workspace=True)
-        files = _freeze_search_receipts(cite_receipt, seats, files, stop, max_mib, include_line_ranges=include_line_ranges)
+        files = _freeze_search_receipts(code_specs, seats, files, stop, max_mib, include_line_ranges=include_line_ranges)
     indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
-    if files is None:
-        return indexed
-    if indexed is None:
-        return files
-    if files["entries"].keys() & indexed["entries"].keys():
-        raise ValueError("File and indexed passages have colliding identifiers")
-    entries = {k: {**v, "origin": source_origin(v)}
-               for packet in (files, indexed) for k, v in packet["entries"].items()}
-    seat_entries = {seat: [*files["seats"][seat], *indexed["seats"][seat]] for seat in seats}
-    schema = MIXED_SCHEMA if files["schema"] == GIT_SCHEMA else files["schema"]
-    return _packet(files["commit"], [*files["order"], *indexed["order"]], entries, seat_entries,
-                   files.get("worker_reads"), index=indexed["index"], schema=schema,
-                   search_hits=indexed.get("search_hits"), code_receipts=files.get("code_receipts"))
+    repository = files or indexed
+    if files is not None and indexed is not None:
+        if files["entries"].keys() & indexed["entries"].keys():
+            raise ValueError("File and indexed passages have colliding identifiers")
+        entries = {k: {**v, "origin": source_origin(v)}
+                   for packet in (files, indexed) for k, v in packet["entries"].items()}
+        seat_entries = {seat: [*files["seats"][seat], *indexed["seats"][seat]] for seat in seats}
+        schema = MIXED_SCHEMA if files["schema"] == GIT_SCHEMA else files["schema"]
+        repository = _packet(files["commit"], [*files["order"], *indexed["order"]], entries, seat_entries,
+                             files.get("worker_reads"), index=indexed["index"], schema=schema,
+                             search_hits=indexed.get("search_hits"), code_receipts=files.get("code_receipts"))
+    if not research_specs:
+        return repository
+
+    from wairu.sessions.council_research import research_entries
+
+    entries, grants = research_entries(research_specs, seats, config_path, stop=stop)
+    if repository is None:
+        return _packet(None, list(entries), entries, grants, schema=RESEARCH_SCHEMA)
+    if repository["entries"].keys() & entries.keys():
+        raise ValueError("Repository and research passages have colliding identifiers")
+    native = {key: {**row, "origin": source_origin(row)} for key, row in repository["entries"].items()}
+    return _packet(
+        repository["commit"], [*repository["order"], *entries], {**native, **entries},
+        {seat: [*repository["seats"][seat], *grants[seat]] for seat in seats},
+        repository.get("worker_reads"), index=repository.get("index"), schema=repository["schema"],
+        search_hits=repository.get("search_hits"), code_receipts=repository.get("code_receipts"), research=True,
+    )
 
 
 def _load_search_receipt(address, directory):
@@ -743,7 +758,8 @@ def _freeze_search_receipts(specs, seats, files, stop, max_mib, *, include_line_
     return _packet(None, order, entries, grants, base.get("worker_reads"), schema=WORKSPACE_SCHEMA, code_receipts=origins)
 
 
-def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None, search_hits=None, code_receipts=None):
+def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None, search_hits=None,
+            code_receipts=None, research=False):
     body = {
         "schema": schema or (INDEX_SCHEMA if index else GIT_SCHEMA),
         "commit": commit,
@@ -754,10 +770,91 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
         **({"index": index} if index else {}),
         **({"search_hits": search_hits} if search_hits else {}),
         **({"code_receipts": code_receipts} if code_receipts else {}),
+        **({"research": True} if research else {}),
     }
     if len(json.dumps(body, ensure_ascii=False).encode()) > 65_536:
         raise ValueError("Selected source packet exceeds 64 KiB")
     return {**body, "sha256": contract_digest(body)}
+
+
+def _verify_research_packet(packet, version):
+    from wairu.sessions.council_research import verify_research_entry
+
+    core = {"schema", "commit", "entries", "order", "seats", "sha256"}
+    metadata = {"worker_reads", "index", "search_hits", "code_receipts", "research"}
+    if (not isinstance(packet, dict) or research_protocol(packet) != version or not core <= packet.keys()
+            or packet["sha256"] != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
+        raise ValueError("Recorded research evidence differs from the admitted packet")
+    schema, commit = packet["schema"], packet["commit"]
+    if version == RESEARCH_PROTOCOL:
+        if packet.keys() != core or commit is not None:
+            raise ValueError("Recorded research evidence differs from the admitted packet")
+    elif (packet.keys() - core - metadata or schema not in {
+        GIT_SCHEMA, GIT_REVISIONS_SCHEMA, WORKSPACE_SCHEMA, INDEX_SCHEMA, MIXED_SCHEMA,
+    } or (commit is not None and (
+        schema not in (GIT_SCHEMA, MIXED_SCHEMA) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(commit))
+    ))):
+        raise ValueError("Recorded mixed evidence has an invalid repository scope")
+    entries, order, grants = packet["entries"], packet["order"], packet["seats"]
+    if (not isinstance(entries, dict) or (version == RESEARCH_PROTOCOL and not entries)
+            or not isinstance(grants, dict) or not isinstance(order, list)
+            or any(not isinstance(key, str) for key in order)
+            or len(order) != len(entries) or set(order) != entries.keys()
+            or any(not isinstance(ids, list) or any(not isinstance(key, str) for key in ids)
+                   or len(set(ids)) != len(ids) for ids in grants.values())
+            or set(order) != {key for ids in grants.values() for key in ids}):
+        raise ValueError("Recorded research evidence has invalid seat grants")
+    for key, row in entries.items():
+        if not isinstance(row, dict) or row.get("entry_id") != key:
+            raise ValueError("Recorded research evidence has an invalid entry")
+        try:
+            span = _restore(row)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Recorded research evidence has an invalid passage") from exc
+        if row.get("origin") == "research" and "chunk_id" not in row:
+            verify_research_entry(row, span)
+        elif version == MIXED_RESEARCH_PROTOCOL and "research" not in row:
+            _verify_repository_entry(packet, row, span)
+        else:
+            raise ValueError("Recorded passage has an invalid research origin")
+    for field, origins in (
+        ("worker_reads", ("git", "workspace")), ("search_hits", ("index",)), ("code_receipts", ("workspace",)),
+    ):
+        for seat, by_entry in packet.get(field, {}).items():
+            if seat not in grants or any(
+                key not in grants[seat] or source_origin(entries[key]) not in origins for key in by_entry
+            ):
+                raise ValueError("Recorded repository provenance is outside its seat grant")
+    return packet
+
+
+def _verify_repository_entry(packet, row, span):
+    schema, origin = packet["schema"], row.get("origin")
+    _relative_source(span.source)
+    if not isinstance(span.revision, str):
+        raise ValueError("Recorded repository passage has an invalid revision")
+    if origin == "index" and schema != GIT_SCHEMA and packet.get("index") and "commit" not in row:
+        expected = _indexed_entry(span, row.get("chunk_id"), row.get("selection_sha256"))
+        if not row.get("chunk_id") or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("selection_sha256"))):
+            raise ValueError("Recorded index passage has invalid selection provenance")
+    else:
+        if "chunk_id" in row:
+            raise ValueError("Recorded repository passage has an invalid index origin")
+        commit = row.get("commit") if schema == GIT_REVISIONS_SCHEMA else packet["commit"]
+        if origin == "workspace" and schema == WORKSPACE_SCHEMA and "commit" not in row:
+            valid_revision = bool(re.fullmatch(r"sha256:[0-9a-f]{64}", span.revision))
+        elif origin == "git" and schema in (GIT_SCHEMA, MIXED_SCHEMA, GIT_REVISIONS_SCHEMA):
+            valid_revision = bool(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
+                                  and len(span.revision) == len(commit) and re.fullmatch(r"[0-9a-f]+", span.revision)
+                                  and (schema == GIT_REVISIONS_SCHEMA or "commit" not in row))
+        else:
+            valid_revision = False
+        if not valid_revision:
+            raise ValueError("Recorded repository passage has an invalid revision")
+        pointer = JsonPointer.parse(row["json_pointer"]) if "json_pointer" in row else None
+        expected = _file_entry(span, pointer, commit=row.get("commit"))
+    if any(row.get(field) != expected[field] for field in ("entry_id", "content_sha256")):
+        raise ValueError("Recorded repository passage differs from its admitted identity")
 
 
 def packet_at(events, through):
@@ -774,27 +871,10 @@ def packet_at(events, through):
             break
     opening = events[0]["body"]
     version = passage_protocol(opening)
-    if version == RESEARCH_PROTOCOL or (packet and packet.get("schema") == RESEARCH_SCHEMA):
-        from wairu.sessions.council_research import verify_research_entry
-
-        body = {key: value for key, value in (packet or {}).items() if key != "sha256"}
-        if (version != RESEARCH_PROTOCOL or body.get("schema") != RESEARCH_SCHEMA or body.get("commit") is not None
-                or body.keys() != {"schema", "commit", "entries", "order", "seats"}
-                or contract_digest(body) != (packet or {}).get("sha256")):
-            raise ValueError("Recorded research evidence differs from the admitted packet")
-        entries, order, grants = body["entries"], body["order"], body["seats"]
-        if (not isinstance(entries, dict) or not entries or not isinstance(grants, dict)
-                or not isinstance(order, list) or any(not isinstance(key, str) for key in order)
-                or len(order) != len(entries) or set(order) != entries.keys()
-                or any(not isinstance(ids, list) or any(not isinstance(key, str) for key in ids)
-                       or len(set(ids)) != len(ids) for ids in grants.values())
-                or set(order) != {key for ids in grants.values() for key in ids}):
-            raise ValueError("Recorded research evidence has invalid seat grants")
-        for key, row in entries.items():
-            if not isinstance(row, dict) or source_origin(row) != "research" or row.get("entry_id") != key:
-                raise ValueError("Recorded passage has an invalid research origin")
-            verify_research_entry(row, _restore(row))
-        return packet
+    if version in (RESEARCH_PROTOCOL, MIXED_RESEARCH_PROTOCOL) or research_protocol(packet) is not None:
+        return _verify_research_packet(packet, version)
+    if packet and any(row.get("origin") == "research" for row in packet["entries"].values()):
+        raise ValueError("Recorded research evidence requires its admitted source protocol")
     if opening.get("source_protocol") in LINKED_BLIND_SWARM_PROTOCOLS:
         if not isinstance(packet, dict) or packet.get("sha256") != contract_digest({
             key: value for key, value in packet.items() if key != "sha256"
@@ -849,6 +929,7 @@ def select_packet_voters(packet: dict, voters: list[str]) -> dict:
     return _packet(
         packet["commit"], ordered, {key: packet["entries"][key] for key in ordered}, seats, origins,
         schema=packet["schema"], index=packet.get("index"), search_hits=searches, code_receipts=code,
+        research=packet.get("research", False),
     )
 
 
@@ -861,7 +942,8 @@ def granted_references(packet, passages):
     origins = {source_origin(row) for row in passages}
     return {
         **({"index": packet["index"]} if "index" in origins else {}),
-        **({"commit": packet["commit"]} if packet["schema"] == MIXED_SCHEMA and "git" in origins else {}),
+        **({"commit": packet["commit"]} if (packet["schema"] == MIXED_SCHEMA or packet.get("research"))
+           and "git" in origins and packet["commit"] else {}),
         **({"commits": commits} if (commits := passage_commits(passages)) else {}),
     }
 
@@ -1233,6 +1315,7 @@ def inspect_sources(
         **({"recorded_only": True} if recorded_only else {}),
         **({"mixed_sources": True} if report.get("mixed_sources") else {}),
         **({"workspace_sources": True} if report.get("workspace_sources") else {}),
+        **({"research_sources": True} if report.get("research_sources") else {}),
         "rows": rows,
         "refresh_arguments": refresh,
         **({"replacement_preview_arguments": replacement_preview} if replacement_preview else {}),
@@ -1270,6 +1353,8 @@ def _evidence_row(seat, record, role, entry, passages):
         row["carried_from"] = carried
     if original := passages.get(key):
         row["original"] = original
+        if "research_basis" in entry:
+            row["research_basis"] = entry["research_basis"]
         if proposed := passages.get(entry.get("successor_id")):
             row["proposed"] = proposed
         delivery = record.get("source_delivery", {})
@@ -1288,14 +1373,19 @@ def _evidence_row(seat, record, role, entry, passages):
 def _comparison_grants(packet, selectors):
     available = {(source_origin(row), row["source"]) for row in packet["entries"].values()}
     mixed = mixed_sources(packet)
+    research = packet.get("research")
     file_origin = {WORKSPACE_SCHEMA: "workspace", RESEARCH_SCHEMA: "research"}.get(packet["schema"], "git")
     grants = set()
     for selector in selectors:
-        if mixed:
+        if mixed or research:
             origin, separator, path = selector.partition(":")
-            if not separator or origin not in {file_origin, "index"}:
-                raise ValueError(f"Mixed evidence requires --allow-source {file_origin}:PATH or index:PATH")
-            scope = (origin, path)
+            if research and separator and origin == "research":
+                scope = (origin, selector)
+            elif separator and origin in {file_origin, "index"}:
+                scope = (origin, path)
+            else:
+                choices = f"{file_origin}:PATH or index:PATH" + (" or research:SNAPSHOT_ID" if research else "")
+                raise ValueError(f"Mixed evidence requires --allow-source {choices}")
         else:
             scope = ("index" if packet.get("index") else file_origin, selector)
         if scope not in available:
@@ -1316,6 +1406,8 @@ def _replacements(selectors, packet, grants):
             key in replacements or row is None or (source_origin(row), row["source"]) not in grants
         ):
             raise ValueError("Replacement requires a unique entry and a current source grant")
+        if source_origin(row) == "research":
+            raise ValueError("Use a new Council receipt to replace an archived research passage")
         if lines is not None:
             replacements[key] = (int(lines[1]), int(lines[2]))
         else:
@@ -1484,11 +1576,10 @@ def prepare_comparison(
             claims_by_entry.setdefault(claim["entry_id"], []).append((seat, claim))
     by_source = {}
     for key, row in packet["entries"].items():
-        by_source.setdefault((row["source"], row.get("chunk_id")), []).append((key, row))
-    for (source, chunk), rows in by_source.items():
+        by_source.setdefault((source_origin(row), row["source"], row.get("chunk_id")), []).append((key, row))
+    for (origin, source, chunk), rows in by_source.items():
         content = revision = None
         unsupported = False
-        origin = source_origin(rows[0][1])
         granted = (origin, source) in grants
         observations = None
         selected = {}
@@ -1502,7 +1593,7 @@ def prepare_comparison(
         } if not recorded_only else {}
         if chunk is not None:
             content, revision = indexed.get(chunk, (None, None))
-        elif granted and not recorded_only:
+        elif origin != "research" and granted and not recorded_only:
             try:
                 probes = []
                 for key in originals:
@@ -1527,6 +1618,8 @@ def prepare_comparison(
                 unsupported = True
 
         def observe(span):
+            if origin == "research" and granted:
+                return {"status": "unchanged", "revision": span.revision, "start": span.start, "end": span.end}
             if unsupported:
                 return {"status": "unverifiable"}
             if observations is not None:
@@ -1545,10 +1638,12 @@ def prepare_comparison(
             if git_revisions and item["status"] == "unchanged" and "commit" in row and row["commit"] != commit:
                 item["status"] = "reanchored"
             item["entry_id"] = key
-            if mixed or workspace or origin == "research":
+            if mixed or workspace or packet.get("research") or origin == "research":
                 item["origin"] = origin
             if granted:
                 item["source"] = source
+                if origin == "research":
+                    item["research_basis"] = "sealed_archive"
                 if "commit" in row:
                     item["commit"] = row["commit"]
                 if key in pointers:
@@ -1574,9 +1669,13 @@ def prepare_comparison(
             elif item["status"] in {"unchanged", "reanchored"}:
                 successor = span_type(source, revision, item["start"], item["end"], span.text)
             if successor:
-                entry = (_indexed_entry(successor, chunk, selection_id) if chunk is not None else
-                         _file_entry(successor, successor_pointer, commit=commit if git_revisions else None))
-                if mixed or workspace:
+                if origin == "research":
+                    entry = row
+                elif chunk is not None:
+                    entry = _indexed_entry(successor, chunk, selection_id)
+                else:
+                    entry = _file_entry(successor, successor_pointer, commit=commit if git_revisions else None)
+                if origin != "research" and (mixed or workspace or packet.get("research")):
                     entry["origin"] = origin
                 next_id = entry["entry_id"]
                 if next_id not in successor_entries:
@@ -1629,6 +1728,7 @@ def prepare_comparison(
         **({"original_index": packet["index"], "compared_index": current_index} if index_id is not None else {}),
         **({"mixed_sources": True} if mixed else {}),
         **({"workspace_sources": True} if workspace else {}),
+        **({"research_sources": True} if research_protocol(packet) is not None else {}),
         "entries": [comparisons[key] for key in packet["order"]],
         "seats": seats,
         "review_seats": [seat["seat"] for seat in seats if seat["needs_review"]],
@@ -1655,7 +1755,8 @@ def prepare_comparison(
     return report, {
         "packet": _packet(None if git_revisions else commit, order, successor_entries, seat_entries, origins,
                           index=current_index or packet.get("index"), schema=packet["schema"], search_hits=hits,
-                          code_receipts={seat: rows for seat, rows in code.items() if rows}),
+                          code_receipts={seat: rows for seat, rows in code.items() if rows},
+                          research=packet.get("research", False)),
         "mapping": mapping,
         "removed": removed,
         "review_seats": report["review_seats"],

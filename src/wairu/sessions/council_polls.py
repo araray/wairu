@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.council_evidence_requests import select_request
+from wairu.sessions.council_research import research_receipt
 from wairu.sessions.council_sources import freeze_evidence, packet_at, select_packet_voters
 from wairu.sessions.council_workgroups import (
     parent_roles,
@@ -106,9 +107,10 @@ def prepare_poll(
     new_evidence = bool(cite or cite_read or cite_index or cite_search or cite_json or cite_receipt)
     if reuse_evidence and new_evidence:
         raise ValueError("Choose the parent's packet or fresh citations for this poll")
-    if (source_ref is not None or source_workspace) and not (cite or cite_read or cite_json or cite_receipt):
-        raise ValueError("Select file passages with --cite, --cite-read or --cite-json to set a source revision")
-    if source_ref is not None and (source_workspace or cite_receipt):
+    code_receipts = any(not research_receipt(spec) for spec in cite_receipt or ())
+    if (source_ref is not None or source_workspace) and not (cite or cite_read or cite_json or code_receipts):
+        raise ValueError("Select file passages to set a source revision")
+    if source_ref is not None and (source_workspace or code_receipts):
         raise ValueError("Choose either --source-ref or --source-workspace")
     if request and (not new_evidence or request["seat"] not in names):
         raise ValueError("An evidence follow-up needs fresh citations and the original requesting voter")

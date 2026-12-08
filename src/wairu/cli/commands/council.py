@@ -1314,14 +1314,15 @@ async def consult_options(
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires at least two rounds")
     research_grants = any(research_receipt(spec) for spec in cite_receipt or ())
+    code_receipt_grants = any(not research_receipt(spec) for spec in cite_receipt or ())
     if research_grants and blind_swarm:
         raise ValueError("Use a separate Council to review research receipts from an operator Swarm.")
-    if cite_receipt and source_ref is not None and not research_grants:
+    if code_receipt_grants and source_ref is not None:
         raise ValueError("Search receipts select verified working-tree bytes. Omit --source-ref.")
     file_passages = cite or cite_read or cite_required_reads or cite_finding or cite_json
     if source_ref is not None and not file_passages:
         raise ValueError("--source-ref requires a file citation grant")
-    if source_workspace and (source_ref is not None or not (file_passages or cite_receipt)):
+    if source_workspace and (source_ref is not None or not (file_passages or code_receipt_grants)):
         raise ValueError("Use --source-workspace with a file citation grant and without --source-ref")
     anonymous_sources = worktree_evidence = None
     evidence, source_budget = None, None
@@ -2146,7 +2147,7 @@ def review(
         None, "--against-index", help="Workspace registration for the compared index generation."
     ),
     allow_source: list[str] = typer.Option(
-        [], "--allow-source", help="Allow this recorded source in the refreshed round."
+        [], "--allow-source", help="Allow a recorded repository path or research:SNAPSHOT_ID in the refreshed round."
     ),
     replace: list[str] = typer.Option(
         [], "--replace", help="Use ENTRY_ID=FIRST-LAST or ENTRY_ID=#POINTER from the compared source."
@@ -2194,7 +2195,7 @@ def sources(
         None, "--against-index", help="Workspace registration for the compared index generation."
     ),
     allow_source: list[str] = typer.Option(
-        [], "--allow-source", help="Grant a recorded path. Use git:PATH or index:PATH in a mixed council."
+        [], "--allow-source", help="Grant a recorded path, or git:PATH, workspace:PATH, index:PATH or research:SNAPSHOT_ID in mixed evidence."
     ),
     replace: list[str] = typer.Option(
         [], "--replace", help="Preview ENTRY_ID=FIRST-LAST or ENTRY_ID=#POINTER from that source."
@@ -2227,7 +2228,9 @@ def inspect_evidence(
     against_index: str | None = typer.Option(
         None, "--against-index", help="Workspace registration for the compared index generation."
     ),
-    allow_source: list[str] = typer.Option([], "--allow-source", help="Grant a recorded path. Use git:PATH or index:PATH in a mixed council."),
+    allow_source: list[str] = typer.Option(
+        [], "--allow-source", help="Grant a recorded path, or git:PATH, workspace:PATH, index:PATH or research:SNAPSHOT_ID in mixed evidence.",
+    ),
     replace: list[str] = typer.Option(
         [], "--replace", help="Set a proposal with ENTRY_ID=FIRST-LAST or ENTRY_ID=#POINTER."
     ),
@@ -2868,9 +2871,10 @@ def format_memo(report: dict) -> str:
             lines.append(f"/council discuss {identifier} drafts a follow-up from the saved decision.")
         lines.append(f"Council ID · {identifier}")
         if "source_packet_sha256" in report:
-            selector = f"{prefix}:PATH" if report.get("mixed_sources") else "PATH"
+            selector = f"{prefix}:PATH" if report.get("mixed_sources") or report.get("mixed_research_sources") else "PATH"
+            flag = "--sealed-sources" if report.get("research_sources") else f"--allow-source {selector}"
             lines.append(
-                f"/council inspect {identifier} --allow-source {selector} opens evidence in AVUI."
+                f"/council inspect {identifier} {flag} opens evidence in AVUI."
             )
     if boundary := report.get("boundary"):
         lines.append(
@@ -2878,12 +2882,17 @@ def format_memo(report: dict) -> str:
         )
         lines.append(f"/council ballots {report['council_id']} --round {boundary['round']} inspects the sealed votes.")
         if "source_packet_sha256" in report:
-            if report.get("mixed_sources"):
+            if report.get("mixed_research_sources"):
+                lines.append(
+                    f"Use /council sources with --allow-source {prefix}:PATH, index:PATH or research:SNAPSHOT_ID "
+                    "to preview a selective refresh."
+                )
+            elif report.get("mixed_sources"):
                 lines.append(
                     f"Use /council sources with --allow-source {prefix}:PATH or index:PATH "
                     "for each origin to preview a selective refresh."
                 )
-            else:
+            elif not report.get("research_sources"):
                 lines.append(
                     "Use /council sources with --allow-source for each path to preview a selective refresh."
                 )

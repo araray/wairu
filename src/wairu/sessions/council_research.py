@@ -13,6 +13,7 @@ from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK
 
 RESEARCH_SCHEMA = "wairu.council.research-passages.v1"
 RESEARCH_PROTOCOL = 17
+MIXED_RESEARCH_PROTOCOL = 18
 RESEARCH_SELECTOR = "SEAT=research:BATCH/TURN/RESULT"
 _HASH = re.compile(r"[0-9a-f]{64}")
 _LIMIT = 65_536
@@ -28,6 +29,15 @@ def _range(start, end):
 
 def research_receipt(spec):
     return spec.partition("=")[2].startswith("research:")
+
+
+def research_protocol(packet):
+    if isinstance(packet, dict):
+        if packet.get("research") is True:
+            return MIXED_RESEARCH_PROTOCOL
+        if packet.get("schema") == RESEARCH_SCHEMA:
+            return RESEARCH_PROTOCOL
+    return None
 
 
 def _coordinate(address):
