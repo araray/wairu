@@ -22,8 +22,10 @@ from wairu.sessions.conversation_index import coding_turn, conversation_position
 from wairu.sessions.journal import SessionJournal, UninitializedJournal, drain_write, format_elapsed_us
 from wairu.sessions.provider_failure import (
     format_provider_failure,
+    format_route_transport_failure,
     provider_failure_metadata,
     valid_provider_failure,
+    valid_route_transport_failure,
 )
 from wairu.sessions.recorded_http import (
     format_wire,
@@ -66,6 +68,7 @@ _ROUTE_ATTACHMENTS = {
     "context_packing": "context_packing",
     "stream_activity": "stream_activity",
     "native_input": "native_input",
+    "route_transport_failures": "transport_failure",
 }
 _ATTACHED_FIELDS = frozenset(_ROUTE_ATTACHMENTS.values())
 _STREAM_PAYLOAD_FIELDS = {"reasoning": "reasoning_chunks", "text": "text_chunks", "tool_call": "tool_call_chunks"}
@@ -177,6 +180,8 @@ class ProviderObservation:
                 route["client_timing"] = self._current["client_timing"]
         if "status_code" in fields:
             route["status_code"] = fields["status_code"]
+        if "transport_failure" in fields:
+            route["transport_failure"] = fields["transport_failure"]
         if active:
             self._attach_wire(route, self._wire.attempts.pop(identity[1], None))
             self._current = self.resolved = None
@@ -395,6 +400,9 @@ def _valid_route(route):
         and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
         and ("duration_ns" not in route or (type(route["duration_ns"]) is int and 0 <= route["duration_ns"] < 2**63))
         and ("status_code" not in route or (type(route["status_code"]) is int and 100 <= route["status_code"] <= 599))
+        and ("transport_failure" not in route or valid_route_transport_failure(
+            route["transport_failure"], route["outcome"], route.get("status_code"),
+        ))
         and ("http" not in route or valid_wire(route["http"]))
         and ("http_transfers" not in route or valid_wire_transfers(route["http_transfers"], route.get("http")))
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
@@ -956,6 +964,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["native_input"]):
                 if valid_native_input(values):
                     route["native_input"] = values
+        if "route_transport_failures" in columns:
+            for route, values in _evidence_items(result, raw, row["route_transport_failures"]):
+                if valid_route_transport_failure(values, route["outcome"], route.get("status_code")):
+                    route["transport_failure"] = values
     return result
 
 
@@ -1512,6 +1524,8 @@ def format_route_outcome(route, *, transport=False):
     parts = [f"{route['instance']}:{route['model']}", _OUTCOMES[route["outcome"]]]
     if "status_code" in route:
         parts.append(f"HTTP {route['status_code']}")
+    if failure := route.get("transport_failure"):
+        parts.append(format_route_transport_failure(failure))
     if "duration_ns" in route:
         parts.append(f"{route['duration_ns'] / 1_000_000_000:.2f}s")
     if route["outcome"] == "unconfirmed" and (phases := route.get("phases")):

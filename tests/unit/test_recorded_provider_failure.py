@@ -184,6 +184,68 @@ async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path,
             assert outcome is None
 
 
+async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns(tmp_path):
+    from wairu.sessions.recorded_provider import batch_provider_checkpoints, provider_diagnostic_lines, provider_summary
+    from wairu.sessions.trace import TraceRecorder, format_trace, inspect_trace
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, str(tmp_path), "operator", "coding")
+    await writer.record("open", "turn.opened", {})
+    start = await writer.record("start", "attempt.started", {"step": 0})
+    trace = tmp_path / "trace.jsonl"
+    recorder = TraceRecorder(trace, provider_attempts=True)
+    request = uuid4().hex
+    diagnosis = {"kind": "timeout", "timeout_scope": "read"}
+
+    def backend(*, attempt_observer=None):
+        pass
+
+    try:
+        async with (batch_provider_checkpoints(journal, 4),
+                    record_provider_outcomes(writer, 0, start) as observation):
+            with recorder.attempt(0, 0, 0):
+                emit = recorder.provider_options(backend)["attempt_observer"]
+                for ordinal, (name, outcome) in enumerate((("primary", "failed"), ("retry", "returned")), 1):
+                    fields = {"request_id": request, "attempt_id": uuid4().hex, "ordinal": ordinal,
+                              "streaming": False, "dropped_before": 0, "provider": name, "model": "fixture"}
+                    opened = SimpleNamespace(**fields, sequence=ordinal * 2 - 1, elapsed_ns=ordinal * 10,
+                                             phase="resolved")
+                    ended = SimpleNamespace(
+                        **fields, sequence=ordinal * 2, elapsed_ns=ordinal * 10 + 5, phase="finished", outcome=outcome,
+                        transport_failure=SimpleNamespace(**diagnosis, message=PRIVATE) if ordinal == 1 else None,
+                    )
+                    for event in opened, ended:
+                        observation.observe(event)
+                        assert emit(event)
+    finally:
+        recorder.close(0)
+
+    reopened = SessionJournal(journal.path.parent)
+    with reopened.transaction() as db:
+        report = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+        raw = db.execute("SELECT result FROM coding_provider_outcomes").fetchone()[0]
+    first, second = report["routes"]
+    assert first["transport_failure"] == diagnosis and "transport_failure" not in second
+    assert [first["outcome"], second["outcome"]] == ["failed", "returned"] and "failure" not in report
+    assert "Provider read timed out" in "\n".join(provider_diagnostic_lines(provider_summary(report)))
+    assert "transport_failure" not in raw and PRIVATE not in json.dumps(report)
+
+    capture = inspect_trace(trace)
+    assert [route.get("transport_failure") for route in capture["provider_attempts"]] == [diagnosis, None]
+    assert "Provider read timed out" in format_trace(capture) and PRIVATE not in trace.read_text()
+    shared = tmp_path / "shared.json"
+    export_shareable_trace(trace, shared)
+    assert "transport_failure" not in shared.read_text()
+
+    with reopened.transaction(write=True) as db:
+        db.execute("UPDATE coding_provider_outcomes SET route_transport_failures=?",
+                   (json.dumps({"basis": "stale", "routes": [diagnosis, None]}),))
+        report = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+    assert [route["outcome"] for route in report["routes"]] == ["failed", "returned"]
+    assert "transport_failure" not in report["routes"][0]
+
+
 @pytest.mark.parametrize("category", ["workflow", "coding"])
 async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(tmp_path, category):
     from wairu.sessions.recorded_provider import batch_provider_checkpoints

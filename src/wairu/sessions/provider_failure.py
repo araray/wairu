@@ -152,6 +152,23 @@ def valid_provider_failure(record):
             and _supports_retry_interval(record["kind"], record.get("status_code")))
 
 
+def valid_route_transport_failure(record, outcome, status=None):
+    return (
+        outcome in ("failed", "unconfirmed") and (status is None or (type(status) is int and 100 <= status < 400))
+        and isinstance(record, dict) and {"kind"} <= record.keys() <= {"kind", "timeout_scope"}
+        and record["kind"] in ("connection", "timeout")
+        and ("timeout_scope" not in record or (
+            record["kind"] == "timeout" and record["timeout_scope"] in ("connect", "read", "write", "pool")
+        ))
+    )
+
+
+def format_route_transport_failure(record):
+    if record["kind"] == "connection":
+        return _DETAILS["transport_connection"][0]
+    return _TIMEOUT_DETAILS.get(record.get("timeout_scope"), _DETAILS["transport_timeout"])[0]
+
+
 def buffered_retry_failure(record):
     """Metadata eligible for a configured resend of an unconfirmed buffered request."""
     return (

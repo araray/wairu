@@ -73,6 +73,7 @@ from wairu.sessions.trace_links import (
     proposal_link,
 )
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
+from wairu.sessions.provider_failure import format_route_transport_failure
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 from wairu.sessions.trace_tool_calls import (
     RECENT_TOOL_CALLS,
@@ -1354,6 +1355,8 @@ def format_trace(summary: dict) -> str:
                 details.append(f"served {reported}")
         if http_status := attempt.get("status_code"):
             details.append(f"HTTP {http_status}")
+        if failure := attempt.get("transport_failure"):
+            details.append(format_route_transport_failure(failure))
         for key, label in (
             ("messages", "messages"), ("tools", "tools"), ("prompt_tokens", "reported input tokens"),
             ("cached_prompt_tokens", "reported cached input tokens"), ("completion_tokens", "reported output tokens"),

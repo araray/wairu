@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from wairu.sessions.headless_prompt import validate_prepared_system
+from wairu.sessions.provider_failure import valid_route_transport_failure
 from wairu.sessions.trace_context import (
     context_summary,
     validate_draft_difference,
@@ -66,6 +67,14 @@ def provider_fields(observation):
     if (native := getattr(observation, "native_input", None)) is not None:
         fields["native_input"] = {key: getattr(native, key, None)
                                   for key in ("version", "exchange", "input_tokens", "input_bytes")}
+    if (failure := getattr(observation, "transport_failure", None)) is not None:
+        diagnosis = {"kind": getattr(failure, "kind", None)}
+        if (scope := getattr(failure, "timeout_scope", None)) is not None:
+            diagnosis["timeout_scope"] = scope
+        if fields.get("phase") == "finished" and valid_route_transport_failure(
+            diagnosis, fields.get("outcome"), fields.get("status_code"),
+        ):
+            fields["transport_failure"] = diagnosis
     if fields.get(_PREFLIGHT_SOURCE) in ("request_guidance", "chat_request"):
         fields[_PREFLIGHT_SOURCE_V2] = fields.pop(_PREFLIGHT_SOURCE)
     _validate_provider_fields(fields)
@@ -96,7 +105,8 @@ def validate_scope(row):
 
 
 def validate_provider_fields(row):
-    fields = {key: value for key, value in row.items() if (key in _NAMES or key in {_PREFLIGHT_SOURCE_V2, "native_input"})
+    fields = {key: value for key, value in row.items()
+              if (key in _NAMES or key in {_PREFLIGHT_SOURCE_V2, "native_input", "transport_failure"})
               and value is not None}
     _validate_provider_fields(fields)
     if _PREFLIGHT_SOURCE_V2 in fields:
@@ -151,6 +161,10 @@ def _validate_provider_fields(row):
     status = row.get("status_code")
     if status is not None and (type(status) is not int or not 100 <= status <= 599):
         raise ValueError("Invalid provider observation status")
+    if "transport_failure" in row and (
+        row["phase"] != "finished" or not valid_route_transport_failure(row["transport_failure"], outcome, status)
+    ):
+        raise ValueError("Invalid provider transport failure")
     if row.get("reservation_id") is not None and not _identity(row["reservation_id"]):
         raise ValueError("Invalid provider reservation identity")
     if (destination := row.get(_DESTINATION)) is not None and (
@@ -245,7 +259,7 @@ class ProviderProjection:
         if "reservation_id" in event and "reservation_id" in item and event["reservation_id"] != item["reservation_id"]:
             raise ValueError("Inconsistent provider reservation")
         for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code",
-                    _DESTINATION, "http_observation"):
+                    _DESTINATION, "http_observation", "transport_failure"):
             if key in event:
                 item[key] = event[key]
         participant = scope.get("participant")
