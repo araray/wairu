@@ -284,6 +284,7 @@ tool_loop = "coding"
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries
 # worker_retry_argument_at_boundary = true  # a settled argument rejection may use the next admitted Lite iteration
 # native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction
+# focused_anchor_read_retry = true  # reopen one bounded read of the rejected edit's file in a focused Lite turn
 
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.

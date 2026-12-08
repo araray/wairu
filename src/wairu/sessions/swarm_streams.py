@@ -45,6 +45,7 @@ from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WorkerCheckout, required_edit_members
 from wairu.sessions.tool_outcomes import (
+    FOCUSED_ANCHOR_READ,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
@@ -417,6 +418,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 if (allowance is None or type(rounds) is not int or rounds != min(allowance, body["rounds"] - 1)
                         or self.iteration < 1 or self.worker.engine is not None or self.worker.checkout is None):
                     raise ValueError("The focused edit turn differs from its admitted read allowance")
+            if "focused_anchor_read_retry" in body and (
+                body["focused_anchor_read_retry"] is not True or not body.get("edit_focus_read_rounds")
+            ):
+                raise ValueError("A focused anchor read requires an admitted Lite read allowance")
             if "focus_failed_draft" in body and (
                 body["focus_failed_draft"] is not True or self.worker.engine is not None
                 or self.worker.checkout is None or self.worker.draft_check is None
@@ -669,11 +674,39 @@ class RecordedWorkerTurn(CodingReceipts):
             return issue
         return None
 
+    def may_offer_focused_anchor_read(self, step: int) -> bool:
+        """Reserve the next ordinary slot for a reread, leaving one for the edit."""
+        return bool(
+            self.opened.get("focused_anchor_read_retry")
+            and self.opened["edit_focus_read_rounds"] <= step + 1 < self.ordinary_tool_round_limit - 1
+            and not any(saved["step"] < step and saved["result"].get("error_code") == FOCUSED_ANCHOR_READ
+                        for saved in self.results.values())
+        )
+
+    def focused_anchor_read_path(self, step: int) -> str | None:
+        if not self.may_offer_focused_anchor_read(step - 1):
+            return None
+        calls = self.steps.get(step - 1, {}).get("calls", [])
+        if len(calls) != 1:
+            return None
+        call = calls[0]
+        if call["name"] not in {"patch_file", "edit_file"}:
+            return None
+        key = self.call_key(step - 1, call["id"])
+        result = self.results.get(key, {}).get("result", {})
+        path = call["arguments"].get("path")
+        if (
+            key not in self.effects and result.get("success") is False
+            and result.get("error_code") == FOCUSED_ANCHOR_READ and isinstance(path, str) and path
+        ):
+            return path
+        return None
+
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False,
-                   retry_argument_at_boundary=False) -> None:
+                   retry_argument_at_boundary=False, focused_anchor_read_retry=True) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
@@ -685,6 +718,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.worker_retry_buffered_once must be a boolean")
         if type(retry_argument_at_boundary) is not bool:
             raise ValueError("wairu.protocol.worker_retry_argument_at_boundary must be a boolean")
+        if type(focused_anchor_read_retry) is not bool:
+            raise ValueError("wairu.protocol.focused_anchor_read_retry must be a boolean")
         context = {}
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
@@ -735,6 +770,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
+            **({"focused_anchor_read_retry": True} if focused_anchor_read_retry and edit_focus_read_rounds else {}),
             **({"focus_failed_draft": True} if (
                 self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None
                 and self.worker.required_edit_focus_read_rounds is not None

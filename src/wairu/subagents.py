@@ -1147,6 +1147,7 @@ class SubagentRunner:
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
                     native_argument_repair_scope=(protocol or {}).get("native_argument_repair_scope", "selected"),
+                    focused_anchor_read_retry=(protocol or {}).get("focused_anchor_read_retry", True),
                     retry_buffered_once=retry_buffered,
                     retry_argument_at_boundary=(False if retrying_boundary_argument else
                                                 (protocol or {}).get("worker_retry_argument_at_boundary", True)))

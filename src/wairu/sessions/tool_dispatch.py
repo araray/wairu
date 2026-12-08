@@ -226,6 +226,7 @@ from wairu.sessions.tool_outcomes import (
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
+    FOCUSED_ANCHOR_READ,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     NAMED_EDIT_FIELDS_POLICIES,
@@ -3729,6 +3730,9 @@ class ToolDispatcher:
             return convert_tools_to_llmcore(definitions) or None
 
         llmcore_tools = active_catalog(advertised)
+        focused_reader = next(
+            (tool for tool in llmcore_tools or () if tool.name == "read_file_lines"), None,
+        ) if worker_turn and worker_turn.opened.get("focused_anchor_read_retry") else None
         tool_inventory = (
             self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
             if receipts and receipts.stream_category == "coding" else None
@@ -4128,6 +4132,19 @@ class ToolDispatcher:
                             )
                         except (OSError, ValueError) as exc:
                             raise UnsettledTurn("draft_check_changed", str(exc)) from exc
+            anchor_read_path = None
+            if (
+                focused_reader is not None and llmcore_tools and not verifier_round and not tool_stall
+                and self._focused_anchor_reader(tool_entries, worker_turn)
+            ):
+                anchor_read_path = worker_turn.focused_anchor_read_path(_round)
+                if anchor_read_path:
+                    schema = focused_reader.parameters
+                    path = {**schema["properties"]["path"], "enum": [anchor_read_path]}
+                    scoped = focused_reader.model_copy(update={"parameters": {
+                        **schema, "properties": {**schema["properties"], "path": path},
+                    }})
+                    llmcore_tools = [*llmcore_tools, scoped]
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (
@@ -4422,7 +4439,13 @@ class ToolDispatcher:
                     elif observe_reads and not cached and any(c["name"] in observe_reads for c in tool_calls):
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response)
-                    _validate_exclusive_group(tool_calls, exclusive)
+                    _validate_exclusive_group(tool_calls, {*exclusive, "read_file_lines"} if anchor_read_path else exclusive)
+                    if anchor_read_path:
+                        for position, call in enumerate(tool_calls, 1):
+                            if call["name"] == "read_file_lines" and call["arguments"].get("path") != anchor_read_path:
+                                raise _ToolProposalError(
+                                    "the focused read requires the rejected edit's file", "argument_schema", position,
+                                )
                     if strict and tool_calls:
                         _validate_coding_group(tool_calls, {t.name: t.parameters for t in llmcore_tools or []},
                                                schema_limits=schema_limits, schema_fields=schema_fields,
@@ -6240,6 +6263,15 @@ class ToolDispatcher:
             return preview.error
         return edit_rejection_feedback(preview, arguments["path"])
 
+    def _focused_anchor_reader(self, entries, receipts):
+        reader, source = self._resolve_tool("read_file_lines", entries)
+        return (
+            self._is_tool_allowed("read_file_lines")
+            and _direct_numbered_reader(reader, source, worker=True)
+            and getattr(reader.handler.__self__, "worker_checkout", None) is receipts.worker.checkout
+            and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
+        )
+
     def _advise_native_reads(self, call, definition, source, entries, receipts, step, advertised, version):
         if (version is None or not self.coding_loop or receipts is None or not receipts.step_scoped
                 or receipts.stream_category != "coding" or advertised is None
@@ -7466,12 +7498,26 @@ class ToolDispatcher:
                     expected_post = preview.proposed_revision
                 unchanged_edit = (expected_post is not None and preview is not None
                                   and expected_post == preview.revision)
-                if (preview is not None and (preview.rejected_batch or unchanged_edit)
+                focused_anchor = (
+                    preview is not None and preview.rejected_anchor and isinstance(receipts, RecordedWorkerTurn)
+                    and receipts.may_offer_focused_anchor_read(step)
+                    and len(receipts.steps[step]["calls"]) == 1
+                    and self._focused_anchor_reader(tool_entries, receipts)
+                )
+                if (preview is not None and (preview.rejected_batch or unchanged_edit or focused_anchor)
                         and tool_source is None and local_edit(tool_def)):
                     key = receipts.call_key(step, call["id"]) if receipts else None
                     if not receipts or (key not in receipts.requests and key not in receipts.approvals):
                         if unchanged_edit and not preview.rejected_batch:
                             message = "The proposed edit produces identical file bytes. No change was made."
+                        elif focused_anchor:
+                            message = preview.error + (
+                                "\nOne read_file_lines call is available next for exactly this edit's path. "
+                                "Read a small numbered window at the intended edit, then retry with the current anchor and revision."
+                            )
+                            if preview.edit_locations:
+                                lines = ", ".join(str(line) for line in sorted({row.line for row in preview.edit_locations}))
+                                message += f" Candidate lines at the rejected edit's revision include {lines}."
                         else:
                             message = self._edit_rejection(
                                 preview, tool_def, call["arguments"], tool_entries, advertised_names, receipts,
@@ -7481,7 +7527,7 @@ class ToolDispatcher:
                         await self._emit_tool_activity(call["name"], call["arguments"], "error")
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"],
-                            **tool_failure("invalid_args", message),
+                            **tool_failure(FOCUSED_ANCHOR_READ if focused_anchor else "invalid_args", message),
                         })
                         continue
                 if recorder:

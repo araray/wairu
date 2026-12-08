@@ -82,6 +82,7 @@ class MutationPreview:
     image_bytes: int | None = field(default=None, repr=False, compare=False)
     rejected_batch: bool = False
     edit_locations: tuple[EditReadLocation, ...] = ()
+    rejected_anchor: bool = False
 
 
 def edit_rejection_feedback(preview: MutationPreview, path: str) -> str:
@@ -283,6 +284,7 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
             return MutationPreview(path=str(target), error=f"could not read file: {e}")
 
     failed_edits = None
+    anchor_rejected = False
     if tool_name == "edit_file":
         edits = arguments.get("edits")
         if not isinstance(edits, list) or not edits or current is None:
@@ -300,13 +302,15 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
                 path=str(target), revision=revision, error=rejected_edit_batch(errors),
                 failed_edits=failed_edits, rejected_batch=True,
                 edit_locations=rejected_edit_locations(current, rejected_anchors),
+                rejected_anchor=bool(rejected_anchors),
             )
         error = None if applied else "no edit applies cleanly (tool will fail)"
     else:
-        proposed, error = _propose_content(tool_name, arguments, current)
+        proposed, error, anchor_rejected = _propose_content(tool_name, arguments, current)
     if error is not None:
         return MutationPreview(
-            path=str(target), is_creation=not exists, error=error, revision=revision
+            path=str(target), is_creation=not exists, error=error, revision=revision,
+            rejected_anchor=anchor_rejected,
         )
 
     proposed_bytes = proposed.encode("utf-8")
@@ -326,41 +330,40 @@ def _propose_content(
     tool_name: str,
     arguments: dict[str, Any],
     current: Optional[str],
-) -> tuple[str, Optional[str]]:
+) -> tuple[str, Optional[str], bool]:
     """Compute the content the tool would write.
 
     Mirrors the tools' handlers (``FilesPlugin.patch_file`` /
     ``FilesPlugin.edit_file`` / ``ShellPlugin.write_file``) without writing.
 
     Returns:
-        ``(proposed_content, None)`` on success or ``("", reason)`` when the
-        tool would fail / the preview cannot be computed.
+        Proposed content, any refusal reason, and whether a literal anchor was rejected.
     """
     if tool_name == "write_file":
         content = arguments.get("content")
         if not isinstance(content, str):
-            return "", "content argument missing or not a string"
-        return content, None
+            return "", "content argument missing or not a string", False
+        return content, None, False
 
     if tool_name == "patch_file":
         old = arguments.get("old_string")
         new = arguments.get("new_string")
         if not isinstance(new, str):
-            return "", "new_string argument missing or not a string"
+            return "", "new_string argument missing or not a string", False
         if not old:  # empty/absent old_string → create/overwrite with new_string
-            return new, None
+            return new, None, False
         if not isinstance(old, str):
-            return "", "old_string argument is not a string"
+            return "", "old_string argument is not a string", False
         if current is None:
-            return "", "file does not exist (tool will fail)"
+            return "", "file does not exist (tool will fail)", False
         proposed, occurrences = replace_unique_text(current, old, new)
         if occurrences == 0:
-            return "", "old_string not found in file (tool will fail)"
+            return "", "old_string not found in file (tool will fail)", True
         if occurrences > 1:
-            return "", f"old_string appears {occurrences} times (tool will fail)"
-        return proposed, None
+            return "", f"old_string appears {occurrences} times (tool will fail)", True
+        return proposed, None, False
 
-    return "", f"no preview support for tool {tool_name!r}"
+    return "", f"no preview support for tool {tool_name!r}", False
 
 
 def unified_diff_text(current: str | None, proposed: str | None, path: str, *, destination: str | None = None) -> str:

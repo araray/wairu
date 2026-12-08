@@ -587,6 +587,10 @@ def _saved_worker_boundary(db, worker):
             if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
                 return SAVED_WORKER_OPENING
         if worker.checkout:
+            if (last["kind"] == "tool.result" and turn.inflight is None
+                    and not (turn.cancelled or turn.pending_provider_retry or turn.archive_request or turn.context_retry_stop)
+                    and turn.focused_anchor_read_path(max(turn.steps, default=-1) + 1)):
+                return SAVED_TOOL_REQUEST
             if (turn.checked_summary and turn.checked_summary[0] == max(turn.steps, default=-1) + 1
                     and turn.inflight is None and not (turn.cancelled or turn.pending_provider_retry
                                                        or turn.archive_request or turn.context_retry_stop)):
