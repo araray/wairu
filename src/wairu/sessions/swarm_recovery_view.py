@@ -8,6 +8,7 @@ from uuid import UUID
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
@@ -80,7 +81,7 @@ def _worker_action(roster, member):
     if needs_fresh_reader(roster, member):
         action = "restart"
         reason = "Saved reads need fresh evidence. Start a new child session."
-    elif (member.get("result") or {}).get("recovery_state") == WORKER_ACCOUNTING_PENDING:
+    elif member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY or result.get("recovery_state") == WORKER_ACCOUNTING_PENDING:
         action = "resume"
         reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:

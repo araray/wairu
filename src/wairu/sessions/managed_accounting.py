@@ -21,13 +21,13 @@ def format_openrouter_reply_state(state: str) -> str:
 
 
 def saved_reply_accounting_pending(error: BaseException):
-    cause = error.__cause__
-    if cause is None:
-        return None
     try:
         from llmcore.providers.openrouter_spending import OpenRouterAccountingPending
     except ImportError:
         return None
+    if isinstance(error, OpenRouterAccountingPending):
+        return error
+    cause = error.__cause__
     return cause if isinstance(cause, OpenRouterAccountingPending) else None
 
 

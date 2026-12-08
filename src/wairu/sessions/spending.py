@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -270,6 +271,14 @@ def coding_charge_options(turn, spend) -> dict:
 def managed_charge_options(route, spend) -> dict:
     return {"quote": route.openrouter_quote, "generation_sha256": spend["generation_sha256"],
             "reported_fee_usd": spend["reported_fee_usd"]}
+
+
+def valid_managed_charge_fields(spend) -> bool:
+    generation, fee = spend.get("generation_sha256"), spend.get("reported_fee_usd")
+    return bool(
+        isinstance(generation, str) and re.fullmatch(r"[a-f0-9]{64}", generation)
+        and isinstance(fee, str) and re.fullmatch(r"(0|[1-9][0-9]{0,23})(\.[0-9]{0,23}[1-9])?", fee)
+    )
 
 
 def check_coding_throttle_hold(db, turn, attempt: str) -> None:

@@ -1194,6 +1194,8 @@ class RecordedWorkerTurn(CodingReceipts):
             return
 
         def authority(db):
+            if self.pending_openrouter_reply_in(db):
+                return None
             if self.provider_no_send_source(db) == "capacity_queue":
                 return "attempt.capacity_retry"
             worker = self.worker
@@ -1223,6 +1225,13 @@ class RecordedWorkerTurn(CodingReceipts):
             observed_sequence=self.tail, before_insert=fence,
             **({"retry_generation": self.worker.generation} if kind == "attempt.owner_retry" else {}),
         )
+
+    def pending_openrouter_reply_in(self, db) -> str | None:
+        if self.managed_budget_route is None or not (attempt := self.recoverable_provider_attempt):
+            return None
+        key = attempt["completion"]["key"]
+        ledger = BudgetLedger(self.journal, self.workspace)
+        return ledger.openrouter_native_completion_state_in(db, self.budget_id, self.spend_owner(key), key)
 
     def supports_buffered_retry(self) -> bool:
         worker = self.worker

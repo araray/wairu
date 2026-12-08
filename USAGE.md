@@ -10125,8 +10125,11 @@ Add `--draft-check 2=CHECK` to require the assignment's named verifier before
 delivery. Use `--check-base` to include a check of the starting revision.
 
 A managed Darwin writer can share `--budget BUDGET_ID` with Lite workers on
-supported direct, token-priced routes. Wairu reserves and settles each hosted
-model phase before running its proposed tools. If the budget is exhausted,
+supported direct routes, including configured managed OpenRouter endpoints.
+Wairu reserves and settles each hosted model phase before running its proposed
+tools. For a saved OpenRouter reply awaiting accounting,
+`wairu swarm recovery BATCH` shows the resume command for checking the original
+charge. If the budget is exhausted,
 raise it with `wairu budget extend BUDGET_ID --usd NEW_TOTAL` and use
 `wairu swarm recovery BATCH` to see the saved resume command.
 `wairu swarm usage BATCH --attempts` links each charge to its Darwin phase and

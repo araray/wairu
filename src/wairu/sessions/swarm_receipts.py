@@ -41,6 +41,7 @@ from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
+    SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_PROVIDER_RETRY,
@@ -51,6 +52,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_TOOL_REQUEST,
     SAVED_WORKER_COMPACTION,
     SAVED_WORKER_OPENING,
+    WORKER_ACCOUNTING_PENDING,
     admit_retry,
     resumed_fresh_members,
     select_retry_members,
@@ -586,6 +588,8 @@ def _saved_worker_boundary(db, worker):
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
             return None
+        if worker.engine and turn.pending_openrouter_reply_in(db):
+            return SAVED_ACCOUNTING_REPLY
         if (
             ((turn.provider_retry_eligible or (worker.engine and turn.inflight is not None))
              and turn.provider_no_send_source(db) == "capacity_queue")
@@ -638,10 +642,14 @@ def _mark_saved_worker_requests(
 ):
     from wairu.sessions.tower_surveys import worker_context
 
+    accounting_states = {WORKER_ACCOUNTING_PENDING, "budget_unconfirmed"}
     candidates = [member for member in members if not member.get("dispatch_state")
                   and "stop_requested_at" not in member and (
                       member["state"] == "started" or (member["state"] == "failed"
-                          and member["result"].get("timed_out") is True and "stream_origin" in member)
+                          and "stream_origin" in member and (
+                              member["result"].get("timed_out") is True
+                              or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
+                          ))
                   )]
     if not candidates:
         return
@@ -676,7 +684,9 @@ def _mark_saved_worker_requests(
                 ),
             )
             if boundary := _saved_worker_boundary(db, worker):
-                if member["state"] == "started" or boundary in {SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY}:
+                if member["state"] == "started" or boundary in {
+                    SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY,
+                }:
                     member["dispatch_state"] = boundary
 
 

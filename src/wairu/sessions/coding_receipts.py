@@ -2030,13 +2030,12 @@ class CodingReceipts(JournalWriter):
                            for k in ("prompt_tokens", "completion_tokens"))
                 ):
                     raise ValueError("Invalid budgeted completion settlement")
-                if self.managed_budget_route and (
-                    spending["model"] != self.managed_budget_route.model
-                    or not _valid_digest(spending["generation_sha256"])
-                    or not isinstance(spending["reported_fee_usd"], str)
-                    or not re.fullmatch(r"(0|[1-9][0-9]{0,23})(\.[0-9]{0,23}[1-9])?", spending["reported_fee_usd"])
-                ):
-                    raise ValueError("Invalid managed coding settlement")
+                if self.managed_budget_route:
+                    from wairu.sessions.spending import valid_managed_charge_fields
+
+                    if (spending["model"] != self.managed_budget_route.model
+                            or not valid_managed_charge_fields(spending)):
+                        raise ValueError("Invalid managed coding settlement")
                 if self.pool:
                     self.pool.require_spend(spending, completion["key"])
                     self.require_context_retry_member(spending, body["step"])

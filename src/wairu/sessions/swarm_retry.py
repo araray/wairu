@@ -18,6 +18,7 @@ from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_CAPACITY_REQUEST = "saved_capacity_request"
+SAVED_ACCOUNTING_REPLY = "saved_accounting_reply"
 SAVED_PROVIDER_RETRY = "saved_provider_retry"
 SAVED_SYNTHESIS = "saved_synthesis"
 SAVED_ARGUMENT_REPAIR = "saved_argument_repair"
@@ -124,6 +125,8 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 
 def needs_replay_authority(member):
     boundary = member.get("dispatch_state")
+    if boundary == SAVED_ACCOUNTING_REPLY:
+        return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
         SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY,
     }:

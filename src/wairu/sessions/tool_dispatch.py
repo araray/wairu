@@ -5814,7 +5814,7 @@ class ToolDispatcher:
             ), sample=saved.get("model_usage"), trace_usage=False, source="ledger",
                 estimated_cost=saved.get("worker_estimated_cost_usd", "current-card"))
 
-    async def _lookup_saved_completion(self, receipts, *, initial_pending=None):
+    async def _lookup_saved_completion(self, receipts, *, initial_pending=None, session_id=None):
         from wairu.sessions.coding_archive import read_bound_saved_completion
 
         attempt = receipts.recoverable_provider_attempt
@@ -5822,7 +5822,7 @@ class ToolDispatcher:
             return None
         receipts.check_pending(allow_saved_completion=True)
         binding = attempt["completion"]
-        saved = await read_bound_saved_completion(self._llmcore, binding, self._session_id)
+        saved = await read_bound_saved_completion(self._llmcore, binding, session_id or self._session_id)
         if saved is None and binding.get("spend") and receipts.managed_budget_route is not None:
             saved = await self._recover_openrouter_native_reply(receipts, attempt, initial_pending=initial_pending)
         if saved is not None:

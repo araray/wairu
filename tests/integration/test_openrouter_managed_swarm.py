@@ -3,12 +3,160 @@
 import asyncio
 import json
 import multiprocessing
+import os
 from pathlib import Path
 
 import pytest
 
 from tests.integration.test_openrouter_managed_coding import ENDPOINT, MODEL, coding, router_script
 from wairu.sessions.journal import default_journal
+
+
+@pytest.mark.parametrize("mode", [
+    "settled", "accounting-pending",
+    pytest.param("accounting-cut", marks=pytest.mark.skipif(
+        "fork" not in multiprocessing.get_all_start_methods(), reason="interrupts the journal owner during accounting",
+    )),
+])
+def test_managed_openrouter_darwin_requires_the_charge_before_a_worktree_edit(
+    coding, router_script, monkeypatch, mode,
+):
+    from benchmarks.replacement import git
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+    from wairu.sessions.swarm_usage import read_swarm_usage
+
+    invoke, _, _, source, wire, accounting, _ = coding
+    scratch = source.parent
+    workspace, checkout = scratch / "origin", scratch / "writer"
+    cut = scratch / "accounting-cut.json"
+    workspace.mkdir()
+    source = source.rename(workspace / source.name)
+    monkeypatch.chdir(workspace)
+    assigned = checkout / source.name
+    original = source.read_text()
+    git(workspace, "init", "-qb", "main")
+    git(workspace, "add", source.name)
+    git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "origin")
+    with (scratch / "wairu.toml").open("a") as config:
+        config.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(scratch))}]\n")
+        if mode == "accounting-cut":
+            config.write("\n[wairu.subagents]\nmax_parallel=1\n")
+
+    created = invoke("budget", "create", "--usd", "0.01", "--max-output-tokens", "64", "--accounting-wait-seconds", "0")
+    assert created.exit_code == 0, created.output
+    budget = json.loads(created.stdout)["budget_id"]
+    worktree = invoke("worktree", "create", str(checkout), "--target", "main", "--owns", source.name)
+    assert worktree.exit_code == 0, worktree.output
+    assignment = json.loads(worktree.stdout)["assignment"]
+    darwin_requests = []
+    patch_generation = None
+
+    def respond(body):
+        nonlocal patch_generation
+        conversation = "\n".join(row["content"] or "" for row in body["messages"])
+        names = {row["function"]["name"] for row in body.get("tools", [])}
+        if "Inspect the origin independently" in conversation:
+            assert "patch_file" not in names
+            return 200, [({"content": "Origin review complete. GOAL_COMPLETE"}, "stop")]
+        darwin_requests.append(body)
+        phase = len(darwin_requests)
+        if phase == 1:
+            assert not names
+            return 200, [({"content": "Plan:\n1. Read the assigned file.\n2. Edit and verify it."}, "stop")]
+        if phase == 5:
+            assert assigned.read_text() == "answer = 1\n"
+            return 200, [({"content": "Final Answer: The changed file is verified. GOAL_COMPLETE"}, "stop")]
+        if phase == 3:
+            assert "patch_file" in names and "answer = 0" in conversation
+            patch_generation = f"gen-tool-fixture-{len(wire)}"
+            if mode == "accounting-pending":
+                router_script["unavailable_accounting"] = patch_generation
+            name = "patch_file"
+            arguments = {"path": source.name, "old_string": "answer = 0", "new_string": "answer = 1",
+                         "expected_revision": byte_revision(original.encode())}
+        else:
+            assert phase in {2, 4} and "read_file_lines" in names
+            name, arguments = "read_file_lines", {"path": source.name}
+        return 200, [({"tool_calls": [{"index": 0, "id": f"call-{phase}", "type": "function",
+                                      "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls")]
+
+    def before_charge(generation):
+        if generation == patch_generation:
+            assert assigned.read_text() == original
+            if mode == "accounting-cut" and not cut.exists():
+                cut.write_text(json.dumps({
+                    "wire": wire, "accounting": accounting, "darwin": darwin_requests, "generation": patch_generation,
+                }))
+                os._exit(73)
+
+    router_script.update(respond=respond, on_accounting=before_charge)
+    launch = (
+        "swarm", "run", "--budget", budget, "--model", f"router-fixture:{MODEL}",
+        "--task", "Inspect the origin independently", "--task", "Change answer to one and verify the assigned file",
+        "--worktree", f"2={assignment}", "--member-engine", "2=darwin", "--require-edit", "2",
+    )
+    journal, location = default_journal(), str(workspace)
+    if mode == "accounting-cut":
+        process = multiprocessing.get_context("fork").Process(target=invoke, args=launch)
+        process.start()
+        try:
+            process.join(65)
+            assert process.exitcode == 73
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+        observed = json.loads(cut.read_text())
+        wire.extend(observed["wire"])
+        accounting.extend(observed["accounting"])
+        darwin_requests.extend(observed["darwin"])
+        patch_generation = observed["generation"]
+        [receipt] = journal.streams(location, "swarm")
+        batch = receipt["id"]
+    else:
+        result = invoke(*launch)
+        assert result.exit_code == 0, result.output
+        batch = json.loads(result.stdout)["batch_id"]
+    ledger = BudgetLedger(journal, location)
+    roster = read_swarm(journal, location, batch)
+    reader, writer = roster["members"]
+    assert reader["state"] == "completed"
+    if mode != "settled":
+        if mode == "accounting-cut":
+            assert writer["state"] == "started" and writer["dispatch_state"] == "saved_accounting_reply"
+        else:
+            assert writer["result"]["recovery_state"] == "budget_accounting_pending"
+        assert assigned.read_text() == original and len(darwin_requests) == 3
+        held = ledger.status(budget, attempts=True)
+        [pending] = [row for row in held["attempts"] if row["state"] == "unknown"]
+        assert pending["owner"].endswith("/generation/1/member/2")
+        recovery = read_swarm_recovery(journal, location, batch, [2])
+        [choice] = recovery["choices"]
+        assert choice["action"] == "resume" and choice["retry_unknown"] is False
+        assert "original charge" in recovery["workers"][0]["reason"]
+        router_script.pop("unavailable_accounting", None)
+
+        resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "2")
+        assert resumed.exit_code == 0, resumed.output
+        roster = read_swarm(journal, location, batch)
+        assert roster["members"][0] == reader
+        writer = roster["members"][1]
+        [adopted] = [row for row in ledger.status(budget, attempts=True)["attempts"] if row["id"] == pending["id"]]
+        assert (adopted["owner"], adopted["state"]) == (pending["owner"], "settled")
+
+    assert writer["state"] == "completed" and writer["result"]["worktree_writes"] == 1
+    assert source.read_text() == original and assigned.read_text() == "answer = 1\n"
+    assert len(wire) == 6 and len(darwin_requests) == 5
+    assert accounting.count(patch_generation) == (1 if mode == "settled" else 2)
+    usage = read_swarm_usage(journal, location, batch, details=True)
+    assert usage["settled"] == 6 * 357 and usage["held"] == 0 and usage["fee_calls"] == 6
+    phases = [row for row in usage["attempts"] if row.get("darwin_phase")]
+    assert len(phases) == 5 and all(row["phase_state"] == "observed" for row in phases)
+    assert all(row["usage"] == {"input_tokens": 500, "output_tokens": 32} for row in phases)
+    assert patch_generation not in json.dumps(usage)
 
 
 def test_managed_openrouter_swarm_confirms_distinct_native_reads(coding, router_script):

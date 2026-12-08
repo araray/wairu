@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.spending import format_usd
+from wairu.sessions.spending import format_usd, valid_managed_charge_fields
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
@@ -367,8 +367,6 @@ def validate_member_engines(opened, worktrees, routes):
             or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))
         ):
             raise ValueError("Darwin needs its own recorded phase history and a direct worktree route")
-        if opened.get("budget_id") and route.openrouter_quote:
-            raise ValueError("Budgeted Darwin workers require a direct token-priced route")
         if engine.get("show_spend_availability") and not opened.get("budget_id"):
             raise ValueError("Darwin spending context requires an admitted workspace budget")
         history = engine.get("follow_history")
@@ -816,11 +814,17 @@ def project_phase(receipts, kind, body, sequence=None):
     ):
         raise ValueError("Darwin reply differs from its admitted model phase")
     if receipts.worker.guarded:
-        if (body.get("spend") != {
+        spend = body.get("spend")
+        expected = {
             "attempt": prior["completion"]["key"], "model": usage["model"],
             "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"],
-        } or type(usage["prompt_tokens"]) is not int or type(usage["completion_tokens"]) is not int
-                or usage["prompt_tokens"] < 0 or usage["completion_tokens"] < 0):
+        }
+        if receipts.managed_budget_route:
+            if not isinstance(spend, dict) or not valid_managed_charge_fields(spend):
+                raise ValueError("Darwin reply lacks its managed OpenRouter settlement")
+            expected.update(generation_sha256=spend["generation_sha256"], reported_fee_usd=spend["reported_fee_usd"])
+        if (spend != expected or any(type(expected[key]) is not int or expected[key] < 0
+                                     for key in ("prompt_tokens", "completion_tokens"))):
             raise ValueError("Darwin reply lacks the original phase's spending receipt")
     elif "spend" in body:
         raise ValueError("Unexpected Darwin phase spending receipt")
@@ -883,6 +887,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     from llmcore.sessions import SessionInputPin
 
     from wairu.sessions.coding_archive import read_bound_saved_completion
+    from wairu.sessions.managed_accounting import saved_reply_accounting_pending
     from wairu.sessions.recorded_provider import record_provider_outcomes
     from wairu.sessions.stream_idle import StreamIdleExpiry, attach_stream_idle_watchdog
     from wairu.sessions.tool_dispatch import _ToolProposalError, _validate_coding_group, extract_tool_calls
@@ -892,6 +897,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     route = receipts.worker.route
     completion = attempt["completion"]
     session = completion["session"]["session_id"]
+    managed = receipts.managed_budget_route is not None
     dispatcher._require_worker_destination(route)
     if phase_input is not None:
         prompt, system, inputs = phase_input
@@ -917,6 +923,11 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                 trace.enter_context(recorder.attempt(
                     len(request.tools), len(inputs), 0, darwin_phase=request.operation.removeprefix("cognitive."),
                 ))
+            if managed:
+                trace.enter_context(dispatcher._accounting_scope(
+                    completion, attempt["step"], attempt["sequence"], source="dispatch",
+                    defer=dispatcher._supports_deferred_accounting(),
+                ))
             try:
                 async with record_provider_outcomes(receipts, attempt["step"], attempt["sequence"]):
                     observation = dispatcher._provider_trace_options(client.chat, {"tools": request.tools})
@@ -930,7 +941,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                         request_result = await client.chat(
                             prompt, system_message=system, extra_messages=inputs, session_id=session,
                             session_input_pin=SessionInputPin(**completion["session"]), completion_key=completion["key"],
-                            tools=list(request.tools) or None, retain_tool_requests=bool(request.tools),
+                            tools=list(request.tools) or None, retain_tool_requests=managed or bool(request.tools),
                             enable_rag=False, stream=completion["stream"], **route.request_options(), **options, **observation,
                         )
                         if completion["stream"]:
@@ -943,9 +954,15 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                 raise UnsettledTurn("provider_outcome_unknown", "The model stream ended without a verified reply") from exc
             except SpendError as exc:
                 state = spend_guard.failure_status(exc) if spend_guard else "budget_unconfirmed"
+                if managed and (pending := saved_reply_accounting_pending(exc)) is not None:
+                    recovered = await dispatcher._lookup_saved_completion(receipts, initial_pending=pending, session_id=session)
+                    if recovered:
+                        saved_reply = recovered[1]
+                        state = None
                 if state == "budget_denied":
                     await asyncio.to_thread(receipts.note_budget_denied)
-                raise AdviceModelRefused(state) from None
+                if state is not None:
+                    raise AdviceModelRefused(state) from None
     reply = saved_reply if saved_reply is not None else await read_bound_saved_completion(client, completion, session)
     if reply is None:
         raise AdviceModelRefused("provider_outcome_unknown")
@@ -1066,7 +1083,7 @@ async def run_darwin_worker(dispatcher, receipts):
     from llmcore.models import ToolResult
     from llmcore.usage import ChatUsage
 
-    from wairu.sessions.coding_archive import read_bound_saved_completion, storage_binding
+    from wairu.sessions.coding_archive import storage_binding
     from wairu.sessions.tool_dispatch import (
         ToolTurnResult,
         _is_builtin_file_reader,
@@ -1085,7 +1102,7 @@ async def run_darwin_worker(dispatcher, receipts):
         raise UnsettledTurn("contract_changed", "Darwin requires a direct recorded worktree route with its own phase history")
     if worker.guarded:
         guard = dispatcher._spend_guard
-        if (route.openrouter_quote or guard is None or guard.budget != worker.budget
+        if (guard is None or guard.budget != worker.budget
                 or guard.owner != worker.owner(worker.generation) or dispatcher._request_schedule is None):
             raise UnsettledTurn("contract_changed", "Darwin requires its admitted shared budget and direct guarded stream")
     descriptor = binding["descriptor"]
@@ -1172,9 +1189,9 @@ async def run_darwin_worker(dispatcher, receipts):
                 raise AdviceModelRefused("replay_changed")
             try:
                 completion = attempt["completion"]
-                saved_reply = await read_bound_saved_completion(
-                    dispatcher._llmcore, completion, completion["session"]["session_id"],
-                )
+                recovered = await dispatcher._lookup_saved_completion(receipts, session_id=completion["session"]["session_id"])
+                if recovered:
+                    saved_reply = recovered[1]
             except UnsettledTurn as exc:
                 raise AdviceModelRefused(exc.state) from None
             if saved_reply is None:
