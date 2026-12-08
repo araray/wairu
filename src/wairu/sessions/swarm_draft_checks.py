@@ -2,13 +2,14 @@
 
 import json
 import re
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
-from wairu.sessions.journal import JournalWriter, contract_digest
+from wairu.sessions.journal import JournalWriter, _is_contention, contract_digest
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
@@ -498,10 +499,21 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
         output = verifier_output(result, diagnostic_bytes=diagnostic_bytes)
         if excerpts := result.get("source_excerpts"):
             output["source_excerpts"] = excerpts
-        worker.journal.append(
+        settlement = dict(
             stream=run_id, workspace=worker.workspace, parent=turn.id, category=_CATEGORY,
             expected_tail=1, command="settle", kind="draft_check.settled", body=output,
         )
+        # Retry the same journal command with the retained output. The verifier
+        # may have side effects and must not run again to recover this write.
+        for attempt in (1, 2):
+            try:
+                worker.journal.append(**settlement)
+                break
+            except sqlite3.OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+                if attempt == 2:
+                    raise UnsettledTurn("draft_check_unavailable", "The journal could not settle the completed draft check") from exc
         if manager.worker_checkpoint(binding) != checkpoint:
             raise ValueError("The writer's files changed while its draft was checked")
         return _feedback(source, run_id, head, output, base=base)

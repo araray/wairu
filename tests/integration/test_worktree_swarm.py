@@ -44,6 +44,26 @@ async def add(self, kind, key, **body):
 
 RecordedWorkerTurn.add = add
 
+if busy_settlement := os.getenv("BUSY_DRAFT_SETTLEMENT"):
+    import sqlite3
+    from wairu.sessions.journal import SessionJournal
+
+    append = SessionJournal.append
+    failed_once = False
+
+    def transient_settlement_lock(self, **kwargs):
+        global failed_once
+        if kwargs["kind"] == "draft_check.settled" and not failed_once:
+            failed_once = True
+            if busy_settlement == "settle-after-commit":
+                append(self, **kwargs)
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return append(self, **kwargs)
+
+    SessionJournal.append = transient_settlement_lock
+
 if os.getenv("CUT_WORKTREE_MOVE_LINK"):
     from wairu.plugins import patch_files
 
@@ -314,7 +334,8 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
 
 @pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "select-check", "read-ceiling",
                                   "focus-reads", "unfocused", "disabled", "escalate",
-                                  "cutoff-restart", "cutoff-exhausted", "cutoff-disabled", "generation-restart"])
+                                  "cutoff-restart", "cutoff-exhausted", "cutoff-disabled", "generation-restart",
+                                  "settle-before-commit", "settle-after-commit"])
 def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
 
@@ -323,6 +344,8 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
     generation = case == "generation-restart"
     restart = case in ("restart", "cutoff-restart") or generation
     cutoff = case.startswith("cutoff-") or generation
+    settle_contention = case.startswith("settle-")
+    check_invocations = tmp_path / "check-invocations.txt"
     retries = int(case not in ("disabled", "cutoff-disabled"))
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -360,7 +383,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             messages = body["messages"]
             names = {tool["function"]["name"] for tool in body.get("tools") or ()}
             if edit := fixture.native_feedback(messages, "edit"):
-                if focused_read:
+                if focused_read or settle_contention:
                     assert json.loads(edit[-1][1])["draft_check"]["state"] == "passed"
                 return "Created the file. GOAL_COMPLETE"
             if fixture.native_feedback(messages, "focus-read"):
@@ -387,7 +410,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                     assert not names.intersection({"read_file_ranges", "glob", "grep"})
                 if focused_read:
                     return "focus-read", "read_file_lines", {"path": "base.txt", "offset": 1, "limit": 1}
-                if restart or case in ("repair", "false-completion", "read-ceiling", "unfocused"):
+                if restart or settle_contention or case in ("repair", "false-completion", "read-ceiling", "unfocused"):
                     return "edit", "patch_file", {
                         "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
                         "expected_revision": "absent",
@@ -412,6 +435,8 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
     with fixture.serve(script) as base:
         env, _ = fixture.configure("wairu", tmp_path, base)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        if settle_contention:
+            env["BUSY_DRAFT_SETTLEMENT"] = case
         config = tmp_path / "wairu.toml"
         if generation:
             config.write_text(config.read_text().replace('default_provider="deepseek"', 'default_provider="vllm"')
@@ -432,10 +457,12 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             return json.loads(out)
 
         check_options = draft_options = ()
-        if stops or focused_read or (cutoff and restart):
+        if stops or focused_read or (cutoff and restart) or settle_contention:
             profile = tmp_path / "verify.toml"
-            argv = [sys.executable, "-B", "-c",
-                    "from pathlib import Path; assert Path('assigned.txt').read_text().splitlines() == ['worker output']"]
+            check = "from pathlib import Path; assert Path('assigned.txt').read_text().splitlines() == ['worker output']"
+            if settle_contention:
+                check += f"\nwith Path({str(check_invocations)!r}).open('a') as runs: runs.write('checked\\n')"
+            argv = [sys.executable, "-B", "-c", check]
             profile.write_text(f'version=1\n[[checks]]\nname="must-edit"\nargv={json.dumps(argv)}\ntimeout_seconds=30\n')
             if case == "select-check":
                 alternate = [sys.executable, "-B", "-c",
@@ -468,12 +495,12 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
         else:
             roster = command(*launch)
         result = roster["members"][0]["result"]
-        repaired = restart or case in ("repair", "false-completion", "read-ceiling", "focus-reads", "unfocused")
+        repaired = restart or settle_contention or case in ("repair", "false-completion", "read-ceiling", "focus-reads", "unfocused")
         expected_requests = {"read-ceiling": 6, "repair": 3, "false-completion": 3, "restart": 3,
                              "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1,
                              "focus-reads": 4, "unfocused": 3,
                              "cutoff-restart": 3, "cutoff-exhausted": 2, "cutoff-disabled": 1,
-                             "generation-restart": 3}
+                             "generation-restart": 3, "settle-before-commit": 3, "settle-after-commit": 3}
         assert len(script.requests) == expected_requests[case]
         assert result["worktree_writes"] == int(repaired)
         assert not (origin / "assigned.txt").exists()
@@ -500,6 +527,12 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             assert "output_truncated" not in result
             if cutoff and restart:
                 assert result["verified_draft"]["state"] == "passed"
+            if settle_contention:
+                assert result["verified_draft"]["state"] == "passed"
+                assert check_invocations.read_text().splitlines() == ["checked"]
+                root = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal"
+                with sqlite3.connect(root / "sessions.sqlite3") as db:
+                    assert db.execute("SELECT count(*) FROM events WHERE kind='draft_check.settled'").fetchone()[0] == 1
             if focused_read:
                 assert result["verified_draft"]["state"] == "passed"
                 timeline = command("swarm", "timeline", roster["batch_id"])
