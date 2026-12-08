@@ -1990,6 +1990,12 @@ class CodingReceipts(JournalWriter):
             model_attempt = self.provider_attempt or {}
             completion = model_attempt.get("completion", {})
             finish = body.get("stream_finish_reason")
+            if "buffered_finish_reason" in body and (
+                self.stream_category != "swarm-turn" or not self.opened.get("record_buffered_finish_reason")
+                or not completion or completion.get("stream") or "stream_finish_reason" in body
+                or body["buffered_finish_reason"] not in ("stop", "length") or body["calls"]
+            ):
+                raise ValueError("Invalid settled buffered worker finish evidence")
             spending = body.get("spend")
             if self.budget_id:
                 fields = {"attempt", "model", "prompt_tokens", "completion_tokens"}
@@ -2686,7 +2692,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("A local closure requires the exact repeated failure receipt and no later model attempt")
             if self.local_stall_at is not None and "local_tool_stop_at" not in body:
                 raise ValueError("Missing local tool stop closure evidence")
-            final = final_step.get("stream_finish_reason")
+            final = final_step.get("stream_finish_reason") or final_step.get("buffered_finish_reason")
             truncated_tools = self.truncated_tool_stream
             if body.get("truncated_tool_stream") is not (True if truncated_tools else None):
                 raise ValueError("The closed result differs from the recorded tool cutoff")

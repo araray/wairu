@@ -382,7 +382,8 @@ def rejected_proposal_notice(result: dict) -> str | None:
 
 
 def output_limited_answer(step: dict) -> bool:
-    return (step.get("stream_finish_reason") == "length" and not step.get("calls")
+    finish = step.get("stream_finish_reason") or step.get("buffered_finish_reason")
+    return (finish == "length" and not step.get("calls")
             and not step.get("tool_round_rejected") and not step.get("tool_rejection"))
 
 

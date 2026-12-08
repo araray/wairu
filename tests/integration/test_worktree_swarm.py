@@ -313,12 +313,16 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
 
 
 @pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "select-check", "read-ceiling",
-                                  "focus-reads", "unfocused", "disabled", "escalate"])
-def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
+                                  "focus-reads", "unfocused", "disabled", "escalate",
+                                  "cutoff-restart", "cutoff-exhausted", "cutoff-disabled"])
+def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
 
     stops = case in ("stop", "select-check")
     focused_read = case == "focus-reads"
+    restart = case in ("restart", "cutoff-restart")
+    cutoff = case.startswith("cutoff-")
+    retries = int(case not in ("disabled", "cutoff-disabled"))
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "base.txt").write_text("base\n")
@@ -328,6 +332,21 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
     host = tmp_path / "host"
     host.write_text(f"#!{sys.executable}\n" + HOST)
     host.chmod(0o700)
+
+    if cutoff:
+        original_completion = fixture.completion
+
+        def completion(body, answer):
+            kind, payload = original_completion(body, answer)
+            if answer in ("", "GOAL_COMPLETE"):
+                assert kind == "application/json"
+                reply = json.loads(payload)
+                reply["choices"][0]["finish_reason"] = "length"
+                reply["usage"]["completion_tokens_details"] = {"reasoning_tokens": 5}
+                payload = json.dumps(reply)
+            return kind, payload
+
+        monkeypatch.setattr(fixture, "completion", completion)
 
     class Script:
         def __init__(self):
@@ -355,6 +374,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
                 }
             if "Wairu has recorded no successful edit" in messages[-1]["content"]:
                 assert "assigned.txt" in messages[-1]["content"]
+                assert ("previous reply reached the model's output limit" in messages[-1]["content"]) is cutoff
                 if case == "unfocused":
                     assert {"read_file_lines", "grep", "patch_file"} <= names
                 elif case == "read-ceiling":
@@ -364,11 +384,13 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
                     assert not names.intersection({"read_file_ranges", "glob", "grep"})
                 if focused_read:
                     return "focus-read", "read_file_lines", {"path": "base.txt", "offset": 1, "limit": 1}
-                if case in ("repair", "false-completion", "restart", "read-ceiling", "unfocused"):
+                if case in ("repair", "false-completion", "restart", "read-ceiling", "unfocused", "cutoff-restart"):
                     return "edit", "patch_file", {
                         "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
                         "expected_revision": "absent",
                     }
+                if case == "cutoff-exhausted":
+                    return "GOAL_COMPLETE"
                 assert stops
                 return "I'll make the edit in the next turn."
             if case == "read-ceiling":
@@ -377,6 +399,8 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
                 return "I inspected the source. I'll make the edit in the next turn."
             if case == "escalate":
                 return "NEEDS_ESCALATION: The owner must resolve conflicting requirements."
+            if cutoff:
+                return ""
             if case in ("disabled", "false-completion"):
                 return "The change is complete. GOAL_COMPLETE"
             return "I'll make the edit in the next turn."
@@ -384,13 +408,14 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
     script = Script()
     with fixture.serve(script) as base:
         env, _ = fixture.configure("wairu", tmp_path, base)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
         with config.open("a") as stream:
             stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
-            stream.write(f'\n[wairu.subagents]\nrequired_edit_retry_turns={int(case != "disabled")}\n')
+            stream.write(f'\n[wairu.subagents]\nrequired_edit_retry_turns={retries}\n')
             if case == "read-ceiling":
                 stream.write("max_tool_rounds_per_iteration=1\n")
-            if case in ("restart", "unfocused"):
+            if restart or case == "unfocused":
                 stream.write(f'required_edit_focus_read_rounds={"false" if case == "unfocused" else "1"}\n')
 
         def command(*args):
@@ -399,7 +424,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             return json.loads(out)
 
         check_options = draft_options = ()
-        if stops or focused_read:
+        if stops or focused_read or case == "cutoff-restart":
             profile = tmp_path / "verify.toml"
             argv = [sys.executable, "-B", "-c",
                     "from pathlib import Path; assert Path('assigned.txt').read_text().splitlines() == ['worker output']"]
@@ -415,7 +440,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
                              *check_options)
         launch = ("swarm", "run", "--task", "Create assigned.txt.", "--model", f"deepseek:{fixture.MODEL}",
                   "--worktree", f"1={assignment['assignment']}", "--require-edit", "1", *draft_options)
-        if case == "restart":
+        if restart:
             code, expired, out, err = fixture.invoke(
                 host, ["--config", str(config), *launch], {**env, "CUT_REQUIRED_EDIT_RETRY": "1"}, origin, 90,
             )
@@ -430,15 +455,24 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
         else:
             roster = command(*launch)
         result = roster["members"][0]["result"]
-        repaired = case in ("repair", "false-completion", "restart", "read-ceiling", "focus-reads", "unfocused")
+        repaired = case in ("repair", "false-completion", "restart", "read-ceiling", "focus-reads", "unfocused", "cutoff-restart")
         expected_requests = {"read-ceiling": 6, "repair": 3, "false-completion": 3, "restart": 3,
                              "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1,
-                             "focus-reads": 4, "unfocused": 3}
+                             "focus-reads": 4, "unfocused": 3,
+                             "cutoff-restart": 3, "cutoff-exhausted": 2, "cutoff-disabled": 1}
         assert len(script.requests) == expected_requests[case]
         assert result["worktree_writes"] == int(repaired)
         assert not (origin / "assigned.txt").exists()
+        if cutoff:
+            timeline = command("swarm", "timeline", roster["batch_id"])
+            cutoffs = [row for row in timeline["worker_events"] if row.get("outcome") == "output limit reached"]
+            assert [row["iteration"] for row in cutoffs] == ([0, 1] if case == "cutoff-exhausted" else [0])
+            assert all(row["proposed_tools"] == 0 for row in cutoffs)
         if repaired:
             assert result["ok"] and (checkout / "assigned.txt").read_text() == "worker output\n"
+            assert "output_truncated" not in result
+            if case == "cutoff-restart":
+                assert result["verified_draft"]["state"] == "passed"
             if focused_read:
                 assert result["verified_draft"]["state"] == "passed"
                 timeline = command("swarm", "timeline", roster["batch_id"])
@@ -448,6 +482,10 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, case):
             assert not result["ok"] and not (checkout / "assigned.txt").exists()
             if case == "escalate":
                 assert result["error"] == "subagent requested escalation"
+            elif cutoff:
+                from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_NOTICE
+
+                assert result["output_truncated"] is True and result["error"] == OUTPUT_LIMIT_NOTICE
             else:
                 assert "required an edit" in result["error"]
                 assert result["worktree_checkpoint"] and result["transcript"]

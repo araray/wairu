@@ -754,12 +754,12 @@ class SubagentRunner:
 
             peers = self._inbox.peers if self._inbox else None
             last_peer_receipt = peers.last_receipt if peers else None
-            synthesis_policy = None
+            turn_admission = {}
             result.finding_evidence = None
             focused_repair_turn = repair_focus
             try:
                 if self._recorded_worker:
-                    turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
+                    turn, worker_output, turn_admission = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         protocol=protocol, iteration_limit=iteration_limit,
                         edit_focus_read_rounds=(
@@ -829,8 +829,13 @@ class SubagentRunner:
                     native_edit = True
             edit_recorded |= native_edit
 
-            text = turn.response_text or ""
-            if turn.output_truncated:
+            retry_cutoff = (
+                turn.output_truncated and not turn.tool_stop and not edit_recorded
+                and turn_admission.get("record_buffered_finish_reason")
+                and edit_retries < edit_retry_limit and turns < iteration_limit
+            )
+            text = "" if retry_cutoff else turn.response_text or ""
+            if turn.output_truncated and not retry_cutoff:
                 result.summary = strip_worker_control_tokens(text)
                 result.error = OUTPUT_LIMIT_NOTICE
                 result.output_truncated = True
@@ -866,7 +871,8 @@ class SubagentRunner:
             )
             continue_after_limit = (
                 escalation is not None and turn.tool_round_limit_reached is not None
-                and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY and turns < iteration_limit
+                and turn_admission.get("tool_limit_synthesis") == CONTINUABLE_WORKER_SYNTHESIS_POLICY
+                and turns < iteration_limit
                 and (can_continue_after_cutoff or reported_missing_editor)
             )
             if continue_after_limit:
@@ -914,14 +920,19 @@ class SubagentRunner:
             read_limit_exhausted = bool(read_limit and read_limit_hits >= read_limit)
             stalled_edit = (
                 edit_retry_limit > 0 and not edit_recorded and not escalate
-                and (complete or read_limit_exhausted or edit_retries > 0
+                and (retry_cutoff or complete or read_limit_exhausted or edit_retries > 0
                      or not any(entry.get("success") is True for entry in turn.tools_executed))
             )
             stalled_repair = focused_repair_turn and not native_edit and not escalate
             if stalled_edit and edit_retries < edit_retry_limit and turns < iteration_limit:
                 edit_retries += 1
+                cutoff_guidance = (
+                    "The previous reply reached the model's output limit. Keep the next tool call small. "
+                    if retry_cutoff else ""
+                )
                 message = (
                     "Wairu has recorded no successful edit for this required-change assignment. "
+                    f"{cutoff_guidance}"
                     "Make the next small authorized change with a native edit tool in this turn. "
                     f"Use the full worktree-relative path under {self._checkout.binding['owned_paths']!r}. "
                     "Use the file evidence already available and read the exact window only if its revision or anchor is missing. "
@@ -1050,7 +1061,6 @@ class SubagentRunner:
                     raise UnsettledTurn("contract_changed", "The recorded worker assignment or round limit changed")
                 if receipts.closed is not None:
                     repair = None
-                    policy = receipts.opened.get("tool_limit_synthesis")
                     if saved_repair := receipts.closed.get("draft_repair"):
                         repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                         if not repair or draft_repair_pin(repair) != saved_repair:
@@ -1073,7 +1083,7 @@ class SubagentRunner:
                         draft_repair=repair,
                         focus_draft_repair=bool(repair and receipts.opened.get("focus_failed_draft")),
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
-                    ), receipts.closed["output_pin"], policy)
+                    ), receipts.closed["output_pin"], receipts.opened)
             if repair_input is not None and not receipts.effects:
                 await asyncio.to_thread(require_repair_checkpoint, self._recorded_worker, repair_input)
             if not exists:
@@ -1148,7 +1158,7 @@ class SubagentRunner:
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
-            return result, output, receipts.opened.get("tool_limit_synthesis")
+            return result, output, receipts.opened
 
     async def _ensure_session(self, child_session_id: str) -> None:
         """Best-effort ``LLMCore.create_session`` for the child (isolation).

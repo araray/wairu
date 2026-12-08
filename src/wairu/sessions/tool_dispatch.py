@@ -4226,7 +4226,15 @@ class ToolDispatcher:
             request_id = None
             rejected_round = bool(cached and cached.get("tool_round_rejected"))
             reply = saved or (self._stream_completion if not cached else None)
-            finish_reason = cached.get("stream_finish_reason") if cached else getattr(reply, "stream_finish_reason", None)
+            stream_finish = cached.get("stream_finish_reason") if cached else getattr(reply, "stream_finish_reason", None)
+            buffered_finish = None
+            if cached is not None:
+                buffered_finish = cached.get("buffered_finish_reason")
+            elif (worker_turn and receipts.opened.get("record_buffered_finish_reason") and reply
+                  and not stream_finish and not reply.assistant.tool_calls):
+                reason = getattr(reply.usage, "finish_reason", None)
+                buffered_finish = reason if reason in ("stop", "length") else None
+            finish_reason = stream_finish or buffered_finish
             tool_rejection = cached.get("tool_rejection") if cached else None
             # [wairu.protocol] tools_disabled_stream_rejection: consume a
             # verified llmcore rejection receipt on a tools-disabled round
@@ -4371,7 +4379,8 @@ class ToolDispatcher:
                         )
                     if self._recorder:
                         self._recorder.round_rejected(issue=(tool_rejection or {}).get("issue"))
-            candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": finish_reason,
+            candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": stream_finish,
+                         "buffered_finish_reason": buffered_finish,
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
             empty_limit = (check_finish_step or limit_reached) if repair_empty else None
             redraft = final_redraft_prompt(
@@ -4430,8 +4439,10 @@ class ToolDispatcher:
                                 estimate_route_cost(self._llmcore, route, prompt, output)
                                 if route and prompt is not None and output is not None else None
                             )
-                    if finish := getattr(reply, "stream_finish_reason", None):
-                        binding["stream_finish_reason"] = finish
+                    if stream_finish is not None:
+                        binding["stream_finish_reason"] = stream_finish
+                    if buffered_finish is not None:
+                        binding["buffered_finish_reason"] = buffered_finish
                     if reply.assistant.metadata.get(_TRUNCATED_NATIVE_TOOL_STREAM) is True:
                         binding["truncated_tool_stream"] = True
                 elif receipts.stream_category == "coding" and self._pending_recorded_usage is not None:

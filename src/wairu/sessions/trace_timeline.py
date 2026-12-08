@@ -324,7 +324,7 @@ def project_coding_timeline(rows, needed=()):
                 entry["before_completion"] = True
         if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
             model_starts.pop(step, None)
-            if body.get("stream_finish_reason") == "length":
+            if (body.get("stream_finish_reason") or body.get("buffered_finish_reason")) == "length":
                 entry["outcome"] = "output limit reached"
             calls = body.get("calls")
             if isinstance(calls, list):

@@ -416,6 +416,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 or self.worker.required_edit_focus_read_rounds is None
             ):
                 raise ValueError("Focused draft repair requires a checked Lite writer with an admitted edit focus")
+            if "record_buffered_finish_reason" in body and (
+                body["record_buffered_finish_reason"] is not True or self.worker.engine is not None
+            ):
+                raise ValueError("Buffered finish evidence requires a Lite worker")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -615,6 +619,7 @@ class RecordedWorkerTurn(CodingReceipts):
             host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
             **({
                 "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY,
+                "record_buffered_finish_reason": True,
                 "tool_limit_synthesis": (
                     CONTINUABLE_WORKER_SYNTHESIS_POLICY if can_continue else WORKER_TOOL_LIMIT_SYNTHESIS_POLICY
                 ),
