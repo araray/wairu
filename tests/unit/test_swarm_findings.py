@@ -40,6 +40,20 @@ def test_finding_prompt_announces_required_citation_and_character_limit():
     prompt = finding_prompt(_POLICY, _RANGES)
     assert "Every finding must include a citation and a short claim" in prompt
     assert f"each claim and quote to {MAX_QUOTE} characters on one line" in prompt
+    assert 'Use only "id", "claim", "citation"' in prompt
+    assert '- limit: What is the limit? Allowed citation ranges are 2. Include "value".' in prompt
+    assert '"requires_literal"' not in prompt and '"question"' not in prompt
+
+
+def test_repairs_project_checked_answers_and_remove_rejected_model_text():
+    accepted = {"id": "limit", "claim": "The limit is 100.", "value": "100",
+                "citation": {"range": 2, "line": 40, "quote": "limit = 100"}}
+    ledger = {"read_receipts": ["private receipt"], "line_byte_offset": 0, "quote_sha256": "private digest"}
+    rejected = {"id": "other", "issue": "literal_not_verified", "claim": _INJECTED}
+    prompt = finding_prompt(_POLICY, _RANGES, _review([{**accepted, **ledger}, rejected]))
+
+    assert _saved_checks(prompt) == [accepted, {"id": "other", "issue": "literal_not_verified"}]
+    assert "private receipt" not in prompt and "private digest" not in prompt and _INJECTED not in prompt
 
 
 def test_finding_row_can_be_rebuilt_from_overlapping_confirmed_fragments():

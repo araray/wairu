@@ -64,25 +64,36 @@ def finding_prompt(policy, ranges, review=None):
     scope = [{"range": index, "path": row["path"], "revision": row["revision"], "lines": [row["start"], row["end"]],
               **({"side": row["committed_source"]["side"]} if "committed_source" in row else {})}
              for index, row in enumerate(ranges, 1)]
-    checks = [{key: value for key, value in check.items() if key != "literal"} |
-              {"requires_literal": "literal" in check} for check in policy["checks"]]
     lines = [
         "Required findings for this assignment.",
         "Finish with one JSON object (a final JSON code block also works), then " + GOAL_COMPLETE + " on its own line.",
         'Use {"findings":[{"id":"...", "claim":"...", "citation":{"range":1, "line":42, "quote":"exact source text"}}]}.',
-        'For a required literal add "value":"the exact source value" to that finding and include it in the quote.',
+        'Use only "id", "claim", "citation" and, when the check requests an exact value, "value" in each finding.',
+        'Copy each requested "value" exactly from within its citation quote.',
         "The line number is absolute. Copy the quote from the numbered reader without its line-number prefix.",
         'For a repeated quote, add "byte_offset" to its citation with the zero-based UTF-8 byte offset on the line.',
         f"Every finding must include a citation and a short claim. Limit each claim and quote to {MAX_QUOTE} characters on one line.",
         "Wairu verifies the source citation and any required literal. The claim is advisory.",
         "Include every finding ID once. Required reads still have to be confirmed.",
         "Required source ranges: " + _dump(scope),
-        "Findings: " + _dump(checks),
+        "Checks to answer:",
     ]
+    for check in policy["checks"]:
+        ranges_text = ", ".join(map(str, check["ranges"]))
+        statement = f'- {check["id"]}: {check["question"]} Allowed citation ranges are {ranges_text}.'
+        if "literal" in check:
+            statement += ' Include "value".'
+        lines.append(statement)
     if review is not None:
+        # Successful findings are valid answer examples. Keep ledger fields and
+        # failed model text outside the answer-shaped projection.
+        saved = []
+        for row in review["findings"]:
+            fields = ("id", "issue", "correction") if "issue" in row else _FINDING_KEYS
+            saved.append({key: row[key] for key in fields if key in row})
         lines.extend((
             "The preceding report did not satisfy the checks. Correct the failed findings and keep the accepted ones.",
-            "Saved checks: " + _dump(review["findings"]),
+            "Saved checks: " + _dump(saved),
         ))
         if any(isinstance(row, dict) and "correction" in row for row in review["findings"]):
             lines.append("Each correction names a rejected field and its problem. allowed_ranges lists the range"
