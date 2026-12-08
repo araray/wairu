@@ -1122,7 +1122,8 @@ class SubagentRunner:
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
-                    native_argument_repair_scope=(protocol or {}).get("native_argument_repair_scope", "selected"))
+                    native_argument_repair_scope=(protocol or {}).get("native_argument_repair_scope", "selected"),
+                    retry_buffered_once=(protocol or {}).get("worker_retry_buffered_once", False))
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:

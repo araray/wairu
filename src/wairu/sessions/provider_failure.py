@@ -147,6 +147,16 @@ def valid_provider_failure(record):
         return False
     if "retry_after_ms" not in record:
         return True
+
+
+def buffered_retry_failure(record):
+    """Metadata eligible for a configured resend of an unconfirmed buffered request."""
+    return (
+        valid_provider_failure(record) and "status_code" not in record
+        and (record["kind"] == "transport_connection" or (
+            record["kind"] == "transport_timeout" and record.get("timeout_scope") in ("connect", "read", "write", "pool")
+        ))
+    )
     interval = record["retry_after_ms"]
     return (type(interval) is int and 0 <= interval <= _MAX_RETRY_AFTER_SECONDS * 1_000
             and _supports_retry_interval(record["kind"], record.get("status_code")))

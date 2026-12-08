@@ -36,6 +36,7 @@ from wairu.sessions.journal import (
     journal_elapsed_us,
 )
 from wairu.sessions.process_usage import format_resource_usage, recorded_shell_usage
+from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.recorded_provider import (
     provider_diagnostic_lines,
     provider_outcomes_for_turn_in,
@@ -104,6 +105,7 @@ _CODING_LABELS = {
     "attempt.capacity_retry": "Recovered request that never left the quota queue",
     "attempt.undispatched_retry": "Retry cleared by absence of spending admission",
     "attempt.idle_retry": "Confirmed stream idle · provider retry authorized",
+    "attempt.buffered_retry": "Unconfirmed buffered reply · provider retry authorized",
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
     "check.reminder": "Required shell check requested",
@@ -429,12 +431,14 @@ def project_coding_timeline(rows, needed=()):
                 if type(length) is int and length in (2, 3):
                     entry.update(stall_reason=body["reason"], cycle_length=length)
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
-                    "attempt.throttled_retry", "attempt.idle_retry"):
+                    "attempt.throttled_retry", "attempt.idle_retry", "attempt.buffered_retry"):
             source = body.get("attempt_sequence")
             if _same_model_start(entries, source, step):
                 entry["original_attempt_sequence"] = source
                 if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
                     entry["retry_at_ms"] = body["retry_at_ms"]
+                if kind == "attempt.buffered_retry" and buffered_retry_failure(body.get("failure")):
+                    entry["provider_failure"] = body["failure"]
                 if kind == "attempt.owner_retry" and type(generation := body.get("retry_generation")) is int and generation > 1:
                     entry["retry_generation"] = generation
         if kind in ("attempt.started", "attempt.owner_retry", "attempt.retry_transport", "attempt.capacity_retry"):
@@ -468,7 +472,7 @@ def project_coding_timeline(rows, needed=()):
             if type(retry_sequence) is int:
                 retry = entries.get(retry_sequence, {})
                 if (retry.get("kind") in ("attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
-                                           "attempt.throttled_retry", "attempt.idle_retry")
+                                           "attempt.throttled_retry", "attempt.idle_retry", "attempt.buffered_retry")
                     and retry.get("step") == step and "original_attempt_sequence" in retry):
                     entry["retry_sequence"] = retry_sequence
                     entry["prior_start_sequence"] = retry["original_attempt_sequence"]

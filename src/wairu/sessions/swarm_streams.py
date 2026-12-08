@@ -23,6 +23,7 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
+from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
@@ -399,6 +400,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 validate_batch_event(self, kind, body)
             elif "darwin_blocked_by" in body:
                 raise ValueError("Darwin skips require a recorded native batch")
+        if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
+            raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
             if (
                 body.get("version") != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
@@ -440,6 +443,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 or self.worker.peer_effects
             ):
                 raise ValueError("Invalid selected native argument repair policy for this worker")
+            if "worker_retry_buffered_once" in body and (
+                body["worker_retry_buffered_once"] is not True or not self.supports_buffered_retry()
+            ):
+                raise ValueError("A buffered retry requires an unbudgeted direct vLLM worker")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -646,7 +653,7 @@ class RecordedWorkerTurn(CodingReceipts):
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, native_argument_repair_hint=True,
-                   native_argument_repair_scope="selected") -> None:
+                   native_argument_repair_scope="selected", retry_buffered_once=False) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
@@ -654,6 +661,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.native_argument_repair_hint must be a boolean")
         if native_argument_repair_scope not in ("selected", "full"):
             raise ValueError("wairu.protocol.native_argument_repair_scope must be selected or full")
+        if type(retry_buffered_once) is not bool:
+            raise ValueError("wairu.protocol.worker_retry_buffered_once must be a boolean")
         context = {}
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
@@ -698,6 +707,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 native_argument_repair_scope == "selected" and native_argument_repair_hint
                 and self.worker.engine is None and self.worker.checkout is not None and not self.worker.peer_effects
             ) else {}),
+            **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
             **({"focus_failed_draft": True} if (
@@ -1067,6 +1077,34 @@ class RecordedWorkerTurn(CodingReceipts):
             kind, str(self.tail), step=attempt["step"], attempt_sequence=attempt["sequence"],
             observed_sequence=self.tail, before_insert=fence,
             **({"retry_generation": self.worker.generation} if kind == "attempt.owner_retry" else {}),
+        )
+
+    def supports_buffered_retry(self) -> bool:
+        worker = self.worker
+        return (
+            worker.engine is None and not (worker.guarded or worker.native_stream)
+            and isinstance(worker.route, MemberRoute) and worker.route.provider == "vllm"
+        )
+
+    def buffered_retry_scope(self, failure) -> bool:
+        """Check the opening policy and the replayable, unsettled request."""
+        attempt = self.provider_attempt or {}
+        completion = attempt.get("completion")
+        return (
+            self.opened.get("worker_retry_buffered_once") is True and self.provider_retry_eligible
+            and completion is not None and not (completion.get("stream") or completion.get("spend"))
+            and attempt.get("owner_retry_sequence") is None and buffered_retry_failure(failure)
+            and not any(retry.get("source") == "buffered_transport" for retry in self.provider_retries.values())
+        )
+
+    async def authorize_buffered_retry(self, observed_sequence: int, failure: dict) -> None:
+        if observed_sequence != self.tail or not self.buffered_retry_scope(failure):
+            raise JournalConflict("The buffered request changed before its retry")
+        attempt = self.provider_attempt
+        await self.add(
+            "attempt.buffered_retry", str(observed_sequence), step=attempt["step"],
+            attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
+            observed_sequence=observed_sequence, failure=failure,
         )
 
     async def retry_unanswered(self) -> None:

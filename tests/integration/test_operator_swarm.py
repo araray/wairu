@@ -713,8 +713,10 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
-@pytest.mark.parametrize("failure", ["timeout", "disconnect"])
-def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retry(tmp_path, failure):
+@pytest.mark.parametrize(("failure", "automatic"), [
+    ("timeout", False), ("disconnect", False), ("timeout", True), ("disconnect", True), ("twice", True), ("restart", True),
+])
+def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retry(tmp_path, failure, automatic):
     from benchmarks import replacement
 
     workspace = tmp_path / "work"
@@ -730,10 +732,10 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
             call, feedback = replacement.native_feedback(body["messages"], "read")
             assert call == ("call", "read_file_lines")
             assert json.loads(feedback[1])["lines"] == ["1|Archived evidence."]
-            if not self.held.is_set():
+            if not self.held.is_set() or failure == "twice":
                 def hold():
                     self.held.set()
-                    if failure == "disconnect":
+                    if failure != "timeout":
                         return None  # Close before sending response headers.
                     self.release.wait(30)
                     return "Reply arrived after timeout. GOAL_COMPLETE"
@@ -745,7 +747,9 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
         profile = Path(flags[1])
         profile.write_text(profile.read_text().replace(
             '[providers.deepseek]\n', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\ntimeout=2\n',
-        ).replace('thinking="disabled"\n', ''))
+        ).replace('thinking="disabled"\n', '').replace(
+            "[wairu.protocol]\n", f"[wairu.protocol]\nworker_retry_buffered_once={str(automatic).lower()}\n",
+        ))
         cli = Path(sys.executable).with_name("wairu")
 
         def run(*args, status=0):
@@ -754,8 +758,52 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
             return json.loads(output)
 
         try:
-            report = run("run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}")
+            launch = ["run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}"]
+            if failure == "restart":
+                host = tmp_path / "cut-after-buffered-retry"
+                host.write_text(f"#!{sys.executable}\n" + """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == "attempt.buffered_retry":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+RecordedWorkerTurn.add = cut
+main()
+""")
+                host.chmod(0o700)
+                code, expired, output, error = replacement.invoke(host, [*flags[:2], "swarm", *launch], env, workspace, 45)
+                assert code == -9 and not expired and len(script.requests) == 2, (output, error)
+                [record] = run("list")
+                recovery = run("recovery", record["id"])
+                assert recovery["choices"][0]["retry_unknown"] is False
+                profile.write_text(profile.read_text().replace("worker_retry_buffered_once=true", "worker_retry_buffered_once=false"))
+                report = run("resume", record["id"], "--generation", "1", "--member", "1")
+            else:
+                report = run(*launch)
             [member] = report["members"]
+            if automatic:
+                assert script.held.is_set() and len(script.requests) == 3
+                assert script.requests[1] == script.requests[2]
+                timeline = run("timeline", report["batch_id"])
+                [retry] = [row for row in timeline["worker_events"] if row["kind"] == "attempt.buffered_retry"]
+                [resent] = [row for row in timeline["worker_events"] if row.get("retry_sequence") == retry["sequence"]]
+                assert resent["step"] == retry["step"] == 1
+                assert resent["prior_start_sequence"] == retry["original_attempt_sequence"]
+                expected = ({"kind": "transport_timeout", "timeout_scope": "read"} if failure == "timeout"
+                            else {"kind": "transport_connection"})
+                assert retry["provider_failure"] == expected
+                if failure == "twice":
+                    assert member["state"] == "failed" and member["result"]["recovery_state"] == "provider_outcome_unknown"
+                else:
+                    assert member["state"] == "completed"
+                    assert member["result"]["summary"] == "Recovered the archived evidence."
+                return
             assert member["state"] == "failed" and member["result"]["recovery_state"] == "provider_outcome_unknown"
             assert script.held.is_set() and len(script.requests) == 2
             batch = report["batch_id"]

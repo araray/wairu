@@ -274,6 +274,7 @@ tool_loop = "coding"
 # unbudgeted recorded Lite turn. Guarded runs use the selected budget's limit.
 # max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
+# worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries
 # native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction

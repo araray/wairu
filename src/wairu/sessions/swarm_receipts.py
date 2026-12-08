@@ -571,7 +571,8 @@ def _saved_worker_boundary(db, worker):
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
         ):
             return SAVED_CAPACITY_REQUEST
-        if worker.engine and (turn.pending_provider_retry or {}).get("retry_generation"):
+        retry = turn.pending_provider_retry or {}
+        if retry.get("source") == "buffered_transport" or (worker.engine and retry.get("retry_generation")):
             return SAVED_PROVIDER_RETRY
         if worker.checkout:
             if last["kind"] == "turn.opened" and turn.tail == 1:

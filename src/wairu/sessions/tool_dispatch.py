@@ -3851,6 +3851,8 @@ class ToolDispatcher:
                 runtime["host_tool_validation"] = host_validation_policy
             if worker_turn and worker_turn.opened.get("native_argument_repair_scope"):
                 runtime["native_argument_repair_scope"] = worker_turn.opened["native_argument_repair_scope"]
+            if worker_turn and worker_turn.opened.get("worker_retry_buffered_once"):
+                runtime["worker_retry_buffered_once"] = True
             if repair_tools:
                 runtime["tool_proposal_repair"] = 3 if schema_fields else 2 if schema_limits else 1
             if output_redraft:
@@ -5499,7 +5501,9 @@ class ToolDispatcher:
                                 **dispatch_options,
                                 **({"completion_key": completion["key"]} if completion else {}),
                                 **({"recorded_transport": transport} if transport is not None else {}),
-                                **({"single_attempt": True} if owner_retry or streaming or throttle else {}),
+                                **({"single_attempt": True} if (
+                                    owner_retry or streaming or throttle or receipts.opened.get("worker_retry_buffered_once")
+                                ) else {}),
                             )
                     if (
                         (worker_turn and not streaming)
@@ -5606,14 +5610,25 @@ class ToolDispatcher:
                         # re-validates the shared scope at admission.
                         await receipts.authorize_idle_provider_retry(cursor)
                         continue
-                if (worker_turn and completion and not (completion.get("stream") or completion.get("tool_stream"))
-                        and receipts.recoverable_provider_attempt
-                        and (provider_failure_metadata(exc) or {}).get("kind") in {
-                            "transport_timeout", "transport_connection",
-                        }):
-                    raise UnsettledTurn(
-                        "provider_outcome_unknown", "The buffered provider connection ended without a verified reply",
-                    ) from exc
+                if worker_turn and completion and not completion.get("stream") and receipts.recoverable_provider_attempt:
+                    failure = provider_failure_metadata(exc) or {}
+                    if failure.get("kind") in {"transport_timeout", "transport_connection"}:
+                        if receipts.buffered_retry_scope(failure):
+                            cursor = receipts.tail
+                            try:
+                                recovered = await self._lookup_saved_completion(receipts)
+                            except Exception:
+                                # Unknown storage leaves the original request unconfirmed.
+                                pass
+                            else:
+                                if recovered is not None:
+                                    self._stream_completion = recovered[1]
+                                    return self._activate_saved_reply(recovered)
+                                await receipts.authorize_buffered_retry(cursor, failure)
+                                continue
+                        raise UnsettledTurn(
+                            "provider_outcome_unknown", "The buffered provider connection ended without a verified reply",
+                        ) from exc
                 raise
 
     async def _review_notice_input(self, receipts, step, jobs, options, *, result_reader=False):
