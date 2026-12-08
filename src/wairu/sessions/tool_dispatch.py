@@ -3705,7 +3705,7 @@ class ToolDispatcher:
             if selection.get("consult") and self._participant_check is not None:
                 from wairu.sessions.participant_consult import ParticipantConsult
 
-                tool_entries.append((ParticipantConsult(selection["consult"]).definition(), None))
+                tool_entries.extend((definition, None) for definition in ParticipantConsult(selection["consult"]).definitions())
             plan_tool = None
         focus_reads = worker_turn.focused_edit_read_rounds if worker_turn else None
         if focus_reads is not None:

@@ -5,7 +5,7 @@ import json
 from functools import partial
 from uuid import uuid4
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, contract_digest
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, contract_digest
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -43,7 +43,7 @@ def discussion_request_id(discussion, round_number, member):
                             "membership": member["membership_id"]})[:32]
 
 
-def open_discussion(host, aliases, rounds, question, limits, *, delivery_turn=None, source_evidence=None):
+def open_discussion(host, aliases, rounds, question, limits, *, delivery_turn=None, source_evidence=None, assistant_call=None):
     if not 2 <= len(aliases) <= limits["max_members"] or len(set(aliases)) != len(aliases):
         raise ValueError(f"Choose 2 to {limits['max_members']} distinct invited participants.")
     if not 1 <= rounds <= limits["discussion_max_rounds"]:
@@ -53,9 +53,24 @@ def open_discussion(host, aliases, rounds, question, limits, *, delivery_turn=No
     question = question.strip()
     with host.journal.transaction(write=True) as db:
         state, now = host._read(db), host.clock()
+        identifier, admitted_roster = None, None
+        if assistant_call is not None:
+            from wairu.sessions.participant_consult import require_assistant_discussion
+
+            if delivery_turn or source_evidence:
+                raise ValueError("Assistant discussions use their recorded question and return advice through the tool.")
+            identifier, admitted_roster = require_assistant_discussion(db, host, question, rounds, aliases, assistant_call)
+            if saved := state.discussions.get(identifier):
+                if (saved.get("assistant_call") != assistant_call or saved["question"] != question
+                        or saved["rounds"] != rounds or saved["roster"] != admitted_roster):
+                    raise ValueError("The recorded assistant discussion identity differs.")
+                return saved
         members = [state.active(alias, now) for alias in aliases]
         if any(member is None or member["audience"] != "conversation" for member in members):
             raise ValueError("Choose active conversation invitations that can share their advice.")
+        roster = [{key: member[key] for key in ("alias", "membership_id")} for member in members]
+        if admitted_roster is not None and admitted_roster != roster:
+            raise ValueError("An admitted participant invitation has changed.")
         for member in members:
             validate_participant_question(member, question)
             if state.calls[member["membership_id"]] + rounds > member["limits"]["calls"]:
@@ -65,18 +80,28 @@ def open_discussion(host, aliases, rounds, question, limits, *, delivery_turn=No
 
             require_live_target(db, host.workspace, host.conversation, delivery_turn)
         discussion = {
-            "id": uuid4().hex, "question": question, "rounds": rounds,
-            "roster": [{key: member[key] for key in ("alias", "membership_id")} for member in members],
+            "id": identifier or uuid4().hex, "question": question, "rounds": rounds, "roster": roster,
             "max_parallel": min(limits.get("discussion_max_parallel", 1), len(members)),
             "deadline": min(now + limits["discussion_timeout_seconds"], *(member["expires_at"] for member in members)),
             "context_bytes": min(limits["guidance_max_bytes"], MAX_GUIDANCE_BYTES),
             **({"delivery_turn": delivery_turn} if delivery_turn is not None else {}),
             **({"source_evidence": source_evidence} if source_evidence else {}),
+            **({"assistant_call": assistant_call} if assistant_call is not None else {}),
         }
         if source_evidence and _peer_context_bytes(discussion) < 2:
             raise ValueError("The selected source passages exceed this discussion's context byte allowance.")
         host._append(db, state, discussion["id"], "participant.discussion_opened", discussion)
         return discussion
+
+
+def require_discussion_parent(db, host, discussion):
+    if origin := discussion.get("assistant_call"):
+        from wairu.sessions.participant_consult import require_assistant_discussion
+
+        identifier, roster = require_assistant_discussion(db, host, discussion["question"], discussion["rounds"],
+                                                          [row["alias"] for row in discussion["roster"]], origin)
+        if identifier != discussion["id"] or roster != discussion["roster"]:
+            raise ValueError("The recorded assistant discussion identity differs.")
 
 
 def _round_results(state, discussion, number):
@@ -143,6 +168,24 @@ def _bounded_reply(reply, limit):
     return {**item, "text": raw[:low], "truncated": reply["truncated"] or low < len(raw)}
 
 
+def _reply_excerpts(replies, byte_limit):
+    if not replies:
+        return []
+    limit = (byte_limit - 2) // len(replies) - 2
+    return [item for reply in replies if (item := _bounded_reply(reply, limit)) is not None]
+
+
+def assistant_discussion_result(opening, report):
+    returned = [reply for reply in report["replies"] if reply["status"] == "returned"]
+    latest = max((reply["discussion_round"] for reply in returned), default=None)
+    result = {"discussion_id": opening["id"], "status": report["status"], "expected": report["expected"],
+              "settled": len(report["replies"]), "returned": len(returned), "reply_round": latest, "replies": []}
+    overhead = len(json.dumps(result, ensure_ascii=False).encode()) - 2
+    result["replies"] = _reply_excerpts([reply for reply in returned if reply["discussion_round"] == latest],
+                                       opening["context_bytes"] - overhead)
+    return result
+
+
 def _peer_context_bytes(discussion):
     max_bytes = discussion["context_bytes"]
     if evidence := discussion.get("source_evidence"):
@@ -165,8 +208,7 @@ def bind_discussion_call(state, member, question, discussion_id, number, now, de
     returned = [reply for reply in previous if reply["status"] == "returned" and reply["audience"] == "conversation"]
     if number > 1 and not returned:
         raise ValueError("The preceding discussion round ended without usable advice.")
-    limit = ((_peer_context_bytes(discussion) - 2) // len(returned) - 2) if returned else 0
-    context = [item for reply in returned if (item := _bounded_reply(reply, limit)) is not None]
+    context = _reply_excerpts(returned, _peer_context_bytes(discussion))
     evidence = discussion.get("source_evidence")
     return {
         "request_id": discussion_request_id(discussion, number, member),
@@ -217,9 +259,23 @@ def discussion_lease(host, identifier):
 
 def inspect_discussion(host, state, discussion):
     report = discussion_status(state, discussion, host.clock())
-    if report["status"] in {"ready", "unsettled"} and discussion_lease(host, discussion["id"]).claimed():
-        report["status"] = "running"
+    if report["status"] in {"ready", "unsettled"}:
+        if discussion_lease(host, discussion["id"]).claimed():
+            report["status"] = "running"
+        elif not _discussion_parent_active(host, discussion):
+            report["status"] = "parent_closed"
     return report
+
+
+def _discussion_parent_active(host, discussion):
+    if "assistant_call" in discussion:
+        try:
+            with host.journal.transaction() as db:
+                db.execute("BEGIN")
+                require_discussion_parent(db, host, discussion)
+        except (ValueError, JournalConflict):
+            return False
+    return True
 
 
 async def _ask_round(host, client, discussion, number, members, check_persona):
@@ -246,6 +302,8 @@ async def run_discussion(host, client, discussion, check_persona):
                 status = discussion_status(state, discussion, host.clock())
                 if status["status"] not in {"ready", "unsettled"} or status["round"] < number:
                     return status
+                if not await asyncio.to_thread(_discussion_parent_active, host, discussion):
+                    return {**status, "status": "parent_closed"}
                 if status["round"] > number:
                     continue
                 members = [state.members[slot["alias"]] for slot in status["open_slots"] if slot["status"] == "unstarted"]

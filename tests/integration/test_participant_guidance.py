@@ -524,14 +524,16 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
         assert not model.failures and len(model.requests) == 3
 
 
-@pytest.mark.parametrize("saved_reply", [True, False], ids=["saved-reply", "unconfirmed-request"])
-def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply):
+@pytest.mark.parametrize("saved_reply,panel", [(True, False), (False, False), (True, True), (False, True)],
+                         ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel"])
+def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel):
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
 
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.coordination_roles import persona_catalog
+    from wairu.sessions.participant_discussion import inspect_discussion
     from wairu.sessions.participants import ADVICE
 
     monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
@@ -543,6 +545,9 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     advice = "Read one recorded exchange with the previous reader."
     parent_task = "Design a smoke check for the old reader."
     entered, release = threading.Event(), threading.Event()
+    aliases = ["reader", "verifier"] if panel else ["reader"]
+    tool = "discuss_participants" if panel else "ask_participant"
+    arguments = {"aliases": aliases, "question": question, "rounds": 2} if panel else {"alias": "reader", "question": question}
 
     class Model:
         def __init__(self):
@@ -552,6 +557,15 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
 
         def answer(self, body):
             messages = body["messages"]
+            last = messages[-1]["content"]
+            if panel and isinstance(last, str) and last.startswith("{") and (topic := json.loads(last)).get("owner_question") == question:
+                assert parent_task not in json.dumps(messages) and not body.get("tools")
+                if topic["round"] == 1 and topic["speaker"] == "reader" and not saved_reply:
+                    entered.set()
+                    assert release.wait(timeout=15)
+                if topic["round"] == 2:
+                    assert [reply["alias"] for reply in topic["previous_round"]] == aliases
+                return f"{topic['speaker']} round {topic['round']}: {advice}"
             if messages[-1]["content"] == question:
                 assert parent_task not in json.dumps(messages) and not body.get("tools")
                 if not saved_reply:
@@ -560,19 +574,24 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                 return advice
             names = {tool["function"]["name"] for tool in body.get("tools", ())}
             if "Ordinary next prompt." in messages[-1]["content"]:
-                assert "ask_participant" not in names
+                assert not {"ask_participant", "discuss_participants"} & names
                 return "Ordinary prompt answered."
-            assert "ask_participant" in names
+            assert tool in names
             if denied := fixture.native_feedback(messages, "second"):
                 assert "consultation allowance" in denied[-1][1]
                 return "Review complete with one compatibility check."
             if result := fixture.native_feedback(messages, "first"):
-                if saved_reply:
+                if panel:
+                    status = "complete" if saved_reply else "unsettled"
+                    assert f'"status": "{status}"' in result[-1][1]
+                    assert f"verifier round {2 if saved_reply else 1}" in result[-1][1]
+                    assert ("reader round" in result[-1][1]) == saved_reply
+                elif saved_reply:
                     assert advice in result[-1][1] and '"actor": "persona"' in result[-1][1]
                 else:
                     assert "has no confirmed reply" in result[-1][1] and advice not in result[-1][1]
-                return [("second", "ask_participant", {"alias": "reader", "question": question})]
-            return [("first", "ask_participant", {"alias": "reader", "question": question})]
+                return [("second", tool, arguments)]
+            return [("first", tool, arguments)]
 
     model = Model()
     with fixture.serve(model) as endpoint:
@@ -585,9 +604,10 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
             raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Advise on older exchange formats.")],
         ))
         catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(roles)}))
-        persona = catalog.publish_persona(PersonaDraft.model_validate({
-            "display_name": "Reader", "modes": [{"purpose": "conversation", "role_id": "reviews/reader", "output": ADVICE}],
-        }), operation_id="reader")
+        personas = {alias: catalog.publish_persona(PersonaDraft.model_validate({
+            "display_name": alias.capitalize(),
+            "modes": [{"purpose": "conversation", "role_id": "reviews/reader", "output": ADVICE}],
+        }), operation_id=alias) for alias in aliases}
         config = Path(flags[1])
         cards = tmp_path / "cards" / "deepseek"
         cards.mkdir(parents=True)
@@ -598,7 +618,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
         }))
         config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
                           f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
-                          "\n[wairu.coordination.participants]\nguidance_max_consults=1\n")
+                          "\n[wairu.coordination.participants]\nguidance_max_consults=1\ndiscussion_max_parallel=1\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         host = ConversationParticipants(journal, str(workspace), "owner")
         budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
@@ -611,22 +631,24 @@ from wairu.sessions.journal import JournalWriter
 
 record = JournalWriter.record
 async def cut(self, command, kind, body, **kwargs):
-    if kind == 'tool.result' and body['result'].get('tool_name') == 'ask_participant':
+    if kind == 'tool.result' and body['result'].get('tool_name') in {'ask_participant', 'discuss_participants'}:
         os.kill(os.getpid(), signal.SIGKILL)
     return await record(self, command, kind, body, **kwargs)
 JournalWriter.record = cut
 main()
 """
         env |= {"TERM": "xterm-256color"}
-        invite = f"/participants invite reader persona:{persona.persona_id} --route deepseek:{fixture.MODEL} --budget {budget}\r"
         cli = [str(Path(sys.executable).with_name("wairu")), *flags]
         original = [sys.executable, "-B", "-c", cut, *flags] if saved_reply else cli
         try:
             with Peer(original, env, workspace, 45, tmp_path / "cut.log") as peer:
                 peer.terminal(b"Enter sends")
-                peer.send(invite.encode())
-                peer.terminal(b"Invited @reader")
-                peer.send(f"/participants use --consult @reader --live {parent_task}\r".encode())
+                for alias, persona in personas.items():
+                    invite = f"/participants invite {alias} persona:{persona.persona_id} --route deepseek:{fixture.MODEL} --budget {budget}\r"
+                    peer.send(invite.encode())
+                    peer.terminal(f"Invited @{alias}".encode())
+                grants = " ".join(f"--consult @{alias}" for alias in aliases)
+                peer.send(f"/participants use {grants} --live {parent_task}\r".encode())
                 if saved_reply:
                     assert peer.process.wait(timeout=30) == -signal.SIGKILL
                 else:
@@ -641,12 +663,18 @@ main()
         [effect] = turn.effects.values()
         key = effect["proof"]["participant_consult"]["request_id"]
         state = host.snapshot()
-        assert state.requests[key]["actor"] == "assistant"
-        if saved_reply:
-            assert state.outcomes[key]["text"] == advice
+        if panel:
+            assert state.discussions[key]["assistant_call"]["turn"] == turn.id
+            assert len(state.outcomes) == (4 if saved_reply else 0)
+            assert len(state.requests) == (4 if saved_reply else 1)
         else:
-            assert key not in state.outcomes
-        assert len(model.requests) == 2 and not turn.results
+            assert state.requests[key]["actor"] == "assistant"
+            if saved_reply:
+                assert state.outcomes[key]["text"] == advice
+            else:
+                assert key not in state.outcomes
+        assert all(request["actor"] == "assistant" for request in state.requests.values())
+        assert len(model.requests) == (5 if panel and saved_reply else 2) and not turn.results
 
         with Peer(cli, env, workspace, 45, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
@@ -659,9 +687,14 @@ main()
 
         turn.load()
         assert turn.closed and len(turn.effects) == 1 and len(turn.results) == 2
-        [attempt] = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
-        assert len(host.snapshot().requests) == 1 and attempt["state"] == ("settled" if saved_reply else "started")
-        assert not model.failures and len(model.requests) == 5
+        attempts = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
+        expected = (["settled"] * 4 if saved_reply else ["started", "settled"]) if panel else ["settled" if saved_reply else "started"]
+        state = host.snapshot()
+        assert len(state.requests) == len(expected) and [attempt["state"] for attempt in attempts] == expected
+        if panel:
+            status = inspect_discussion(host, state, state.discussions[key])
+            assert status["status"] == ("complete" if saved_reply else "parent_closed")
+        assert not model.failures and len(model.requests) == 4 + len(expected)
 
 
 @pytest.mark.parametrize("restart, with_sources", [(False, False), (True, False), (True, True)])

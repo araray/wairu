@@ -194,7 +194,7 @@ async def participant_main_turn(session, arguments):
     if invitees:
         from wairu.sessions.participant_consult import prepare_consult_scope
 
-        guidance["consult"] = await asyncio.to_thread(prepare_consult_scope, conversation, invitees, limits["guidance_max_consults"])
+        guidance["consult"] = await asyncio.to_thread(prepare_consult_scope, conversation, invitees, limits)
     return await session._chat(fields[1], participant_guidance=guidance)
 
 

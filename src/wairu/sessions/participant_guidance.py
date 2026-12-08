@@ -187,7 +187,7 @@ def bind_participant_guidance(db, journal, workspace, conversation, selection):
 
         install_participant_inbox(db)
     if db.execute("""SELECT 1 FROM sqlite_schema WHERE name='protect_participant_guidance'
-                     AND instr(sql,'participant_guidance.consult.members')=0""").fetchone():
+                     AND instr(sql,'participant_consult.discussion.roster')=0""").fetchone():
         db.execute("DROP TRIGGER protect_participant_guidance")
     db.execute("""CREATE TRIGGER IF NOT EXISTS protect_participant_guidance BEFORE INSERT ON events
                   WHEN NEW.kind='effect.started' AND EXISTS (
@@ -199,6 +199,19 @@ def bind_participant_guidance(db, journal, workspace, conversation, selection):
                           AND (SELECT count(*) FROM json_each(NEW.body,'$.proof'))=1
                           AND member.key=json_extract(NEW.body,'$.proof.participant_consult.alias')
                           AND member.value=json_extract(NEW.body,'$.proof.participant_consult.membership_id')
+                          AND (json_type(NEW.body,'$.proof.participant_consult.discussion') IS NULL OR (
+                              json_type(opening.body,'$.participant_guidance.consult.discussion')='object'
+                              AND json_type(NEW.body,'$.proof.participant_consult.discussion.roster')='array'
+                              AND json_array_length(NEW.body,'$.proof.participant_consult.discussion.roster')>=2
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM json_each(NEW.body,'$.proof.participant_consult.discussion.roster') AS slot
+                                  WHERE NOT EXISTS (
+                                      SELECT 1 FROM json_each(opening.body,'$.participant_guidance.consult.members') AS admitted
+                                      WHERE admitted.key=json_extract(slot.value,'$.alias')
+                                      AND admitted.value=json_extract(slot.value,'$.membership_id')
+                                  )
+                              )
+                          ))
                       )
                       AND NOT EXISTS (
                           SELECT 1 FROM events AS decision WHERE decision.stream=NEW.stream

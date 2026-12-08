@@ -188,11 +188,15 @@ class ConversationParticipants:
                     raise ValueError("The assistant consultation has already started.")
                 call.update(request_id=key, actor="assistant", assistant_call=assistant_call)
             if discussion is not None:
-                from wairu.sessions.participant_discussion import bind_discussion_call
+                from wairu.sessions.participant_discussion import bind_discussion_call, require_discussion_parent
 
                 if reply_to is not None or member["audience"] != "conversation":
                     raise ValueError("Discussion slots require conversation-visible advice.")
                 call.update(bind_discussion_call(state, member, question, *discussion, self.clock(), delivery_turn))
+                opening = state.discussions[discussion[0]]
+                require_discussion_parent(db, self, opening)
+                if origin := opening.get("assistant_call"):
+                    call.update(actor="assistant", assistant_call=origin)
                 if call["request_id"] in state.requests:
                     raise ValueError("This discussion slot already has a recorded request.")
             if "memory_space" in member:
@@ -265,18 +269,19 @@ class ConversationParticipants:
         key = call["request_id"]
         if state.requests.get(key) != call or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
-        if origin := call.get("assistant_call"):
+        if (origin := call.get("assistant_call")) and "discussion_id" not in call:
             from wairu.sessions.participant_consult import require_assistant_call
 
             if require_assistant_call(db, self, member, call["question"], origin) != key:
                 raise ValueError("The participant consultation binding changed.")
         if "discussion_id" in call:
-            from wairu.sessions.participant_discussion import bind_discussion_call
+            from wairu.sessions.participant_discussion import bind_discussion_call, require_discussion_parent
 
             fields = bind_discussion_call(state, member, call["question"], call["discussion_id"],
                                           call["discussion_round"], self.clock(), call.get("delivery_turn"))
             if any(call.get(key) != value for key, value in fields.items()):
                 raise ValueError("The participant discussion input changed before admission.")
+            require_discussion_parent(db, self, state.discussions[call["discussion_id"]])
         if turn := call.get("delivery_turn"):
             from wairu.sessions.participant_inbox import require_live_target
 
@@ -370,7 +375,7 @@ class ConversationParticipants:
             )
             brief = await asyncio.to_thread(self._brief, call, member)
             system = member["system"]
-            if assistant_call is not None:
+            if call.get("assistant_call"):
                 system += "\n\nThe main assistant asked this question under the owner's consultation grant. Answer as an adviser."
             if discussion is not None:
                 from wairu.sessions.participant_discussion import (

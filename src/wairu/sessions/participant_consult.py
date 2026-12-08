@@ -12,10 +12,14 @@ from wairu.sessions.tool_outcomes import tool_failure
 from wairu.sessions.turn_cancellation import require_no_cancel
 
 ASK_PARTICIPANT = "ask_participant"
+DISCUSS_PARTICIPANTS = "discuss_participants"
+PARTICIPANT_CONSULT_TOOLS = {ASK_PARTICIPANT, DISCUSS_PARTICIPANTS}
 _ID = re.compile(r"[a-f0-9]{32}")
+_DISCUSSION_LIMITS = {"max_members", "discussion_max_rounds", "discussion_max_parallel", "discussion_timeout_seconds",
+                      "guidance_max_bytes"}
 
 
-def prepare_consult_scope(host, aliases, max_calls):
+def prepare_consult_scope(host, aliases, limits):
     if len(aliases) != len(set(aliases)):
         raise ValueError("Choose distinct invited participants for --consult.")
     state, now = host.snapshot(), host.clock()
@@ -25,11 +29,12 @@ def prepare_consult_scope(host, aliases, max_calls):
         if member is None or member["audience"] != "conversation":
             raise ValueError(f"Choose a current conversation-visible invitation for @{alias}.")
         members[alias] = member["membership_id"]
-    return {"members": members, "max_calls": max_calls}
+    return {"members": members, "max_calls": limits["guidance_max_consults"],
+            **({"discussion": {key: limits[key] for key in sorted(_DISCUSSION_LIMITS)}} if len(members) > 1 else {})}
 
 
 def validate_consult_scope(scope):
-    if (not isinstance(scope, dict) or set(scope) != {"members", "max_calls"}
+    if (not isinstance(scope, dict) or scope.keys() - {"discussion"} != {"members", "max_calls"}
             or type(scope["max_calls"]) is not int or scope["max_calls"] < 1
             or not isinstance(scope["members"], dict) or not scope["members"]):
         raise ValueError("Invalid recorded participant consultation scope.")
@@ -37,23 +42,42 @@ def validate_consult_scope(scope):
         if (not isinstance(alias, str) or participant_alias(alias) != alias
                 or not isinstance(identity, str) or not _ID.fullmatch(identity)):
             raise ValueError("Invalid recorded participant invitation binding.")
+    if "discussion" in scope:
+        limits = scope["discussion"]
+        if (not isinstance(limits, dict) or limits.keys() != _DISCUSSION_LIMITS or len(scope["members"]) < 2
+                or any(type(limit) is not int or limit < 1 for limit in limits.values())):
+            raise ValueError("Invalid recorded participant discussion limits.")
 
 
 class ParticipantConsult:
     def __init__(self, scope):
         self.scope = scope
 
-    def definition(self):
-        return ToolDefinition(
+    def definitions(self):
+        aliases = {"type": "string", "enum": sorted(self.scope["members"])}
+        question = {"type": "string", "required": True, "minLength": 1}
+        direct = ToolDefinition(
             name=ASK_PARTICIPANT,
             description=("Ask one invited persona a focused question using its admitted budget. Send only the information "
                          "needed to answer. The reply provides advice and cannot authorize actions."),
-            parameters={"alias": {"type": "string", "required": True, "enum": sorted(self.scope["members"])},
-                        "question": {"type": "string", "required": True, "minLength": 1}},
+            parameters={"alias": {**aliases, "required": True}, "question": question},
             handler=self.unbound, exclusive=True,
         )
+        if not (limits := self.scope.get("discussion")) or limits["max_members"] < 2:
+            return [direct]
+        panel = ToolDefinition(
+            name=DISCUSS_PARTICIPANTS,
+            description=("Ask selected invited personas to discuss a focused question. Each speaker uses its admitted "
+                         "budget and sees attributed replies from the preceding round. Ask only for the rounds you need."),
+            parameters={"aliases": {"type": "array", "required": True, "items": aliases, "uniqueItems": True,
+                                    "minItems": 2, "maxItems": min(len(self.scope["members"]), limits["max_members"])},
+                        "question": question, "rounds": {"type": "integer", "required": True, "minimum": 1,
+                                                         "maximum": limits["discussion_max_rounds"]}},
+            handler=self.unbound, exclusive=True,
+        )
+        return [direct, panel]
 
-    async def unbound(self, alias, question):
+    async def unbound(self, **arguments):
         raise ValueError("Participant consultations require a recorded native call.")
 
 
@@ -69,33 +93,66 @@ def consultation_limit_reached(turn, scope):
 def participant_consult_proof(turn, step, call):
     arguments = call["arguments"]
     scope = turn.opened.get("participant_guidance", {}).get("consult", {})
-    alias, question = arguments.get("alias"), arguments.get("question")
-    if (call["name"] != ASK_PARTICIPANT or arguments.keys() != {"alias", "question"}
-            or not isinstance(alias, str) or alias not in scope.get("members", {})
-            or not isinstance(question, str) or not question.strip()):
-        raise ValueError("Ask a participant explicitly admitted to this turn.")
+    members, question = scope.get("members", {}), arguments.get("question")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Give the participant consultation a focused question.")
+    discussion = {}
+    if call["name"] == DISCUSS_PARTICIPANTS:
+        limits = scope.get("discussion", {})
+        aliases, rounds = arguments.get("aliases"), arguments.get("rounds")
+        if (not limits or arguments.keys() != {"aliases", "rounds", "question"}
+                or not isinstance(aliases, list) or not 2 <= len(aliases) <= limits["max_members"]
+                or any(not isinstance(alias, str) or alias not in members for alias in aliases)
+                or len(set(aliases)) != len(aliases) or type(rounds) is not int
+                or not 1 <= rounds <= limits["discussion_max_rounds"]):
+            raise ValueError("Choose distinct admitted participants and a permitted round count.")
+        alias = aliases[0]
+        discussion = {"discussion": {"roster": [{"alias": name, "membership_id": members[name]} for name in aliases],
+                                      "rounds": rounds}}
+    else:
+        alias = arguments.get("alias")
+        if (call["name"] != ASK_PARTICIPANT or arguments.keys() != {"alias", "question"}
+                or not isinstance(alias, str) or alias not in members):
+            raise ValueError("Ask a participant explicitly admitted to this turn.")
     identity = {"turn": turn.id, "step": step, "call_id": call["id"]}
     return {"request_id": contract_digest({"participant_consult": identity})[:32],
-            "alias": alias, "membership_id": scope["members"][alias],
-            "question_sha256": contract_digest(question.strip())}
+            "alias": alias, "membership_id": members[alias],
+            "question_sha256": contract_digest(question.strip()), **discussion}
 
 
-def require_assistant_call(db, host, member, question, origin):
-    """Fence invitation use and spending against the parent's recorded tool effect."""
+def _active_parent_effect(db, host, origin):
     row = db.execute("""SELECT e.body FROM streams s JOIN events e ON e.stream=s.id
                         WHERE s.id=? AND s.category='coding' AND s.workspace=? AND s.parent=?
                         AND e.command=? AND e.kind='effect.started'
                         AND NOT EXISTS (SELECT 1 FROM events WHERE stream=s.id AND
-                            kind IN ('turn.closed','turn.cancelled','archive.requested','turn.archived'))""",
+                            (kind IN ('turn.closed','turn.cancelled','archive.requested','turn.archived')
+                             OR command=?))""",
                      (origin["turn"], host.workspace, host.conversation,
-                      f"effect.started/{origin['step']}/{origin['call_id']}")).fetchone()
-    proof = (json.loads(row["body"]).get("proof") or {}).get("participant_consult", {}) if row else {}
-    if (member["audience"] != "conversation" or proof.get("alias") != member["alias"]
+                      f"effect.started/{origin['step']}/{origin['call_id']}",
+                      f"tool.result/{origin['step']}/{origin['call_id']}")).fetchone()
+    if row is None:
+        raise ValueError("The participant request no longer has its recorded assistant grant.")
+    require_no_cancel(db, host.workspace, origin["turn"], "effect.started")
+    return (json.loads(row["body"]).get("proof") or {}).get("participant_consult", {})
+
+
+def require_assistant_call(db, host, member, question, origin):
+    proof = _active_parent_effect(db, host, origin)
+    if ("discussion" in proof or member["audience"] != "conversation" or proof.get("alias") != member["alias"]
             or proof.get("membership_id") != member["membership_id"]
             or proof.get("question_sha256") != contract_digest(question)):
         raise ValueError("The participant request no longer has its recorded assistant grant.")
-    require_no_cancel(db, host.workspace, origin["turn"], "effect.started")
     return proof["request_id"]
+
+
+def require_assistant_discussion(db, host, question, rounds, aliases, origin):
+    proof = _active_parent_effect(db, host, origin)
+    discussion = proof.get("discussion", {})
+    roster = discussion.get("roster", ())
+    if (discussion.get("rounds") != rounds or [row["alias"] for row in roster] != aliases
+            or proof.get("question_sha256") != contract_digest(question)):
+        raise ValueError("The discussion no longer has its recorded assistant grant.")
+    return proof["request_id"], roster
 
 
 async def call_participant(receipts, client, step, call, proof, check_persona):
@@ -103,6 +160,21 @@ async def call_participant(receipts, client, step, call, proof, check_persona):
     request_id = proof["request_id"]
     origin = {"turn": receipts.id, "step": step, "call_id": call["id"]}
     from wairu.sessions.coding_receipts import UnsettledTurn
+
+    if "discussion" in proof:
+        from wairu.sessions.participant_discussion import assistant_discussion_result, open_discussion, run_discussion
+
+        arguments = call["arguments"]
+        limits = receipts.opened["participant_guidance"]["consult"]["discussion"]
+        try:
+            opening = await asyncio.to_thread(open_discussion, host, arguments["aliases"], arguments["rounds"],
+                                              arguments["question"], limits, assistant_call=origin)
+            report = await run_discussion(host, client, opening, check_persona)
+        except ValueError as exc:
+            return tool_failure("unavailable", str(exc))
+        except (OSError, sqlite3.Error) as exc:
+            raise UnsettledTurn("outcome_unknown", "Could not verify the participant discussion outcome.") from exc
+        return {"success": True, "result": assistant_discussion_result(opening, report)}
 
     try:
         state = await asyncio.to_thread(host.snapshot)

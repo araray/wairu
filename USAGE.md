@@ -6901,6 +6901,12 @@ participant. Its reply appears in `/participants history` and the current
 model's tool feedback. You can combine this with `--edit` to review scoped
 patches. A saved reply can be recovered from the journal after a restart.
 
+With two or more selected invitees, the assistant can also ask a subset
+to discuss a topic. The existing discussion limits govern rounds,
+concurrency and context. The tool returns attributed excerpts from the
+latest round with usable replies. `/participants discussions` and
+`/participants discussion ID` show the full discussion.
+
 #### Run a discussion between invited personas
 
 ```text

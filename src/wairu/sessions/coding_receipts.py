@@ -2216,12 +2216,12 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Local shell effect differs from its approved invocation")
             if isinstance(proof, dict) and "participant_consult" in proof:
-                from wairu.sessions.participant_consult import ASK_PARTICIPANT, consultation_limit_reached, participant_consult_proof
+                from wairu.sessions.participant_consult import PARTICIPANT_CONSULT_TOOLS, consultation_limit_reached, participant_consult_proof
 
                 step = body.get("step")
                 scope = self.opened.get("participant_guidance", {}).get("consult")
                 call = next((row for row in self.steps.get(step, {}).get("calls", ())
-                             if row["id"] == body["call_id"] and row["name"] == ASK_PARTICIPANT), None)
+                             if row["id"] == body["call_id"] and row["name"] in PARTICIPANT_CONSULT_TOOLS), None)
                 if (not scope or call is None or key in self.effects or key in self.results
                         or consultation_limit_reached(self, scope)
                         or proof != {"participant_consult": participant_consult_proof(self, step, call)}):
