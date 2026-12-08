@@ -275,6 +275,7 @@ tool_loop = "coding"
 # max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
+# native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite worker retries
 
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.

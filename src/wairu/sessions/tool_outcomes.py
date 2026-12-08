@@ -266,6 +266,35 @@ def format_tool_proposal_issue(issue: dict) -> str:
     return f"Call {issue['call']} {_TOOL_PROPOSAL_ISSUES[issue['code']]}."
 
 
+def format_tool_argument_contract(schema: dict) -> str | None:
+    """Describe a small native argument object without copying values or descriptions."""
+    properties = schema.get("properties")
+    required = schema.get("required", [])
+    if (not isinstance(properties, dict) or not 1 <= len(properties) <= 12
+            or not isinstance(required, list)
+            or any(not isinstance(name, str) or name not in properties for name in required)):
+        return None
+
+    groups = {True: [], False: []}
+    json_types = ("string", "number", "integer", "boolean", "object", "array", "null")
+    for name, field in sorted(properties.items()):
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,47}", name):
+            return None
+        field_type = field.get("type") if isinstance(field, dict) else None
+        label = f"`{name}` ({field_type})" if field_type in json_types else f"`{name}`"
+        groups[name in required].append(label)
+
+    fields = [
+        f"{label} {', '.join(group)}."
+        for label, group in (("Required", groups[True]), ("Optional", groups[False])) if group
+    ]
+    return (
+        "To retry this tool, build a fresh native call. Use these exact top-level JSON argument names. "
+        + " ".join(fields)
+        + " Use the matching saved tool results for values and omit other keys."
+    )
+
+
 def max_tool_rounds_from_config(section: object) -> int:
     rounds = section.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS) if isinstance(section, dict) else DEFAULT_TOOL_ROUNDS
     if type(rounds) is not int or rounds < 0:

@@ -260,6 +260,7 @@ from wairu.sessions.tool_outcomes import (
     empty_tool_synthesis,
     failed_tool_round,
     final_redraft_prompt,
+    format_tool_argument_contract,
     format_tool_proposal_issue,
     local_read_round,
     mixed_failed_tool_round,
@@ -4604,6 +4605,13 @@ class ToolDispatcher:
                             request_text += f"\n{response_text}"
                         elif issue := tool_rejection.get("issue"):
                             request_text += "\n" + format_tool_proposal_issue(issue)
+                        issue = tool_rejection.get("issue", {})
+                        if worker_turn and worker_turn.opened.get("native_argument_repair_hint") and issue.get("violations"):
+                            for tool in llmcore_tools or ():
+                                if tool.name == issue["tool"]:
+                                    if hint := format_tool_argument_contract(tool.parameters):
+                                        request_text += "\n" + hint
+                                    break
                         continue
                     if response_schema:
                         structured_output = response_schema.result(AnswerCheck("tool_proposal_rejected"), repair_step is not None)

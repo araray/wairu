@@ -43,6 +43,8 @@ async def add(self, kind, key, **body):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_CHECKED_SUMMARY") and body.get("checked_draft_summary"):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if os.getenv("CUT_TOOL_CORRECTION") and (body.get("tool_rejection") or {}).get("repair"):
+        os.killpg(os.getpid(), signal.SIGKILL)
 
 RecordedWorkerTurn.add = add
 
@@ -1149,7 +1151,8 @@ def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_
         assert cutoff_id not in json.dumps(activity) and "discarded edit" not in json.dumps(activity)
 
 
-def test_rejected_swarm_writer_recovers_its_exact_checkout_and_can_be_followed(tmp_path):
+@pytest.mark.parametrize("repair", ["resume", "correct", "disabled"])
+def test_rejected_swarm_writer_recovers_its_exact_checkout_and_can_be_followed(tmp_path, repair):
     from benchmarks import replacement as fixture
 
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
@@ -1192,21 +1195,30 @@ main()
             step = len(self.requests)
             if step == 1:
                 return "original-read", "read_file_lines", {"path": "source.txt"}
-            if step in (2, 3):
+            if step == 2 or (step == 3 and repair != "correct"):
                 if step == 3:
-                    assert "new_string" in messages[-1]["content"]
-                return f"discarded-{step}", "patch_file", {"path": "source.txt", "wrong_arg": "never applied"}
-            if step == 4:
+                    prompt = messages[-1]["content"]
+                    assert "new_string" in prompt
+                    assert ("exact top-level JSON argument names" in prompt) == (repair != "disabled")
+                return f"discarded-{step}", "patch_file", {"path": "source.txt", "edits": ["never applied"]}
+            if step == (3 if repair == "correct" else 4):
                 evidence = fixture.native_feedback(messages, "original-read")
                 assert evidence
                 assert any("Tool round rejected" in str(message.get("content")) for message in messages)
                 assert "discarded-" not in json.dumps(messages) and "never applied" not in json.dumps(messages)
-                assert "Finish the original edit" in messages[-1]["content"]
+                prompt = messages[-1]["content"]
+                if repair == "correct":
+                    assert "Required `new_string` (string), `old_string` (string), `path` (string)." in prompt
+                    assert "Optional `expected_revision` (string)." in prompt
+                    assert "`edits`" not in prompt
+                    assert (checkout / "source.txt").read_text() == "original\n"
+                else:
+                    assert "Finish the original edit" in prompt
                 return "verified-edit", "patch_file", {
                     "path": "source.txt", "old_string": "original", "new_string": "verified",
                     "expected_revision": json.loads(evidence[-1][1])["revision"],
                 }
-            assert step == 5
+            assert step == (4 if repair == "correct" else 5)
             edited = json.loads(fixture.native_feedback(messages, "verified-edit")[-1][1])
             assert edited["draft_check"]["state"] == "passed"
             return "The named check passed after the edit. GOAL_COMPLETE"
@@ -1215,6 +1227,10 @@ main()
     with fixture.serve(writer) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
+        if repair == "disabled":
+            config.write_text(config.read_text().replace(
+                "[wairu.protocol]\n", "[wairu.protocol]\nnative_argument_repair_hint=false\n",
+            ))
         with config.open("a") as stream:
             stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
 
@@ -1226,9 +1242,29 @@ main()
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
                              "--verifier-profile", str(profile))["assignment"]
-        command("swarm", "run", "--task", "Edit source.txt", "--model", f"deepseek:{fixture.MODEL}",
-                "--worktree", f"1={assignment}", "--draft-check", "1=candidate", "--require-edit", "1",
-                launch=wrapper, code=-signal.SIGKILL)
+        run = ("swarm", "run", "--task", "Edit source.txt", "--model", f"deepseek:{fixture.MODEL}",
+               "--worktree", f"1={assignment}", "--draft-check", "1=candidate", "--require-edit", "1")
+        if repair == "correct":
+            host = tmp_path / "cut-before-tool-correction"
+            host.write_text(f"#!{sys.executable}\n" + HOST)
+            host.chmod(0o700)
+            env["CUT_TOOL_CORRECTION"] = "1"
+            command(*run, launch=host, code=-signal.SIGKILL)
+            env.pop("CUT_TOOL_CORRECTION")
+            assert len(writer.requests) == 2 and (checkout / "source.txt").read_text() == "original\n"
+            config.write_text(config.read_text().replace(
+                "[wairu.protocol]\n", "[wairu.protocol]\nnative_argument_repair_hint=false\n",
+            ))
+            [batch] = command("swarm", "list")
+            [member] = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")["members"]
+            assert member["state"] == "completed"
+            assert member["result"]["verified_draft"]["state"] == "passed"
+            assert member["result"]["worktree_writes"] == 1
+            assert len(writer.requests) == 4
+            assert (checkout / "source.txt").read_text() == "verified\n"
+            assert (origin / "source.txt").read_text() == "original\n"
+            return
+        command(*run, launch=wrapper, code=-signal.SIGKILL)
         [batch] = command("swarm", "list")
         recovered = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown", code=1)
         [failed] = recovered["members"]
