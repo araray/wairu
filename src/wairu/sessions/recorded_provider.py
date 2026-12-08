@@ -51,7 +51,7 @@ DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE = 8
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _activity = ContextVar("recorded_provider_activity", default=None)
 _accounting_wait = ContextVar("recorded_accounting_wait", default=None)
-_checkpoint_batch: ContextVar[_ProviderCheckpointBatch | None] = ContextVar("provider_checkpoint_batch", default=None)
+_checkpoint_batch: ContextVar[_OpenCheckpointBatch | None] = ContextVar("provider_checkpoint_batch", default=None)
 _LIMIT = 8
 _TRANSFER_INTERVAL = 1.0
 _OPEN_CHECKPOINT_TIMEOUT = 0.25
@@ -527,26 +527,16 @@ class _CheckpointKey:
     start_kind: str
 
 
-@dataclass(frozen=True)
-class _FinalCheckpoint:
-    key: _CheckpointKey
-    result: dict | None
-    first_text_ns: int | None
-    ready: asyncio.Future[None]
-
-
-class _ProviderCheckpointBatch:
-    """Coalesce live projections and await grouped Council final writes."""
+class _OpenCheckpointBatch:
+    """One best-effort queue of live projections for a recorded coordinator."""
 
     def __init__(self, journal: SessionJournal, limit: int):
         self.journal = journal
         self.limit = limit
         self.loop = asyncio.get_running_loop()
         self.pending: dict[_CheckpointKey, tuple[dict | None, int | None]] = {}
-        self.finals: list[_FinalCheckpoint] = []
         self.lock = threading.Lock()
         self.task: asyncio.Task[None] | None = None
-        self.final_task: asyncio.Task[None] | None = None
 
     def publish(self, key: _CheckpointKey, result: dict | None, first_text_ns: int | None):
         with self.lock:
@@ -562,16 +552,6 @@ class _ProviderCheckpointBatch:
         with self.lock:
             self.pending.pop(key, None)
 
-    async def commit_final(self, key: _CheckpointKey, result: dict | None, first_text_ns: int | None) -> None:
-        ready = self.loop.create_future()
-        with self.lock:
-            self.finals.append(_FinalCheckpoint(key, result, first_text_ns, ready))
-        if self.final_task is None:
-            self.final_task = self.loop.create_task(self._flush_finals())
-        _, cancelled = await drain_write(ready)
-        if cancelled:
-            raise cancelled
-
     async def _flush(self):
         try:
             while self.pending:
@@ -583,45 +563,10 @@ class _ProviderCheckpointBatch:
         with self.lock:
             keys = list(self.pending)[:self.limit]
             selected = [(key, *self.pending.pop(key)) for key in keys]
-        self._write_checkpoints(selected, timeout=_OPEN_CHECKPOINT_TIMEOUT)
-
-    async def _flush_finals(self):
-        selected: list[_FinalCheckpoint] = []
-        try:
-            while self.finals:
-                selected = []
-                try:
-                    await self.journal.run_write(self._write_final_batch, selected)
-                except Exception as exc:
-                    if not selected:
-                        with self.lock:
-                            selected, self.finals = self.finals, []
-                    for checkpoint in selected:
-                        checkpoint.ready.set_exception(exc)
-                else:
-                    for checkpoint in selected:
-                        checkpoint.ready.set_result(None)
-        finally:
-            with self.lock:
-                for checkpoint in (*selected, *self.finals):
-                    checkpoint.ready.cancel()
-                self.finals.clear()
-            self.final_task = None
-
-    def _write_final_batch(self, selected: list[_FinalCheckpoint]):
-        with self.lock:
-            selected.extend(self.finals[:self.limit])
-            del self.finals[:self.limit]
-        self._write_checkpoints(
-            [(checkpoint.key, checkpoint.result, checkpoint.first_text_ns) for checkpoint in selected],
-            timeout=_FINAL_CHECKPOINT_TIMEOUT,
-        )
-
-    def _write_checkpoints(self, selected, *, timeout):
         if not selected:
             return
         try:
-            with self.journal.transaction(write=True, timeout=timeout) as db:
+            with self.journal.transaction(write=True, timeout=_OPEN_CHECKPOINT_TIMEOUT) as db:
                 for key, result, first_text_ns in selected:
                     db.execute("SAVEPOINT provider_checkpoint")
                     try:
@@ -636,24 +581,23 @@ class _ProviderCheckpointBatch:
                             )
                     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
                         db.execute("ROLLBACK TO provider_checkpoint")
-                        logger.debug("Provider checkpoint unavailable (%s)", type(exc).__name__)
+                        logger.debug("Open provider checkpoint unavailable (%s)", type(exc).__name__)
                     db.execute("RELEASE provider_checkpoint")
         except (OSError, sqlite3.Error, ValueError) as exc:
-            logger.debug("Provider checkpoint batch unavailable (%s)", type(exc).__name__)
+            logger.debug("Open provider checkpoint batch unavailable (%s)", type(exc).__name__)
 
 
 @asynccontextmanager
 async def batch_provider_checkpoints(journal: SessionJournal, limit: int):
-    """Share checkpoint writes within the current coordinator."""
-    batch = _ProviderCheckpointBatch(journal, limit) if limit > 1 else None
+    """Share publication of open checkpoints within the current coordinator."""
+    batch = _OpenCheckpointBatch(journal, limit) if limit > 1 else None
     token = _checkpoint_batch.set(batch)
     try:
         yield
     finally:
         _checkpoint_batch.reset(token)
-        tasks = [task for task in (batch.task, batch.final_task) if task is not None] if batch else []
-        if tasks:
-            _, cancelled = await drain_write(asyncio.gather(*tasks))
+        if batch is not None and batch.task is not None:
+            _, cancelled = await drain_write(batch.task)
             if cancelled:
                 raise cancelled
 
@@ -669,13 +613,11 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     activity = previous = None
     batch = _checkpoint_batch.get()
     key = None
-    if batch is not None and batch.journal is writer.journal and batch.loop is loop:
-        can_batch = (start_kind == "attempt.started" and writer.category != "workflow") or (
-            writer.category == "council" and start_kind in {"seat.started", "seat.phase_started", "facilitator.started"}
-        )
-        if can_batch:
-            key = _CheckpointKey(writer.workspace, writer.id, sequence, writer.category, start_kind)
-    group_finals = key is not None and key.category == "council"
+    can_batch = (start_kind == "attempt.started" and writer.category != "workflow") or (
+        writer.category == "council" and start_kind in {"seat.started", "seat.phase_started", "facilitator.started"}
+    )
+    if can_batch and batch is not None and batch.journal is writer.journal and batch.loop is loop:
+        key = _CheckpointKey(writer.workspace, writer.id, sequence, writer.category, start_kind)
     if start_kind == "attempt.started" and (factory := _activity.get()) is not None:
         previous = await asyncio.to_thread(_previous_prepared_request, writer, sequence)
         activity = factory(writer, step, sequence, started_ns)
@@ -684,9 +626,6 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         nonlocal pending
         while pending is not None:
             (result, final), pending = pending, None
-            if group_finals and final:
-                await batch.commit_final(key, result, first_text_ns)
-                continue
             # Final snapshots in a coordinated batch take their own writer turn.
             # That keeps them from competing with its ready receipt writes.
             write = writer.journal.run_write if key is not None and final else asyncio.to_thread
@@ -779,11 +718,18 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         if activity is not None:
             activity.finish()
         if task is not None:
-            if group_finals or (start_kind == "step.started" and writer.category == "workflow"):
-                # Drain final writes before cancellation releases the producer lease.
-                _, cancelled = await drain_write(task)
+            if start_kind == "step.started" and writer.category == "workflow":
+                # A successor can replace an unadmitted dispatch's checkpoint.
+                # Finish this writer before cancellation releases the workflow lease.
+                cancelled = False
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                task.result()
                 if cancelled:
-                    raise cancelled
+                    raise asyncio.CancelledError
             else:
                 await asyncio.shield(task)
 
