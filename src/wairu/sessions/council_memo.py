@@ -101,6 +101,7 @@ COMPLETION_ISSUES = {
     "invalid_citation": "Vote included an invalid source citation",
     "invalid_ballot_format": "Reply could not be read as a ballot with the requested fields and choice",
     "ballot_length_limit": "A ballot explanation exceeded its configured character limit",
+    "ballot_citation_limit": "A ballot exceeded its configured number of citations",
     "invalid_findings_format": "Reply did not contain one valid finding for each requested deliverable",
 }
 _CITATION_REJECTIONS = {

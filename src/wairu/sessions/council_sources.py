@@ -912,10 +912,13 @@ def _bind_quote(item, entries, passage, number, offsets, moved_entries):
         raise rejection from exc
 
 
+MAX_BALLOT_CITATIONS = 12
+
+
 def bind_citations(items, entries, *, offset_corrections=None, entry_corrections=None,
                    line_citations=False, duplicate_citations=None):
     """Validate the model's claim references against this seat's actual input."""
-    if not isinstance(items, list) or len(items) > 12:
+    if not isinstance(items, list) or len(items) > MAX_BALLOT_CITATIONS:
         raise CitationRejection("invalid_list", "A ballot accepts up to twelve citations")
     validated = []
     offsets = [] if offset_corrections is not None else None

@@ -466,6 +466,8 @@ reserve_output_context = true
 structured_ballots = false
 # Maximum characters per rationale, objection or verification field. Zero leaves the fields unbounded.
 ballot_field_chars = 0
+# Per ballot. Zero preserves the standard citation ceiling.
+ballot_max_citations = 0
 # Let voters cite a numbered row from an admitted source passage.
 line_citations = false
 # With structured numbered ballots, constrain each citation to its admitted passage.

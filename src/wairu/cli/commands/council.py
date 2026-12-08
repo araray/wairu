@@ -73,6 +73,7 @@ from wairu.sessions.council_roles import (
 )
 from wairu.sessions.council_search import revoke_search, search_index
 from wairu.sessions.council_sources import (
+    MAX_BALLOT_CITATIONS,
     compare_sources,
     freeze_evidence,
     inspect_sources,
@@ -1158,6 +1159,7 @@ async def consult_options(
     line_citations: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
     ballot_field_chars: int | None = None,
+    ballot_max_citations: int | None = None,
     include_prior_citation_feedback: bool | None = None,
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
@@ -1420,6 +1422,7 @@ async def consult_options(
                                                       require_citations=require_citations,
                                                       prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                       ballot_field_chars=ballot_field_chars,
+                                                      ballot_max_citations=ballot_max_citations,
                                                       include_prior_citation_feedback=include_prior_citation_feedback)
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows
@@ -1427,7 +1430,7 @@ async def consult_options(
             require_display_windows()
     elif any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        max_parallel, prior_ballot_field_bytes, ballot_field_chars, include_prior_citation_feedback,
+        max_parallel, prior_ballot_field_bytes, ballot_field_chars, ballot_max_citations, include_prior_citation_feedback,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its request limits")
     else:
@@ -2391,6 +2394,10 @@ def run(
     ballot_field_chars: int | None = typer.Option(
         None, "--ballot-field-chars", min=0, max=2**31 - 1,
         help="Maximum characters in each ballot explanation. Zero leaves the length unbounded.",
+    ),
+    ballot_max_citations: int | None = typer.Option(
+        None, "--ballot-max-citations", min=0, max=MAX_BALLOT_CITATIONS,
+        help="Maximum source citations per ballot. Zero uses the standard ceiling.",
     ),
     include_prior_citation_feedback: bool | None = typer.Option(
         None, "--prior-citation-feedback/--no-prior-citation-feedback",

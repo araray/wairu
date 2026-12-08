@@ -255,6 +255,32 @@ def test_ballot_field_limit_matches_decoder_without_changing_citation_evidence(f
     assert _vote(record, ["Ship"], entries)["status"] == "voted"
 
 
+@pytest.mark.parametrize("numbered", [False, True])
+def test_ballot_citation_count_is_checked_before_deduplication(numbered):
+    from jsonschema import Draft202012Validator
+
+    entries = {"admitted": {"source": "case.txt", "revision": "rev", "start": 0, "end": 5, "text": "proof"}}
+    policy = council_generation_policy(structured_ballots=True, settings={"ballot_max_citations": 1})
+    assert policy["ballot_max_citations"] == 1 and council_generation_policy(**policy) == policy
+    schema = _ballot_response_format(
+        ["Ship"], ["admitted"], with_requests=False, can_assess=False, line_citations=numbered,
+        line_entries=entries, require_citations=True, ballot_max_citations=1,
+    )["json_schema"]["schema"]
+    citation = {"field": "rationale", "entry_id": "admitted", **({"line": 1} if numbered else {"quote": "proof"})}
+    ballot = {"choice": "Ship", "rationale": "Evidence", "strongest_objection": "Risk", "verification": "Check",
+              "citations": [citation]}
+    validator = Draft202012Validator(schema)
+    assert validator.is_valid(ballot)
+    params = {"require_citations": True, "line_citations": numbered, "deduplicate_citations": True,
+              "ballot_max_citations": 1}
+    vote = _vote({"status": "returned", "response": json.dumps(ballot)}, ["Ship"], entries, **params)
+    assert vote["status"] == "voted" and len(vote["source_citations"]) == 1
+    ballot["citations"].append(citation)
+    assert not validator.is_valid(ballot)
+    over = _vote({"status": "returned", "response": json.dumps(ballot)}, ["Ship"], entries, **params)
+    assert over["completion_issue"] == "ballot_citation_limit" and "source_citations" not in over
+
+
 def test_structured_citation_lines_are_scoped_to_the_named_passage():
     from jsonschema import Draft202012Validator
 

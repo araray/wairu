@@ -1336,6 +1336,8 @@ class CouncilPicker:
                 lines.append(f"Prior ballot excerpts · up to {field_bytes:,} bytes per explanation")
             if field_chars := generation.get("ballot_field_chars"):
                 lines.append(f"Ballot text · up to {field_chars:,} characters per explanation")
+            if max_citations := generation.get("ballot_max_citations"):
+                lines.append(f"Source citations · up to {max_citations} per ballot")
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":

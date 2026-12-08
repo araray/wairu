@@ -575,15 +575,16 @@ def test_reviewed_council_keeps_its_admitted_ballot_field_limit(tmp_path, monkey
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     profile = tmp_path / ".config" / "wairu" / "config.toml"
     profile.parent.mkdir(parents=True)
-    profile.write_text("[wairu.council]\nballot_field_chars = 100\n")
+    profile.write_text("[wairu.council]\nballot_field_chars = 100\nballot_max_citations = 8\n")
     opened, provider = run_council(
         tmp_path, monkeypatch, ["first=p/a", "second=q/b"], {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
-        "--review-between-rounds", "--max-rounds", "2", "--ballot-field-chars", "64",
+        "--review-between-rounds", "--max-rounds", "2", "--ballot-field-chars", "64", "--ballot-max-citations", "2",
     )
     assert opened.exit_code == 0, opened.output
     first = json.loads(opened.stdout)
     assert first["generation_policy"]["ballot_field_chars"] == 64
-    profile.write_text("[wairu.council]\nballot_field_chars = 4\n")
+    assert first["generation_policy"]["ballot_max_citations"] == 2
+    profile.write_text("[wairu.council]\nballot_field_chars = 4\nballot_max_citations = 1\n")
     boundary = first["boundary"]
     result = CliRunner().invoke(app, [
         "council", "review", first["council_id"], "pass", "--seal", str(boundary["seal_seq"]),
@@ -592,6 +593,7 @@ def test_reviewed_council_keeps_its_admitted_ballot_field_limit(tmp_path, monkey
     assert result.exit_code == 0, result.output
     memo = json.loads(result.stdout)
     assert memo["generation_policy"]["ballot_field_chars"] == 64
+    assert memo["generation_policy"]["ballot_max_citations"] == 2
     assert [row["status"] for row in memo["seats"]] == ["voted", "voted"]
     assert len(provider.calls) == 4
     assert all("64 characters" in json.loads(brief)["ballot_length_instruction"] for brief, _, _ in provider.calls)
