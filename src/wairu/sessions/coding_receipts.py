@@ -1122,6 +1122,13 @@ class CodingReceipts(JournalWriter):
                         or {"budget_id", "plan_policy", "pool_name"} & body.keys()):
                     raise ValueError("Invalid recorded output-token limit")
                 max_output_tokens_from_config(body)
+            if "reasoning_tokens" in body and (
+                self.stream_category != "swarm-turn" or "max_output_tokens" not in body
+                or type(body["reasoning_tokens"]) is not int
+                or not 0 < body["reasoning_tokens"] < body["max_output_tokens"]
+                or "engine" in body.get("worker", {})
+            ):
+                raise ValueError("Invalid recorded Lite reasoning token limit")
             if "response_token_reserve" in body and (
                 self.stream_category != "swarm-turn" or "max_output_tokens" not in body
                 or type(body["response_token_reserve"]) is not int

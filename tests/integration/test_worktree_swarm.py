@@ -314,14 +314,15 @@ def test_worker_gets_actionable_feedback_after_denied_patch(tmp_path, repair, fa
 
 @pytest.mark.parametrize("case", ["repair", "false-completion", "restart", "stop", "select-check", "read-ceiling",
                                   "focus-reads", "unfocused", "disabled", "escalate",
-                                  "cutoff-restart", "cutoff-exhausted", "cutoff-disabled"])
+                                  "cutoff-restart", "cutoff-exhausted", "cutoff-disabled", "generation-restart"])
 def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
 
     stops = case in ("stop", "select-check")
     focused_read = case == "focus-reads"
-    restart = case in ("restart", "cutoff-restart")
-    cutoff = case.startswith("cutoff-")
+    generation = case == "generation-restart"
+    restart = case in ("restart", "cutoff-restart") or generation
+    cutoff = case.startswith("cutoff-") or generation
     retries = int(case not in ("disabled", "cutoff-disabled"))
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -354,6 +355,8 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             self.requests, self.failures = [], []
 
         def answer(self, body):
+            if generation:
+                assert body["max_tokens"] == 512 and body["thinking_token_budget"] == 128
             messages = body["messages"]
             names = {tool["function"]["name"] for tool in body.get("tools") or ()}
             if edit := fixture.native_feedback(messages, "edit"):
@@ -384,7 +387,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                     assert not names.intersection({"read_file_ranges", "glob", "grep"})
                 if focused_read:
                     return "focus-read", "read_file_lines", {"path": "base.txt", "offset": 1, "limit": 1}
-                if case in ("repair", "false-completion", "restart", "read-ceiling", "unfocused", "cutoff-restart"):
+                if restart or case in ("repair", "false-completion", "read-ceiling", "unfocused"):
                     return "edit", "patch_file", {
                         "path": "assigned.txt", "old_string": "", "new_string": "worker output\n",
                         "expected_revision": "absent",
@@ -410,6 +413,11 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
         env, _ = fixture.configure("wairu", tmp_path, base)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
+        if generation:
+            config.write_text(config.read_text().replace('default_provider="deepseek"', 'default_provider="vllm"')
+                              .replace('[providers.deepseek]', '[providers.vllm]\ntype="vllm"\ntransport="httpx"')
+                              .replace('thinking="disabled"', 'supports_thinking_token_budget=true')
+                              .replace('tool_loop="coding"', 'tool_loop="coding"\nmax_output_tokens=700\nworker_reasoning_tokens=200'))
         with config.open("a") as stream:
             stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
             stream.write(f'\n[wairu.subagents]\nrequired_edit_retry_turns={retries}\n')
@@ -424,7 +432,7 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             return json.loads(out)
 
         check_options = draft_options = ()
-        if stops or focused_read or case == "cutoff-restart":
+        if stops or focused_read or (cutoff and restart):
             profile = tmp_path / "verify.toml"
             argv = [sys.executable, "-B", "-c",
                     "from pathlib import Path; assert Path('assigned.txt').read_text().splitlines() == ['worker output']"]
@@ -438,7 +446,10 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             draft_options = ("--draft-check", "1=must-edit")
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
                              *check_options)
-        launch = ("swarm", "run", "--task", "Create assigned.txt.", "--model", f"deepseek:{fixture.MODEL}",
+        instance = "vllm" if generation else "deepseek"
+        if generation:
+            draft_options += ("--max-output-tokens", "512", "--reasoning-tokens", "128")
+        launch = ("swarm", "run", "--task", "Create assigned.txt.", "--model", f"{instance}:{fixture.MODEL}",
                   "--worktree", f"1={assignment['assignment']}", "--require-edit", "1", *draft_options)
         if restart:
             code, expired, out, err = fixture.invoke(
@@ -447,7 +458,9 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             assert not expired and code == -signal.SIGKILL, (out + err).decode(errors="replace")
             assert len(script.requests) == 1 and not (checkout / "assigned.txt").exists()
             config.write_text(config.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0")
-                              .replace("required_edit_focus_read_rounds=1", "required_edit_focus_read_rounds=false"))
+                              .replace("required_edit_focus_read_rounds=1", "required_edit_focus_read_rounds=false")
+                              .replace("worker_reasoning_tokens=200", "worker_reasoning_tokens=300")
+                              .replace("max_output_tokens=700", "max_output_tokens=800"))
             [batch] = command("swarm", "list")
             [recovery] = command("swarm", "recovery", batch["id"])["workers"]
             assert recovery["retry_unknown"] is False and "before starting its model request" in recovery["reason"]
@@ -455,11 +468,12 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
         else:
             roster = command(*launch)
         result = roster["members"][0]["result"]
-        repaired = case in ("repair", "false-completion", "restart", "read-ceiling", "focus-reads", "unfocused", "cutoff-restart")
+        repaired = restart or case in ("repair", "false-completion", "read-ceiling", "focus-reads", "unfocused")
         expected_requests = {"read-ceiling": 6, "repair": 3, "false-completion": 3, "restart": 3,
                              "stop": 2, "select-check": 2, "disabled": 1, "escalate": 1,
                              "focus-reads": 4, "unfocused": 3,
-                             "cutoff-restart": 3, "cutoff-exhausted": 2, "cutoff-disabled": 1}
+                             "cutoff-restart": 3, "cutoff-exhausted": 2, "cutoff-disabled": 1,
+                             "generation-restart": 3}
         assert len(script.requests) == expected_requests[case]
         assert result["worktree_writes"] == int(repaired)
         assert not (origin / "assigned.txt").exists()
@@ -468,10 +482,23 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
             cutoffs = [row for row in timeline["worker_events"] if row.get("outcome") == "output limit reached"]
             assert [row["iteration"] for row in cutoffs] == ([0, 1] if case == "cutoff-exhausted" else [0])
             assert all(row["proposed_tools"] == 0 for row in cutoffs)
+            if generation:
+                expected = {"max_output_tokens": 512, "reasoning_tokens": 128}
+                assert roster["worker_generation_budget"] == expected
+                assert [row["worker_generation_budget"] for row in timeline["worker_events"] if "worker_generation_budget" in row] == [
+                    expected, expected,
+                ]
+                config.write_text(config.read_text().replace("supports_thinking_token_budget=true",
+                                                             "supports_thinking_token_budget=false"))
+                refusal = ["--config", str(config), "swarm", "run", "--task", "Review the fixture.",
+                           "--model", f"vllm:{fixture.MODEL}", "--reasoning-tokens", "128"]
+                code, expired, out, err = fixture.invoke(host, refusal, env, origin, 90)
+                assert not expired and code == 2 and b"cannot set a separate reasoning limit" in err, (out + err)
+                assert len(script.requests) == 3
         if repaired:
             assert result["ok"] and (checkout / "assigned.txt").read_text() == "worker output\n"
             assert "output_truncated" not in result
-            if case == "cutoff-restart":
+            if cutoff and restart:
                 assert result["verified_draft"]["state"] == "passed"
             if focused_read:
                 assert result["verified_draft"]["state"] == "passed"

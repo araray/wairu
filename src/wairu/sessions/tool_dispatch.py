@@ -3390,6 +3390,7 @@ class ToolDispatcher:
             output_instance, output_model = provider, model
         route_options.update(self.recorded_output_options(
             output_limit, output_instance, output_model, receipts.opened.get("response_token_reserve") if receipts else None,
+            reasoning_tokens=receipts.opened.get("reasoning_tokens", 0) if receipts else 0,
         ))
         if worker_turn:
             from wairu.sessions.swarm_compaction import worker_context_reserves
@@ -8476,7 +8477,7 @@ class ToolDispatcher:
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
 
-    def recorded_output_options(self, output_limit, instance, model, reserve) -> dict[str, Any]:
+    def recorded_output_options(self, output_limit, instance, model, reserve, *, reasoning_tokens=0) -> dict[str, Any]:
         """Restore the launch's output limit and context reserve for its pinned route."""
         options: dict[str, Any] = {}
         if output_limit is not None:
@@ -8486,6 +8487,10 @@ class ToolDispatcher:
             if option is None:
                 raise UnsettledTurn("output_limit_unavailable", "The selected route cannot send an output-token limit")
             options[option] = output_limit
+            if reasoning_tokens:
+                if "thinking_token_budget" not in supported:
+                    raise UnsettledTurn("reasoning_limit_unavailable", f"{instance}:{model} cannot set a separate reasoning limit")
+                options["thinking_token_budget"] = reasoning_tokens
         if reserve is not None:
             if not self._supports_chat_field("response_token_reserve"):
                 raise UnsettledTurn("contract_changed", "The client cannot restore the recorded response-token reserve")

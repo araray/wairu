@@ -122,6 +122,7 @@ class RecordedWorker:
     required_edit_retry_turns: int = 0
     required_edit_read_limit_turns: int = 0
     required_edit_focus_read_rounds: int | None = None
+    generation_budget: dict | None = None
 
     @property
     def review_depth(self) -> int:
@@ -210,6 +211,8 @@ class RecordedWorker:
         manifest = json.loads(opened["body"])
         if self.engine != member_engine(manifest, self.member):
             raise ValueError("The worker's engine differs from admission")
+        if self.generation_budget != manifest.get("worker_generation_budget"):
+            raise ValueError("The worker's generation settings differ from admission")
         if self.member in required_edit_members(manifest):
             edit_policy = (
                 manifest.get("required_edit_retry_turns", 0), manifest.get("required_edit_read_limit_turns", 0),
@@ -589,7 +592,8 @@ class RecordedWorkerTurn(CodingReceipts):
         return bool(exists)
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
-                   output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None) -> None:
+                   output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
+                   reasoning_tokens=0) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         context = {}
         if self.worker.compaction:
@@ -628,6 +632,7 @@ class RecordedWorkerTurn(CodingReceipts):
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),
             **({"max_output_tokens": output_limit} if output_limit is not None else {}),
+            **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
             **({"focus_failed_draft": True} if (

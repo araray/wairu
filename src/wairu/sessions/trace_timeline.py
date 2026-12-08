@@ -395,6 +395,10 @@ def project_coding_timeline(rows, needed=()):
         elif kind == "turn.opened":
             if type(read_rounds := body.get("edit_focus_read_rounds")) is int and read_rounds >= 0:
                 entry["edit_focus_read_rounds"] = read_rounds
+            if type(reasoning := body.get("reasoning_tokens")) is int and 0 < reasoning:
+                total = body.get("max_output_tokens")
+                if type(total) is int and reasoning < total:
+                    entry["worker_generation_budget"] = {"max_output_tokens": total, "reasoning_tokens": reasoning}
         elif kind == "turn.closed":
             if evidence := body.get("read_evidence"):
                 from wairu.sessions.swarm_evidence import read_evidence_summary

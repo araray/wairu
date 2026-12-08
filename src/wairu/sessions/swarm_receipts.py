@@ -1141,6 +1141,7 @@ def read_swarm(
         **({"worker_transport": transport} if transport else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
         **({"worker_stream": checkpoint["transport"]} if checkpoint and "transport" in checkpoint else {}),
+        **({"worker_generation_budget": opened["worker_generation_budget"]} if "worker_generation_budget" in opened else {}),
         **({"owner_recovery": True} if owner_recovery and state == "open" else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),

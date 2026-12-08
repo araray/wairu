@@ -1045,6 +1045,7 @@ class SubagentRunner:
         )
 
         receipts = self._recorded_worker.turn(iteration)
+        generation = self._recorded_worker.generation_budget
         receipts.cutoff = self._cutoff
         async with receipts.coordinate_interactive():
             try:
@@ -1059,6 +1060,11 @@ class SubagentRunner:
                     prompt, system, self._max_tool_rounds,
                 ) or receipts.opened.get("edit_focus_read_rounds") != edit_focus_read_rounds:
                     raise UnsettledTurn("contract_changed", "The recorded worker assignment or round limit changed")
+                if generation is not None and (
+                    receipts.opened.get("max_output_tokens") != generation["max_output_tokens"]
+                    or receipts.opened.get("reasoning_tokens", 0) != generation["reasoning_tokens"]
+                ):
+                    raise UnsettledTurn("contract_changed", "The recorded worker generation settings changed")
                 if receipts.closed is not None:
                     repair = None
                     if saved_repair := receipts.closed.get("draft_repair"):
@@ -1091,8 +1097,10 @@ class SubagentRunner:
                 if previous_output is not None and pin != previous_output:
                     raise UnsettledTurn("history_changed", "The recorded worker history changed between turns")
                 route = self._recorded_worker.route
-                output_limit = (max_output_tokens_from_config(protocol) if isinstance(route, MemberRoute)
-                                and not self._recorded_worker.guarded and route.openrouter_quote is None else None)
+                output_limit = generation["max_output_tokens"] if generation is not None else (
+                    max_output_tokens_from_config(protocol) if isinstance(route, MemberRoute)
+                    and not self._recorded_worker.guarded and route.openrouter_quote is None else None
+                )
                 defaults = ((self._recorded_worker.compaction or {}).get("policy", {}).get("context_reserves") or {})
                 reserve = dispatcher.worker_response_token_reserve(
                     output_limit, protocol, default_reserve=defaults.get("reserved_response_tokens"),
@@ -1101,7 +1109,8 @@ class SubagentRunner:
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
                     output_limit=output_limit, response_token_reserve=reserve,
-                    edit_focus_read_rounds=edit_focus_read_rounds)
+                    edit_focus_read_rounds=edit_focus_read_rounds,
+                    reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:

@@ -33,6 +33,7 @@ from wairu.sessions.swarm_routes import (
 )
 from wairu.sessions.swarm_source import reviewed_commits, valid_review_commits
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees, validate_required_edit_baselines
+from wairu.sessions.tool_outcomes import max_output_tokens_from_config
 from wairu.sessions.worktree_verifiers import valid_check_name, valid_failure_pin, valid_profile_draft_pin
 
 _FIELDS = {
@@ -42,6 +43,7 @@ _FIELDS = {
     "member_engines", "resume_engines",
     "member_timeout_seconds", "require_edit", "member_required_edits",
     "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
+    "worker_generation_budget",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -88,12 +90,41 @@ def read_manifest(path: Path, label: str):
 
 
 def read_submission(path: Path, *, preset: str | None = None, code_index: str | None = None,
-                    member_timeout: int | None = None, stream: bool = False) -> dict:
+                    member_timeout: int | None = None, stream: bool = False,
+                    worker_generation_budget: dict | None = None) -> dict:
     args = read_manifest(path, "swarm")
     if isinstance(args, dict) and "review_commits" in args:
         raise ValueError("Use --changes BASE..HEAD to capture the commits for a Git review.")
     return validate_submission(args, preset=preset, code_index=code_index,
-                               member_timeout=member_timeout, stream=stream)
+                               member_timeout=member_timeout, stream=stream,
+                               worker_generation_budget=worker_generation_budget)
+
+
+def validate_worker_generation_budget(value, *, complete=False) -> None:
+    fields = {"max_output_tokens", "reasoning_tokens"}
+    if (not isinstance(value, dict) or not value or value.keys() - fields
+            or (complete and value.keys() != fields)):
+        raise ValueError("Use max_output_tokens and reasoning_tokens in the worker generation settings")
+    total = max_output_tokens_from_config(value)
+    reasoning = value.get("reasoning_tokens", 0)
+    if type(reasoning) is not int or not 0 <= reasoning < 2**31 or (total is not None and reasoning >= total):
+        raise ValueError("Worker reasoning_tokens must be a nonnegative integer below the total output limit")
+
+
+def worker_generation_budget_from_config(protocol, requested=None) -> dict[str, int] | None:
+    configured = protocol.get("worker_reasoning_tokens", 0)
+    request = requested or {}
+    reasoning = request.get("reasoning_tokens", configured)
+    if not request and type(reasoning) is int and reasoning == 0:
+        return None
+    total = request.get("max_output_tokens")
+    if total is None:
+        total = max_output_tokens_from_config(protocol)
+    if total is None:
+        raise ValueError("Set a total worker output limit with --max-output-tokens or wairu.protocol.max_output_tokens")
+    generation = {"max_output_tokens": total, "reasoning_tokens": reasoning}
+    validate_worker_generation_budget(generation, complete=True)
+    return generation
 
 
 def comparison_routes(routes, *, minimum=2) -> list[str]:
@@ -187,11 +218,20 @@ def _positioned_options(count, options, label, usage, valid):
 
 
 def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
-                        member_timeout: int | None = None, minimum_fresh: int = 1, stream: bool = False) -> dict:
+                        member_timeout: int | None = None, minimum_fresh: int = 1, stream: bool = False,
+                        worker_generation_budget: dict | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
     if not isinstance(args, dict) or args.keys() - _FIELDS:
         raise ValueError("Use a JSON object with supported swarm manifest fields: " + ", ".join(sorted(_FIELDS)))
+    if "worker_generation_budget" in args:
+        validate_worker_generation_budget(args["worker_generation_budget"])
+    if worker_generation_budget:
+        saved = args.get("worker_generation_budget", {})
+        if any(key in saved and saved[key] != value for key, value in worker_generation_budget.items()):
+            raise ValueError("Worker generation options differ from the swarm manifest")
+        args["worker_generation_budget"] = {**saved, **worker_generation_budget}
+        validate_worker_generation_budget(args["worker_generation_budget"])
     if type(args.get("stream", False)) is not bool:
         raise ValueError("The manifest stream field must be a boolean")
     if stream and args.get("stream") is False:
@@ -398,6 +438,7 @@ class OperatorSubmission:
     member_required_edits: tuple[int, ...] = ()
     member_engines: list[str | None] | None = None
     resume_engines: dict[str, str] | None = None
+    worker_generation_budget: dict | None = None
 
     @property
     def verification_run(self):
@@ -459,7 +500,8 @@ class OperatorSubmission:
                    check_base=args.get("check_base") is True, spec_board=spec_board,
                    require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"),
                    resume_engines=args.get("resume_engines"),
-                   member_required_edits=tuple(args.get("member_required_edits", ())))
+                   member_required_edits=tuple(args.get("member_required_edits", ())),
+                   worker_generation_budget=args.get("worker_generation_budget"))
 
     def record(self):
         if self.tower_plan is not None:
@@ -575,7 +617,8 @@ def operator_admission(body, workspace):
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
-                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds"}:
+                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
+                          "worker_generation_budget"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "fresh_draft_checks" in body:
             if "spec_board" not in body or "board_tasks" not in body.get("parent_effect", {}):
@@ -588,7 +631,8 @@ def operator_admission(body, workspace):
 
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
-                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds"}:
+                          "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
+                          "worker_generation_budget"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -606,6 +650,13 @@ def operator_admission(body, workspace):
                                                "task_board", "wake_request", "nested_reviewers"))
             or ("member_worktrees" in body) != (marker["version"] == 4)):
         raise ValueError("Invalid operator swarm admission")
+    if "worker_generation_budget" in body:
+        validate_worker_generation_budget(body["worker_generation_budget"], complete=True)
+        if (body.get("budget_id") is not None or not body.get("worker_checkpoint")
+                or any(body.get("member_engines", ())) or not all(
+                    isinstance(route, MemberRoute) and not route.openrouter_quote for route in manifest_routes(body)
+                )):
+            raise ValueError("Invalid worker generation settings for this recorded roster")
     if "spec_board" in marker:
         from wairu.spec_board import validate_board_launch
 

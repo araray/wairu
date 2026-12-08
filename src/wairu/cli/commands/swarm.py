@@ -270,6 +270,7 @@ def _submit_operator(
         args.pop("check_base", None)
         args.pop("require_edit", None)
         args.pop("member_required_edits", None)
+        args.pop("worker_generation_budget", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -357,6 +358,10 @@ def run_swarm(
                                             help="Choose lite or darwin for a numbered fresh worktree worker."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
+    max_output_tokens: int | None = typer.Option(None, "--max-output-tokens", min=1,
+                                                  help="Total generation cap per request for direct Lite workers."),
+    reasoning_tokens: int | None = typer.Option(None, "--reasoning-tokens", min=0,
+                                                 help="Reasoning allowance within that cap. Zero shares the total."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
     expected_route_scopes: str | None = typer.Option(None, "--expected-route-scopes", hidden=True),
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
@@ -373,6 +378,8 @@ def run_swarm(
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
+        generation = {key: value for key, value in (("max_output_tokens", max_output_tokens),
+                                                      ("reasoning_tokens", reasoning_tokens)) if value is not None}
         changes = git_review_selector(changes, staged=staged, unstaged=unstaged, verifications=verification,
                                       required_reads=require_read)
         if require_workspace_read and (changes is not None or manifest is not None or worktree or not (task or item)):
@@ -419,7 +426,7 @@ def run_swarm(
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None or local_verification is not None or local_recheck:
             if (manifest is not None or preset is not None or code_index is not None or changes is not None
-                    or member_timeout is not None or stream or task or item
+                    or member_timeout is not None or stream or task or item or generation
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -437,7 +444,7 @@ def run_swarm(
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
             args = read_submission(manifest, preset=preset, code_index=code_index, member_timeout=member_timeout,
-                                   stream=stream)
+                                   stream=stream, worker_generation_budget=generation)
         elif task or item or changes is not None:
             description = "Operator review"
             tasks = item or task
@@ -478,7 +485,8 @@ def run_swarm(
                 args["member_engines"] = engine_options(len(tasks), member_engine)
             if check_base:
                 args["check_base"] = True
-            args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout, stream=stream)
+            args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout,
+                                       stream=stream, worker_generation_budget=generation)
         else:
             raise ValueError("Use --task, --template with --item, --manifest or --changes.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,

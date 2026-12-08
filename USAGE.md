@@ -1906,6 +1906,23 @@ To compare implementations of the same brief with `wairu swarm run`, repeat
 the task and give each matching position its own managed `--worktree`. Set
 `--member-engine` per position to compare Lite and Darwin on the same route.
 
+For a recorded direct Lite swarm, reserve part of the total generation cap
+for reasoning with `--reasoning-tokens`. The model has the remaining tokens
+for native tool proposals and the answer. The setting applies to each
+request, including requests after tool feedback.
+
+```sh
+wairu swarm run --task 'Check the retry boundary in src/parser.py' \
+  --model local-vllm:qwen4 --max-output-tokens 2048 --reasoning-tokens 512
+```
+
+For a profile default, set `max_output_tokens` and `worker_reasoning_tokens`
+in `[wairu.protocol]`. Use `--reasoning-tokens 0` to share the total for one
+run. A manifest can set `worker_generation_budget` with `max_output_tokens`
+and `reasoning_tokens`. The separate allowance requires a provider that
+supports `thinking_token_budget`. `swarm status` exposes the saved budget
+that resumed workers use.
+
 For a reusable roster, save a manifest as `reviews.json` using configured
 routes and workspace paths. A manifest can contain a single assignment.
 

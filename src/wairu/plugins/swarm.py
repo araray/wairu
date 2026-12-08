@@ -122,6 +122,7 @@ from wairu.sessions.swarm_submissions import (
     comparison_routes,
     operator_manifest,
     require_comparison_size,
+    worker_generation_budget_from_config,
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
@@ -1806,6 +1807,22 @@ class LocalSwarm:
                 fresh_engines = _operator_submission.member_engines if _operator_submission else None
                 engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
+                worker_generation_budget = None
+                if _operator_submission and not tower_launch:
+                    config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+                    worker_generation_budget = worker_generation_budget_from_config(
+                        config.get("wairu", {}).get("protocol", {}), _operator_submission.worker_generation_budget,
+                    )
+                if worker_generation_budget is not None:
+                    if (not worker_checkpoint or budget_id or any(engine_names) or not routes
+                            or any(not isinstance(route, MemberRoute) or route.openrouter_quote for route in routes)):
+                        raise ValueError("Worker generation settings require a recorded direct Lite roster without a spending guard")
+                    for route in set(routes):
+                        self.dispatcher.recorded_output_options(
+                            worker_generation_budget["max_output_tokens"], route.instance or route.provider,
+                            route.model, None,
+                            reasoning_tokens=worker_generation_budget["reasoning_tokens"],
+                        )
                 operator_worktree = bool(_operator_submission and checkout_mounts and worker_checkpoint)
                 if engine_names and all(name == "darwin" for name in engine_names):
                     compaction_policy = None
@@ -2025,6 +2042,8 @@ class LocalSwarm:
                            if member_required_findings is not None else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
+                        **({"worker_generation_budget": worker_generation_budget}
+                           if worker_generation_budget is not None else {}),
                         **({"required_edit_retry_turns": edit_retries} if edit_retries else {}),
                         **({"required_edit_read_limit_turns": read_limit_turns} if read_limit_turns else {}),
                         **({"required_edit_focus_read_rounds": focus_read_rounds} if focus_read_rounds is not None else {}),
@@ -2072,6 +2091,7 @@ class LocalSwarm:
                     scoped_replay=scoped_replay,
                     worker_compaction=compaction,
                     member_engines=engines,
+                    worker_generation_budget=worker_generation_budget,
                     member_required_reads=required_reads,
                     member_required_findings=member_required_findings,
                     nested_reviewers=nested.get("nested_reviewers"),
@@ -2525,6 +2545,7 @@ class LocalSwarm:
                     scoped_replay=manifest.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE,
                     worker_compaction=manifest.get("worker_compaction"),
                     member_engines=manifest.get("member_engines"),
+                    worker_generation_budget=manifest.get("worker_generation_budget"),
                     member_required_reads=manifest.get("member_required_reads"),
                     member_required_findings=manifest.get("member_required_findings"),
                     nested_reviewers=manifest.get("nested_reviewers"),
@@ -2856,6 +2877,7 @@ class LocalSwarm:
         scoped_replay: bool = False,
         worker_compaction=None,
         member_engines: list[dict | None] | None = None,
+        worker_generation_budget: dict | None = None,
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
         nested_reviewers: int | None = None,
@@ -3135,6 +3157,7 @@ class LocalSwarm:
                     draft_check=draft_checks.get(ordinal),
                     continued_draft_check=ordinal in continued_checks,
                     engine=member_engines[ordinal - 1] if member_engines else None,
+                    generation_budget=worker_generation_budget,
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                     required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,
                     required_edit_focus_read_rounds=required_edit_focus_read_rounds if ordinal in required_edits else None,

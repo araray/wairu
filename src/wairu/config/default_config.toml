@@ -273,6 +273,7 @@ tool_loop = "coding"
 # Set the requested output-token limit for each model call in a new,
 # unbudgeted recorded Lite turn. Guarded runs use the selected budget's limit.
 # max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
+# worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.
