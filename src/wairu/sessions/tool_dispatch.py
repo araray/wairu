@@ -6192,9 +6192,24 @@ class ToolDispatcher:
                 if not current["success"] or current["result"] != result["result"]:
                     raise UnsettledTurn("worker_source_changed", "Historical worker read feedback cannot be revalidated")
                 continue
+            proof = turn.effects.get(key, {}).get("proof") or {}
+            if "research_job" in proof:
+                definition, source = self._resolve_tool(name, entries)
+                bound = bind_research_job(definition, source, call)
+                if bound is None or bound[1] != proof or not self._is_tool_allowed(name):
+                    raise UnsettledTurn("contract_changed", "The saved research job's store or tool grant changed")
+                progress = result.get("result")
+                if result["success"] and isinstance(progress, dict) and progress.get("status") == "success":
+                    job_id = progress.get("job_id")
+                    if name != "research_start" and job_id != call["arguments"].get("job_id"):
+                        raise UnsettledTurn("worker_source_changed", "The saved progress identifies a different research job")
+                    current = await bound[0].research_job_status(job_id)
+                    if current["status"] != "success":
+                        raise UnsettledTurn("worker_source_changed", "The saved research job is unavailable")
+                continue
             if checkout is not None and name not in WORKTREE_SEARCHES | {INDEX_READER}:
                 continue
-            local = turn.effects.get(key, {}).get("proof") == {"local_read": True}
+            local = proof == {"local_read": True}
             if guarded and not local and name not in WORKER_RECHECKED_READS:
                 continue
             page = result.get("result")
