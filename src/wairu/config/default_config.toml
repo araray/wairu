@@ -517,8 +517,9 @@ council_tool_max_findings = 16
 # council_tool_record_prior_findings = true  # journal the selected findings' source coordinates
 council_tool_finding_chars = 512
 council_tool_mode = "decision"
-# Owner-selected committed source ranges for private consultations.
+# Owner-selected evidence for private consultations.
 council_tool_citations = []
+council_tool_search_receipts = []
 council_tool_source_ref = "HEAD"
 council_tool_source_bytes = 16384
 

@@ -49,14 +49,18 @@ def private_council_limits(config, preset):
     if preset.get("seat_memory") and mode != "consultation":
         raise ValueError("A preset with owner-taught memory requires private Council consultation mode.")
     citations = limits["council_tool_citations"]
+    search_receipts = limits["council_tool_search_receipts"]
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
-    if (not isinstance(citations, list) or any(not isinstance(item, str) or not item.isprintable() for item in citations)
+    if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
+            for items in (citations, search_receipts))
             or not isinstance(ref, str) or not ref.strip() or not ref.isprintable()
             or type(source_bytes) is not int or not 0 < source_bytes <= 65_536):
         raise ValueError("Invalid private Council source configuration")
-    if citations and mode != "consultation":
-        raise ValueError("Private Council source ranges require consultation mode.")
+    if (citations or search_receipts) and mode != "consultation":
+        raise ValueError("Private Council source grants require consultation mode.")
+    if search_receipts and (citations or ref != "HEAD"):
+        raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
     allowed = limits["council_tool_requests_per_call"]
     if preset["max_model_calls"] > allowed:
         raise ValueError(f"The selected Council can make up to {preset['max_model_calls']} requests. "
@@ -65,15 +69,19 @@ def private_council_limits(config, preset):
 
 
 async def freeze_private_council_sources(limits, seats, config):
-    from wairu.sessions.council_sources import freeze_sources, scan_evidence_in_thread
+    from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
     from wairu.sessions.session_redaction import redact_known_secrets
 
-    if not (citations := limits["council_tool_citations"]):
+    citations = limits["council_tool_citations"]
+    search_receipts = limits["council_tool_search_receipts"]
+    if not (citations or search_receipts):
         return None
     packet = await scan_evidence_in_thread(
-        freeze_sources, citations, [seat.name for seat in seats], limits["council_tool_source_ref"], config_path=config,
-        include_line_ranges=True,
+        freeze_evidence, citations, None, None, [seat.name for seat in seats],
+        limits["council_tool_source_ref"] if citations else None, config_path=config,
+        cite_receipt=search_receipts, include_line_ranges=True,
     )
+    require_consultation_packet(packet, packet["sha256"], (seat.name for seat in seats))
     serialized = json.dumps(packet, ensure_ascii=False)
     if len(serialized.encode()) > limits["council_tool_source_bytes"]:
         raise ValueError("The private Council source packet exceeds its configured byte allowance.")

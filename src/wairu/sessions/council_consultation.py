@@ -20,15 +20,20 @@ SOURCE_FINDING_INSTRUCTIONS = (
 
 
 def require_consultation_packet(packet, digest, seats=None):
-    from wairu.sessions.council_sources import GIT_SCHEMA
+    from wairu.sessions.council_sources import GIT_SCHEMA, WORKSPACE_SCHEMA
     from wairu.sessions.journal import contract_digest
 
     fields = {"schema", "commit", "order", "entries", "seats", "sha256"}
-    if (not isinstance(packet, dict) or packet.keys() != fields or packet["schema"] != GIT_SCHEMA
-            or not isinstance(packet["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", packet["commit"])
+    if (not isinstance(packet, dict) or packet.get("schema") not in (GIT_SCHEMA, WORKSPACE_SCHEMA)
+            or packet.keys() != (fields | {"code_receipts"} if packet["schema"] == WORKSPACE_SCHEMA else fields)
             or digest != packet["sha256"]
             or digest != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
-        raise ValueError("The private Council source packet changed or is not a committed Git packet")
+        raise ValueError("The private Council source packet changed or has an unsupported scope")
+    workspace = packet["schema"] == WORKSPACE_SCHEMA
+    if (workspace and packet["commit"] is not None) or (not workspace and (
+        not isinstance(packet["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", packet["commit"])
+    )):
+        raise ValueError("The private Council source packet has an invalid revision scope")
     entries, grants, order = packet["entries"], packet["seats"], packet["order"]
     if (not isinstance(entries, dict) or not entries or not isinstance(grants, dict)
             or (seats is not None and grants.keys() != set(seats)) or not isinstance(order, list)
@@ -48,6 +53,40 @@ def require_consultation_packet(packet, digest, seats=None):
             or entry["last_line"] - entry["first_line"] + 1 != len(entry["text"].splitlines())
         ):
             raise ValueError("Invalid line range in the private Council source packet")
+    if workspace:
+        _verify_workspace_ranked_grants(packet)
+
+
+def _verify_workspace_ranked_grants(packet):
+    from wairu.sessions.code_search_receipt import MAX_SEARCH_RECEIPT_HITS
+    from wairu.sessions.council_sources import _relative_source, _restore
+
+    receipts = packet["code_receipts"]
+    grants = {seat: entries for seat, entries in packet["seats"].items() if entries}
+    if not isinstance(receipts, dict) or receipts.keys() != grants.keys():
+        raise ValueError("The private Council ranking differs from its seat grants")
+    for seat, entries in grants.items():
+        ranked = receipts[seat]
+        if not isinstance(ranked, dict) or ranked.keys() != set(entries):
+            raise ValueError("The private Council ranking differs from its seat grants")
+        for hits in ranked.values():
+            if not isinstance(hits, list) or not hits or any(
+                not isinstance(hit, dict) or hit.keys() != {"sha256", "rank"}
+                or not isinstance(hit["sha256"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", hit["sha256"])
+                or type(hit["rank"]) is not int or not 1 <= hit["rank"] <= MAX_SEARCH_RECEIPT_HITS
+                for hit in hits
+            ):
+                raise ValueError("Invalid private Council search rank")
+    for entry_id, row in packet["entries"].items():
+        try:
+            _relative_source(row["source"])
+            passage = _restore(row)
+            if (row["origin"] != "workspace" or not re.fullmatch(r"sha256:[0-9a-f]{64}", passage.revision)
+                    or passage.entry_id != entry_id or row["entry_id"] != entry_id
+                    or row["content_sha256"] != passage.content_sha256):
+                raise ValueError
+        except (KeyError, TypeError, UnicodeError, ValueError) as exc:
+            raise ValueError("Invalid workspace passage in the private Council grant") from exc
 
 
 def consultation_contract(labels, field_chars: int, max_findings: int, source_sha256=None, *,
@@ -206,7 +245,8 @@ def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, 
             if citation := finding.get("source_citation"):
                 source = source_packet["entries"][citation["entry_id"]]
                 finding["source_citation"] = {
-                    **citation, "path": source["source"], "commit": source_packet["commit"],
+                    **citation, "path": source["source"],
+                    **({"commit": source_packet["commit"]} if source_packet["commit"] else {"revision": source["revision"]}),
                     **({"file_line": source["first_line"] + citation["line"] - 1} if "first_line" in source else {}),
                 }
     return findings
@@ -303,6 +343,10 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
             "granted_ranges": [range_ids[key] for key in grants], "final_source_delivery": delivery,
             "last_source_return_round": last_delivery.get(seat),
         })
+        if ranked := packet.get("code_receipts", {}).get(seat):
+            outcomes[-1]["ranked_ranges"] = [
+                {"range_id": range_ids[key], "ranks": [hit["rank"] for hit in ranked[key]]} for key in grants
+            ]
         current = [{**finding, "round": final_round} for finding in row["findings"]] if row.get("status") == "consulted" else []
         cited = {finding["deliverable"] for finding in current if finding.get("source_citation")}
         prior = [earlier_findings[seat, label] for label in contract["deliverables"]
@@ -334,8 +378,8 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         "seat_outcomes": outcomes,
         **selection,
         "source_coverage": {
-            "basis": "selected_git_ranges",
-            "commit": packet["commit"],
+            **({"basis": "selected_git_ranges", "commit": packet["commit"]} if packet["commit"]
+               else {"basis": "selected_workspace_ranges"}),
             "final_round": final_round,
             "ranges": [{"range_id": number, **source_range(packet["entries"][key])}
                        for key, number in range_ids.items()],
@@ -350,4 +394,5 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
 
 def source_range(entry):
     return {"path": entry["source"], "start": entry["start"], "end": entry["end"],
+            **({"revision": entry["revision"]} if entry.get("origin") == "workspace" else {}),
             **({key: entry[key] for key in ("first_line", "last_line")} if "first_line" in entry else {})}

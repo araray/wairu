@@ -50,21 +50,23 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         return "Private Council tool disabled."
     usage = (
         "Use /council tool on PRESET --budget ID [--automatic] [--consultation] "
-        "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF], or /council tool off."
+        "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] [--cite-receipt SEAT=RECEIPT#RANK], or /council tool off."
     )
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
         raise ValueError(usage)
-    flags, citations, source_ref = set(), [], None
+    flags, citations, search_receipts, source_ref = set(), [], [], None
     remaining = iter(arguments[4:])
     for option in remaining:
         if option in {"--automatic", "--consultation"} and option not in flags:
             flags.add(option)
-        elif option == "--cite" or (option == "--source-ref" and source_ref is None):
+        elif option in {"--cite", "--cite-receipt"} or (option == "--source-ref" and source_ref is None):
             value = next(remaining, "")
             if not value or value.startswith("--"):
                 raise ValueError(usage)
             if option == "--cite":
                 citations.append(value)
+            elif option == "--cite-receipt":
+                search_receipts.append(value)
             else:
                 source_ref = value
         else:
@@ -98,8 +100,10 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     coordination = session._wairu_config_section("coordination")
     if "--consultation" in flags:
         coordination = {**coordination, "council_tool_mode": "consultation"}
-    if citations:
-        coordination = {**coordination, "council_tool_citations": citations}
+    if citations or search_receipts:
+        coordination = {**coordination, "council_tool_citations": citations, "council_tool_search_receipts": search_receipts}
+        if search_receipts:
+            coordination["council_tool_source_ref"] = "HEAD"
     if source_ref is not None:
         coordination = {**coordination, "council_tool_source_ref": source_ref}
         if not coordination.get("council_tool_citations"):
@@ -150,4 +154,5 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
             f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off."
             + (" Findings stay in the owner's Council report." if source.admission.owner_memory else "")
-            + (f" Committed sources pinned at {packet['commit'][:12]}." if packet else ""))
+            + ((f" Committed sources pinned at {packet['commit'][:12]}." if packet["commit"] else
+                f" Workspace search evidence pinned at {packet['sha256'][:12]}.") if packet else ""))

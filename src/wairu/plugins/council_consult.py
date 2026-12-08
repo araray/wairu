@@ -69,13 +69,13 @@ class CouncilConsultAdmission:
             raise ValueError("Owner persona memory needs an exploratory private consultation.")
         if self.source_sha256 is not None and (self.mode != "consultation" or not isinstance(self.source_sha256, str)
                                                or not _DIGEST.fullmatch(self.source_sha256)):
-            raise ValueError("Committed sources need a valid private consultation grant.")
+            raise ValueError("Sources need a valid private consultation grant.")
         if self.source_projection is not None and (
             self.source_projection not in SOURCE_COVERAGE_PROJECTIONS or self.source_sha256 is None
         ):
             raise ValueError("Invalid private Council source projection.")
         if type(self.retain_verified_findings) is not bool or (self.retain_verified_findings and self.source_sha256 is None):
-            raise ValueError("Retaining verified Council findings requires committed sources.")
+            raise ValueError("Retaining verified Council findings requires source grants.")
         if type(self.record_prior_findings) is not bool or (self.record_prior_findings and not self.retain_verified_findings):
             raise ValueError("Recording prior Council findings requires verified finding retention.")
         for value, minimum in (
@@ -183,7 +183,7 @@ class LocalCouncilConsult:
         from wairu.sessions.private_council import admission_from_scope
 
         admission = admission_from_scope(scope)
-        source = cls(session_id=admission.session_id, admission=admission, consult=None)
+        source = cls(session_id=admission.session_id, admission=admission, consult=None, recorded_launch=scope.get("launch"))
         source._activation_id = scope["activation"]
         source._recovery_only = True
         return source
@@ -217,8 +217,9 @@ class LocalCouncilConsult:
             sources = {}
             if admission.source_sha256:
                 packet = self._recorded_launch["source_packet"]
-                sources = {"source_commit": packet["commit"], "source_grants": {
-                    seat: [{key: packet["entries"][entry][key] for key in ("source", "start", "end")} for entry in entries]
+                fields = ("source", "start", "end") if packet["commit"] else ("source", "start", "end", "revision")
+                sources = {**({"source_commit": packet["commit"]} if packet["commit"] else {}), "source_grants": {
+                    seat: [{key: packet["entries"][entry][key] for key in fields} for entry in entries]
                     for seat, entries in packet["seats"].items() if entries
                 }}
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
@@ -231,6 +232,11 @@ class LocalCouncilConsult:
             if admission is None or self._in_flight or len(self._requests) >= admission.max_calls:
                 return []
         exploration = admission.mode == "consultation"
+        source_note = ""
+        if admission.source_sha256:
+            packet = (self._recorded_launch or {}).get("source_packet")
+            kind = "workspace" if packet is not None and packet["commit"] is None else "committed"
+            source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."
         return [ToolDefinition(
             name=COUNCIL_CONSULT_TOOL,
             description=(
@@ -240,7 +246,7 @@ class LocalCouncilConsult:
                 "Consult the owner-selected Council privately for an advisory decision. "
                 "Provide a focused question with any essential evidence in its text and at least "
                 "two distinct options. Each consultation uses the admission's model budget."
-            ) + (" The owner has supplied scoped committed excerpts the seats can cite." if admission.source_sha256 else ""),
+            ) + source_note,
             parameters={
                 "type": "object",
                 "additionalProperties": False,

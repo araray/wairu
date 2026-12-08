@@ -635,7 +635,7 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
-    cite_json=None, cite_receipt=None, required_reads=(), checked_findings=(),
+    cite_json=None, cite_receipt=None, required_reads=(), checked_findings=(), include_line_ranges=False,
 ):
     """Resolve both sources before any provider or council admission."""
     file_specs = cite or cite_read or cite_json or required_reads or checked_findings
@@ -644,12 +644,12 @@ def freeze_evidence(
     files = (
         freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
                        workspace=workspace, json_specs=cite_json, required_reads=required_reads,
-                       checked_findings=checked_findings)
+                       checked_findings=checked_findings, include_line_ranges=include_line_ranges)
         if file_specs else None
     )
     if cite_receipt:
         max_mib = _source_max_mib(config_path, workspace=True)
-        files = _freeze_search_receipts(cite_receipt, seats, files, stop, max_mib)
+        files = _freeze_search_receipts(cite_receipt, seats, files, stop, max_mib, include_line_ranges=include_line_ranges)
     indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
     if files is None:
         return indexed
@@ -682,7 +682,7 @@ def _load_search_receipt(address, directory):
         raise ValueError("Could not resolve the code search receipt path.") from exc
 
 
-def _freeze_search_receipts(specs, seats, files, stop, max_mib):
+def _freeze_search_receipts(specs, seats, files, stop, max_mib, *, include_line_ranges=False):
     from wairu.sessions.code_search_receipt import read_receipt_source_span
     from wairu.workspace_instructions import instruction_scope
 
@@ -716,6 +716,10 @@ def _freeze_search_receipts(specs, seats, files, stop, max_mib):
         source = absolute.relative_to(directory).as_posix()
         _relative_source(source)
         fields = _file_entry(span_type(source, hit["file_revision"], start, end, text))
+        if include_line_ranges:
+            first, last = (hit["locator"][key] for key in ("start_line", "end_line"))
+            if len(text.splitlines()) == last - first + 1:
+                fields.update(first_line=first, last_line=last)
         entry = fields["entry_id"]
         if entry not in entries:
             entries[entry] = {**fields, "origin": "workspace"}

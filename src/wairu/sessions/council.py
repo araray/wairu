@@ -1639,7 +1639,7 @@ async def deliberate(
         if "source_sha256" in consultation:
             require_consultation_packet(source_packet, consultation["source_sha256"], (seat.name for seat in seats))
         elif source_packet is not None:
-            raise ValueError("Committed sources require a recorded consultation grant.")
+            raise ValueError("Sources require a recorded consultation grant.")
     poll = previous.opened.get("poll") if previous else poll
     max_parallel = council_parallelism(
         previous.opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL) if previous else max_parallel,

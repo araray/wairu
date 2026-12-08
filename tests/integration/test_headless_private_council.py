@@ -1,6 +1,7 @@
 """Resume private Council effects through the installed headless CLI."""
 
 import json
+import re
 import signal
 import stat
 import sys
@@ -71,7 +72,8 @@ main()
                                                ("verified.tamper", "decision"),
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
                                                ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory"),
-                                               ("effect.started", "sourced"), ("seat.returned", "sourced"),
+                                               ("effect.started", "sourced"), ("effect.started", "ranked"),
+                                               ("seat.returned", "sourced"),
                                                ("seat.returned", "sourced-tight"),
                                                ("round.sealed", "sourced-history"),
                                                ("round.sealed", "sourced-history-previous")])
@@ -84,9 +86,10 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
     tight = mode == "sourced-tight"
     history = mode in {"sourced-history", "sourced-history-previous"}
     preserve = mode == "sourced-history"
-    sourced = mode == "sourced" or tight or history
+    ranked = mode == "ranked"
+    sourced = mode == "sourced" or tight or history or ranked
     partial_sources = sourced and cut_at_seat_return
-    legacy = sourced and boundary == "effect.started"
+    legacy = sourced and not ranked and boundary == "effect.started"
     if memory:
         pytest.importorskip("semantiscan.memory.persona")
     deliverables = ["Failure mode", "Verification"]
@@ -127,13 +130,16 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                             }
                         assert {f["source_citation"]["file_line"] for f in findings} == {1, 2}
                         scope = report["source_coverage"]
-                        assert scope["basis"] == "selected_git_ranges" and scope["final_round"] == rounds
-                        assert scope["commit"] == commit and len(scope["ranges"]) == 2
+                        assert scope["basis"] == ("selected_workspace_ranges" if ranked else "selected_git_ranges")
+                        assert scope["final_round"] == rounds and len(scope["ranges"]) == 2
+                        assert scope.get("commit") == (None if ranked else commit)
                         outcomes = {row["seat"]: row for row in report["seat_outcomes"]}
                         ranges = {row["range_id"]: row for row in scope["ranges"]}
                         for name, index in (("analyst", 0), ("reviewer", 1)):
                             [range_id] = outcomes[name]["granted_ranges"]
                             assert ranges[range_id] == {"range_id": range_id, "path": "recovery.txt", **source_range(index)}
+                            if ranked:
+                                assert outcomes[name]["ranked_ranges"] == [{"range_id": range_id, "ranks": [1]}]
                             assert {f["source_citation"]["range_id"] for f in findings if f["seat"] == name} == {range_id}
                             assert outcomes[name]["last_source_return_round"] == rounds
                             assert {f["round"] for f in findings if f["seat"] == name} == (
@@ -206,8 +212,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
 
     def source_range(index):
         start = sum(len(text.encode()) + 1 for text in source_texts[:index])
-        return {"start": start, "end": start + len(source_texts[index].encode()) + 1,
-                "first_line": index + 1, "last_line": index + 1}
+        return {"start": start, "end": start + len(source_texts[index].encode()) + int(not ranked),
+                "first_line": index + 1, "last_line": index + 1,
+                **({"revision": original_revision} if ranked else {})}
 
     if sourced:
         source = project / "recovery.txt"
@@ -218,6 +225,10 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         fixture.git(project, "add", source.name)
         fixture.git(project, "commit", "-qm", "record recovery invariants")
         commit = fixture.git(project, "rev-parse", "HEAD").strip()
+        if ranked:
+            from wairu.plugins.text_edits import byte_revision
+
+            original_revision = byte_revision(source.read_bytes())
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
@@ -230,6 +241,19 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
         }))
         sources = 'council_tool_citations=["analyst=recovery.txt:1-1","reviewer=recovery.txt:2-2"]\n' if sourced else ""
+        ranked_files = []
+        if ranked:
+            executable = Path(sys.executable).with_name("wairu")
+            for seat, text in zip(("analyst", "reviewer"), source_texts, strict=True):
+                path = tmp_path / f"{seat}-ranked.json"
+                command = [*flags[:2], "index", "search", re.escape(text), "--strategy", "regex", "--path", source.name,
+                           "--top", "1", "--receipt", str(path)]
+                status, expired, output, error = fixture.invoke(executable, command, env, project, 30)
+                assert status == 0 and not expired, (output, error)
+                ranked_files.append(path)
+            sources = "council_tool_search_receipts=" + json.dumps([
+                f"{seat}={path}#1" for seat, path in zip(("analyst", "reviewer"), ranked_files, strict=True)
+            ]) + "\n"
         if tight:
             sources += "council_tool_max_findings=2\n"
         if legacy:
@@ -360,9 +384,14 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         if cut_at_settlement:
             assert prior[0]["state"] == "started" and prior[0]["completion_saved"] is True
         if sourced:
+            for path in ranked_files:
+                path.unlink()
             source.write_text("Moved HEAD and replaced both source lines.\n")
             fixture.git(project, "commit", "-qam", "replace recovery invariants")
-            assert turn.opened["private_council_scope"]["launch"]["source_packet"]["commit"] == commit
+            packet = turn.opened["private_council_scope"]["launch"]["source_packet"]
+            assert packet["commit"] == (None if ranked else commit)
+            if ranked:
+                assert {row["revision"] for row in packet["entries"].values()} == {original_revision}
         if tight:
             assert turn.opened["private_council_scope"]["source_projection"] == "source-coverage-v2"
             config.write_text(config.read_text().replace(
@@ -428,7 +457,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 else:
                     assert all(finding.get("source_citation") is not None for row in exported["rounds"]
                                for finding in row["role_findings"])
-                assert all(citation["commit"] == commit for row in exported["rounds"] for finding in row["role_findings"]
+                revision_field, revision = ("revision", original_revision) if ranked else ("commit", commit)
+                assert all(citation[revision_field] == revision for row in exported["rounds"] for finding in row["role_findings"]
                            if (citation := finding["source_citation"]) is not None)
             if memory:
                 assert (affected in json.dumps(exported["rounds"][0])) is not memory_withdrawn
