@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -11,6 +12,24 @@ import pytest
 from wairu.sessions.trace import TraceRecorder, inspect_trace
 from wairu.sessions.trace_http import http_fields, validate_http_fields
 from wairu.sessions.trace_provider import ProviderProjection
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory modes require POSIX")
+def test_worker_capture_explains_an_inadmissible_trace_directory(tmp_path):
+    from wairu.sessions.trace_capture import operator_worker_capture
+
+    existing = tmp_path / "existing traces"
+    existing.mkdir()
+    existing.chmod(0o755)
+    with pytest.raises(ValueError, match="--trace-dir.*mode 0700") as error:
+        operator_worker_capture(existing)
+    assert str(existing) in str(error.value)
+    assert existing.stat().st_mode & 0o777 == 0o755
+
+    created = tmp_path / "new traces"
+    capture = operator_worker_capture(created)
+    assert capture.directory == created
+    assert created.stat().st_mode & 0o777 == 0o700
 
 
 def test_darwin_iteration_correlates_only_activity_in_its_observed_span(tmp_path):

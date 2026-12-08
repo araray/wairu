@@ -117,8 +117,15 @@ def operator_worker_capture(directory, http_bodies=None):
         return None
     from wairu.sessions.tool_artifacts import _private_directory
 
-    _private_directory(directory, create=True)
-    return WorkerCapture(directory.absolute(), context=True, http=True, http_bodies=http_bodies)
+    directory = directory.absolute()
+    try:
+        _private_directory(directory, create=True)
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot use {str(directory)!r} for --trace-dir. Specify a new directory under an existing "
+            f"parent or an existing directory you own with mode 0700. {exc}"
+        ) from exc
+    return WorkerCapture(directory, context=True, http=True, http_bodies=http_bodies)
 
 
 @dataclass(frozen=True)
