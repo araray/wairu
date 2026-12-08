@@ -1921,7 +1921,7 @@ in `[wairu.protocol]`. Use `--reasoning-tokens 0` to share the total for one
 run. A manifest can set `worker_generation_budget` with `max_output_tokens`
 and `reasoning_tokens`. The separate allowance requires a provider that
 supports `thinking_token_budget`. `swarm status` exposes the saved budget
-that resumed workers use.
+that resumed workers use. Both flags are also available in `/swarm launch`.
 
 For a reusable roster, save a manifest as `reviews.json` using configured
 routes and workspace paths. A manifest can contain a single assignment.

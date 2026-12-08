@@ -2546,6 +2546,7 @@ class REPLCommandHandler:
             "In AVUI, F2 opens the worker list, F6 browses presets, and F5 reloads the selected preset. "
             "In the worker list, use F3 for roles and F4 for managed worktrees.\n"
             "All launch forms accept --member-timeout SECONDS, --budget ID, --code-index COLLECTION[@GENERATION] and --request-id UUID.\n"
+            "For direct Lite workers, pass --max-output-tokens N and --reasoning-tokens N to set the request allowance.\n"
             "The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow [--before CURSOR]    Browse saved reviewers\n'
             '/swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '

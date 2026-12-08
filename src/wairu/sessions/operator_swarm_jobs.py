@@ -131,6 +131,8 @@ def queue_operator_swarm(
         argv.append(f"--manifest={path}")
         if stream:
             argv.append("--stream")
+        for key, value in (submission.worker_generation_budget or {}).items():
+            argv.append(f"--{key.replace('_', '-')}={value}")
     argv.extend((f"--request-id={request}", f"--expected-submission={submission.sha256}"))
     if path is not None and preset is not None:
         argv.append(f"--preset={preset}")

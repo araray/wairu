@@ -20,7 +20,8 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     assignment = "a" * 32
     flags = _launch_flags(
         f'--task "Review the candidate" --task "Fix the candidate" '
-        f'--worktree 2={assignment} --draft-check 2=regressions --check-base --require-edit 2',
+        f'--worktree 2={assignment} --draft-check 2=regressions --check-base --require-edit 2 '
+        '--max-output-tokens 2048 --reasoning-tokens 512',
     )
     worktrees = worktree_options(len(flags.task), flags.worktree)
     args = _inline_submission(flags, "deepseek:fixture", flags.task, {}, member_worktrees=worktrees)
@@ -28,6 +29,9 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     assert args["member_draft_checks"] == [None, "regressions"]
     assert args["member_required_edits"] == [2]
     assert args["check_base"] is True
+    assert args["worker_generation_budget"] == {"max_output_tokens": 2048, "reasoning_tokens": 512}
+    with pytest.raises(ValueError, match="below the total output limit"):
+        _launch_flags('--task "Review the candidate" --max-output-tokens 512 --reasoning-tokens 512')
     with pytest.raises(ValueError, match="Use --check-base with --draft-check"):
         _launch_flags(f'--task "Fix the candidate" --worktree 1={assignment} --check-base')
     flags.draft_check = ["1=regressions"]
@@ -38,6 +42,37 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
         flags.require_edit = invalid
         with pytest.raises(ValueError, match="distinct fresh managed worktree writers"):
             _inline_submission(flags, "deepseek:fixture", flags.task, {}, member_worktrees=worktrees)
+
+
+def test_manifest_job_forwards_the_reviewed_worker_generation_budget(tmp_path):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from wairu.repl.swarm_launch import _launch_flags
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.operator_swarm_jobs import queue_operator_swarm
+    from wairu.sessions.swarm_submissions import OperatorSubmission, read_submission
+
+    path = tmp_path / "swarm.json"
+    path.write_text(json.dumps({"description": "Review", "prompt_template": "{{item}}", "items": ["Audit this"],
+                                "model": "vllm:fixture", "worker_generation_budget": {"max_output_tokens": 1024}}))
+    flags = _launch_flags(f'--manifest "{path}" --reasoning-tokens 256')
+    args = read_submission(path, worker_generation_budget=flags.worker_generation_budget)
+    workspace, request = str(tmp_path), uuid4().hex
+    submission = OperatorSubmission.bind(workspace, request, args, None)
+    launches = []
+
+    def start(argv, **options):
+        launches.append(argv)
+        return {"job_id": options["job_id"]}
+
+    jobs = SimpleNamespace(session_journal=SessionJournal(tmp_path / "journal"), workspace=workspace,
+                           owner="owner", start=start)
+    queue_operator_swarm(jobs, args, request, submission, config_path=None, budget=None, path=path)
+    [argv] = launches
+    assert "--max-output-tokens=1024" in argv and "--reasoning-tokens=256" in argv
+    with pytest.raises(ValueError, match="differ from the swarm manifest"):
+        read_submission(path, worker_generation_budget={"max_output_tokens": 2048})
 
 
 async def test_template_assignment_reopens_expanded_text_and_preserves_old_item_links(tmp_path):

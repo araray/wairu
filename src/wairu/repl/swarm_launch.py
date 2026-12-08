@@ -38,6 +38,7 @@ from wairu.sessions.swarm_submissions import (
     required_edit_options,
     role_options,
     validate_submission,
+    validate_worker_generation_budget,
     worktree_options,
     workspace_reader_roots,
 )
@@ -151,6 +152,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["stream"] = True
     if flags.member_timeout is not None:
         args["member_timeout_seconds"] = flags.member_timeout
+    if flags.worker_generation_budget:
+        args["worker_generation_budget"] = flags.worker_generation_budget
     if flags.code_index is not None:
         args["code_index"] = flags.code_index
     if continued:
@@ -299,6 +302,8 @@ LAUNCH_OPTIONS = {
     "--budget": (1, False, "Use a workspace spending budget"),
     "--stream": (0, False, "Stream fresh read-only reviewers on exact direct routes"),
     "--member-timeout": (1, False, "Limit the running time of each reviewer in seconds"),
+    "--max-output-tokens": (1, False, "Limit total generation per direct Lite worker request"),
+    "--reasoning-tokens": (1, False, "Limit reasoning within that token cap, or use zero to share it"),
     "--code-index": (1, False, "Grant a keyword index as COLLECTION[@GENERATION]"),
     "--preset": (1, False, "Choose a configured swarm preset"),
     "--request-id": (1, False, "Use an explicit request ID"),
@@ -332,6 +337,8 @@ def _launch_flags(arguments):
             options["action"] = "append"
             if arity > 1:
                 options.update(nargs=arity, default=[])
+        elif flag in {"--max-output-tokens", "--reasoning-tokens"}:
+            options["type"] = int
         parser.add_argument(flag, **options)
     try:
         flags, rest = parser.parse_known_args(shlex.split(arguments))
@@ -387,6 +394,11 @@ def _launch_flags(arguments):
         from wairu.sessions.swarm_member_limits import parse_member_timeout
 
         flags.member_timeout = parse_member_timeout(flags.member_timeout)
+    flags.worker_generation_budget = {
+        key: getattr(flags, key) for key in ("max_output_tokens", "reasoning_tokens") if getattr(flags, key) is not None
+    }
+    if flags.worker_generation_budget:
+        validate_worker_generation_budget(flags.worker_generation_budget)
     return flags
 
 
@@ -676,7 +688,8 @@ class OperatorSwarmLaunch:
             if not path.is_file():
                 raise ValueError("Choose a regular file for the swarm manifest.")
             args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index,
-                                   member_timeout=self.flags.member_timeout, stream=self.flags.stream)
+                                   member_timeout=self.flags.member_timeout, stream=self.flags.stream,
+                                   worker_generation_budget=self.flags.worker_generation_budget)
         else:
             tasks = assignments if self.guided else self.flags.task or self.flags.item or ()
             if self.flags.template is not None and not tasks:
