@@ -1338,7 +1338,7 @@ class SubagentRunner:
 
 
 MemberStops = Callable[[], Awaitable[set[int]]]
-MemberObserver = Callable[[int, SubagentResult | None], Awaitable[float | None]]
+MemberObserver = Callable[[int, SubagentResult | None], Awaitable[float | SubagentResult | None]]
 
 
 async def run_subagents_parallel(
@@ -1383,9 +1383,8 @@ async def run_subagents_parallel(
                 # already accepted for a queued child must precede its first send.
                 if requested_stops and ordinal in await requested_stops():
                     raise asyncio.CancelledError(MEMBER_STOP)
-                result = await runner.run(
-                    description, **({"timeout_seconds": deadline - time.time()} if deadline is not None else {}),
-                )
+                timeout = deadline - time.time() if isinstance(deadline, (float, int)) else None
+                result = await runner.run(description, **({"timeout_seconds": timeout} if timeout is not None else {}))
             except asyncio.CancelledError as exc:
                 if exc.args != (MEMBER_STOP,):
                     raise
@@ -1395,7 +1394,9 @@ async def run_subagents_parallel(
                 # A later stop must never interrupt the receipt commit.
                 running.pop(ordinal, None)
             if observe_member:
-                await observe_member(ordinal, result)
+                observed = await observe_member(ordinal, result)
+                if isinstance(observed, SubagentResult):
+                    return observed
             return result
 
     async def watch(stops: MemberStops) -> None:

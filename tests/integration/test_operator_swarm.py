@@ -646,6 +646,110 @@ def test_recorded_swarm_follows_a_stalled_worker_from_its_verified_reads(tmp_pat
         assert len(script.requests) == 7
 
 
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_member_result_settlement_failure_preserves_running_sibling(tmp_path, when):
+    import wairu
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    marker = tmp_path / "result-settlement-failed"
+    manifest = workspace / "reviews.json"
+    manifest.write_text(json.dumps({
+        "description": "Isolate final result settlement",
+        "prompt_template": "Review {{item}}",
+        "items": ["first item", "sibling item"],
+        "model": f"deepseek:{fixture.MODEL}",
+    }))
+    host = r"""
+import os
+from pathlib import Path
+
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+original = SwarmReceipts.record
+
+async def record(self, command, kind, body, **kwargs):
+    timing = os.getenv("FIXTURE_RESULT_FAILURE")
+    if timing and kind == "member.result" and body["ordinal"] == 1:
+        if timing == "after":
+            await original(self, command, kind, body, **kwargs)
+        Path(os.environ["FIXTURE_RESULT_MARKER"]).touch()
+        raise ValueError("injected member-result acknowledgement failure")
+    return await original(self, command, kind, body, **kwargs)
+
+SwarmReceipts.record = record
+main()
+"""
+
+    sibling_opened = threading.Event()
+
+    class Reviews:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            prompt = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            if "first item" in prompt:
+                def finish_first():
+                    if not sibling_opened.wait(20):
+                        raise ValueError("The sibling never entered the provider")
+                    return "First answer. GOAL_COMPLETE"
+                return finish_first
+
+            def finish_sibling():
+                sibling_opened.set()
+                deadline = time.monotonic() + 25
+                while not marker.exists():
+                    if time.monotonic() >= deadline:
+                        raise ValueError("The acknowledgement failure never fired")
+                    time.sleep(0.05)
+                time.sleep(0.2)
+                return "Sibling answer. GOAL_COMPLETE"
+            return finish_sibling
+
+    with fixture.serve(script := Reviews()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+
+        def run(*args, failure=None):
+            injected = {"FIXTURE_RESULT_FAILURE": failure, "FIXTURE_RESULT_MARKER": str(marker)} if failure else {}
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", host, *flags[:2], "swarm", *args],
+                {**env, **injected}, workspace, 75,
+            )
+            assert code == 0 and not expired and not script.failures, (out, err, script.failures)
+            return json.loads(out)
+
+        report = run("run", "--manifest", str(manifest), failure=when)
+        assert marker.exists() and len(script.requests) == 2
+        first, sibling = report["members"]
+        assert sibling["state"] == "completed" and sibling["result"]["summary"] == "Sibling answer."
+        batch = report["batch_id"]
+        if when == "after":
+            assert report["state"] == "completed"
+            assert first["state"] == "completed" and first["result"]["summary"] == "First answer."
+            return
+        assert report["state"] == "partial" and first["state"] == "started"
+        assert first["result_settlement_pending"] and "result" not in first
+        from wairu.sessions.swarm_view import project_swarm_view
+
+        [node] = [row for row in project_swarm_view(batch, report)["nodes"] if row["id"] == first["id"]]
+        assert node["state"] == "result settlement pending"
+        recovered = run("recovery", batch)
+        assert "could not record" in recovered["workers"][0]["reason"]
+        assert recovered["workers"][1]["action"] is None
+        prior_sibling = sibling
+        settled = run("resume", batch, "--generation", "1", "--member", "1", "--retry-unknown")
+        [first, sibling] = settled["members"]
+        assert first["state"] == "completed" and first["result"]["summary"] == "First answer."
+        assert "result_settlement_pending" not in first
+        assert first["history"][-1]["result_settlement_pending"]
+        assert sibling == prior_sibling
+        assert len(script.requests) == 2
+
+
 def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
     pytest.importorskip("openai")
     from benchmarks import replacement

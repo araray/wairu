@@ -738,7 +738,8 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         for member in roster["members"]:
             route = member.get("requested_route", {}).get("grant")
             detail = f" · {route}" if route else ""
-            rows.append(f"Member {member['ordinal']} · {member['state']}{detail}")
+            state = "result settlement pending" if member.get("result_settlement_pending") else member["state"]
+            rows.append(f"Member {member['ordinal']} · {state}{detail}")
         rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
         if any(retry_candidate(member) or settled_missing_edit(member) for member in roster["members"]):
             rows.append(f"Use /swarm recovery {batch} to inspect recovery options.")
@@ -890,7 +891,9 @@ def project_swarm_view(batch, roster):
             eligible[owner] = [ordinal, generation]
         display = state
         phase, route_detail, worker_detail = None, "", ""
-        if state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
+        if member.get("result_settlement_pending"):
+            display = "result settlement pending"
+        elif state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
             display = _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "outcome unknown")
         elif state == "started":
             if ordinal in activity:
@@ -915,7 +918,7 @@ def project_swarm_view(batch, roster):
                 retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
                 if pending and not unknown:
                     retry_hint += "\nResume to check for the saved reply. Add --retry-unknown to authorize another provider request."
-            if state == "queued":
+            if state == "queued" and not member.get("result_settlement_pending"):
                 display = "queued for recovery"
         elif settled_missing_edit(member) and not member.get("continued_as"):
             retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to inspect the saved writer's follow-up."

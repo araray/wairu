@@ -431,6 +431,18 @@ class SwarmReceipts(JournalWriter):
                 {"ordinal": ordinal, "result": result.to_dict()},
             )
 
+    def has_member_result(self, ordinal: int, result: SubagentResult) -> bool:
+        """Confirm an exact result whose receipt acknowledgement failed."""
+        with self.journal.transaction() as db:
+            row = db.execute(
+                """SELECT e.body FROM events e JOIN streams s ON e.stream=s.id
+                   WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=?
+                     AND e.command=? AND e.kind='member.result'""",
+                (self.id, self.workspace, self.parent, self.category, f"{self.generation}:result-{ordinal}"),
+            ).fetchone()
+        expected = {"ordinal": ordinal, "generation": self.generation, "result": result.to_dict()}
+        return row is not None and contract_digest(json.loads(row["body"])) == contract_digest(expected)
+
     async def seal_recovered_parent(self, effect, result) -> None:
         # A previous coordinator can have closed the generation without a parent result.
         def verify(db):
@@ -992,11 +1004,25 @@ def read_swarm(
                     prior["result_sequence"] = member.pop("result_sequence")
                 if "deadline" in member:
                     prior["deadline"] = member.pop("deadline")
+                if member.pop("result_settlement_pending", False):
+                    prior["result_settlement_pending"] = True
                 member.setdefault("history", []).append(prior)
                 member.update(state="queued", generation=generation)
         elif kind == "batch.closed":
             state = body["state"]
             coding_result_sealed |= body.get("coding_result") is not None
+            pending_results = body.get("pending_results", [])
+            if (
+                not isinstance(pending_results, list)
+                or any(type(n) is not int or not 1 <= n <= len(members) for n in pending_results)
+                or pending_results != sorted(set(pending_results))
+                or (pending_results and (body["generation"] != generation or state == "completed"))
+            ):
+                raise ValueError("Invalid unsettled Swarm result positions")
+            for ordinal in pending_results:
+                member = members[ordinal - 1]
+                if member.get("generation", 1) == generation and member["state"] in {"queued", "started"}:
+                    member["result_settlement_pending"] = True
         elif kind in {"member.started", "member.result"}:
             member = members[body["ordinal"] - 1]
             if kind == "member.started":

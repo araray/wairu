@@ -2973,6 +2973,7 @@ class LocalSwarm:
         }
         state = "failed"
         parent_result = None
+        pending_results = set()
         scheduler = None
         member_deadlines = {}
         if member_timeout_seconds is not None and recover_existing:
@@ -2996,8 +2997,17 @@ class LocalSwarm:
 
         async def member_event(position, result):
             from wairu.sessions.tool_outcomes import TOOL_REJECTED
+            from wairu.subagents import SubagentResult
 
             ordinal = ordinals[position - 1]
+            if result is None:
+                stop_at = None
+                if member_timeout_seconds is not None:
+                    stop_at = member_deadlines.setdefault(ordinal, min(deadline, time.time() + member_timeout_seconds))
+                await receipt.member_event(
+                    ordinal, None, stream_origin=stream_origins[ordinal] if stream_origins else None, deadline=stop_at,
+                )
+                return stop_at
             require_edit = ordinal in required_edits
             draft_check = draft_checks.get(ordinal)
             worker = recorded_workers[position - 1] if recorded_workers else None
@@ -3010,9 +3020,6 @@ class LocalSwarm:
                 and worker.engine is None and result.iterations > 0
                 and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
             )
-            stop_at = None
-            if result is None and member_timeout_seconds is not None:
-                stop_at = member_deadlines.setdefault(ordinal, min(deadline, time.time() + member_timeout_seconds))
             checkout = (checkouts or {}).get(ordinal)
             if result and checkout:
                 result.worktree_writes = await asyncio.to_thread(
@@ -3145,10 +3152,22 @@ class LocalSwarm:
                     result.worktree_checkpoint = checkpoint
                 except (OSError, ValueError) as exc:
                     logging.getLogger(__name__).debug("No unchanged rejected writer checkout: %s", exc)
-            await receipt.member_event(
-                ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
-                **({"deadline": stop_at} if stop_at is not None else {}),
-            )
+            try:
+                await receipt.member_event(ordinal, result)
+            except Exception:
+                logger = logging.getLogger(__name__)
+                logger.exception("Swarm %s member %s result acknowledgement failed", receipt.id, ordinal)
+                try:
+                    recorded = await asyncio.to_thread(receipt.has_member_result, ordinal, result)
+                except (OSError, ValueError, sqlite3.Error):
+                    logger.exception("Could not confirm the recorded Swarm member result")
+                    recorded = False
+                if not recorded:
+                    pending_results.add(ordinal)
+                    return SubagentResult(
+                        error="The worker result could not be recorded. Use swarm recovery to recover its saved work.",
+                        recovery_state="result_settlement_pending",
+                    )
             if tower_plan and result and result.ok and not result.cancelled and not result.recovery_state:
                 mission = tower_plan["missions"][ordinal - 1]
                 if commit_lock is not None and mission.get("auto_commit"):
@@ -3159,7 +3178,6 @@ class LocalSwarm:
                         await publish_automatically(Tower(checkouts[ordinal].worktrees), receipt.id, ordinal)
                 if tower_completed is not None and mission.get("auto_review"):
                     tower_completed(receipt.id, ordinal)
-            return stop_at
 
         async def requested_stops() -> set[int]:
             requests = await asyncio.to_thread(
@@ -3377,7 +3395,9 @@ class LocalSwarm:
                 if parent_result is not None and memory_manifest:
                     parent_result = owner_swarm_feedback(parent_result)
                 await receipt.record("close", "batch.closed", {
-                    "state": state, **({"coding_result": parent_result} if parent_result is not None else {}),
+                    "state": state,
+                    **({"coding_result": parent_result} if parent_result is not None else {}),
+                    **({"pending_results": sorted(pending_results)} if pending_results else {}),
                 })
                 if scheduler is not None:
                     try:

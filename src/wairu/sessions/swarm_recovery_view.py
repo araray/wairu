@@ -125,6 +125,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_ARGUMENT_REPAIR:
         action = "resume"
         reason = "The previous proposal was rejected without effects. Resume for its saved argument correction."
+    elif member.get("result_settlement_pending"):
+        action = "resume"
+        reason = "The coordinator could not record this worker's final result. Recover from its saved receipts."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."
