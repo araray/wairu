@@ -576,6 +576,7 @@ guidance_max_consults = 4
 discussion_max_rounds = 6
 discussion_max_parallel = 4
 discussion_timeout_seconds = 600
+discussion_stop_poll_ms = 150
 memory_top_k = 3
 memory_max_bytes = 4096
 memory_lesson_max_bytes = 4096

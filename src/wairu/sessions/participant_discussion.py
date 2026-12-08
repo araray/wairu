@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+import sqlite3
 from functools import partial
 from uuid import uuid4
 
-from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, _is_contention, contract_digest, drain_write
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -87,6 +88,7 @@ def open_discussion(host, aliases, rounds, question, limits, *, delivery_turn=No
             **({"delivery_turn": delivery_turn} if delivery_turn is not None else {}),
             **({"source_evidence": source_evidence} if source_evidence else {}),
             **({"assistant_call": assistant_call} if assistant_call is not None else {}),
+            **({"stop_poll_ms": limits["discussion_stop_poll_ms"]} if "discussion_stop_poll_ms" in limits else {}),
         }
         if source_evidence and _peer_context_bytes(discussion) < 2:
             raise ValueError("The selected source passages exceed this discussion's context byte allowance.")
@@ -294,6 +296,38 @@ async def _ask_round(host, client, discussion, number, members, check_persona):
     return await asyncio.gather(*(ask_next() for _ in range(width)), return_exceptions=True)
 
 
+def _stop_recorded(host, identifier):
+    with host.journal.transaction() as db:
+        return db.execute("""SELECT 1 FROM events WHERE stream=? AND command=? AND kind='participant.discussion_stopped'""",
+                          (host.stream, f"stop/{identifier}")).fetchone() is not None
+
+
+async def _run_round(host, client, discussion, number, members, check_persona):
+    poll_ms = discussion.get("stop_poll_ms")
+    if poll_ms is None:
+        from wairu.config import load_default_config
+
+        poll_ms = load_default_config()["wairu"]["coordination"]["participants"]["discussion_stop_poll_ms"]
+    task = asyncio.create_task(_ask_round(host, client, discussion, number, members, check_persona))
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=poll_ms / 1000)
+            if done:
+                return task.result()
+            try:
+                if await asyncio.to_thread(_stop_recorded, host, discussion["id"]):
+                    return []
+            except sqlite3.OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+    finally:
+        if not task.done():
+            task.cancel()
+        _, interrupted = await drain_write(asyncio.gather(task, return_exceptions=True))
+        if interrupted is not None:
+            raise interrupted
+
+
 async def run_discussion(host, client, discussion, check_persona):
     try:
         with discussion_lease(host, discussion["id"]).claim():
@@ -311,7 +345,7 @@ async def run_discussion(host, client, discussion, check_persona):
                     return status
                 try:
                     async with asyncio.timeout(discussion["deadline"] - host.clock()):
-                        results = await _ask_round(host, client, discussion, number, members, check_persona)
+                        results = await _run_round(host, client, discussion, number, members, check_persona)
                 except TimeoutError:
                     return discussion_status(await asyncio.to_thread(host.snapshot), discussion, host.clock())
                 for result in results:

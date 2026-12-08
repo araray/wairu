@@ -17,6 +17,7 @@ from wairu.sessions.journal import (
     SessionJournal,
     UninitializedJournal,
     contract_digest,
+    drain_write,
 )
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -349,9 +350,11 @@ class ConversationParticipants:
         darwin = member.get("engine", "lite") == "darwin"
         ledger = BudgetLedger(self.journal, self.workspace)
         await asyncio.to_thread(check_persona)
-        call = await asyncio.to_thread(self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn,
-                                       **({"discussion": discussion} if discussion is not None else {}),
-                                       **({"assistant_call": assistant_call} if assistant_call is not None else {}))
+        call, interrupted = await drain_write(asyncio.to_thread(
+            self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn,
+            **({"discussion": discussion} if discussion is not None else {}),
+            **({"assistant_call": assistant_call} if assistant_call is not None else {}),
+        ))
 
         def admit(db):
             self.permit(db, member, call)
@@ -369,6 +372,8 @@ class ConversationParticipants:
 
         limits = member["limits"]
         try:
+            if interrupted is not None:
+                raise interrupted
             guard = await asyncio.to_thread(
                 ledger.bind, member["budget"], f"participant/{self.stream}/{call['request_id']}",
                 attempt_limit=limits["darwin_max_model_attempts"] if darwin else 1, check_admission=admit,
@@ -405,9 +410,14 @@ class ConversationParticipants:
                 except ValueError:
                     record = {**record, "status": "persona_unavailable"}
         except asyncio.CancelledError:
-            await asyncio.to_thread(self.finish, member, call, {"status": "cancelled"})
+            await drain_write(asyncio.to_thread(self.finish, member, call, {"status": "cancelled"}))
             raise
         except (ValueError, OSError, sqlite3.Error):
-            await asyncio.to_thread(self.finish, member, call, {"status": "failed"})
+            _, interrupted = await drain_write(asyncio.to_thread(self.finish, member, call, {"status": "failed"}))
+            if interrupted is not None:
+                raise interrupted
             raise
-        return await asyncio.to_thread(self.finish, member, call, record)
+        reply, interrupted = await drain_write(asyncio.to_thread(self.finish, member, call, record))
+        if interrupted is not None:
+            raise interrupted
+        return reply

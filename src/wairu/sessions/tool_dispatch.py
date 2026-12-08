@@ -6832,6 +6832,7 @@ class ToolDispatcher:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
                 result = {"tool_name": call["name"], "call_id": call_id, **await call_participant(
                     receipts, self._llmcore, step, call, participant, self._participant_check,
+                    on_discussion=self._on_provider_wait,
                 )}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
@@ -7348,7 +7349,8 @@ class ToolDispatcher:
                         recorder.tool_event("effect.started", ref, step=step,
                                             journal_seq=receipts.effect_sequences[receipts.call_key(step, call["id"])])
                     await self._emit_tool_activity(name, call["arguments"], "start")
-                    result = await call_participant(receipts, self._llmcore, step, call, proof, self._participant_check)
+                    result = await call_participant(receipts, self._llmcore, step, call, proof, self._participant_check,
+                                                    on_discussion=self._on_provider_wait)
                     tools_executed.append({"tool_name": name, "call_id": call["id"], **result})
                     await self._emit_tool_activity(name, call["arguments"], "success" if result["success"] else "error")
                 round_results.append({"tool_name": name, "call_id": call["id"], **result})

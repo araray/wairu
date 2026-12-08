@@ -524,9 +524,11 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
         assert not model.failures and len(model.requests) == 3
 
 
-@pytest.mark.parametrize("saved_reply,panel", [(True, False), (False, False), (True, True), (False, True)],
-                         ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel"])
-def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel):
+@pytest.mark.parametrize("saved_reply,panel,owner_stops",
+                         [(True, False, False), (False, False, False), (True, True, False), (False, True, False),
+                          (False, True, True)],
+                         ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel", "stopped-panel"])
+def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel, owner_stops):
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
@@ -549,6 +551,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     tool = "discuss_participants" if panel else "ask_participant"
     arguments = {"aliases": aliases, "question": question, "rounds": 2} if panel else {"alias": "reader", "question": question}
     barriers = {number: threading.Barrier(2) for number in (1, 2)} if panel and saved_reply else {}
+    closing = b"Review stopped. Continuing with the original task." if owner_stops else b"Review complete with one compatibility check."
 
     class Model:
         def __init__(self):
@@ -561,12 +564,16 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
             last = messages[-1]["content"]
             if panel and isinstance(last, str) and last.startswith("{") and (topic := json.loads(last)).get("owner_question") == question:
                 assert parent_task not in json.dumps(messages) and not body.get("tools")
+                response = f"{topic['speaker']} round {topic['round']}: {advice}"
                 if topic["round"] == 1 and topic["speaker"] == "reader" and not saved_reply:
-                    entered.set()
-                    assert release.wait(timeout=15)
+                    def held():
+                        entered.set()
+                        assert release.wait(timeout=45)
+                        return response
+
+                    return held
                 if topic["round"] == 2:
                     assert [reply["alias"] for reply in topic["previous_round"]] == aliases
-                response = f"{topic['speaker']} round {topic['round']}: {advice}"
                 if barrier := barriers.get(topic["round"]):
                     def finish_round():
                         barrier.wait(timeout=10)
@@ -587,9 +594,11 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
             assert tool in names
             if denied := fixture.native_feedback(messages, "second"):
                 assert "consultation allowance" in denied[-1][1]
-                return "Review complete with one compatibility check."
+                return closing.decode()
             if result := fixture.native_feedback(messages, "first"):
-                if panel:
+                if owner_stops:
+                    assert '"status": "stopped"' in result[-1][1] and advice not in result[-1][1]
+                elif panel:
                     status = "complete" if saved_reply else "unsettled"
                     assert f'"status": "{status}"' in result[-1][1]
                     assert f"verifier round {2 if saved_reply else 1}" in result[-1][1]
@@ -627,7 +636,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
         config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
                           f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
                           "\n[wairu.coordination.participants]\nguidance_max_consults=1\n"
-                          f"discussion_max_parallel={2 if barriers else 1}\n")
+                          f"discussion_max_parallel={2 if barriers else 1}\ndiscussion_stop_poll_ms=50\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         host = ConversationParticipants(journal, str(workspace), "owner")
         budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
@@ -649,6 +658,14 @@ main()
         env |= {"TERM": "xterm-256color"}
         cli = [str(Path(sys.executable).with_name("wairu")), *flags]
         original = [sys.executable, "-B", "-c", cut, *flags] if saved_reply else cli
+
+        def finish_conversation(peer):
+            peer.terminal(closing)
+            peer.send(b"Ordinary next prompt.\r")
+            peer.terminal(b"Ordinary prompt answered.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+
         try:
             with Peer(original, env, workspace, 45, tmp_path / "cut.log") as peer:
                 peer.terminal(b"Enter sends")
@@ -662,9 +679,33 @@ main()
                     assert peer.process.wait(timeout=30) == -signal.SIGKILL
                 else:
                     assert entered.wait(timeout=15)
-                    peer.kill()
+                    if owner_stops:
+                        [identifier] = host.snapshot().discussions
+                        peer.terminal(f"Discussion {identifier}".encode())
+                        with Peer(cli, env, workspace, 26, tmp_path / "controller.log") as control:
+                            control.terminal(b"Enter sends")
+                            control.send(f"/participants stop-discussion {identifier}\r".encode())
+                            control.terminal(b"stopped")
+                            control.send(b"/quit\r")
+                            assert control.process.wait(timeout=10) == 0
+                        finish_conversation(peer)
+                        assert not release.is_set()
+                    else:
+                        peer.kill()
         finally:
             release.set()
+
+        if owner_stops:
+            state = host.snapshot()
+            [request] = state.requests.values()
+            [reply] = state.outcomes.values()
+            assert request["alias"] == "reader" and request["discussion_round"] == 1
+            assert reply["status"] == "discussion_stopped" and reply["text"] is None
+            [attempt] = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]
+            assert attempt["state"] in {"started", "unknown"}
+            assert state.discussions[identifier]["stop_poll_ms"] == 50
+            assert identifier in state.stopped_discussions and not model.failures and len(model.requests) == 5
+            return
 
         [stream] = journal.streams(str(workspace), "coding")
         turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
@@ -688,11 +729,7 @@ main()
         with Peer(cli, env, workspace, 45, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/resume-turn\r")
-            peer.terminal(b"Review complete with one compatibility check.")
-            peer.send(b"Ordinary next prompt.\r")
-            peer.terminal(b"Ordinary prompt answered.")
-            peer.send(b"/quit --after-turn\r")
-            assert peer.process.wait(timeout=10) == 0
+            finish_conversation(peer)
 
         turn.load()
         assert turn.closed and len(turn.effects) == 1 and len(turn.results) == 2

@@ -30,7 +30,8 @@ def prepare_consult_scope(host, aliases, limits):
             raise ValueError(f"Choose a current conversation-visible invitation for @{alias}.")
         members[alias] = member["membership_id"]
     return {"members": members, "max_calls": limits["guidance_max_consults"],
-            **({"discussion": {key: limits[key] for key in sorted(_DISCUSSION_LIMITS)}} if len(members) > 1 else {})}
+            **({"discussion": {key: limits[key] for key in sorted(_DISCUSSION_LIMITS | {"discussion_stop_poll_ms"}) if key in limits}}
+               if len(members) > 1 else {})}
 
 
 def validate_consult_scope(scope):
@@ -44,7 +45,8 @@ def validate_consult_scope(scope):
             raise ValueError("Invalid recorded participant invitation binding.")
     if "discussion" in scope:
         limits = scope["discussion"]
-        if (not isinstance(limits, dict) or limits.keys() != _DISCUSSION_LIMITS or len(scope["members"]) < 2
+        if (not isinstance(limits, dict) or limits.keys() - {"discussion_stop_poll_ms"} != _DISCUSSION_LIMITS
+                or len(scope["members"]) < 2
                 or any(type(limit) is not int or limit < 1 for limit in limits.values())):
             raise ValueError("Invalid recorded participant discussion limits.")
 
@@ -155,7 +157,7 @@ def require_assistant_discussion(db, host, question, rounds, aliases, origin):
     return proof["request_id"], roster
 
 
-async def call_participant(receipts, client, step, call, proof, check_persona):
+async def call_participant(receipts, client, step, call, proof, check_persona, *, on_discussion=None):
     host = ConversationParticipants(receipts.journal, receipts.workspace, receipts.parent)
     request_id = proof["request_id"]
     origin = {"turn": receipts.id, "step": step, "call_id": call["id"]}
@@ -169,6 +171,8 @@ async def call_participant(receipts, client, step, call, proof, check_persona):
         try:
             opening = await asyncio.to_thread(open_discussion, host, arguments["aliases"], arguments["rounds"],
                                               arguments["question"], limits, assistant_call=origin)
+            if on_discussion is not None:
+                on_discussion(f"Discussion {opening['id']} · {len(opening['roster'])} participants · {opening['rounds']} rounds")
             report = await run_discussion(host, client, opening, check_persona)
         except ValueError as exc:
             return tool_failure("unavailable", str(exc))

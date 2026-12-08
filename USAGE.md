@@ -6932,8 +6932,11 @@ settle. If a request cannot be recovered, use
 `/participants skip-discussion-slot ID REQUEST_ID` after the old coordinator
 exits, then resume. Wairu records an owner skip and keeps that request's
 spending receipt. Later speakers receive only the substantive replies that
-returned from the prior round. Stopping fences future requests and publication
-of late replies. Configure `discussion_max_rounds`, `discussion_timeout_seconds`,
+returned from the prior round. You can stop a discussion from the AVUI
+conversation or another terminal in the same workspace and session. Wairu
+records the stop, interrupts its active requests, and preserves their spending
+records. A provider may still finish work it already received. Configure
+`discussion_max_rounds`, `discussion_timeout_seconds`, `discussion_stop_poll_ms`,
 and `guidance_max_bytes` in `[wairu.coordination.participants]`.
 Set `discussion_max_parallel` there to choose the maximum number of active
 speakers per round. The default is four. Set it to one for sequential
