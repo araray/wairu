@@ -2398,8 +2398,8 @@ the member and generation. The batch can still be running when that notice
 appears. Use `/tasks reviews` to browse saved completions, including ones
 that arrived while the terminal was closed. The same notices and history
 include managed worktree writers launched from this conversation and any
-read-only reviewers in their batch. Conversation `/usage` includes the
-recorded usage of both kinds of worker. AVUI opens the selected worker's
+read-only reviewers in their batch. `/usage session` and `/usage recorded`
+include usage for both kinds of worker. AVUI opens the selected worker's
 exact result with Enter. Use `[` for older results, `]` to return to a newer
 page, and `r` to refresh. The classic REPL prints a command for each result.
 `wairu jobs reviews --session CONVERSATION_ID` returns the same result
