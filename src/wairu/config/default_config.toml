@@ -525,6 +525,9 @@ council_tool_require_source_citations = false
 council_tool_prompt_finding_words = 0
 council_tool_source_ref = "HEAD"
 council_tool_source_bytes = 16384
+# Quote selected citations to the parent. Zero keeps source text in the Council.
+council_tool_parent_evidence_bytes = 0
+council_tool_parent_evidence_context_lines = 1
 
 [wairu.coordination.participants]
 engine = "lite"

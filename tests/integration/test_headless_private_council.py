@@ -137,6 +137,20 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                         assert scope.get("commit") == (None if ranked else commit)
                         outcomes = {row["seat"]: row for row in report["seat_outcomes"]}
                         ranges = {row["range_id"]: row for row in scope["ranges"]}
+                        if strict:
+                            evidence = scope["parent_evidence"]
+                            assert evidence["text_bytes"] == sum(len(value.encode()) for value in source_texts)
+                            assert evidence["omitted_citations"] == 0
+                            assert {row["text"] for row in evidence["excerpts"]} == set(source_texts)
+                            excerpts = {row["evidence_id"]: row for row in evidence["excerpts"]}
+                            for finding in findings:
+                                citation = finding["source_citation"]
+                                excerpt = excerpts[citation["evidence_id"]]
+                                assert excerpt["range_id"] == citation["range_id"]
+                                assert excerpt["first_file_line"] == citation["file_line"]
+                                assert (excerpt["start"], excerpt["end"]) == (citation["start"], citation["end"])
+                        else:
+                            assert "parent_evidence" not in scope
                         for name, index in (("analyst", 0), ("reviewer", 1)):
                             [range_id] = outcomes[name]["granted_ranges"]
                             assert ranges[range_id] == {"range_id": range_id, "path": "recovery.txt", **source_range(index)}
@@ -266,7 +280,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 f"{seat}={path}#1" for seat, path in zip(("analyst", "reviewer"), ranked_files, strict=True)
             ]) + "\n"
         if strict:
-            sources += "council_tool_require_source_citations=true\ncouncil_tool_prompt_finding_words=20\n"
+            sources += ("council_tool_require_source_citations=true\ncouncil_tool_prompt_finding_words=20\n"
+                        "council_tool_parent_evidence_bytes=256\ncouncil_tool_parent_evidence_context_lines=0\n")
         if tight:
             sources += "council_tool_max_findings=2\n"
         if legacy:
@@ -426,10 +441,13 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         if strict:
             assert turn.opened["private_council_scope"]["require_source_citations"] is True
             assert turn.opened["private_council_scope"]["prompt_finding_words"] == 20
+            assert turn.opened["private_council_scope"]["parent_evidence_bytes"] == 256
+            assert turn.opened["private_council_scope"]["parent_evidence_context_lines"] == 0
             revised_config = config.read_text().replace(
                 "council_tool_require_source_citations=true", "council_tool_require_source_citations=false",
             )
-            config.write_text(revised_config.replace("council_tool_prompt_finding_words=20", "council_tool_prompt_finding_words=0"))
+            revised_config = revised_config.replace("council_tool_prompt_finding_words=20", "council_tool_prompt_finding_words=0")
+            config.write_text(revised_config.replace("council_tool_parent_evidence_bytes=256", "council_tool_parent_evidence_bytes=0"))
         if tight:
             assert turn.opened["private_council_scope"]["source_projection"] == "source-coverage-v2"
             config.write_text(config.read_text().replace(

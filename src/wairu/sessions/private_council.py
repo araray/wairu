@@ -69,6 +69,13 @@ def private_council_limits(config, preset):
         raise ValueError("Private Council source grants require consultation mode.")
     if search_receipts and (citations or ref != "HEAD"):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
+    parent_evidence_bytes = limits["council_tool_parent_evidence_bytes"]
+    parent_evidence_lines = limits["council_tool_parent_evidence_context_lines"]
+    if (type(parent_evidence_bytes) is not int or not 0 <= parent_evidence_bytes <= source_bytes
+            or type(parent_evidence_lines) is not int or parent_evidence_lines < 0):
+        raise ValueError("Parent evidence needs a byte allowance within the source limit and a nonnegative context line count.")
+    if parent_evidence_bytes and (not (citations or search_receipts) or preset.get("seat_memory")):
+        raise ValueError("Parent evidence needs source grants and findings authorized for the parent.")
     allowed = limits["council_tool_requests_per_call"]
     if preset["max_model_calls"] > allowed:
         raise ValueError(f"The selected Council can make up to {preset['max_model_calls']} requests. "
@@ -120,6 +127,8 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"],
         require_source_citations=require_citations,
         prompt_finding_words=limits["council_tool_prompt_finding_words"] if require_citations else 0,
+        parent_evidence_bytes=limits["council_tool_parent_evidence_bytes"],
+        parent_evidence_context_lines=limits["council_tool_parent_evidence_context_lines"],
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     if source_packet is not None:

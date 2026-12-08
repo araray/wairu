@@ -54,6 +54,8 @@ class CouncilConsultAdmission:
     record_prior_findings: bool = False
     require_source_citations: bool = False
     prompt_finding_words: int = 0
+    parent_evidence_bytes: int = 0
+    parent_evidence_context_lines: int = 0
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -85,6 +87,10 @@ class CouncilConsultAdmission:
         if (type(self.prompt_finding_words) is not int or self.prompt_finding_words < 0
                 or (self.prompt_finding_words and not self.require_source_citations)):
             raise ValueError("Prompt finding word guidance needs required source citations and a nonnegative word count.")
+        if (type(self.parent_evidence_bytes) is not int or not 0 <= self.parent_evidence_bytes <= 65_536
+                or type(self.parent_evidence_context_lines) is not int or self.parent_evidence_context_lines < 0
+                or (self.parent_evidence_bytes and (not self.source_projection or self.owner_memory))):
+            raise ValueError("Parent evidence needs a bounded source grant with findings authorized for the parent.")
         for value, minimum in (
             (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
@@ -115,6 +121,9 @@ class CouncilConsultAdmission:
             fields.pop("require_source_citations")
         if not self.prompt_finding_words:
             fields.pop("prompt_finding_words")
+        if not self.parent_evidence_bytes:
+            fields.pop("parent_evidence_bytes")
+            fields.pop("parent_evidence_context_lines")
         return fields
 
     def consultation(self, labels: tuple[str, ...]) -> dict | None:
@@ -238,6 +247,9 @@ class LocalCouncilConsult:
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
                     "roster": admission.roster_sha256, **sources,
                     **({"require_source_citations": True} if admission.require_source_citations else {}),
+                    **({"parent_evidence_bytes": admission.parent_evidence_bytes,
+                        "parent_evidence_context_lines": admission.parent_evidence_context_lines}
+                       if admission.parent_evidence_bytes else {}),
                     **({"findings_audience": "owner"} if admission.owner_memory else {})}
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
@@ -253,6 +265,8 @@ class LocalCouncilConsult:
             source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."
             if admission.require_source_citations:
                 source_note += " Each finding requires a verified line citation. Ask for deliverables those excerpts can support."
+            if admission.parent_evidence_bytes:
+                source_note += " The owner authorized bounded source excerpts for evaluating cited findings."
         return [ToolDefinition(
             name=COUNCIL_CONSULT_TOOL,
             description=(
@@ -380,6 +394,8 @@ def _consultation_result(report: dict, options: tuple[str, ...], admission: Coun
         if admission.source_projection:
             return projection | consultation_source_coverage(
                 seats, report["rounds"], contract, source_packet, projection=admission.source_projection,
+                parent_evidence_bytes=admission.parent_evidence_bytes,
+                parent_evidence_context_lines=admission.parent_evidence_context_lines,
             )
         return {**projection, "role_findings": bounded_findings(seats, contract, source_packet=source_packet),
                 "seat_outcomes": [{"seat": redact_known_secrets(row["seat"]), "status": row["status"]} for row in seats]}

@@ -40,6 +40,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             return (f"Private Council tool · {grant.mode} · {remaining} calls left · {seconds}s "
                     f"· budget {grant.budget_id} · {consent}."
                     + (" Each finding requires a verified citation." if grant.require_source_citations else "")
+                    + (f" Parent excerpts up to {grant.parent_evidence_bytes} bytes." if grant.parent_evidence_bytes else "")
                     + (" Findings stay in the owner's Council report." if grant.owner_memory else ""))
         return "No private Council calls available. Use /council tool on PRESET --budget ID."
     if arguments == ["off"]:
@@ -52,15 +53,21 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     usage = (
         "Use /council tool on PRESET --budget ID [--automatic] [--consultation] "
         "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] [--cite-receipt SEAT=RECEIPT#RANK] "
-        "[--require-source-citations], or /council tool off."
+        "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off."
     )
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
         raise ValueError(usage)
     flags, citations, search_receipts, source_ref = set(), [], [], None
+    parent_evidence_bytes = None
     remaining = iter(arguments[4:])
     for option in remaining:
         if option in {"--automatic", "--consultation", "--require-source-citations"} and option not in flags:
             flags.add(option)
+        elif option == "--parent-evidence-bytes" and parent_evidence_bytes is None:
+            try:
+                parent_evidence_bytes = int(next(remaining, ""))
+            except ValueError:
+                raise ValueError("Use --parent-evidence-bytes with a nonnegative integer.") from None
         elif option in {"--cite", "--cite-receipt"} or (option == "--source-ref" and source_ref is None):
             value = next(remaining, "")
             if not value or value.startswith("--"):
@@ -104,6 +111,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         coordination = {**coordination, "council_tool_mode": "consultation"}
     if "--require-source-citations" in flags:
         coordination = {**coordination, "council_tool_require_source_citations": True}
+    if parent_evidence_bytes is not None:
+        coordination = {**coordination, "council_tool_parent_evidence_bytes": parent_evidence_bytes}
     if citations or search_receipts:
         coordination = {**coordination, "council_tool_citations": citations, "council_tool_search_receipts": search_receipts}
         if search_receipts:
@@ -161,6 +170,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
             f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off."
             + (" Each finding requires a verified citation." if source.admission.require_source_citations else "")
+            + (f" Parent excerpts up to {source.admission.parent_evidence_bytes} bytes."
+               if source.admission.parent_evidence_bytes else "")
             + (" Findings stay in the owner's Council report." if source.admission.owner_memory else "")
             + ((f" Committed sources pinned at {packet['commit'][:12]}." if packet["commit"] else
                 f" Workspace search evidence pinned at {packet['sha256'][:12]}.") if packet else ""))

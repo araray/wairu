@@ -224,6 +224,45 @@ def test_consultation_preserves_earlier_citations_without_overstating_final_deli
     assert diverse["finding_coverage"]["verified_citations_omitted"] == 1
 
 
+def test_parent_evidence_keeps_exact_bytes_and_prefers_cited_line_when_space_is_tight():
+    pytest.importorskip("semantiscan")
+    text = "before\r\n  écrit()\r\nother line\r\n"
+    source = _file_entry(passage_type()("writer.py", "a" * 40, 70, 70 + len(text.encode()), text))
+    source.update(first_line=20, last_line=22)
+    entry_id = source["entry_id"]
+    entries = {entry_id: source}
+    names = ["analyst", "peer", "verifier"]
+    packet = {"commit": "a" * 40, "entries": entries, "order": [entry_id],
+              "seats": dict.fromkeys(names, [entry_id])}
+    contract = consultation_contract(["Check"], 128, 3, "b" * 64)
+    question = "What if an acknowledgment is missing?"
+    value = {key: item for key, item in finding("Check").items() if key != "deliverable"}
+    seats = [
+        {"seat": name, "status": "consulted", "findings": parse_findings(
+            {"findings": {"Check": {**value, "source_citation": {"entry_id": entry_id, "line": line}}}},
+            contract, question, entries,
+        )}
+        for name, line in zip(names, (2, 2, 3), strict=True)
+    ]
+    rounds = [{"seats": seats}]
+    narrow = consultation_source_coverage(
+        seats, rounds, contract, packet, parent_evidence_bytes=len("  écrit()".encode()),
+        parent_evidence_context_lines=1,
+    )
+    data = narrow["source_coverage"]["parent_evidence"]
+    [excerpt] = data["excerpts"]
+    assert data["omitted_citations"] == 1 and data["text_bytes"] == len(excerpt["text"].encode())
+    assert excerpt["text"] == "  écrit()" and excerpt["first_file_line"] == 21
+    assert [row["source_citation"].get("evidence_id") for row in narrow["role_findings"]] == [1, 1, None]
+    assert text.encode()[excerpt["start"] - 70:excerpt["end"] - 70] == excerpt["text"].encode()
+    broad = consultation_source_coverage(
+        seats, rounds, contract, packet, parent_evidence_bytes=128, parent_evidence_context_lines=1,
+    )
+    [window, _] = broad["source_coverage"]["parent_evidence"]["excerpts"]
+    assert window["first_file_line"] == 20 and window["last_excerpt_line"] == 3
+    assert window["text"] == text.removesuffix("\r\n")
+
+
 def test_retained_consultation_findings_follow_source_scope_and_owner_audience():
     contract = consultation_contract(["Check"], 128, 2, "a" * 64, retain_verified_findings=True)
     alpha = {**finding("Check"), "source_citation": {"entry_id": "alpha"}}
