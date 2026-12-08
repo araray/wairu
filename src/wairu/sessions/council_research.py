@@ -1,0 +1,171 @@
+"""Admit exact archived research read by a recorded Swarm worker."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import re
+from pathlib import Path
+from uuid import UUID
+
+from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.tool_outcomes import RESEARCH_EVIDENCE_FEEDBACK
+
+RESEARCH_SCHEMA = "wairu.council.research-passages.v1"
+RESEARCH_PROTOCOL = 17
+RESEARCH_SELECTOR = "SEAT=research:BATCH/TURN/RESULT"
+_HASH = re.compile(r"[0-9a-f]{64}")
+_LIMIT = 65_536
+
+
+def _digest(value):
+    return isinstance(value, str) and bool(_HASH.fullmatch(value))
+
+
+def _range(start, end):
+    return type(start) is int and type(end) is int and 0 <= start < end < 2**53
+
+
+def research_receipt(spec):
+    return spec.partition("=")[2].startswith("research:")
+
+
+def _coordinate(address):
+    batch, turn, sequence = address.removeprefix("research:").split("/")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", sequence) or int(sequence) >= 2**63:
+        raise ValueError("Invalid result sequence")
+    return UUID(batch).hex, UUID(turn).hex, int(sequence)
+
+
+def _recorded_page(workspace, batch, turn_id, sequence):
+    from wairu.sessions.journal import UninitializedJournal
+    from wairu.sessions.swarm_submissions import operator_parent
+    from wairu.sessions.swarm_timeline import require_worker_result_admission, resolve_worker_tool_turn_in
+    from wairu.sessions.tool_inventory_receipts import verified_tool_result_in
+
+    try:
+        journal = default_journal()
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
+            metadata, _, call, result = verified_tool_result_in(db, turn, sequence)
+            require_worker_result_admission(db, turn, starts, sequence)
+            owner = db.execute("SELECT parent FROM streams WHERE id=?", (batch,)).fetchone()
+            if not owner or owner["parent"] != operator_parent(workspace):
+                raise ValueError("Select a research result from an operator Swarm in this workspace.")
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("No recorded Swarm journal in this workspace.") from None
+    page = result.get("result")
+    if (call["name"] != "research_read" or metadata["state"] != "succeeded" or not isinstance(page, dict)
+            or page.get("status") != "success" or page.get("feedback_format") != RESEARCH_EVIDENCE_FEEDBACK):
+        raise ValueError("Select a successful native research_read result receipt.")
+    citation, args = page.get("citation"), call["arguments"]
+    if not isinstance(citation, dict) or any(args.get(key) != citation.get(key) for key in ("snapshot_id", "extraction_id")):
+        raise ValueError("The recorded research result differs from its tool call.")
+    if args.get("start", 0) != citation.get("text_start"):
+        raise ValueError("The recorded research result differs from its tool call.")
+    return page
+
+
+async def _verify_archive(directory, page):
+    from llmcore.research import ResearchClient
+
+    reference = page["citation"]
+    start, end = reference.get("text_start"), reference.get("text_end")
+    text = page.get("content")
+    if (not _range(start, end) or not isinstance(text, str) or len(text) != end - start
+            or not text.strip() or len(text.encode()) > _LIMIT
+            or not all(_digest(reference.get(key)) for key in ("snapshot_id", "extraction_id", "quote_sha256"))):
+        raise ValueError("The recorded research passage has invalid coordinates or size.")
+    client = ResearchClient(directory, passage_limit=end - start)
+    try:
+        confirmed = await client.read_verified_passage(
+            reference["snapshot_id"], reference["extraction_id"], start=start, limit=end - start,
+        )
+    except Exception as exc:
+        raise ValueError("The recorded research passage could not be verified in its local archive.") from exc
+    finally:
+        await client.aclose()
+    anchor = confirmed.anchor
+    if (anchor.exact != text or anchor.text_end != end or anchor.quote_sha256 != reference["quote_sha256"]
+            or [list(span) for span in anchor.byte_spans] != reference.get("byte_spans")
+            or any(page.get(field) != getattr(confirmed, field)
+                   for field in ("body_sha256", "text_sha256", "source_truncated"))):
+        raise ValueError("The recorded research passage differs from its verified archive.")
+    return {
+        "snapshot_id": anchor.snapshot_id, "extraction_id": anchor.extraction_id,
+        "text_start": start, "text_end": end, "byte_spans": [list(span) for span in anchor.byte_spans],
+        "body_sha256": confirmed.body_sha256, "text_sha256": confirmed.text_sha256,
+        "source_truncated": confirmed.source_truncated,
+    }
+
+
+def research_entries(specs, seats, config_path, *, stop=None):
+    from wairu.config.resolver import resolve_config
+    from wairu.sessions.council_sources import passage_type
+    from wairu.sessions.swarm_submissions import operator_parent
+
+    workspace = str(Path.cwd().resolve())
+    _, store_dir = resolve_config(config_path).lookup(("wairu", "research", "host_store_dir"))
+    if not isinstance(store_dir, str) or not store_dir:
+        raise ValueError("Configure wairu.research.host_store_dir for the original Swarm archive.")
+    namespace = hashlib.sha256(operator_parent(workspace).encode()).hexdigest()
+    directory = Path(store_dir).expanduser() / namespace
+    if not (directory / "snapshots.sqlite3").is_file():
+        raise ValueError("The operator Swarm research archive is unavailable.")
+    span_type = passage_type()
+    entries, receipts = {}, {}
+    grants = {seat: [] for seat in seats}
+    for spec in specs:
+        if stop is not None and stop.is_set():
+            raise ValueError("Research evidence preparation was interrupted.")
+        seat, _, address = spec.partition("=")
+        if seat not in grants:
+            raise ValueError(f"Unknown citation recipient {seat}")
+        try:
+            coordinate = _coordinate(address)
+        except ValueError:
+            raise ValueError(f"Use --cite-receipt {RESEARCH_SELECTOR}.") from None
+        if coordinate not in receipts:
+            page = _recorded_page(workspace, *coordinate)
+            anchor = asyncio.run(_verify_archive(directory, page))
+            text = page["content"]
+            span = span_type("research:" + anchor["snapshot_id"], anchor["extraction_id"], 0, len(text.encode()), text)
+            proof = {**anchor, **dict(zip(("batch", "turn", "result"), coordinate, strict=True)),
+                     "coordinate_basis": "passage-utf8"}
+            entry_id = contract_digest({"passage": span.entry_id, "research": proof})
+            entries[entry_id] = {
+                "source": span.source, "revision": span.revision, "start": span.start, "end": span.end,
+                "text": span.text, "entry_id": entry_id, "content_sha256": span.content_sha256,
+                "origin": "research", "research": proof, "untrusted_content": True,
+            }
+            receipts[coordinate] = entry_id
+        entry_id = receipts[coordinate]
+        if entry_id in grants[seat]:
+            raise ValueError("Duplicate research receipt for the same seat.")
+        grants[seat].append(entry_id)
+    return entries, grants
+
+
+def verify_research_entry(entry, span):
+    proof = entry.get("research", {})
+    if (not isinstance(proof, dict) or proof.keys() != {
+        "snapshot_id", "extraction_id", "text_start", "text_end", "byte_spans", "body_sha256", "text_sha256",
+        "source_truncated", "batch", "turn", "result", "coordinate_basis",
+    }):
+        raise ValueError("Invalid recorded research provenance.")
+    start, end, spans = proof["text_start"], proof["text_end"], proof["byte_spans"]
+    try:
+        coordinate = _coordinate(f"research:{proof['batch']}/{proof['turn']}/{proof['result']}")
+    except ValueError:
+        raise ValueError("Invalid recorded research receipt.") from None
+    if (type(proof["result"]) is not int or coordinate != (proof["batch"], proof["turn"], proof["result"])
+            or not all(_digest(proof[key]) for key in ("snapshot_id", "extraction_id", "body_sha256", "text_sha256"))
+            or not _range(start, end) or end - start != len(span.text)
+            or not isinstance(spans, list) or any(
+                not isinstance(item, list) or len(item) != 2 or not _range(*item) for item in spans
+            ) or proof["coordinate_basis"] != "passage-utf8" or type(proof["source_truncated"]) is not bool
+            or span.start != 0 or span.source != "research:" + proof["snapshot_id"] or span.revision != proof["extraction_id"]
+            or entry.get("untrusted_content") is not True or entry.get("content_sha256") != span.content_sha256
+            or entry.get("entry_id") != contract_digest({"passage": span.entry_id, "research": proof})):
+        raise ValueError("Invalid recorded research provenance.")

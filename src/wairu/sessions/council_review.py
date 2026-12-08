@@ -32,6 +32,7 @@ from wairu.sessions.council_decision import (
 )
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
 from wairu.sessions.council_findings import has_checked_grants, validate_checked_grants
+from wairu.sessions.council_research import RESEARCH_PROTOCOL
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, RATIONALE_CITATION_POLICY, WORKSPACE_SOURCE_PROTOCOL, packet_at,
     require_citation_sources, verify_quote_citation_bindings, verify_rationale_citations,
@@ -328,7 +329,8 @@ class CouncilReview:
         if (wire_protocol in BLIND_SWARM_PROTOCOLS) != ("blind_swarm" in self.opened):
             raise ValueError("Invalid blind swarm council protocol")
         version = passage_protocol(self.opened) if self.live else wire_protocol
-        if self.live and version != GIT_REVISIONS_PROTOCOL and version not in range(3, WORKSPACE_SOURCE_PROTOCOL + 1):
+        if (self.live and version not in {GIT_REVISIONS_PROTOCOL, RESEARCH_PROTOCOL}
+                and version not in range(3, WORKSPACE_SOURCE_PROTOCOL + 1)):
             raise ValueError("Recorded council is missing its source protocol")
         if wire_protocol in BLIND_SWARM_PROTOCOLS:
             if not self.live or type(self.opened.get("pause_between_rounds")) is not bool:
@@ -424,7 +426,7 @@ class CouncilReview:
                 or any({key: row.get(key) for key in pin} != pin for pin, row in zip(pins, rows, strict=True))
             ):
                 raise ValueError("Recorded council pool differs from its reviewed roster")
-        if version in {7, 8, 9, WORKSPACE_SOURCE_PROTOCOL, GIT_REVISIONS_PROTOCOL}:
+        if version in {7, 8, 9, WORKSPACE_SOURCE_PROTOCOL, GIT_REVISIONS_PROTOCOL, RESEARCH_PROTOCOL}:
             opening_packet = packet_at(self.events, self.events[0]["seq"])
             if version == 9 and not opening_packet.get("search_hits"):
                 raise ValueError("Recorded ranked evidence packet has no search origins")

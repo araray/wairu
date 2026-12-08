@@ -75,6 +75,7 @@ from wairu.sessions.council_review import (
 )
 from wairu.sessions.council_roles import facilitator_system as render_facilitator_system
 from wairu.sessions.council_roles import voter_roles, voter_system
+from wairu.sessions.council_research import RESEARCH_PROTOCOL, RESEARCH_SCHEMA
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
     CITATION_OFFSET_POLICY, GIT_REVISIONS_PROTOCOL, GIT_REVISIONS_SCHEMA, MIXED_SCHEMA, RATIONALE_CITATION_POLICY,
@@ -1780,6 +1781,7 @@ async def deliberate(
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
     git_revisions = bool(source_packet and source_packet["schema"] == GIT_REVISIONS_SCHEMA)
+    research_sources = bool(source_packet and source_packet["schema"] == RESEARCH_SCHEMA)
     citation_offset_policy = (previous.opened.get("citation_offset_policy") if previous else
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
@@ -1826,13 +1828,14 @@ async def deliberate(
         evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
         or (quorum is not None and writer is not None)
-        or (git_revisions and writer is not None) or private_call is not None or uses_darwin
+        or ((git_revisions or research_sources) and writer is not None) or private_call is not None or uses_darwin
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (
             previous.pooled or previous.managed_openrouter or previous.ordered
             or evidence_requests or require_citations or blind_swarm is not None or quorum is not None or git_revisions
+            or research_sources
             or private_call is not None or uses_darwin
         )
         else review_between_rounds
@@ -2384,6 +2387,8 @@ async def deliberate(
             review_version = WORKSPACE_SOURCE_PROTOCOL
         if git_revisions:
             review_version = GIT_REVISIONS_PROTOCOL
+        if research_sources:
+            review_version = RESEARCH_PROTOCOL
         if managed:
             base_version = MANAGED_OPENROUTER_STREAM_VERSION if guarded_stream else MANAGED_OPENROUTER_VERSION
         elif workflow_owned:
@@ -2433,12 +2438,13 @@ async def deliberate(
                         "pinned_facilitator": facilitator.record() if facilitator else None,
                         **({"pause_between_rounds": pause_between_rounds}
                            if managed or pooled or ordered or evidence_requests or require_citations
-                           or blind_swarm is not None or quorum or git_revisions or private_call or uses_darwin else {}),
+                           or blind_swarm is not None or quorum or git_revisions or research_sources
+                           or private_call or uses_darwin else {}),
                     }
                     if owner_review
                     else {}
                 ),
-                **({"source_protocol": review_version} if git_revisions and not owner_review else {}),
+                **({"source_protocol": review_version} if (git_revisions or research_sources) and not owner_review else {}),
                 **({"preset": preset} if preset else {}),
                 **({"voter_roles": roles, "ballot_instructions": system,
                     "voter_roles_sha256": contract_digest(roles)} if roles else {}),

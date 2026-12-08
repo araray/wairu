@@ -84,11 +84,14 @@ def private_council_limits(config, preset):
 
 
 async def freeze_private_council_sources(limits, seats, config):
+    from wairu.sessions.council_research import research_receipt
     from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
     from wairu.sessions.session_redaction import redact_known_secrets
 
     citations = limits["council_tool_citations"]
     search_receipts = limits["council_tool_search_receipts"]
+    if any(research_receipt(spec) for spec in search_receipts):
+        raise ValueError("Grant research receipts in an operator Council with council run or council poll.")
     if not (citations or search_receipts):
         return None
     packet = await scan_evidence_in_thread(

@@ -56,6 +56,7 @@ from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read
 from wairu.sessions.council_presets import (
     CouncilPreset, council_presets_for_profile, forget_council_preset, preset_names, resolve_preset, restore_preset,
 )
+from wairu.sessions.council_research import RESEARCH_SELECTOR, research_receipt
 from wairu.sessions.council_review import (
     OWNER_VERSIONS,
     CouncilReview,
@@ -912,7 +913,7 @@ def poll(
     cite_index: list[str] = typer.Option([], "--cite-index", help="Grant SEAT=INDEX_ID/CHUNK_ID from a registered index."),
     cite_search: list[str] = typer.Option([], "--cite-search", help="Grant SEAT=SEARCH_ID/RANK from a ranked search."),
     cite_receipt: list[str] = typer.Option([], "--cite-receipt",
-        help="Grant SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK from a verified code search."),
+        help=f"Grant an exact code hit (SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK) or web passage ({RESEARCH_SELECTOR})."),
     source_ref: str | None = typer.Option(None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."),
     source_workspace: bool = typer.Option(False, "--source-workspace", help="Cite exact bytes from the working copy."),
     budget: str | None = typer.Option(None, "--budget", help="Use this budget. Defaults to the parent's shared budget."),
@@ -1312,7 +1313,10 @@ async def consult_options(
     pooled = any(s.pool_name for s in seats) or bool(moderator and moderator.pool_name)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires at least two rounds")
-    if cite_receipt and source_ref is not None:
+    research_grants = any(research_receipt(spec) for spec in cite_receipt or ())
+    if research_grants and blind_swarm:
+        raise ValueError("Use a separate Council to review research receipts from an operator Swarm.")
+    if cite_receipt and source_ref is not None and not research_grants:
         raise ValueError("Search receipts select verified working-tree bytes. Omit --source-ref.")
     file_passages = cite or cite_read or cite_required_reads or cite_finding or cite_json
     if source_ref is not None and not file_passages:
@@ -1375,7 +1379,7 @@ async def consult_options(
                 config_path=config if config is not None else getattr(session, "config_path", None),
             )
         except ValueError as exc:
-            if expected_evidence is not None and cite_finding:
+            if expected_evidence is not None and (cite_finding or research_grants):
                 raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
             raise
     if require_citations:
@@ -1497,7 +1501,7 @@ async def consult_options(
     parent = (
         review_owner(session)
         if evidence_requests or require_citations or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
-        or any(item.engine == "darwin" for item in seats)
+        or research_grants or any(item.engine == "darwin" for item in seats)
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if private_call:
@@ -2335,7 +2339,7 @@ def run(
         [], "--cite-search", help="Send SEAT=SEARCH_ID/RANK from an active ranked search receipt."
     ),
     cite_receipt: list[str] = typer.Option([], "--cite-receipt",
-        help="Grant SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK from a verified code search."),
+        help=f"Grant an exact code hit (SEAT=PATH#RANK or SEAT=swarm:BATCH/TURN/RESULT#RANK) or web passage ({RESEARCH_SELECTOR})."),
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Require one Git revision. Otherwise use recorded commits or HEAD."
     ),

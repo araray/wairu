@@ -25,7 +25,7 @@ CODE_SEARCH_RANKS = "code_search_ranks"
 VOTER_PRIOR_BALLOTS = "council_prior_ballots"
 _BALLOT_STATES = ("included", "withheld", "no_ballot")
 _SLOTS = ("system", "query")
-_ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index")
+_ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index", "research")
 _STATUSES = ("matched", "changed", "absent", "unavailable")
 
 
