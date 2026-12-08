@@ -397,6 +397,46 @@ async def test_grouped_wait_checks_share_one_snapshot_with_individual_authority(
 
 
 @pytest.mark.asyncio
+async def test_cancelling_one_grouped_read_keeps_other_waiters_live(tmp_path, monkeypatch):
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: 1000, wait_batch_size=4)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    route = ("main", "text")
+    scheduler.set_route_limit(*route, 1)
+    holder = scheduler.bind(batch, 1, 1, 2000)
+    assert scheduler.poll("holder", holder, *route) == 0
+    owners = [scheduler.bind(batch, 1, member, 2000) for member in (2, 3)]
+    for owner in owners:
+        assert scheduler.poll(str(owner.member), owner, *route) == POLL_SECONDS
+
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    read = scheduler._check_wait_group
+
+    def read_group(checks):
+        assert len(checks) == 2
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+        return read(checks)
+
+    monkeypatch.setattr(scheduler, "_check_wait_group", read_group)
+    stopped, waiting = [
+        asyncio.create_task(scheduler.check_capacity_wait(str(owner.member), owner, *route))
+        for owner in owners
+    ]
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        stopped.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopped
+        assert not waiting.done()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(waiting, 5)
+
+
+@pytest.mark.asyncio
 async def test_same_generation_waiter_practices_read_only_wait_before_repoll(tmp_path, monkeypatch):
     scheduler = RouteScheduler(SessionJournal(tmp_path), "repo")
     route = ("primary", "model")
