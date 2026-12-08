@@ -615,13 +615,16 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         nonlocal pending
         while pending is not None:
             (result, final), pending = pending, None
+            # Final snapshots in a coordinated batch take their own writer turn.
+            # That keeps them from competing with its ready receipt writes.
+            write = writer.journal.run_write if key is not None and final else asyncio.to_thread
             if result is not None:
-                await asyncio.to_thread(_record, writer.journal, writer.workspace, writer.id, sequence, result,
-                                        category=writer.category, start_kind=start_kind, first_text_ns=first_text_ns)
+                await write(_record, writer.journal, writer.workspace, writer.id, sequence, result,
+                            category=writer.category, start_kind=start_kind, first_text_ns=first_text_ns)
             else:
-                await asyncio.to_thread(_record_first_stream_text, writer.journal, writer.workspace, writer.id,
-                                        sequence, first_text_ns, category=writer.category,
-                                        timeout=_FINAL_CHECKPOINT_TIMEOUT if final else _OPEN_CHECKPOINT_TIMEOUT)
+                await write(_record_first_stream_text, writer.journal, writer.workspace, writer.id,
+                            sequence, first_text_ns, category=writer.category,
+                            timeout=_FINAL_CHECKPOINT_TIMEOUT if final else _OPEN_CHECKPOINT_TIMEOUT)
 
     def queue(result, *, final=False):
         nonlocal pending, task

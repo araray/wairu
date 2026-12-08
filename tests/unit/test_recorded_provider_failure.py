@@ -276,7 +276,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-from wairu.sessions.journal import JournalWriter, SessionJournal, _async_writer_lock
+from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.recorded_provider import batch_provider_checkpoints, record_provider_outcomes, _checkpoint_batch
 
 
@@ -293,7 +293,15 @@ async def main():
     first, second = [JournalWriter(journal, "repo", "parent", "coding", key) for key in sys.argv[2:4]]
     for writer in (first, second):
         await writer.record("start", "attempt.started", {"step": 0})
-    async with (journal.retain_wal(), _async_writer_lock(journal.path), batch_provider_checkpoints(journal, 4)):
+    run_write = journal.run_write
+
+    async def hold_open_group(operation, *args, **kwargs):
+        if operation.__name__ == "_write_open_batch":
+            await asyncio.Event().wait()
+        return await run_write(operation, *args, **kwargs)
+
+    journal.run_write = hold_open_group
+    async with journal.retain_wal(), batch_provider_checkpoints(journal, 4):
         async with record_provider_outcomes(first, 0, 1) as live:
             observe(live)
             async with record_provider_outcomes(second, 0, 1) as complete:
