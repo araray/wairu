@@ -199,13 +199,22 @@ def member_engine(opened, ordinal):
     return read_darwin_binding(value) if value is not None else None
 
 
+def _supports_darwin_workers(client):
+    return (
+        callable(getattr(client, "describe_hosted_tool_engine", None))
+        and callable(getattr(client, "run_hosted_tool_engine", None))
+        and getattr(client, "supports_saved_buffered_tool_results", False) is True
+    )
+
+
 def admit_darwin_binding(client, config, runtime=None):
+    if not _supports_darwin_workers(client):
+        raise ValueError("Darwin workers require llmcore with hosted tool replay and saved native responses")
+
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelRequest
 
-    describe = getattr(client, "describe_hosted_tool_engine", None)
-    if not callable(describe) or not getattr(client, "supports_saved_buffered_tool_results", False):
-        raise ValueError("Darwin workers require llmcore hosted replay and saved native responses")
+    describe = client.describe_hosted_tool_engine
     phase_steering = config.get("phase_steering", True)
     if type(phase_steering) is not bool:
         raise ValueError("Set wairu.swarm_darwin.phase_steering to true or false")
@@ -994,6 +1003,9 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
 
 async def run_darwin_worker(dispatcher, receipts):
     """Run admitted phases through a host-owned transport and recorded tools."""
+    if not _supports_darwin_workers(dispatcher._llmcore):
+        raise UnsettledTurn("engine_changed", "The installed llmcore lacks the worker's hosted tool replay capability")
+
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedProposalRejection, HostedReplay
     from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred

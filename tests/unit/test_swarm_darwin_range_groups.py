@@ -1,6 +1,25 @@
-"""Darwin only groups provider proposals that the built-in reader can express."""
+"""Darwin worker capability checks and native reader grouping."""
 
-from wairu.sessions.swarm_darwin import combine_range_calls
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.swarm_darwin import admit_darwin_binding, combine_range_calls, run_darwin_worker
+
+
+async def test_darwin_worker_checks_llmcore_capabilities_before_importing_replay(monkeypatch):
+    monkeypatch.setitem(sys.modules, "llmcore.agents.cognitive.hosted_replay", None)
+    client = SimpleNamespace(
+        describe_hosted_tool_engine=lambda *args: pytest.fail("Incomplete runtime must be rejected before probing it"),
+        supports_saved_buffered_tool_results=True,
+    )
+    with pytest.raises(ValueError, match="require llmcore with hosted tool replay"):
+        admit_darwin_binding(client, {})
+    with pytest.raises(UnsettledTurn, match="llmcore lacks the worker's hosted tool replay") as stopped:
+        await run_darwin_worker(SimpleNamespace(_llmcore=client), None)
+    assert stopped.value.state == "engine_changed"
 
 
 def test_native_range_groups_keep_the_order_and_the_readers_limit():
