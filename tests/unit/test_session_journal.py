@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,93 @@ def append(journal, **updates):
         "body": {"items": ["a", "b"]},
     }
     return journal.append(**(fields | updates))
+
+
+@pytest.mark.asyncio
+async def test_retained_wal_keeps_an_idle_connection_without_pinning_a_snapshot(tmp_path):
+    journal = SessionJournal(tmp_path)
+    wal = journal.path.with_name(journal.path.name + "-wal")
+    async with journal.retain_wal():
+        assert not journal.path.exists()
+
+    await journal.run_write(append, journal)
+    async with journal.retain_wal(enabled=False):
+        await journal.run_write(append, journal, expected_tail=1, command="closed-scope")
+        assert not wal.exists()
+
+    async with journal.retain_wal():
+        await journal.run_write(append, journal, expected_tail=2, command="open-scope")
+        assert wal.stat().st_size > 0
+        with closing(sqlite3.connect(journal.path, timeout=0, isolation_level=None)) as other:
+            assert other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+            assert other.execute("SELECT tail FROM streams WHERE id='batch'").fetchone() == (3,)
+        assert wal.exists()
+        await journal.run_write(append, journal, expected_tail=3, command="after-checkpoint")
+
+    assert not wal.exists()
+    assert len(journal.events("repo", "swarm", "batch")) == 4
+
+
+@pytest.mark.asyncio
+async def test_cancelled_wal_open_closes_its_idle_connection(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    await journal.run_write(append, journal)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    original = journal._idle_wal_connection
+    opened = []
+
+    def pause_open():
+        opened.append(original())
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(5):
+            raise AssertionError("fixture never released WAL open")
+        return opened[0]
+
+    async def retain():
+        async with journal.retain_wal():
+            pytest.fail("cancelled caller entered the scope")
+
+    monkeypatch.setattr(journal, "_idle_wal_connection", pause_open)
+    task = asyncio.create_task(retain())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        opened[0].execute("SELECT 1")
+
+
+def test_committed_event_recovers_after_process_exit_with_retained_wal(tmp_path):
+    script = """
+import asyncio, os, sys
+from pathlib import Path
+from wairu.sessions.journal import JournalWriter, SessionJournal
+
+async def main():
+    journal = SessionJournal(Path(sys.argv[1]))
+    stream = JournalWriter(journal, "repo", "parent", "swarm", "batch")
+    await stream.record("open", "batch.opened", {})
+    async with journal.retain_wal():
+        await stream.record("sent", "request.started", {"dispatch": 1})
+        os._exit(71)
+
+asyncio.run(main())
+"""
+    run = subprocess.run([sys.executable, "-B", "-c", script, str(tmp_path)], timeout=20, capture_output=True)
+    assert run.returncode == 71, run.stderr
+
+    journal = SessionJournal(tmp_path)
+    events = journal.events("repo", "swarm", "batch")
+    assert [(row["seq"], row["kind"]) for row in events] == [(1, "batch.opened"), (2, "request.started")]
+    settled = append(journal, expected_tail=2, command="settled", kind="request.settled", body={"dispatch": 1})
+    assert settled == 3
+    with journal.transaction() as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
 def lock_holder(directory, seconds, ready, done):

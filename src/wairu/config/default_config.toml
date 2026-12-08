@@ -391,6 +391,7 @@ warn_usd = 0.0
 # required_edit_retry_turns = 1  # focus Lite writers after stalled edits or output cutoffs, zero disables
 # required_edit_read_limit_turns = 2  # focus after this many tool ceilings before the first edit, zero disables
 # member_settle_grace_s = 5.0  # persist an already received reply after the member deadline
+# keep_journal_open = true  # retain one idle journal connection during a recorded Swarm batch
 #
 # [wairu.swarm_compaction]
 # auto = "model"         # or "literal" for a local, extractive handoff

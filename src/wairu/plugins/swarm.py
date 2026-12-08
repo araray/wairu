@@ -2079,6 +2079,7 @@ class LocalSwarm:
                         **({"fork": history} if history else {}),
                     },
                 )
+                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self.plugin.keep_journal_open))
                 return await self._launch(
                     receipt,
                     description,
@@ -2522,6 +2523,7 @@ class LocalSwarm:
                         },
                         **({"retry_request": retry_request} if retry_request else {}),
                     )
+                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self.plugin.keep_journal_open))
                 return await self._launch(
                     receipt,
                     manifest["description"],

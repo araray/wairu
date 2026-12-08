@@ -101,6 +101,9 @@ class SubagentsPlugin(WairuPlugin):
         self._max_tool_rounds: int = self._as_positive_int(
             self.config.get("max_tool_rounds_per_iteration"), DEFAULT_CHILD_TOOL_ROUNDS,
         )
+        self.keep_journal_open = self.config.get("keep_journal_open", True)
+        if type(self.keep_journal_open) is not bool:
+            raise ValueError("Set wairu.subagents.keep_journal_open to true or false")
         retries = self.config.get("required_edit_retry_turns", 1)
         if type(retries) is not int or retries < 0:
             raise ValueError("Set wairu.subagents.required_edit_retry_turns to a nonnegative integer")

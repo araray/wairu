@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager, nullcontext  # closing still guards read-only opens
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -155,6 +155,44 @@ class SessionJournal:
             if cancelled:
                 raise cancelled
             return result
+
+    def _idle_wal_connection(self):
+        """Attach to an initialized WAL without holding a reader snapshot."""
+        db = None
+        try:
+            uri = self.path.absolute().as_uri() + "?mode=rw"
+            db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0, check_same_thread=False)
+            db.execute("PRAGMA query_only=ON")
+            if (db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+                    and db.execute("PRAGMA user_version").fetchone()[0] == _VERSION):
+                return db
+        except (OSError, sqlite3.OperationalError):
+            # An optional idle connection must not become an admission gate.
+            pass
+        except BaseException:
+            if db is not None:
+                db.close()
+            raise
+        if db is not None:
+            db.close()
+        return None
+
+    @asynccontextmanager
+    async def retain_wal(self, *, enabled=True):
+        """Keep the WAL available while individual operations own their transactions."""
+        if not enabled:
+            yield
+            return
+        db, cancelled = await drain_write(asyncio.to_thread(self._idle_wal_connection))
+        try:
+            if cancelled:
+                raise cancelled
+            yield
+        finally:
+            if db is not None:
+                _, cancelled = await drain_write(asyncio.to_thread(db.close))
+                if cancelled:
+                    raise cancelled
 
     @contextmanager
     def transaction(
