@@ -1163,6 +1163,7 @@ async def consult_options(
     ballot_field_chars: int | None = None,
     ballot_max_citations: int | None = None,
     include_prior_citation_feedback: bool | None = None,
+    include_prior_output_feedback: bool | None = None,
     max_parallel: int | None = None,
     private_call: PrivateCouncilCall | None = None,
     consultation: dict | None = None,
@@ -1425,14 +1426,16 @@ async def consult_options(
                                                       prior_ballot_field_bytes=prior_ballot_field_bytes,
                                                       ballot_field_chars=ballot_field_chars,
                                                       ballot_max_citations=ballot_max_citations,
-                                                      include_prior_citation_feedback=include_prior_citation_feedback)
+                                                      include_prior_citation_feedback=include_prior_citation_feedback,
+                                                      include_prior_output_feedback=include_prior_output_feedback)
         if source_packet and generation_policy.get("line_citations"):
             from wairu.sessions.council_sources import require_display_windows
 
             require_display_windows()
     elif any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots, line_citations,
-        max_parallel, prior_ballot_field_bytes, ballot_field_chars, ballot_max_citations, include_prior_citation_feedback,
+        max_parallel, prior_ballot_field_bytes, ballot_field_chars, ballot_max_citations,
+        include_prior_citation_feedback, include_prior_output_feedback,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its request limits")
     else:
@@ -2420,6 +2423,10 @@ def run(
         None, "--prior-citation-feedback/--no-prior-citation-feedback",
         help="Explain a rejected citation privately in the seat's next scheduled round.",
     ),
+    include_prior_output_feedback: bool | None = typer.Option(
+        None, "--prior-output-feedback/--no-prior-output-feedback",
+        help="Ask a seat whose ballot reached the output limit to answer briefly in its next scheduled round.",
+    ),
     budget: str | None = typer.Option(
         None,
         "--budget",
@@ -2570,6 +2577,8 @@ def _serving_route_lines(record: dict) -> list[str]:
         lines.append(f"  {message}")
     if feedback := record.get("previous_citation_feedback"):
         lines.append(f"  Received citation guidance from round {feedback['round']}")
+    if feedback := record.get("previous_output_feedback"):
+        lines.append(f"  Received shorter-ballot guidance after the round {feedback['round']} output limit")
     lines.extend(f"  {message}" for message in format_citation_offset_corrections(record))
     lines.extend(f"  {message}" for message in format_citation_entry_corrections(record))
     return lines

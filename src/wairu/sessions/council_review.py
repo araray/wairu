@@ -213,7 +213,8 @@ class CouncilReview:
                     "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "context_preflight", "structured_ballots",
                     "line_citations", "constrain_line_citations", "reserve_output_context", "prior_ballot_field_bytes",
                     "include_prior_ballot_tally", "deduplicate_citations", "fit_model_output", "require_quote_citation_array",
-                    "correct_citation_entries", "include_prior_citation_feedback", "ballot_field_chars",
+                    "correct_citation_entries", "include_prior_citation_feedback", "include_prior_output_feedback",
+                    "ballot_field_chars",
                     "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
                 } or generation != council_generation_policy(**generation)
                 or generation.get("structured_ballots") == "auto"

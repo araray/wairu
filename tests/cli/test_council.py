@@ -1365,6 +1365,59 @@ def test_previous_ballot_excerpts_keep_the_admitted_limit_after_owner_review(tmp
         assert dissent["seat"] == "second" and dissent["ballot"]["choice"] == "B"
 
 
+@pytest.mark.parametrize("feedback", [True, False])
+def test_previous_output_feedback_is_seat_private_and_pinned(tmp_path, monkeypatch, feedback):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    truncated_text = '{"choice":"A","rationale":"PRIVATE UNFINISHED DRAFT'
+
+    def limited_ballot(brief, target):
+        usage = SimpleNamespace(
+            provider="p", model="a", configured_instance="p", prompt_tokens=200,
+            completion_tokens=100, total_tokens=300, finish_reason="length",
+        )
+        if "previous_round" not in brief:
+            return truncated_text, usage
+        usage.finish_reason = "stop"
+        return json.dumps({"choice": "A", "rationale": "Keep evidence.", "strongest_objection": "Cost.",
+                           "verification": "Run the fixture."}), usage
+
+    outcomes = {"p:a": limited_ballot, "p:a#p": limited_ballot, "q:b": ("B", "b"), "q:b#q": ("B", "b")}
+    setting = "--prior-output-feedback" if feedback else "--no-prior-output-feedback"
+    initial, provider = run_council(
+        tmp_path, monkeypatch, SEATS, outcomes, "--review-between-rounds", "--record",
+        "--max-rounds", "2", "--max-output-tokens", "100", setting,
+    )
+    assert initial.exit_code == 0, (initial.output, initial.exception)
+    memo = json.loads(initial.stdout)
+    assert [row["status"] for row in memo["rounds"][0]["seats"]] == ["invalid_ballot", "voted"]
+    assert len(provider.calls) == 2
+
+    profile = tmp_path / "changed.toml"
+    profile.write_text("[wairu.council]\ninclude_prior_output_feedback = " + str(not feedback).lower() + "\n")
+    result = CliRunner().invoke(app, [
+        "--config", str(profile), "council", "review", memo["council_id"], "pass",
+        "--seal", str(memo["boundary"]["seal_seq"]), "--revision", "1",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    final = json.loads(result.stdout)
+    assert final["generation_policy"].get("include_prior_output_feedback", False) is feedback
+    assert final["rounds"][1]["seats"][0]["status"] == "voted"
+    assert len(provider.calls) == 4
+    assert {kwargs["max_tokens"] for _, _, kwargs in provider.calls} == {100}
+    for wire, target, _ in provider.calls[2:]:
+        brief = json.loads(wire)
+        assert "PRIVATE UNFINISHED DRAFT" not in wire
+        if target.startswith("p:") and feedback:
+            notice = brief["previous_output_feedback"]
+            assert notice["round"] == 1 and notice["issue"] == "output_limit"
+            assert "one short sentence" in notice["instruction"]
+            assert final["rounds"][1]["seats"][0]["previous_output_feedback"] == notice
+        else:
+            assert "previous_output_feedback" not in brief
+    assert "previous_output_feedback" not in final["rounds"][1]["seats"][1]
+
+
 def test_blind_source_links_require_exact_generation_and_common_origin():
     from wairu.sessions.council_blind import finding_origins, finding_source_links
 
