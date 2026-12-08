@@ -252,10 +252,11 @@ def test_new_generation_options_are_canonical_only_when_admitted():
     new = council_generation_policy(structured_ballots=True, line_citations=True, settings={})
     disabled = council_generation_policy(structured_ballots=True, line_citations=True, settings={
         "constrain_line_citations": False, "reserve_output_context": False, "include_prior_ballot_tally": False,
-        "deduplicate_citations": False,
+        "include_prior_citation_feedback": False, "deduplicate_citations": False,
     }, fit_model_output=False)
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
-                   "include_prior_ballot_tally": True, "deduplicate_citations": True, "fit_model_output": True}
+                   "include_prior_ballot_tally": True, "include_prior_citation_feedback": True,
+                   "deduplicate_citations": True, "fit_model_output": True}
     assert disabled == legacy
     assert "reserve_output_context" not in council_generation_policy(context_preflight=False, settings={})
     assert council_generation_policy(**legacy) == legacy
