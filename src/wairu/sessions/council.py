@@ -1407,14 +1407,22 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
     }
 
 
-def _record_findings(record: dict, consultation: dict, question: str, entries=None) -> dict:
+def _record_findings(record: dict, consultation: dict, question: str, entries=None, *, repair_trailing_brace=False) -> dict:
     from wairu.sessions.council_consultation import EXPLANATIONS, FindingCitationRequired, parse_findings
     from wairu.sessions.session_redaction import redact_known_secrets
 
     if record["status"] != "returned":
         return record
+    correction = {}
     try:
-        findings = parse_findings(_read_object(record["response"]), consultation, question, entries)
+        try:
+            payload = _read_object(record["response"])
+        except json.JSONDecodeError as exc:
+            if not repair_trailing_brace or exc.doc[exc.pos:] != "}":
+                raise
+            payload = _read_object(exc.doc[:exc.pos])
+            correction = {"finding_format_correction": "single_trailing_brace"}
+        findings = parse_findings(payload, consultation, question, entries)
     except FindingCitationRequired:
         return {**record, "status": "invalid_findings", "completion_issue": "finding_citation_required"}
     except CitationRejection as exc:
@@ -1427,7 +1435,7 @@ def _record_findings(record: dict, consultation: dict, question: str, entries=No
         {**row, **{field: redact_known_secrets(row[field])[:consultation["field_chars"]] for field in EXPLANATIONS}}
         for row in findings
     ]
-    return {**record, "status": "consulted", "findings": sanitized}
+    return {**record, "status": "consulted", "findings": sanitized, **correction}
 
 
 def _challenges(items: list, prior: list[dict], round_number: int) -> list[dict]:
@@ -2645,7 +2653,11 @@ async def deliberate(
             if not recovered and catalog_policy == VLLM_IDENTITY_POLICY:
                 attach_vllm_identity(reply, seat, catalog_identities)
             if consultation:
-                record = {"seat": seat.name, **_record_findings(reply, consultation, question, admitted)}
+                repair_trailing_brace = bool(consultation.get("prompt_finding_words")
+                                             and not _structured_ballot_for(generation_policy, seat.name))
+                record = {"seat": seat.name, **_record_findings(
+                    reply, consultation, question, admitted, repair_trailing_brace=repair_trailing_brace,
+                )}
             else:
                 record = {"seat": seat.name, **_vote(
                     reply, options, admitted, with_requests=evidence_requests,

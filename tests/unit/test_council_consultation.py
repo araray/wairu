@@ -118,6 +118,19 @@ def test_required_findings_reject_uncited_replies_with_or_without_provider_schem
     with pytest.raises(ValueError, match="verified citation"):
         validate_findings([{**verified, "source_citation": None}], required, question, entries)
 
+    response = json.dumps(payload)
+    repaired = _record_findings(
+        {"status": "returned", "response": response + "}"}, required, question, entries, repair_trailing_brace=True,
+    )
+    assert repaired["response"] == response + "}"
+    assert repaired["findings"] == [verified] and repaired["finding_format_correction"] == "single_trailing_brace"
+    for trailing, repair in (("}", False), ("}}", True), ("{}", True), ("} more text", True)):
+        rejected = _record_findings(
+            {"status": "returned", "response": response + trailing}, required, question, entries,
+            repair_trailing_brace=repair,
+        )
+        assert rejected["status"] == "invalid_findings" and "finding_format_correction" not in rejected
+
 
 def test_required_consultation_needs_a_nonblank_grant_for_every_seat():
     packet = {"schema": GIT_SCHEMA, "commit": "a" * 40, "order": ["useful", "blank"],
