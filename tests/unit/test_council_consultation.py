@@ -1,9 +1,10 @@
+import json
 from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from wairu.sessions.council import Seat, _seat_generation, council_generation_policy
+from wairu.sessions.council import Seat, _record_findings, _seat_generation, council_generation_policy
 from wairu.sessions.council_consultation import (
     SOURCE_COVERAGE_V1,
     bounded_findings,
@@ -11,11 +12,14 @@ from wairu.sessions.council_consultation import (
     consultation_source_coverage,
     findings_response_format,
     parse_findings,
+    require_consultation_packet,
     retain_verified_findings,
     scoped_prior_findings,
     validate_findings,
+    valid_consultation,
 )
-from wairu.sessions.council_sources import _file_entry, passage_type
+from wairu.sessions.council_sources import GIT_SCHEMA, _file_entry, passage_type
+from wairu.sessions.journal import contract_digest
 
 
 def finding(deliverable, brief_quote="an acknowledgment is missing"):
@@ -82,6 +86,48 @@ def test_structured_findings_can_limit_citations_to_admitted_passage_rows():
     enabled = council_generation_policy(structured_ballots=True, settings={"constrain_finding_lines": True})
     assert enabled["constrain_finding_lines"] and council_generation_policy(**enabled) == enabled
     assert "constrain_finding_lines" not in council_generation_policy(constrain_finding_lines=True)
+
+
+def test_required_findings_reject_uncited_replies_with_or_without_provider_schema():
+    pytest.importorskip("semantiscan")
+    source = _file_entry(passage_type()("recover.txt", "a" * 40, 0, 12, "check\n\npass\n"))
+    entry = source["entry_id"]
+    entries = {entry: source}
+    optional = consultation_contract(["Check"], 128, 2, "a" * 64)
+    required = consultation_contract(["Check"], 128, 2, "a" * 64, require_source_citations=True)
+    assert valid_consultation(required)
+    assert not valid_consultation({**required, "source_sha256": None})
+    check = Draft202012Validator(findings_response_format(required, entries)["json_schema"]["schema"])
+    question = "What if an acknowledgment is missing?"
+    row = finding("Check")
+    del row["deliverable"]
+    payload = {"findings": {"Check": row}}
+
+    for citation in ({}, {"source_citation": None}):
+        payload["findings"]["Check"] = {**row, **citation}
+        assert not check.is_valid(payload)
+        record = _record_findings({"status": "returned", "response": json.dumps(payload)}, required, question, entries)
+        assert record["status"] == "invalid_findings" and record["completion_issue"] == "finding_citation_required"
+    assert parse_findings(payload, optional, question, entries)[0]["source_citation"] is None
+
+    for line in (2, 3):
+        payload["findings"]["Check"]["source_citation"] = {"entry_id": entry, "line": line}
+        assert check.is_valid(payload) is (line == 3)
+    [verified] = parse_findings(payload, required, question, entries)
+    assert verified["source_citation"]["line"] == 3
+    with pytest.raises(ValueError, match="verified citation"):
+        validate_findings([{**verified, "source_citation": None}], required, question, entries)
+
+
+def test_required_consultation_needs_a_nonblank_grant_for_every_seat():
+    packet = {"schema": GIT_SCHEMA, "commit": "a" * 40, "order": ["useful", "blank"],
+              "entries": {"useful": {"text": "useful", "first_line": 7, "last_line": 7},
+                          "blank": {"text": " ", "first_line": 1, "last_line": 1}},
+              "seats": {"lead": ["useful"], "reviewer": ["blank"]}}
+    digest = contract_digest(packet)
+    require_consultation_packet({**packet, "sha256": digest}, digest)
+    with pytest.raises(ValueError, match="citable source line for seat reviewer"):
+        require_consultation_packet({**packet, "sha256": digest}, digest, require_source_citations=True)
 
 
 def test_structured_findings_can_limit_quotes_to_the_admitted_question():

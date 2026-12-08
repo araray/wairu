@@ -5901,6 +5901,15 @@ scope for the grant. Wairu verifies the selected workspace revisions and
 pins the ranked passages before the assistant calls Council. The result
 reports each seat's granted ranks and the file revision for each cited range.
 
+Add `--require-source-citations` to `/council tool on` to require one
+verified line citation per finding. In a headless or interactive profile, set
+`[wairu.coordination] council_tool_require_source_citations = true`.
+Each seat needs at least one citable line from a committed range or ranked
+search receipt. Ask for deliverables those passages can support. Wairu
+rejects a seat's reply if any requested finding lacks a valid citation, and
+the other seats can still deliver. Recovery keeps the original policy.
+By default, a consultation can also return uncited hypotheses.
+
 The assistant receives each seat's final outcome and the ranges it was
 granted. A timeout and a returned answer with an invalid citation have
 different outcomes. When the final round has no verified citation for

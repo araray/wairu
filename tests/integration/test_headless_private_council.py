@@ -73,6 +73,7 @@ main()
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
                                                ("seat.returned", "owner-memory"), ("memory.withdraw", "owner-memory"),
                                                ("effect.started", "sourced"), ("effect.started", "ranked"),
+                                               ("effect.started", "ranked-strict"),
                                                ("seat.returned", "sourced"),
                                                ("seat.returned", "sourced-tight"),
                                                ("round.sealed", "sourced-history"),
@@ -86,7 +87,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
     tight = mode == "sourced-tight"
     history = mode in {"sourced-history", "sourced-history-previous"}
     preserve = mode == "sourced-history"
-    ranked = mode == "ranked"
+    strict = mode == "ranked-strict"
+    ranked = mode in {"ranked", "ranked-strict"}
     sourced = mode == "sourced" or tight or history or ranked
     partial_sources = sourced and cut_at_seat_return
     legacy = sourced and not ranked and boundary == "effect.started"
@@ -181,6 +183,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     alias = ("analyst", "reviewer")[index]
                     brief = json.loads(content)
                     [entry] = brief["source_passages"]
+                    assert brief["consultation"].get("require_source_citations", False) is strict
                     assert entry["lines"] == [{"line": 1, "text": source_texts[index]}]
                     assert "Moved HEAD" not in content and source_texts[1 - index] not in content
                     previous = brief.get("previous_findings", [])
@@ -254,6 +257,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             sources = "council_tool_search_receipts=" + json.dumps([
                 f"{seat}={path}#1" for seat, path in zip(("analyst", "reviewer"), ranked_files, strict=True)
             ]) + "\n"
+        if strict:
+            sources += "council_tool_require_source_citations=true\n"
         if tight:
             sources += "council_tool_max_findings=2\n"
         if legacy:
@@ -408,6 +413,11 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             assert packet["commit"] == (None if ranked else commit)
             if ranked:
                 assert {row["revision"] for row in packet["entries"].values()} == {original_revision}
+        if strict:
+            assert turn.opened["private_council_scope"]["require_source_citations"] is True
+            config.write_text(config.read_text().replace(
+                "council_tool_require_source_citations=true", "council_tool_require_source_citations=false",
+            ))
         if tight:
             assert turn.opened["private_council_scope"]["source_projection"] == "source-coverage-v2"
             config.write_text(config.read_text().replace(
