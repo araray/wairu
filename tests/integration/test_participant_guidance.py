@@ -53,6 +53,14 @@ def _configured_review_personas(root, config_path, aliases):
     return personas
 
 
+def _use_fixture_memory_principal(monkeypatch, env):
+    from wairu.long_term_memory import local_memory_principal
+
+    principal = local_memory_principal()
+    principal[2] = str(Path(env["HOME"]).resolve())
+    monkeypatch.setattr("wairu.sessions.participant_memory.local_memory_principal", lambda: principal)
+
+
 @pytest.mark.parametrize(("mixed_engines", "interrupted", "share"),
                          [(False, False, False), (True, False, False), (False, True, False),
                           (False, True, True), (True, False, True)],
@@ -159,6 +167,8 @@ def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant
     model = Model()
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if share:
+            _use_fixture_memory_principal(monkeypatch, env)
         cards = tmp_path / "cards" / "vllm"
         cards.mkdir(parents=True)
         (cards / "qwen4.json").write_text(json.dumps({
@@ -589,13 +599,17 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
         assert not model.failures and len(model.requests) == 3
 
 
-@pytest.mark.parametrize("saved_reply,panel,control_action",
-                         [(True, False, None), (False, False, None), (True, True, None), (False, True, None),
-                          (False, True, "stop"), (False, True, "leave"), (False, False, "leave"),
-                          (False, True, "suspend"), (False, False, "suspend")],
+@pytest.mark.parametrize("saved_reply,panel,control_action,share",
+                         [(True, False, None, False), (False, False, None, False), (True, True, None, False),
+                          (False, True, None, False), (False, True, "stop", False), (False, True, "leave", False),
+                          (False, False, "leave", False), (False, True, "suspend", False), (False, False, "suspend", False),
+                          (True, False, None, True)],
                          ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel",
-                              "stopped-panel", "revoked-panel", "revoked-reply", "suspended-panel", "suspended-reply"])
-def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel, control_action):
+                              "stopped-panel", "revoked-panel", "revoked-reply", "suspended-panel", "suspended-reply",
+                              "shared-saved-reply"])
+def test_avui_recovers_an_assistant_consultation_without_asking_twice(
+    tmp_path, monkeypatch, saved_reply, panel, control_action, share,
+):
     from wairu.sessions.participant_discussion import inspect_discussion
 
     monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
@@ -608,6 +622,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     fresh_advice = "Compare the reader against one additional archived exchange."
     advice = "Read one recorded exchange with the previous reader."
     parent_task = "Design a smoke check for the old reader."
+    shared_text = "Check the reviewed archive schema number before changing the reader."
     entered, release = threading.Event(), threading.Event()
     aliases = ["reader", "verifier"] if panel else ["reader"]
     tool = "discuss_participants" if panel else "ask_participant"
@@ -649,8 +664,15 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                     return finish_round
                 return response
             if messages[-1]["content"] == question:
-                assert parent_task not in json.dumps(messages) and not body.get("tools")
+                assert not share and parent_task not in json.dumps(messages) and not body.get("tools")
                 return advice if saved_reply else hold_response(advice)
+            if share and isinstance(last, str) and last.startswith("{"):
+                brief = json.loads(last)
+                if brief.get("owner_question") == question:
+                    [incoming] = brief["shared_owner_taught_lessons"]
+                    assert incoming["text"] == shared_text and parent_task not in json.dumps(messages)
+                    assert "private_owner_taught_lessons" not in brief and not body.get("tools")
+                    return advice
             if messages[-1]["content"] == fresh_question:
                 assert not body.get("tools")
                 return fresh_advice
@@ -663,6 +685,7 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
                 assert "consultation allowance" in denied[-1][1]
                 return closing.decode()
             if result := fixture.native_feedback(messages, "first"):
+                assert shared_text not in str(messages)
                 if control_action:
                     status = "stopped" if control_action == "stop" else "invitation_closed"
                     expected = f'"status": "{status}"' if panel else f"ended as {status}"
@@ -689,6 +712,19 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         host = ConversationParticipants(journal, str(workspace), "owner")
         budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
+        memory_option = ""
+        if share:
+            from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+            from wairu.sessions.coordination_roles import persona_catalog
+            from wairu.sessions.participant_memory import create_participant_memory, owner_participant_memory
+
+            _use_fixture_memory_principal(monkeypatch, env)
+            catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(tmp_path / "roles")}))
+            identity = {"id": personas["reader"].persona_id, "origin": catalog.origin}
+            with journal.transaction(write=True) as db:
+                space = create_participant_memory(db, str(workspace), identity)
+                lesson = owner_participant_memory(db, str(workspace), space).change("teach", operation="shared", text=shared_text)
+            memory_option = f" --memory {space} --share-lesson {lesson.id}@{lesson.revision}"
         flags = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner", "--record-turns"]
         cut = """
 import os
@@ -726,7 +762,8 @@ main()
             with Peer(original, env, workspace, 45, tmp_path / "cut.log") as peer:
                 peer.terminal(b"Enter sends")
                 for alias, persona in personas.items():
-                    invite = f"/participants invite {alias} persona:{persona.persona_id} --route deepseek:{fixture.MODEL} --budget {budget}\r"
+                    invite = (f"/participants invite {alias} persona:{persona.persona_id} --route deepseek:{fixture.MODEL} "
+                              f"--budget {budget}{memory_option}\r")
                     peer.send(invite.encode())
                     peer.terminal(f"Invited @{alias}".encode())
                 grants = " ".join(f"--consult @{alias}" for alias in aliases)
@@ -820,6 +857,8 @@ main()
             assert state.requests[key]["actor"] == "assistant"
             if saved_reply:
                 assert state.outcomes[key]["text"] == advice
+                if share:
+                    assert state.outcomes[key]["memory_admitted"] == [lesson.receipt()]
             else:
                 assert key not in state.outcomes
         assert all(request["actor"] == "assistant" for request in state.requests.values())
