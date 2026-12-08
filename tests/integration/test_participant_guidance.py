@@ -5,6 +5,7 @@ import json
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -403,6 +404,7 @@ def test_avui_recovers_a_reviewed_participant_patch_with_standing_edits_enabled(
 
 def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, monkeypatch):
     from wairu.sessions.participant_discussion import freeze_discussion_evidence, open_discussion
+    from wairu.sessions.participant_inbox import queued_participant_input
 
     monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
     from replacement_interactive import Peer
@@ -483,13 +485,17 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
                 peer.terminal(b"Queued 1 participant replies.")
                 release.set()
                 peer.terminal("patch_files · /allow 1".encode())
-                peer.send(deliveries[1])
-                peer.terminal(b"Queued 1 participant replies.")
                 assert selected.read_text() == original
                 [stream] = journal.streams(str(workspace), "coding")
                 turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
                 turn.load()
                 [offer] = turn.pending_approval_requests()
+                peer.send(deliveries[1])
+                deadline = time.monotonic() + 10
+                while not (queued := queued_participant_input(turn)):
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert [row["request_id"] for row in queued] == [replies[1]["request_id"]]
                 peer.kill()
         finally:
             release.set()
