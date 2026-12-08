@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import sqlite3
+import threading
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -18,7 +19,7 @@ from time import monotonic_ns
 from uuid import UUID
 
 from wairu.sessions.conversation_index import coding_turn, conversation_positions
-from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
+from wairu.sessions.journal import SessionJournal, UninitializedJournal, drain_write, format_elapsed_us
 from wairu.sessions.provider_failure import (
     format_provider_failure,
     provider_failure_metadata,
@@ -47,8 +48,11 @@ logger = logging.getLogger(__name__)
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _activity = ContextVar("recorded_provider_activity", default=None)
 _accounting_wait = ContextVar("recorded_accounting_wait", default=None)
+_checkpoint_batch: ContextVar[_OpenCheckpointBatch | None] = ContextVar("provider_checkpoint_batch", default=None)
 _LIMIT = 8
 _TRANSFER_INTERVAL = 1.0
+_OPEN_CHECKPOINT_TIMEOUT = 0.25
+_FINAL_CHECKPOINT_TIMEOUT = 5.0
 _MAX_PHASES = max(_PHASE_ORDER.values()) + 1
 _PREPARED_LABELS = {
     "messages": "messages", "tools": "tool declarations", "estimated_input_tokens": "estimated input tokens",
@@ -505,6 +509,90 @@ def observe_provider_options(method, options, observation: ProviderObservation):
     return {**options, "attempt_observer": observe, **({"attempt_context": policy} if attached else {})}
 
 
+@dataclass(frozen=True)
+class _CheckpointKey:
+    workspace: str
+    stream: str
+    sequence: int
+    category: str
+    start_kind: str
+
+
+class _OpenCheckpointBatch:
+    """One best-effort queue of live projections for a recorded Swarm."""
+
+    def __init__(self, journal: SessionJournal, limit: int):
+        self.journal = journal
+        self.limit = limit
+        self.loop = asyncio.get_running_loop()
+        self.pending: dict[_CheckpointKey, tuple[dict | None, int | None]] = {}
+        self.lock = threading.Lock()
+        self.task: asyncio.Task[None] | None = None
+
+    def publish(self, key: _CheckpointKey, result: dict | None, first_text_ns: int | None):
+        with self.lock:
+            previous, first_seen = self.pending.get(key, (None, None))
+            self.pending[key] = (
+                previous if result is None else result,
+                first_text_ns if first_seen is None else first_seen,
+            )
+        if self.task is None:
+            self.task = self.loop.create_task(self._flush())
+
+    def finish(self, key: _CheckpointKey):
+        with self.lock:
+            self.pending.pop(key, None)
+
+    async def _flush(self):
+        try:
+            while self.pending:
+                await self.journal.run_write(self._write_open_batch)
+        finally:
+            self.task = None
+
+    def _write_open_batch(self):
+        with self.lock:
+            keys = list(self.pending)[:self.limit]
+            selected = [(key, *self.pending.pop(key)) for key in keys]
+        if not selected:
+            return
+        try:
+            with self.journal.transaction(write=True, timeout=_OPEN_CHECKPOINT_TIMEOUT) as db:
+                for key, result, first_text_ns in selected:
+                    db.execute("SAVEPOINT provider_checkpoint")
+                    try:
+                        if result is not None:
+                            _write_outcome_in(
+                                db, key.workspace, key.stream, key.sequence, result,
+                                category=key.category, start_kind=key.start_kind, first_text_ns=first_text_ns,
+                            )
+                        elif first_text_ns is not None:
+                            _write_first_stream_text(
+                                db, key.workspace, key.stream, key.sequence, first_text_ns, key.category,
+                            )
+                    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                        db.execute("ROLLBACK TO provider_checkpoint")
+                        logger.debug("Open provider checkpoint unavailable (%s)", type(exc).__name__)
+                    db.execute("RELEASE provider_checkpoint")
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.debug("Open provider checkpoint batch unavailable (%s)", type(exc).__name__)
+
+
+@asynccontextmanager
+async def batch_provider_checkpoints(journal: SessionJournal, limit: int):
+    """Share publication of open checkpoints within the current coordinator."""
+    batch = _OpenCheckpointBatch(journal, limit) if limit > 1 else None
+    token = _checkpoint_batch.set(batch)
+    try:
+        yield
+    finally:
+        _checkpoint_batch.reset(token)
+        if batch is not None and batch.task is not None:
+            _, cancelled = await drain_write(batch.task)
+            if cancelled:
+                raise cancelled
+
+
 @asynccontextmanager
 async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started", prepared_counts=False):
     """Persist the latest boundary without making the provider callback wait for disk."""
@@ -514,6 +602,11 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     loop = asyncio.get_running_loop()
     started_ns = monotonic_ns()
     activity = previous = None
+    batch = _checkpoint_batch.get()
+    key = None
+    if (batch is not None and batch.journal is writer.journal and batch.loop is loop
+            and writer.category != "workflow" and start_kind == "attempt.started"):
+        key = _CheckpointKey(writer.workspace, writer.id, sequence, writer.category, start_kind)
     if start_kind == "attempt.started" and (factory := _activity.get()) is not None:
         previous = await asyncio.to_thread(_previous_prepared_request, writer, sequence)
         activity = factory(writer, step, sequence, started_ns)
@@ -527,10 +620,16 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
                                         category=writer.category, start_kind=start_kind, first_text_ns=first_text_ns)
             else:
                 await asyncio.to_thread(_record_first_stream_text, writer.journal, writer.workspace, writer.id,
-                                        sequence, first_text_ns, category=writer.category, timeout=5.0 if final else 0.25)
+                                        sequence, first_text_ns, category=writer.category,
+                                        timeout=_FINAL_CHECKPOINT_TIMEOUT if final else _OPEN_CHECKPOINT_TIMEOUT)
 
     def queue(result, *, final=False):
         nonlocal pending, task
+        if key is not None:
+            if not final:
+                batch.publish(key, result, first_text_ns)
+                return
+            batch.finish(key)
         pending = result, final
         if task is None or task.done():
             task = asyncio.create_task(flush())
@@ -645,7 +744,8 @@ def _write_first_stream_text(db, workspace, turn_id, sequence, elapsed, category
     """, (elapsed, turn_id, workspace, category, sequence))
 
 
-def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *, category, timeout=0.25):
+def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *, category,
+                              timeout=_OPEN_CHECKPOINT_TIMEOUT):
     try:
         with journal.transaction(write=True, timeout=timeout) as db:
             _write_first_stream_text(db, workspace, turn_id, sequence, elapsed, category)
@@ -669,61 +769,74 @@ def read_first_stream_text_in(db, turn_id, sequences):
     """, (turn_id, json.dumps(sequences))))
 
 
-def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started",
-            first_text_ns=None):
-    failure = result.get("failure")
-    serialized = json.dumps({
+def _serialize_outcome(result):
+    return json.dumps({
         **{key: value for key, value in result.items() if key not in ("failure", "routes")},
         "routes": [{key: value for key, value in route.items() if key not in _ATTACHED_FIELDS}
                    for route in result["routes"]],
     })
+
+
+def _write_outcome_in(db, workspace, turn_id, sequence, result, *, category, start_kind, first_text_ns,
+                      serialized=None):
+    if serialized is None:
+        serialized = _serialize_outcome(result)
+    failure = result.get("failure")
     # A workflow can reuse its step start after an interrupted, unadmitted send.
     # The coordinator holds its workflow lease through observation publication.
     reusable = category == "workflow" and start_kind == "step.started"
+    if first_text_ns is not None:
+        _write_first_stream_text(db, workspace, turn_id, sequence, first_text_ns, category)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS coding_provider_outcomes (
+            turn_id TEXT NOT NULL,
+            attempt_seq INTEGER NOT NULL,
+            result TEXT NOT NULL,
+            PRIMARY KEY (turn_id, attempt_seq),
+            FOREIGN KEY (turn_id, attempt_seq) REFERENCES events(stream, seq) ON DELETE CASCADE
+        ) WITHOUT ROWID
+    """)
+    saved = db.execute("""
+        INSERT INTO coding_provider_outcomes (turn_id, attempt_seq, result)
+        SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
+        WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind=?
+        ON CONFLICT(turn_id, attempt_seq) DO UPDATE SET result=excluded.result
+        WHERE ? OR CASE WHEN json_valid(coding_provider_outcomes.result)
+            THEN json_type(coding_provider_outcomes.result, '$.capture_open')='true' ELSE 0 END
+    """, (serialized, turn_id, workspace, category, sequence, start_kind, reusable))
+    if saved.rowcount:
+        basis = sha256(serialized.encode()).hexdigest()
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(coding_provider_outcomes)")}
+        for column, field in _ROUTE_ATTACHMENTS.items():
+            values = [route.get(field) for route in result["routes"]]
+            recorded = any(values)
+            if column not in columns:
+                if not recorded:
+                    continue
+                db.execute(f"ALTER TABLE coding_provider_outcomes ADD COLUMN {column} TEXT")
+            evidence = json.dumps({"basis": basis, "routes": values}) if recorded else None
+            db.execute(f"UPDATE coding_provider_outcomes SET {column}=? WHERE turn_id=? AND attempt_seq=?",
+                       (evidence, turn_id, sequence))
+    if saved.rowcount and (failure or (reusable and not result.get("capture_open"))):
+        # Store diagnoses alongside the original route payload so previous builds can still read it.
+        column = _has_outcome_column(db, "failure")
+        if failure and not column:
+            db.execute("ALTER TABLE coding_provider_outcomes ADD COLUMN failure TEXT")
+        if column or failure:
+            db.execute("UPDATE coding_provider_outcomes SET failure=? WHERE turn_id=? AND attempt_seq=?",
+                       (json.dumps(failure) if failure else None, turn_id, sequence))
+
+
+def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started",
+            first_text_ns=None):
+    serialized = _serialize_outcome(result)
     try:
-        # A live update can be superseded by a later boundary. Keep its lock
-        # wait short so it cannot delay final persistence under contention.
-        with journal.transaction(write=True, timeout=0.25 if result.get("capture_open") else 5.0) as db:
-            if first_text_ns is not None:
-                _write_first_stream_text(db, workspace, turn_id, sequence, first_text_ns, category)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS coding_provider_outcomes (
-                    turn_id TEXT NOT NULL,
-                    attempt_seq INTEGER NOT NULL,
-                    result TEXT NOT NULL,
-                    PRIMARY KEY (turn_id, attempt_seq),
-                    FOREIGN KEY (turn_id, attempt_seq) REFERENCES events(stream, seq) ON DELETE CASCADE
-                ) WITHOUT ROWID
-            """)
-            saved = db.execute("""
-                INSERT INTO coding_provider_outcomes (turn_id, attempt_seq, result)
-                SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
-                WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind=?
-                ON CONFLICT(turn_id, attempt_seq) DO UPDATE SET result=excluded.result
-                WHERE ? OR CASE WHEN json_valid(coding_provider_outcomes.result)
-                    THEN json_type(coding_provider_outcomes.result, '$.capture_open')='true' ELSE 0 END
-            """, (serialized, turn_id, workspace, category, sequence, start_kind, reusable))
-            if saved.rowcount:
-                basis = sha256(serialized.encode()).hexdigest()
-                columns = {row["name"] for row in db.execute("PRAGMA table_info(coding_provider_outcomes)")}
-                for column, field in _ROUTE_ATTACHMENTS.items():
-                    values = [route.get(field) for route in result["routes"]]
-                    recorded = any(values)
-                    if column not in columns:
-                        if not recorded:
-                            continue
-                        db.execute(f"ALTER TABLE coding_provider_outcomes ADD COLUMN {column} TEXT")
-                    evidence = json.dumps({"basis": basis, "routes": values}) if recorded else None
-                    db.execute(f"UPDATE coding_provider_outcomes SET {column}=? WHERE turn_id=? AND attempt_seq=?",
-                               (evidence, turn_id, sequence))
-            if saved.rowcount and (failure or (reusable and not result.get("capture_open"))):
-                # Store diagnoses alongside the original route payload so previous builds can still read it.
-                column = _has_outcome_column(db, "failure")
-                if failure and not column:
-                    db.execute("ALTER TABLE coding_provider_outcomes ADD COLUMN failure TEXT")
-                if column or failure:
-                    db.execute("UPDATE coding_provider_outcomes SET failure=? WHERE turn_id=? AND attempt_seq=?",
-                               (json.dumps(failure) if failure else None, turn_id, sequence))
+        timeout = _OPEN_CHECKPOINT_TIMEOUT if result.get("capture_open") else _FINAL_CHECKPOINT_TIMEOUT
+        with journal.transaction(write=True, timeout=timeout) as db:
+            _write_outcome_in(
+                db, workspace, turn_id, sequence, result, category=category, start_kind=start_kind,
+                first_text_ns=first_text_ns, serialized=serialized,
+            )
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
 

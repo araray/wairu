@@ -35,6 +35,7 @@ from wairu.sessions.swarm_control import (
     member_stops, read_dispatch_control, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
 )
 from wairu.sessions.swarm_history import ParentHistory
+from wairu.sessions.recorded_provider import batch_provider_checkpoints
 from wairu.sessions.swarm_index import (
     INDEX_READER,
     INDEX_READER_RUNE,
@@ -264,6 +265,7 @@ class LocalSwarm:
         self.plugin = plugin
         self._keep_journal_open = getattr(plugin, "keep_journal_open", True)
         self._journal_append_batch_size = getattr(plugin, "journal_append_batch_size", 1)
+        self._provider_checkpoint_batch_size = getattr(plugin, "provider_checkpoint_batch_size", 1)
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self.allow_fork = False
@@ -2083,6 +2085,9 @@ class LocalSwarm:
                 )
                 await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 batch_scope.enter_context(self.journal.batch_appends(self._journal_append_batch_size))
+                await batch_scope.enter_async_context(
+                    batch_provider_checkpoints(self.journal, self._provider_checkpoint_batch_size)
+                )
                 return await self._launch(
                     receipt,
                     description,
@@ -2528,6 +2533,9 @@ class LocalSwarm:
                     )
                 await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 batch_scope.enter_context(self.journal.batch_appends(self._journal_append_batch_size))
+                await batch_scope.enter_async_context(
+                    batch_provider_checkpoints(self.journal, self._provider_checkpoint_batch_size)
+                )
                 return await self._launch(
                     receipt,
                     manifest["description"],

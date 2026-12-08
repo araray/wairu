@@ -2913,6 +2913,11 @@ several ready Swarm journal events together. The default is `1`.
 Each event still checks its stream revision and any dispatch or effect
 authorization before the transaction commits.
 
+Set `provider_checkpoint_batch_size` under the same table to share
+transactions for in-progress provider diagnostics. The default is
+`1`. Final diagnostics, live progress and trace capture retain their
+existing publication paths.
+
 #### Share a concurrency limit across models and provider instances
 
 If several models or configured provider instances draw on one account quota,

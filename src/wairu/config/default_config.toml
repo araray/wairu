@@ -395,6 +395,7 @@ warn_usd = 0.0
 # route_admission_batch_size = 8  # maximum queued admission checks per SQLite transaction, 1 to disable batching
 # route_wait_batch_size = 1  # maximum waiting tickets per read snapshot
 # journal_append_batch_size = 1  # maximum ready event appends per durable Swarm transaction
+# provider_checkpoint_batch_size = 1  # maximum open provider checkpoints per Swarm write transaction
 #
 # [wairu.swarm_compaction]
 # auto = "model"         # or "literal" for a local, extractive handoff

@@ -113,6 +113,9 @@ class SubagentsPlugin(WairuPlugin):
         self.journal_append_batch_size = self.config.get("journal_append_batch_size", 1)
         if type(self.journal_append_batch_size) is not int or self.journal_append_batch_size < 1:
             raise ValueError("Set wairu.subagents.journal_append_batch_size to a positive integer")
+        self.provider_checkpoint_batch_size = self.config.get("provider_checkpoint_batch_size", 1)
+        if type(self.provider_checkpoint_batch_size) is not int or self.provider_checkpoint_batch_size < 1:
+            raise ValueError("Set wairu.subagents.provider_checkpoint_batch_size to a positive integer")
         retries = self.config.get("required_edit_retry_turns", 1)
         if type(retries) is not int or retries < 0:
             raise ValueError("Set wairu.subagents.required_edit_retry_turns to a nonnegative integer")

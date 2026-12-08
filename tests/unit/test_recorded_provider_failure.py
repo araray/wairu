@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -133,7 +135,8 @@ async def test_failure_before_route_resolution_has_a_standalone_request_diagnosi
 
 
 @pytest.mark.parametrize("with_route", [False, True])
-async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path, monkeypatch, with_route):
+@pytest.mark.parametrize("batch_size", [1, 4])
+async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path, monkeypatch, with_route, batch_size):
     from contextlib import contextmanager
 
     from wairu.sessions import recorded_provider
@@ -160,7 +163,8 @@ async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path,
             raise
 
     monkeypatch.setattr(journal, "transaction", track_busy_writer)
-    async with record_provider_outcomes(writer, 0, start) as observation:
+    async with (recorded_provider.batch_provider_checkpoints(journal, batch_size),
+                record_provider_outcomes(writer, 0, start) as observation):
         with transaction(write=True):
             recorded_provider.record_first_stream_text()
             recorded_provider.record_first_stream_text()
@@ -182,19 +186,22 @@ async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path,
 
 @pytest.mark.parametrize("category", ["workflow", "coding"])
 async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(tmp_path, category):
+    from wairu.sessions.recorded_provider import batch_provider_checkpoints
+
     writer = JournalWriter(SessionJournal(tmp_path / "journal"), str(tmp_path), "operator", category)
     start_kind = "step.started" if category == "workflow" else "attempt.started"
     with writer.claim():
         await writer.record("open", "workflow.opened" if category == "workflow" else "turn.opened", {})
         start = await writer.record("start", start_kind, {})
-        with pytest.raises(ProviderError):
-            async with record_provider_outcomes(writer, 0, start, start_kind=start_kind):
-                raise ProviderError("fixture", PRIVATE, status_code=503)
-        fields = {"request_id": uuid4().hex, "attempt_id": uuid4().hex, "ordinal": 1, "streaming": True,
-                  "dropped_before": 0, "provider": "fixture", "model": "used-model"}
-        async with record_provider_outcomes(writer, 0, start, start_kind=start_kind) as observation:
-            observation.observe(SimpleNamespace(**fields, sequence=1, elapsed_ns=0, phase="resolved"))
-            observation.observe(SimpleNamespace(**fields, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
+        async with batch_provider_checkpoints(writer.journal, 4):
+            with pytest.raises(ProviderError):
+                async with record_provider_outcomes(writer, 0, start, start_kind=start_kind):
+                    raise ProviderError("fixture", PRIVATE, status_code=503)
+            fields = {"request_id": uuid4().hex, "attempt_id": uuid4().hex, "ordinal": 1, "streaming": True,
+                      "dropped_before": 0, "provider": "fixture", "model": "used-model"}
+            async with record_provider_outcomes(writer, 0, start, start_kind=start_kind) as observation:
+                observation.observe(SimpleNamespace(**fields, sequence=1, elapsed_ns=0, phase="resolved"))
+                observation.observe(SimpleNamespace(**fields, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
 
     with writer.journal.transaction() as db:
         latest = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
@@ -203,6 +210,110 @@ async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(t
     else:
         assert not latest["routes"] and latest["failure"]["status_code"] == 503
     assert PRIVATE not in json.dumps(latest)
+
+
+async def test_grouped_open_checkpoints_keep_newest_evidence_and_preserve_final_rows(tmp_path, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+
+    from wairu.sessions import recorded_provider as provider
+
+    journal = SessionJournal(tmp_path)
+    first, second = [JournalWriter(journal, "repo", "parent", "coding") for _ in range(2)]
+    one, two = [await writer.record("start", "attempt.started", {"step": 0}) for writer in (first, second)]
+    keys = [provider._CheckpointKey("repo", writer.id, start, "coding", "attempt.started")
+            for writer, start in ((first, one), (second, two))]
+    ready, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    transactions = []
+    transaction = journal.transaction
+
+    @contextmanager
+    def counted(**kwargs):
+        if kwargs.get("timeout") == provider._OPEN_CHECKPOINT_TIMEOUT:
+            transactions.append("open")
+        with transaction(**kwargs) as db:
+            yield db
+
+    def hold_async_writer():
+        loop.call_soon_threadsafe(ready.set)
+        assert release.wait(10)
+
+    def snapshot(model, *, final=False):
+        return {"step": 0, "attempt_sequence": 1, "observed_routes": 1, "routes": [{
+            "instance": "fixture", "model": model, "outcome": "returned" if final else "unconfirmed",
+            **({"duration_ns": 10} if final else {}),
+        }], **({} if final else {"capture_open": True})}
+
+    monkeypatch.setattr(journal, "transaction", counted)
+    blocker = asyncio.create_task(journal.run_write(hold_async_writer))
+    await asyncio.wait_for(ready.wait(), timeout=5)
+    async with provider.batch_provider_checkpoints(journal, 4):
+        try:
+            queue = provider._checkpoint_batch.get()
+            queue.publish(keys[0], snapshot("old"), None)
+            queue.publish(keys[0], snapshot("new"), None)
+            queue.publish(keys[0], None, 23)
+            queue.publish(keys[1], snapshot("late"), None)
+            await asyncio.to_thread(provider._record, journal, "repo", second.id, two, snapshot("final", final=True))
+        finally:
+            release.set()
+    await blocker
+    assert transactions == ["open"]
+    with journal.transaction() as db:
+        assert provider_outcomes_in(db, first.id, attempt_sequence=one, step=0)["routes"][0]["model"] == "new"
+        assert provider.read_first_stream_text_in(db, first.id, [one]) == {one: 23}
+        assert provider_outcomes_in(db, second.id, attempt_sequence=two, step=0)["routes"][0]["model"] == "final"
+
+
+def test_process_exit_preserves_final_provider_checkpoint_with_open_group_pending(tmp_path):
+    first_id, second_id = "a" * 32, "b" * 32
+    child = """
+import asyncio
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+from wairu.sessions.journal import JournalWriter, SessionJournal, _async_writer_lock
+from wairu.sessions.recorded_provider import batch_provider_checkpoints, record_provider_outcomes, _checkpoint_batch
+
+
+def observe(observer, finish=False):
+    route = dict(request_id=uuid4().hex, attempt_id=uuid4().hex, ordinal=1, streaming=True,
+                 dropped_before=0, provider="fixture", model="model")
+    observer.observe(SimpleNamespace(**route, sequence=1, elapsed_ns=0, phase="resolved"))
+    if finish:
+        observer.observe(SimpleNamespace(**route, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
+
+
+async def main():
+    journal = SessionJournal(Path(sys.argv[1]))
+    first, second = [JournalWriter(journal, "repo", "parent", "coding", key) for key in sys.argv[2:4]]
+    for writer in (first, second):
+        await writer.record("start", "attempt.started", {"step": 0})
+    async with (journal.retain_wal(), _async_writer_lock(journal.path), batch_provider_checkpoints(journal, 4)):
+        async with record_provider_outcomes(first, 0, 1) as live:
+            observe(live)
+            async with record_provider_outcomes(second, 0, 1) as complete:
+                observe(complete, finish=True)
+            assert [key.stream for key in _checkpoint_batch.get().pending] == [first.id]
+            os._exit(71)
+
+
+asyncio.run(main())
+"""
+    run = subprocess.run(
+        [sys.executable, "-B", "-c", child, str(tmp_path), first_id, second_id],
+        timeout=20, capture_output=True,
+    )
+    assert run.returncode == 71, run.stderr
+    with SessionJournal(tmp_path).transaction() as db:
+        assert provider_outcomes_in(db, first_id, attempt_sequence=1, step=0) is None
+        final = provider_outcomes_in(db, second_id, attempt_sequence=1, step=0)
+        assert "capture_open" not in final
+        assert final["routes"][0]["outcome"] == "returned"
 
 
 async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_path):
