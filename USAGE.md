@@ -5945,11 +5945,28 @@ scope for the grant. Wairu verifies the selected workspace revisions and
 pins the ranked passages before the assistant calls Council. The result
 reports each seat's granted ranks and the file revision for each cited range.
 
+To give a private seat an archived web passage, copy the batch, worker turn
+and successful `research_read` result sequence from `wairu swarm timeline`.
+Select the seat and receipt when you enable the consultation.
+
+```text
+/council tool on release --budget ID --consultation --cite-receipt 'analyst=research:BATCH/TURN/RESULT' --cite 'verifier=tests/test_recovery.py:137-140'
+```
+
+For headless Lite, list the same `SEAT=research:BATCH/TURN/RESULT` selectors
+in `[wairu.coordination] council_tool_research_receipts` and select the
+consultation preset and budget for the turn. The web grants can accompany
+committed ranges or ranked workspace receipts. Wairu verifies the archive at
+admission and pins its exact bytes in the parent turn. The model can ask for
+findings using the granted sources. The owner chooses the actual receipts.
+Web citations refer to a numbered line and UTF-8 bytes within the admitted
+passage. The memo identifies the original snapshot and extraction.
+
 Add `--require-source-citations` to `/council tool on` to require one
 verified line citation per finding. In a headless or interactive profile, set
 `[wairu.coordination] council_tool_require_source_citations = true`.
-Each seat needs at least one citable line from a committed range or ranked
-search receipt. Ask for deliverables those passages can support. Wairu
+Each seat needs at least one citable line in its granted evidence.
+Ask for deliverables those passages can support. Wairu
 rejects a seat's reply if any requested finding lacks a valid citation, and
 the other seats can still deliver. Recovery keeps the original policy.
 By default, a consultation can also return uncited hypotheses.

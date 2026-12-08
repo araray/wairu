@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import subprocess
+import tomllib
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -220,7 +221,7 @@ def test_registered_index_and_web_carry_separate_provenance(saved_archive, monke
     }}], 1) == packet
 
 
-@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("mixed", [None, "git", "ranked"])
 async def test_private_consultation_projects_granted_archive_with_explicit_excerpt_budget(saved_archive, mixed):
     config, recorded = saved_archive
     seats = [SimpleNamespace(name="reader"), SimpleNamespace(name="observer")]
@@ -230,7 +231,7 @@ async def test_private_consultation_projects_granted_archive_with_explicit_excer
         "council_tool_research_receipts": [SELECTOR] if mixed else [SELECTOR, other_grant],
         "council_tool_require_source_citations": True,
     }
-    if mixed:
+    if mixed == "git":
         def git(*args):
             subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
                            check=True, capture_output=True)
@@ -240,10 +241,26 @@ async def test_private_consultation_projects_granted_archive_with_explicit_excer
         git("add", "migration.txt")
         git("commit", "-qm", "Recorded migration procedure")
         settings["council_tool_citations"] = ["observer=migration.txt:1-1"]
+    elif mixed == "ranked":
+        from wairu.plugins.builtin import SemantiscanPlugin
+        from wairu.plugins.registry import workspace_semantiscan_config
+        from wairu.sessions.code_search_receipt import save_code_search_receipt
+
+        subprocess.run(["git", "init", "-q"], check=True)
+        Path("migration.py").write_text("migrationReady = True\n")
+        plugin = SemantiscanPlugin(workspace_semantiscan_config({}))
+        await plugin.initialize()
+        try:
+            report = await plugin.search_code("migrationReady")
+            receipt = config.parent / "search.json"
+            save_code_search_receipt(receipt, config.parent, report, elapsed_ms=0)
+        finally:
+            await plugin.shutdown()
+        settings["council_tool_search_receipts"] = [f"{seat.name}={receipt}#1" for seat in seats]
     preset = {"max_model_calls": 2}
     limits = private_council_limits(settings, preset)
     packet = await freeze_private_council_sources(limits, seats, config)
-    [web_id] = packet["seats"]["reader"]
+    web_id = next(key for key in packet["seats"]["reader"] if packet["entries"][key]["origin"] == "research")
     web = packet["entries"][web_id]
     assert web["research"]["snapshot_id"] == recorded["citation"]["snapshot_id"]
     if mixed:
@@ -270,8 +287,49 @@ async def test_private_consultation_projects_granted_archive_with_explicit_excer
     [excerpt] = cited["source_coverage"]["parent_evidence"]["excerpts"]
     assert excerpt["text"] == web["text"]
     assert excerpt["untrusted_content"] and (excerpt["start"], excerpt["end"]) == (0, len(web["text"].encode()))
+    if mixed == "ranked":
+        [reader, _] = cited["seat_outcomes"]
+        assert len(reader["granted_ranges"]) == 2
+        assert reader["ranked_ranges"] == [{"range_id": packet["order"].index(local_id) + 1, "ranks": [1]}]
 
     web["research"]["coordinate_basis"] = "raw-html"
     packet["sha256"] = contract_digest({key: value for key, value in packet.items() if key != "sha256"})
     with pytest.raises(ValueError, match="Invalid recorded research provenance"):
         require_consultation_packet(packet, packet["sha256"])
+
+
+async def test_repl_owner_admits_archive_and_reviews_metadata_without_text(saved_archive, monkeypatch):
+    from wairu.cli.commands import council
+    from wairu.repl.council_tool import council_tool_command
+
+    config, recorded = saved_archive
+    with config.open("a") as file:
+        file.write(
+            '\n[wairu.council.presets.review]\nrevision=1\nmax_rounds=1\n'
+            'seats=["reader=deepseek:fixture","observer=deepseek:fixture"]\n'
+        )
+    effective = tomllib.loads(config.read_text())["wairu"]
+    monkeypatch.setenv("XDG_DATA_HOME", str(config.parent / "data"))
+    installed = []
+    dispatcher = SimpleNamespace(add_source=installed.append)
+    session = SimpleNamespace(
+        _tool_dispatcher=dispatcher, _llmcore=object(), active_engine="lite", config_path=config,
+        session_id="3" * 32, _wairu_config_section=lambda section: effective.get(section, {}),
+    )
+
+    async def preview(**kwargs):
+        assert kwargs["preview_only"] and kwargs["private_source_packet"]["sha256"]
+        return {"roster_preview": {"sha256": "4" * 64, "max_model_calls": 2}}
+
+    monkeypatch.setattr(council, "consult_options", preview)
+    enabled = await council_tool_command(
+        session, ["on", "review", "--budget", "budget", "--consultation", "--cite-receipt", SELECTOR],
+    )
+    assert "Archived web evidence pinned" in enabled
+    [tool] = installed
+    owner_review = tool.review_arguments({"question": "Inspect the claim.", "deliverables": ["Observation"]})
+    assert list(owner_review["source_grants"]) == ["reader"]
+    [reference] = owner_review["source_grants"]["reader"]
+    assert reference["snapshot_id"] == recorded["citation"]["snapshot_id"]
+    assert reference["origin"] == "research"
+    assert "λ café." not in json.dumps(owner_review, ensure_ascii=False)
