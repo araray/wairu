@@ -4740,16 +4740,15 @@ async def test_guarded_pool_stop_fences_queued_fallback_and_preserves_exact_sibl
                         lambda core, provider, model: None if model == "unpriced" else card(core, provider, model))
     sibling_entered, release_sibling = asyncio.Event(), asyncio.Event()
     fallback_queued = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    poll_slot = RouteScheduler.poll
+    admit_slot = RouteScheduler.admit
 
-    def notify_when_queued(schedule, token, owner, provider, model):
-        delay = poll_slot(schedule, token, owner, provider, model)
+    async def notify_when_queued(schedule, token, owner, provider, model):
+        delay = await admit_slot(schedule, token, owner, provider, model)
         if provider == "kimi" and delay:
-            loop.call_soon_threadsafe(fallback_queued.set)
+            fallback_queued.set()
         return delay
 
-    monkeypatch.setattr(RouteScheduler, "poll", notify_when_queued)
+    monkeypatch.setattr(RouteScheduler, "admit", notify_when_queued)
 
     async def respond(wire, default):
         assert wire["messages"][-1]["content"].endswith("exact sibling")
