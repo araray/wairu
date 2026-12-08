@@ -613,11 +613,12 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     activity = previous = None
     batch = _checkpoint_batch.get()
     key = None
-    can_batch = (start_kind == "attempt.started" and writer.category != "workflow") or (
-        writer.category == "council" and start_kind in {"seat.started", "seat.phase_started", "facilitator.started"}
-    )
-    if can_batch and batch is not None and batch.journal is writer.journal and batch.loop is loop:
-        key = _CheckpointKey(writer.workspace, writer.id, sequence, writer.category, start_kind)
+    if batch is not None and batch.journal is writer.journal and batch.loop is loop:
+        can_batch = (start_kind == "attempt.started" and writer.category != "workflow") or (
+            writer.category == "council" and start_kind in {"seat.started", "seat.phase_started", "facilitator.started"}
+        )
+        if can_batch:
+            key = _CheckpointKey(writer.workspace, writer.id, sequence, writer.category, start_kind)
     if start_kind == "attempt.started" and (factory := _activity.get()) is not None:
         previous = await asyncio.to_thread(_previous_prepared_request, writer, sequence)
         activity = factory(writer, step, sequence, started_ns)
@@ -718,18 +719,11 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         if activity is not None:
             activity.finish()
         if task is not None:
-            if start_kind == "step.started" and writer.category == "workflow":
-                # A successor can replace an unadmitted dispatch's checkpoint.
-                # Finish this writer before cancellation releases the workflow lease.
-                cancelled = False
-                while not task.done():
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                task.result()
+            if writer.category == "council" or (start_kind == "step.started" and writer.category == "workflow"):
+                # Finish this write before cancellation releases the producer lease.
+                _, cancelled = await drain_write(task)
                 if cancelled:
-                    raise asyncio.CancelledError
+                    raise cancelled
             else:
                 await asyncio.shield(task)
 

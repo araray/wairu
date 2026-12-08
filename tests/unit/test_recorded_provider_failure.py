@@ -328,6 +328,57 @@ async def test_grouped_open_checkpoints_keep_newest_evidence_and_preserve_final_
         assert provider_outcomes_in(db, second.id, attempt_sequence=two, step=0)["routes"][0]["model"] == "final"
 
 
+@pytest.mark.parametrize("batch_size", [1, 8])
+async def test_council_cancellation_waits_for_its_final_checkpoint(tmp_path, monkeypatch, batch_size):
+    import threading
+    from contextlib import contextmanager
+
+    from wairu.sessions import recorded_provider as provider
+
+    journal = SessionJournal(tmp_path)
+    writer = JournalWriter(journal, "repo", "owner", "council")
+    start = await writer.record("start", "seat.started", {"round": 1})
+    loop = asyncio.get_running_loop()
+    before_commit, release = asyncio.Event(), threading.Event()
+    transaction = journal.transaction
+
+    @contextmanager
+    def defer_final_commit(**kwargs):
+        with transaction(**kwargs) as db:
+            yield db
+            if kwargs.get("timeout") == provider._FINAL_CHECKPOINT_TIMEOUT:
+                loop.call_soon_threadsafe(before_commit.set)
+                assert release.wait(10)
+
+    async def observe():
+        route = dict(request_id=uuid4().hex, attempt_id=uuid4().hex, ordinal=1,
+                     streaming=False, dropped_before=0, provider="fixture", model="seat")
+        async with record_provider_outcomes(writer, 0, start, start_kind="seat.started") as observer:
+            observer.observe(SimpleNamespace(**route, sequence=1, elapsed_ns=0, phase="resolved"))
+            observer.observe(SimpleNamespace(**route, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
+
+    monkeypatch.setattr(journal, "transaction", defer_final_commit)
+    async with journal.retain_wal(), provider.batch_provider_checkpoints(journal, batch_size):
+        seat = asyncio.create_task(observe())
+        try:
+            await asyncio.wait_for(before_commit.wait(), 5)
+            seat.cancel()
+            await asyncio.sleep(0)
+            assert not seat.done()
+            with journal.transaction() as db:
+                current = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+                assert current is None or current["capture_open"]
+        finally:
+            release.set()
+            [outcome] = await asyncio.gather(seat, return_exceptions=True)
+        assert isinstance(outcome, asyncio.CancelledError)
+
+    with journal.transaction() as db:
+        result = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+        assert "capture_open" not in result
+        assert result["routes"][0]["outcome"] == "returned"
+
+
 @pytest.mark.parametrize(("category", "start_kind"), [
     ("coding", "attempt.started"),
     ("council", "seat.started"),
