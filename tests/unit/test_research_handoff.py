@@ -114,3 +114,10 @@ async def test_rolling_research_references_refresh_across_two_covered_intervals(
     rows = json.loads(second["text"].splitlines()[-1])["research_references"]
     assert [row["source"] for row in rows] == [small[1].id, repeated[1].id]
     assert valid_rolling_cut({**second, "step": 4, "store": "e" * 64}, policy, first, worker=True)
+
+    reactive = worker_rolling_policy({"compaction": worker_compaction_policy({
+        "auto": "literal", "keep_recent": 1, "reactive": True, "research_reference_bytes": 1000,
+    })}, reactive=True)
+    retry = await _prepare_cut(session, reactive, first, task, "Review.", again, worker=True, reactive_step=4)
+    assert retry and retry["research_references"] == 2 and retry["after_tokens"] < retry["before_tokens"]
+    assert retry["text"].count("Saved research references.") == 1
