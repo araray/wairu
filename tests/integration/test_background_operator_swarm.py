@@ -823,7 +823,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
                                              for event in journal.replay(jobs.workspace, "council", row["id"]))]
                 peer.send(f"/worktree review {revisions} approve --verification {verification['seq']} "
                           f"--council {worktree_council}\r".encode())
-                peer.terminal(b"Prepare")
+                peer.terminal("Prepare · /worktree prepare".encode())
                 [review] = manager.show(assignment)["reviews"]
                 peer.send(f"/worktree prepare {assignment} {review['seq']}\r".encode())
                 peer.terminal(b"Prepared review #")
