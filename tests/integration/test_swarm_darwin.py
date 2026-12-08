@@ -34,9 +34,9 @@ async def cut(self, kind, key, **options):
     patch_effect = kind == "tool.result" and options["result"]["tool_name"] == "patch_file"
     patch_reply = kind == "attempt.settled" and any(call["name"] == "patch_file" for call in options["calls"])
     final_reply = kind == "attempt.settled" and options["text"].startswith("Final Answer:")
-    if boundary in {"queued", "recovery", "context-cut"}:
+    if boundary in {"queued", "recovery", "context-cut", "context-local-cut"}:
         result = await original(self, kind, key, **options)
-        if self.worker.engine and boundary == "context-cut" and kind == "attempt.context_rejected":
+        if self.worker.engine and boundary.startswith("context-") and kind == "attempt.context_rejected":
             assert options["retry_history"]
             os.kill(os.getpid(), signal.SIGKILL)
         if self.worker.engine and boundary == "queued" and patch_effect:
@@ -73,6 +73,9 @@ main()
      pytest.param("context-live", "on_failure", "direct", id="context-live"),
      pytest.param("context-exhausted", "on_failure", "direct", id="context-exhausted"),
      pytest.param("context-live", "on_failure", "pool", id="context-pool"),
+     pytest.param("context-local", "on_failure", "direct", id="context-local"),
+     pytest.param("context-local-cut", "on_failure", "direct", id="context-local-cut"),
+     pytest.param("context-local", "on_failure", "pool", id="context-local-pool"),
      pytest.param("model", "on_failure", "pool", id="pool-saved-fallback"),
      pytest.param("queued", "on_failure", "pool", id="pool-queued-fallback"),
      pytest.param("sent", "on_failure", "pool", id="pool-uncertain-fallback")],
@@ -85,6 +88,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         pytest.skip("requires llmcore hosted Darwin")
     guarded, pooled = budget_route is not None, budget_route == "pool"
     context_retry = boundary.startswith("context-")
+    context_limit = boundary.startswith("context-local")
+    context_live = boundary in {"context-live", "context-local", "context-exhausted"}
     if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires llmcore guarded pools")
     if context_retry and not hasattr(HostedToolModelRequest, "reduced_history_prompt"):
@@ -164,12 +169,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 return "Lite review settled. GOAL_COMPLETE"
             assert "Update and verify assigned.txt" in text
             if context_retry and self.phases == final_phase - 1:
-                if self.context_rejected is None:
+                if not context_limit and self.context_rejected is None:
                     assert "state=done" in text
                     self.context_rejected = text
                     return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "fixture limit"})
                 assert "older_iterations_omitted" in text and "state=done" in text
-                assert len(text.encode()) < len(self.context_rejected.encode())
+                if not context_limit:
+                    assert len(text.encode()) < len(self.context_rejected.encode())
                 if boundary == "context-exhausted":
                     return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "fixture limit"})
             if pooled and self.phases == fallback_phase - 1 and not self.throttled:
@@ -247,6 +253,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         evidence_context = f'\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\nshow_tool_budget={str(steer).lower()}\n'
         if context_retry:
             evidence_context += "retry_history_iterations=1\n"
+        if context_limit:
+            evidence_context += "max_phase_input_tokens=3000\n"
         if scoped:
             evidence_context += (
                 "scope_reserved_edit_decisions=true\nreserve_edit_tool_positions=5\nedit_correction_excerpt_chars=200\n"
@@ -384,7 +392,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 finally:
                     model.proceed.set()
                 pending.result(timeout=75)
-        elif boundary in {"context-live", "context-exhausted"}:
+        elif context_live:
             live_roster = command(*launch)
         else:
             command(*launch, cut=True)
@@ -392,7 +400,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             "state=pending\n" if boundary in ("model", "steered-model") else "state=done\n"
         )
         stopped_at = (
-            final_phase if boundary in {"final", "context-live"}
+            final_phase if boundary in {"final", "context-live", "context-local"}
             else final_phase - 1 if context_retry else patch_phase + sent
         )
         assert model.phases == stopped_at
@@ -402,9 +410,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             if custom_guidance:
                 spell.write_text(spell.read_text().replace("Original writer", "Updated writer"))
         generation = 2
-        if boundary in {"context-live", "context-exhausted"}:
+        if context_live:
             roster, generation = live_roster, 1
-        elif boundary == "context-cut":
+        elif boundary in {"context-cut", "context-local-cut"}:
             _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
             assert writer_action["action"] == "resume" and writer_action["retry_unknown"] is False
             roster = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "2")
@@ -465,7 +473,9 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert {row["owner"].split("/")[-1] for row in charges} == {"1", "2"}
             assert all(row["owner"].startswith(prefix) for row in charges)
             assert sum(row["state"] == "settled" for row in charges) == final_phase + 1
-            assert sum(row["state"] in {"started", "unknown"} for row in charges) == int(sent) + int(pooled) + int(context_retry)
+            assert sum(row["state"] in {"started", "unknown"} for row in charges) == (
+                int(sent) + int(pooled) + int(context_retry and not context_limit)
+            )
         if pooled:
             pool = writer["requested_route"]["pool"]
             assert pool["name"] == "writer" and all(offer.get("destination_revision") for offer in pool["offers"])
@@ -549,8 +559,20 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert reduced["darwin_context_retry"] == rejection["seq"]
             assert reduced["darwin_context"]["user_bytes"] < original["darwin_context"]["user_bytes"]
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
-            [denied] = [row for row in usage["attempts"] if row.get("phase_state") == "context_rejected"]
-            assert denied["unconfirmed_hold"] > 0 and denied["usage"] is None
+            if context_limit:
+                [denied] = [row for row in usage["attempts"] if row.get("reason") == "phase_input_limit"]
+                assert denied["state"] == "not_sent" and denied["usage"] is None
+                assert writer["engine_policy"]["max_phase_input_tokens"] == 3000
+                assert writer["engine_policy"]["retry_history_iterations"] == 1
+                assert rejection["body"]["request_not_sent"] is True
+                limit = rejection["body"]["rejection"]
+                assert limit["input_tokens"] > limit["input_limit"] == 3000
+                [projected] = [row for row in timeline["worker_events"] if row["kind"] == "attempt.context_rejected"]
+                assert projected["request_not_sent"] is True and projected["context_rejection"]["input_limit"] == 3000
+                assert len(model.requests) == final_phase + 1 + int(pooled)
+            else:
+                [denied] = [row for row in usage["attempts"] if row.get("phase_state") == "context_rejected"]
+                assert denied["unconfirmed_hold"] > 0 and denied["usage"] is None
             if pooled:
                 [charge] = [row for row in usage["attempts"] if row.get("start_sequence") == reduced["sequence"]]
                 assert charge["configured_instance"] == denied["configured_instance"]

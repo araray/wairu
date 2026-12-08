@@ -119,7 +119,9 @@ def _context_activity_in(db, fields, stop):
     turn_id, sequence, step = fields["turn_id"], fields["at"], fields.get("step")
     rejected = db.execute("""
         SELECT seq,json_extract(body,'$.rejection.input_tokens') AS input_tokens,
-               json_extract(body,'$.rejection.context_window') AS context_window
+               json_extract(body,'$.rejection.context_window') AS context_window,
+               json_extract(body,'$.rejection.input_limit') AS input_limit,
+               json_type(body,'$.request_not_sent') AS not_sent
         FROM events
         WHERE stream=? AND seq<=? AND kind='attempt.context_rejected' AND json_extract(body,'$.step')=?
         ORDER BY seq DESC LIMIT 1
@@ -128,6 +130,8 @@ def _context_activity_in(db, fields, stop):
     if rejected is not None:
         result.update({key: rejected[key] for key in ("input_tokens", "context_window")
                        if type(rejected[key]) is int and rejected[key] > 0})
+        if rejected["not_sent"] == "true" and type(rejected["input_limit"]) is int and rejected["input_limit"] >= 0:
+            result["input_limit"] = rejected["input_limit"]
     retry = db.execute("""
         SELECT seq FROM events WHERE stream=? AND kind='context.retry.prepared' AND seq<=?
           AND (? OR json_extract(body,'$.rejection_sequence')=?) ORDER BY seq DESC LIMIT 1
@@ -368,6 +372,8 @@ def format_worker_activity(row):
                 details.append(f"context rejection #{rejection}")
         if estimate := row.get("input_tokens"):
             details.append(f"{estimate:,} estimated input tokens rejected")
+        if "input_limit" in row:
+            details.append(f"{row['input_limit']:,} estimated token limit · before send")
         if limit := row.get("context_window"):
             details.append(f"{limit:,} token window")
     if row["phase"] == "model_request":

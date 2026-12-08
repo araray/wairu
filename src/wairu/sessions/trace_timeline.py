@@ -373,7 +373,9 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             if body.get("request_not_sent") is True:
                 entry["request_not_sent"] = True
             if isinstance(rejection := body.get("rejection"), dict):
-                measured = {key: rejection[key] for key in ("input_tokens", "input_bytes", "context_window", "reserved_tokens")
+                measured = {key: rejection[key] for key in (
+                                "input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit",
+                            )
                             if type(rejection.get(key)) is int and 0 <= rejection[key] < 2**63}
                 if measured:
                     entry["context_rejection"] = measured
@@ -974,7 +976,10 @@ def format_timeline_entry(entry):
         label = "Host rejected tool proposal" if rejected["reason"] == HOST_TOOL_REJECTION else "Tool proposal rejected"
         label += " · correction scheduled" if rejected["repair"] else " · turn stopped"
     if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
-        label = "Native image limit before send"
+        label = (
+            "Estimated native input limit before send" if "input_limit" in entry.get("context_rejection", {})
+            else "Native image limit before send"
+        )
     if phase := entry.get("worker_synthesis"):
         label = {
             "tool_limit": "Tools-disabled final answer",
@@ -1032,6 +1037,7 @@ def format_timeline_entry(entry):
         lines.append(f"  Image occurrences · {entry['image_count']} present · {entry['offload_count']} to offload")
     if measured := entry.get("context_rejection"):
         units = (("input_bytes", "input bytes"), ("input_tokens", "estimated input tokens"),
+                 ("input_limit", "estimated input token limit"),
                  ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"))
         lines.append("  Rejected input · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
     if retry := entry.get("context_retry"):

@@ -933,6 +933,8 @@ def read_swarm(
                     "max_proposal_repairs": descriptor.get("max_proposal_repairs", 0),
                     "finalize_on_tool_limit": descriptor.get("finalize_on_tool_limit", False),
                     **({"history_limits": descriptor["history_limits"]} if "history_limits" in descriptor else {}),
+                    **({"retry_history_iterations": descriptor["retry_history_iterations"]}
+                       if "retry_history_iterations" in descriptor else {}),
                     "post_edit_evidence_paths": engine.get("post_edit_evidence", {}).get("max_paths", 0),
                 }
             else:

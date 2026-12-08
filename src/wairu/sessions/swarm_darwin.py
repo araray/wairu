@@ -116,6 +116,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
+        "max_phase_input_tokens",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -141,6 +142,10 @@ def read_darwin_binding(binding):
         ))
         or ("retry_history_iterations" in descriptor and (
             type(descriptor["retry_history_iterations"]) is not int or descriptor["retry_history_iterations"] < 1
+        ))
+        or ("max_phase_input_tokens" in binding and (
+            type(binding["max_phase_input_tokens"]) is not int or binding["max_phase_input_tokens"] < 1
+            or not descriptor.get("retry_history_iterations")
         ))
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
@@ -293,6 +298,14 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         if "retry_history_iterations" not in inspect.signature(client.describe_hosted_tool_engine).parameters:
             raise ValueError("Darwin context retries require llmcore's hosted history projection")
         policy["retry_history_iterations"] = retry_history
+    input_limit = config.get("max_phase_input_tokens", 0)
+    if type(input_limit) is not int or input_limit < 0:
+        raise ValueError("Set wairu.swarm_darwin.max_phase_input_tokens to a nonnegative integer")
+    if input_limit:
+        from llmcore.context.recovery import ContextRecovery
+
+        if not retry_history or not hasattr(ContextRecovery, "max_input_tokens"):
+            raise ValueError("Darwin input limits require shorter history retries and native llmcore input limits")
     evidence_paths = config.get("post_edit_evidence_paths", 0)
     if type(evidence_paths) is not int or evidence_paths < 0:
         raise ValueError("Set wairu.swarm_darwin.post_edit_evidence_paths to a nonnegative integer")
@@ -354,6 +367,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
+        **({"max_phase_input_tokens": input_limit} if input_limit else {}),
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
@@ -650,12 +664,22 @@ def project_phase(receipts, kind, body, sequence=None):
     if kind == "attempt.context_rejected":
         from llmcore.context.recovery import ChatInputRejection
 
-        rejected = ChatInputRejection(**body["rejection"])
+        fields = {"step", "attempt_sequence", "rejection", "retry_history"}
+        if body.get("request_not_sent") is True:
+            from llmcore.context.recovery import LocalInputLimitRejection
+
+            fields.add("request_not_sent")
+            rejected = LocalInputLimitRejection(**body["rejection"])
+            cap = receipts.worker.engine.get("max_phase_input_tokens")
+            if not cap or rejected.input_limit != min(cap, max(0, rejected.context_window - rejected.reserved_tokens)):
+                raise ValueError("Darwin input rejection differs from its admitted limit")
+        else:
+            rejected = ChatInputRejection(**body["rejection"])
         if pool:
             pool.offer({"provider": rejected.provider, "instance": rejected.instance, "model": rejected.model})
         elif (rejected.provider, rejected.instance, rejected.model) != (route.provider, route.instance, route.model):
             raise ValueError("Darwin context rejection names a different route")
-        if (set(body) != {"step", "attempt_sequence", "rejection", "retry_history"}
+        if (set(body) != fields
                 or not receipts.worker.engine["descriptor"].get("retry_history_iterations")
                 or not prior or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
                 or type(body["retry_history"]) is not bool
@@ -998,8 +1022,15 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
         if receipts.worker.engine["descriptor"].get("retry_history_iterations"):
             rejection = receipts.darwin_context_rejection if attempt.get("darwin_context_retry") else None
+            receipt_type = ChatInputRejection
+            if rejection and rejection.get("request_not_sent") is True:
+                from llmcore.context.recovery import LocalInputLimitRejection
+
+                receipt_type = LocalInputLimitRejection
+            input_limit = receipts.worker.engine.get("max_phase_input_tokens")
             options["context_recovery"] = ContextRecovery(
-                retry_after=ChatInputRejection(**rejection["rejection"]) if rejection else None,
+                retry_after=receipt_type(**rejection["rejection"]) if rejection else None,
+                **({"max_input_tokens": input_limit} if input_limit else {}),
             )
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
@@ -1198,6 +1229,11 @@ async def run_darwin_worker(dispatcher, receipts):
         from wairu.sessions.reactive_compaction import require_worker_context_recovery
 
         require_worker_context_recovery(dispatcher._llmcore, receipts)
+        if binding.get("max_phase_input_tokens"):
+            from llmcore.context.recovery import ContextRecovery
+
+            if not hasattr(ContextRecovery, "max_input_tokens"):
+                raise UnsettledTurn("engine_changed", "The installed llmcore cannot restore Darwin input limits")
     if binding.get("read_redirect") and read_redirect_rejection(_redirect_detail(binding)) is None:
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen redirected Darwin reads")
     if binding.get("narrow_edit_corrections") and "allowed_tools" not in HostedProposalRejection.model_fields:
@@ -1383,12 +1419,18 @@ async def run_darwin_worker(dispatcher, receipts):
         except UnsettledTurn as exc:
             raise AdviceModelRefused(exc.state) from None
         except ContextRequestRejected as exc:
-            if not descriptor.get("retry_history_iterations") or exc.request_not_sent:
+            if exc.request_not_sent:
+                from llmcore.context.recovery import LocalInputLimitRejection
+
+                if not binding.get("max_phase_input_tokens") or not isinstance(exc.receipt, LocalInputLimitRejection):
+                    raise AdviceModelRefused("context_recovery_stopped") from None
+            if not descriptor.get("retry_history_iterations"):
                 raise AdviceModelRefused("context_recovery_stopped") from None
             can_retry = bool(request.reduced_history_prompt) and rejection is None
             await receipts.add(
                 "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
                 rejection=asdict(exc.receipt), retry_history=can_retry,
+                **({"request_not_sent": True} if exc.request_not_sent else {}),
             )
             if not can_retry:
                 raise AdviceModelRefused("context_recovery_stopped") from None

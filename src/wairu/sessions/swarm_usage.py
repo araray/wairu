@@ -191,14 +191,20 @@ def _guarded_rows(db, receipt, manifest, starts, member, *, provider_requests=No
                 if phase_charges:
                     for charge in phase_charges.values():
                         charge.update(phase_state=state, end_sequence=event["seq"])
-                elif state == "not_sent":
+                local_context = kind == "attempt.context_rejected" and body.get("request_not_sent") is True
+                if local_context or (state == "not_sent" and not phase_charges):
                     row = {
                         "member": ordinal, "generation": generation, "source": "stream_step", "turn_id": stream,
                         "step": body["step"], "start_sequence": start["seq"], "end_sequence": event["seq"],
-                        "batch_start_sequence": admission["sequence"], "state": state, "usage": None,
+                        "batch_start_sequence": admission["sequence"], "state": "not_sent", "usage": None,
                         "darwin_phase": opening["darwin_input"]["operation"],
                     }
-                    _admitted_route_fallback(row, worker.route)
+                    if local_context:
+                        rejection = body["rejection"]
+                        row.update(provider=rejection["provider"], configured_instance=rejection["instance"],
+                                   model=rejection["model"], reason="phase_input_limit")
+                    else:
+                        _admitted_route_fallback(row, worker.route)
                     unsent_phases.append(row)
             elif kind in ("attempt.settled", "attempt.reconciled"):
                 usage = _provider_usage(body)
