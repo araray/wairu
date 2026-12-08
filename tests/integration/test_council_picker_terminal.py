@@ -837,6 +837,7 @@ def test_avui_stages_a_fifty_round_council_from_a_saved_swarm_receipt(tmp_path, 
             (b"Add voting seat", down + enter),
             (b"ab-deep", down + enter),
             (b"model on", enter),
+            (b"Choose effort", enter),
             (b"Name the seat", b"critic\r"),
             (b"Use this roster", down * 3 + enter),
             ((b"Council brief", b"pause for owner"), down * 6 + enter),
@@ -846,7 +847,7 @@ def test_avui_stages_a_fifty_round_council_from_a_saved_swarm_receipt(tmp_path, 
         cwd=tmp_path, dimensions=(45, 132), line_input=False,
     )
     [row] = council_http.cli("council", "list")
-    events = journal.replay(str(tmp_path), "council", row["id"])
+    events = list(journal.replay(str(tmp_path), "council", row["id"]))
     opening = events[0]["body"]
     assert opening["round_limit"] == 50 and opening["pause_between_rounds"] is True
     [finding] = opening["blind_swarm"]["members"]
@@ -864,9 +865,10 @@ def test_avui_applies_the_profile_round_ceiling_before_preview(tmp_path, council
     from tests.unit.test_avui_app import run_terminal_case
 
     with (tmp_path / "wairu.toml").open("a") as profile:
+        seats = 'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n'
         profile.write('\n[wairu.council]\nmax_rounds=2\n'
-                      '[wairu.council.presets.prior]\nrevision=1\nmax_rounds=3\n'
-                      'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n')
+                      f'[wairu.council.presets.prior]\nrevision=1\nmax_rounds=3\n{seats}'
+                      f'[wairu.council.presets.once]\nrevision=1\n{seats}')
     down, enter = b"\x1b[B", b"\r"
     prefix = b"/council ask --question Q --option A --option B "
     error = b"This profile allows up to 2 council rounds"
@@ -879,6 +881,9 @@ def test_avui_applies_the_profile_round_ceiling_before_preview(tmp_path, council
             (error, prefix + b"--preset prior\r"),
             ((b"Council brief", b"Preview council"), down * 6 + enter),
             (error, b"\x1b"),
+            (b"Enter sends", prefix + b"--preset once --review-between-rounds\r"),
+            ((b"Council brief", b"pause for owner"), down * 6 + enter),
+            (b"Review between rounds requires at least two rounds", b"\x1b"),
             (b"Enter sends", b"/quit\r"),
         ],
         cwd=tmp_path, dimensions=(32, 120), line_input=False,

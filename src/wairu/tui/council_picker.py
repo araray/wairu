@@ -745,7 +745,7 @@ class CouncilPicker:
             transport = "guarded text stream" if self.guarded_stream else "buffered"
             choices.append((f"Transport · {transport}", self.toggle_transport))
         method = None if self.selected else self.method
-        if method is None and (self.selected.rounds if self.selected else self.rounds) > 1:
+        if self.pause_rounds or (method is None and (self.selected.rounds if self.selected else self.rounds) > 1):
             choices.append(
                 (
                     "Between rounds · "
@@ -1211,8 +1211,10 @@ class CouncilPicker:
                 for name, role_id in selectors.items():
                     args.extend(("--seat-role", f"{name}={role_id}"))
             validate_council_rounds(rounds, self.section)
-            pause_rounds = method is None and self.pause_rounds
+            pause_rounds = self.pause_rounds
             if pause_rounds:
+                if method:
+                    raise ValueError("Use a standard vote to pause after each round.")
                 if rounds < 2:
                     raise ValueError("Review between rounds requires at least two rounds")
                 args.append("--review-between-rounds")

@@ -7151,7 +7151,7 @@ blocks recovery.
 
 ### Review a council between rounds
 
-Add `--review-between-rounds` to a two- or three-round council. Wairu records
+Add `--review-between-rounds` to a council with at least two rounds. Wairu records
 the question, voter and facilitator prompts, roster, evidence and responses in
 the private workspace journal. When a nonfinal round seals, the command returns
 `awaiting_owner`. You can read the dissent and spend before deciding whether
