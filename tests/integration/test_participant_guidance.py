@@ -340,10 +340,9 @@ def test_avui_recovers_a_reviewed_participant_patch_with_standing_edits_enabled(
             if denied := fixture.native_feedback(messages, "other"):
                 assert "explicitly selected by the owner" in denied[-1][1]
                 return [("selected", "patch_files", patch(selected))]
-            if denied := fixture.native_feedback(messages, "shell"):
-                assert "not permitted" in denied[-1][1]
-                return [("other", "patch_files", patch(other))]
-            return [("shell", "run_command", {"command": "touch advised-shell"})]
+            if len(self.requests) == 1:
+                return [("shell", "run_command", {"command": "touch advised-shell"})]
+            return [("other", "patch_files", patch(other))]
 
     model = Model()
     with fixture.serve(model) as endpoint:
@@ -376,6 +375,7 @@ def test_avui_recovers_a_reviewed_participant_patch_with_standing_edits_enabled(
             [stream] = journal.streams(str(workspace), "coding")
             turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
             turn.load()
+            assert turn.steps[0]["tool_rejection"]["issue"]["code"] == "unadvertised_tool"
             [offer] = turn.pending_approval_requests()
             assert offer["tool"] == "patch_files" and offer["files"][0]["path"] == str(selected)
             assert turn.status()["participant_patch_paths"] == [str(selected)]
