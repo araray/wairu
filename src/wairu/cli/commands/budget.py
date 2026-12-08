@@ -13,7 +13,7 @@ from wairu.config import load_default_config
 from wairu.credentials import CredentialError, _load_provider_config, _provider_entries, provider_instance_name
 from wairu.sessions.journal import default_journal
 from wairu.sessions.managed_accounting import DEFAULT_ACCOUNTING_WAIT_SECONDS, MAX_ACCOUNTING_WAIT_SECONDS
-from wairu.sessions.spending import BudgetLedger, usd_limit
+from wairu.sessions.spending import MAX_SETTLEMENT_WAIT_SECONDS, BudgetLedger, usd_limit
 from wairu.sessions.swarm_routes import canonical_worker_route, split_route
 
 app = typer.Typer(help="Manage shared USD budgets in this workspace.")
@@ -31,6 +31,10 @@ def create(
         DEFAULT_ACCOUNTING_WAIT_SECONDS, "--accounting-wait-seconds", min=0, max=MAX_ACCOUNTING_WAIT_SECONDS,
         help="Wait for the charge on a saved OpenRouter coding, swarm, or council reply. Use 0 to skip polling.",
     ),
+    settlement_wait_seconds: int | None = typer.Option(
+        None, "--settlement-wait-seconds", min=0, max=MAX_SETTLEMENT_WAIT_SECONDS,
+        help="Wait this long for the local journal when committing a confirmed charge. Use 0 for the journal default.",
+    ),
 ) -> None:
     """Create a durable budget that can be reused across swarms and councils."""
     ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
@@ -41,8 +45,10 @@ def create(
         council_output = council_max_output_tokens
         if council_output is None and max_output_tokens is None:
             council_output = settings.get("council_max_output_tokens", defaults["council_max_output_tokens"])
+        settlement_wait = (settings.get("settlement_wait_seconds", defaults["settlement_wait_seconds"])
+                           if settlement_wait_seconds is None else settlement_wait_seconds)
         budget = ledger.create(usd_limit(usd), output, accounting_wait_seconds=accounting_wait_seconds,
-                               council_output_limit=council_output)
+                               council_output_limit=council_output, settlement_wait_seconds=settlement_wait)
         typer.echo(json.dumps(ledger.status(budget)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc

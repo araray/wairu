@@ -1435,6 +1435,14 @@ window ends before verification, Wairu keeps the hold and the saved reply for
 the next resume. Ctrl+C, a swarm member deadline or a council seat timeout
 can end the wait earlier.
 
+When the live guard has confirmed usage or a verified charge, a new CLI
+budget allows up to 15 seconds to acquire the local journal write lock.
+Set `[wairu.budget].settlement_wait_seconds` or pass
+`wairu budget create --usd 0.25 --settlement-wait-seconds 30`. The budget
+stores the value and `wairu budget show` displays it. Use zero to select
+the journal default. The wait covers the local write for the original
+attempt.
+
 Enable `[wairu.compaction] reactive = true` to recover once from a typed
 OpenRouter context rejection before streaming starts. Wairu keeps the same
 endpoint and tries a smaller history or linked tool result. It reuses the

@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing as mp
 import signal
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -75,6 +76,40 @@ def test_one_winner_after_process_death(tmp_path):
             if p.is_alive():
                 p.kill()
             p.join(5)
+
+
+async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, monkeypatch):
+    from wairu.sessions import journal as journal_module
+
+    store = ledger(tmp_path)
+    legacy = store.create(100, 5, settlement_wait_seconds=0)
+    configured = store.create(100, 5, settlement_wait_seconds=5)
+    store = ledger(tmp_path)
+    old_guard, guard = (store.bind(budget, "seat") for budget in (legacy, configured))
+    for admission in (old_guard, guard):
+        await admission.admit("attempt", Quote())
+    assert "settlement_wait_seconds" not in store.status(legacy)
+    assert store.status(configured)["settlement_wait_seconds"] == 5
+    monkeypatch.setattr(journal_module, "_DEFAULT_WRITE_TIMEOUT", 0.15)
+    usage = {"prompt_tokens": 2, "completion_tokens": 1}
+    lock = sqlite3.connect(store.journal.path, isolation_level=None)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError) as failure:
+            await old_guard.finish("attempt", usage=usage, model="example")
+        assert failure.value.sqlite_errorname == "SQLITE_BUSY"
+        pending = asyncio.create_task(guard.finish("attempt", usage=usage, model="example"))
+        try:
+            await asyncio.sleep(0.4)
+            assert not pending.done()
+        finally:
+            lock.execute("ROLLBACK")
+            await pending
+    finally:
+        lock.close()
+    await guard.finish("attempt", usage=usage, model="example")
+    assert store.status(configured)["settled"] == 7 and store.status(configured)["held"] == 0
+    assert store.attempt_state(legacy, "seat", "attempt") == "started"
 
 
 def test_receipt_idempotence_scope_and_overrun(tmp_path):

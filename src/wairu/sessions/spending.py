@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from wairu.sessions.swarm_scheduling import MemberSchedule
 
 _MAX = 2**63 - 1
+MAX_SETTLEMENT_WAIT_SECONDS = 900
 _HOLD_STATES = ("reserved", "started", "unknown")
 _BUDGET_CHANGES = "budget-changes"
 _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
@@ -317,7 +318,7 @@ class BudgetLedger:
         self.owner_limit = owner_limit
 
     def create(self, cap: int, output_limit: int, *, accounting_wait_seconds: int = DEFAULT_ACCOUNTING_WAIT_SECONDS,
-               council_output_limit: int | None = None) -> str:
+               council_output_limit: int | None = None, settlement_wait_seconds: int | None = None) -> str:
         if (
             type(cap) is not int
             or not 0 < cap <= _MAX
@@ -327,6 +328,10 @@ class BudgetLedger:
             raise ValueError("Invalid spending or output limit")
         if type(accounting_wait_seconds) is not int or not 0 <= accounting_wait_seconds <= MAX_ACCOUNTING_WAIT_SECONDS:
             raise ValueError(f"Accounting wait must be an integer from 0 to {MAX_ACCOUNTING_WAIT_SECONDS} seconds")
+        if settlement_wait_seconds is not None and (
+            type(settlement_wait_seconds) is not int or not 0 <= settlement_wait_seconds <= MAX_SETTLEMENT_WAIT_SECONDS
+        ):
+            raise ValueError(f"Settlement wait must be an integer from 0 to {MAX_SETTLEMENT_WAIT_SECONDS} seconds")
         self._validate_council_output(council_output_limit)
         budget = uuid.uuid4().hex
         with self.journal.transaction(write=True) as db:
@@ -343,6 +348,10 @@ class BudgetLedger:
                 (budget, self.workspace, cap, output_limit),
             )
             db.execute("INSERT INTO budget_native_accounting VALUES (?, ?)", (budget, accounting_wait_seconds))
+            if settlement_wait_seconds:
+                db.execute("""CREATE TABLE IF NOT EXISTS budget_settlement_waits (
+                    budget TEXT PRIMARY KEY REFERENCES budgets(id), wait_seconds INTEGER NOT NULL)""")
+                db.execute("INSERT INTO budget_settlement_waits VALUES (?, ?)", (budget, settlement_wait_seconds))
             if council_output_limit is not None:
                 self._set_council_output(db, budget, council_output_limit)
         return budget
@@ -366,6 +375,13 @@ class BudgetLedger:
             if row is not None:
                 return row["output_limit"]
         return None
+
+    @staticmethod
+    def _settlement_wait(db, budget):
+        if not _has_table(db, "budget_settlement_waits"):
+            return None
+        row = db.execute("SELECT wait_seconds FROM budget_settlement_waits WHERE budget=?", (budget,)).fetchone()
+        return row["wait_seconds"] if row is not None else None
 
     def _limit_change(self, db, budget, command, kind, body):
         stream = _budget_changes_stream(budget)
@@ -559,6 +575,7 @@ class BudgetLedger:
         else:
             totals, breakdown = self._totals(db, row["id"]), {}
         council = self._council_output(db, row["id"])
+        settlement_wait = self._settlement_wait(db, row["id"])
         return {
             "budget_id": row["id"],
             "unit": "nanoUSD",
@@ -568,6 +585,7 @@ class BudgetLedger:
             "output_token_limit": row["output_limit"],
             **({"council_output_token_limit": council} if council is not None else {}),
             "accounting_wait_seconds": self._accounting_wait(db, row["id"]),
+            **({"settlement_wait_seconds": settlement_wait} if settlement_wait is not None else {}),
             **breakdown,
         }
 
@@ -626,11 +644,12 @@ class BudgetLedger:
             db.execute("BEGIN")
             output = self._output_limit(db, self._budget(db, budget), owner)
             wait = self._accounting_wait(db, budget)
+            settlement_wait = self._settlement_wait(db, budget)
         if output_limit is not None and (type(output_limit) is not int or not 0 < output_limit <= output):
             raise ValueError("The recorded output-token cap exceeds the budget's current limit")
         return BudgetGuard(self, budget, owner, output if output_limit is None else output_limit,
                            attempt_limit=attempt_limit, check_admission=check_admission,
-                           accounting_wait_seconds=wait)
+                           accounting_wait_seconds=wait, settlement_wait_seconds=settlement_wait)
 
     def attempt_state(self, budget: str, owner: str, attempt: str) -> str | None:
         """Read one admission from a consistent workspace budget snapshot."""
@@ -965,8 +984,8 @@ class BudgetLedger:
                     return report, pending["generation_id"]
             return report, None
 
-    def finish(self, budget, owner, attempt, usage, model, *, charge=None):
-        with self.journal.transaction(write=True) as db:
+    def finish(self, budget, owner, attempt, usage, model, *, charge=None, write_timeout=None):
+        with self.journal.transaction(write=True, timeout=write_timeout) as db:
             row = self._dispatched_attempt(db, budget, owner, attempt)
             q = json.loads(row["quote"])
             record, amount = {"usage": usage, "model": model}, None
@@ -1055,12 +1074,13 @@ class BudgetLedger:
 
 class BudgetGuard:
     def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None, check_admission=None,
-                 accounting_wait_seconds=LEGACY_ACCOUNTING_WAIT_SECONDS):
+                 accounting_wait_seconds=LEGACY_ACCOUNTING_WAIT_SECONDS, settlement_wait_seconds=None):
         self.ledger = ledger
         self.budget = budget
         self.owner = owner
         self.output_limit = output_limit
         self.accounting_wait_seconds = accounting_wait_seconds
+        self._settlement_wait_seconds = settlement_wait_seconds
         self.admissions = 0
         self.openrouter_completion_staged = False
         self._staged_council_attempt = None
@@ -1135,6 +1155,8 @@ class BudgetGuard:
 
     async def finish(self, attempt, *, usage, model, charge=None):
         options = {"charge": charge} if charge is not None else {}
+        if self._settlement_wait_seconds is not None and (usage is not None or charge is not None):
+            options["write_timeout"] = self._settlement_wait_seconds
         _, cancelled = await drain_write(self.ledger.journal.run_write(
             self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
         ))

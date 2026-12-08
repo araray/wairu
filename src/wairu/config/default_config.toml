@@ -349,6 +349,8 @@ default_action = "block"
 max_output_tokens = 1200
 # Dedicated Council ceiling on the same total spending budget.
 council_max_output_tokens = 19096
+# Local journal lock wait for confirmed charges on a new budget. Zero uses the journal default.
+settlement_wait_seconds = 15
 
 # When the session's accumulated token/cost tally (metered LLM calls of this
 # run) crosses a threshold, wairu warns ONCE per threshold: the REPL prints a
