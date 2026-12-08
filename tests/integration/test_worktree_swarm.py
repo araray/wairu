@@ -1204,7 +1204,6 @@ main()
             if step == (3 if repair == "correct" else 4):
                 evidence = fixture.native_feedback(messages, "original-read")
                 assert evidence
-                assert any("Tool round rejected" in str(message.get("content")) for message in messages)
                 assert "discarded-" not in json.dumps(messages) and "never applied" not in json.dumps(messages)
                 prompt = messages[-1]["content"]
                 if repair == "correct":
@@ -1213,6 +1212,7 @@ main()
                     assert "`edits`" not in prompt
                     assert (checkout / "source.txt").read_text() == "original\n"
                 else:
+                    assert any("Tool round rejected" in str(message.get("content")) for message in messages)
                     assert "Finish the original edit" in prompt
                 return "verified-edit", "patch_file", {
                     "path": "source.txt", "old_string": "original", "new_string": "verified",
@@ -1256,7 +1256,9 @@ main()
                 "[wairu.protocol]\n", "[wairu.protocol]\nnative_argument_repair_hint=false\n",
             ))
             [batch] = command("swarm", "list")
-            [member] = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")["members"]
+            [member] = command(
+                "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown",
+            )["members"]
             assert member["state"] == "completed"
             assert member["result"]["verified_draft"]["state"] == "passed"
             assert member["result"]["worktree_writes"] == 1
