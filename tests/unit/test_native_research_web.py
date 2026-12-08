@@ -201,7 +201,9 @@ async def test_saved_research_job_start_and_control_require_a_compatible_owned_s
 async def test_interrupted_research_control_can_only_recover_the_original_private_store(tmp_path):
     from llmcore.research import ResearchClient
 
+    from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.research_recovery import bind_research_job
+    from wairu.sessions.tool_dispatch import ToolDispatcher
     from wairu.subagents import ScopedToolSource
 
     web = WebPlugin({})
@@ -214,7 +216,7 @@ async def test_interrupted_research_control_can_only_recover_the_original_privat
         job_id = created["job_id"]
         definition = next(tool for tool in web.get_tools() if tool.name == "research_resume")
         direct = ScopedToolSource([(definition, None)])
-        call = {"name": "research_resume", "arguments": {"job_id": job_id}}
+        call = {"id": "resume-one", "name": "research_resume", "arguments": {"job_id": job_id}}
         _, proof = bind_research_job(definition, direct, call)
         assert bind_research_job(definition, ScopedToolSource([(definition, object())]), call) is None
 
@@ -223,8 +225,17 @@ async def test_interrupted_research_control_can_only_recover_the_original_privat
         assert recovered["task_counts"]["pending"] == 1
         assert [event.kind for event in original.ledger.events(job_id)] == ["job.created", "policy.bound"]
 
+        dispatcher = ToolDispatcher(None, "fixture", tools=[])
+        turn = SimpleNamespace(call_key=lambda step, call_id: (step, call_id), effects={(1, call["id"]): {"proof": proof}})
+        feedback = [{"success": True, "result": recovered}]
+        await original.pause(job_id)
+        await dispatcher._verify_worker_read_feedback(turn, 1, [(definition, direct)], [call], feedback, guarded=False)
+        assert (await original.job_progress(job_id)).job_status == "paused"
+
         web.set_host_research(replacement, owns_store=True)
         assert bind_research_job(definition, direct, call)[1] != proof
+        with pytest.raises(UnsettledTurn, match="store or tool grant changed"):
+            await dispatcher._verify_worker_read_feedback(turn, 1, [(definition, direct)], [call], feedback, guarded=False)
         assert (await web.recover_recorded_job(call["name"], call["arguments"]))["status"] == "error"
     finally:
         await original.aclose()
