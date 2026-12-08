@@ -1154,7 +1154,7 @@ def read_swarm(
                     attempt["file_reads"] = found
     if compaction:
         _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
-    if checkpoint or (transport and opened.get("member_engines")):
+    if checkpoint or (transport and (opened.get("member_engines") or any(worktrees or ()))):
         _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction, worktrees)
         if operator:
             _mark_saved_draft_checks(journal, workspace, batch, opened, members, len(sources))
