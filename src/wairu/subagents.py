@@ -861,9 +861,11 @@ class SubagentRunner:
                     result.terminal_output_pin = worker_output
                 break
             completion = worker_completion(text)
-            complete = completion is not None
+            summary_retried = turn.checked_summary_finish is not None
+            final_answer = turn.checked_summary_finish in (None, "stop")
+            complete = completion is not None and final_answer
             escalation = worker_escalation(text)
-            escalate = escalation is not None
+            escalate = escalation is not None and final_answer
             can_continue_after_cutoff = escalation is not None and worker_can_continue_after_tool_limit(escalation)
             reported_missing_editor = bool(
                 escalation and has_worktree_editor and not can_continue_after_cutoff
@@ -941,7 +943,8 @@ class SubagentRunner:
                 if focus_reads is not None:
                     message += " " + _focused_edit_guidance(focus_reads)
                 continue
-            if self._recorded_worker and (complete or escalate or stalled_edit or stalled_repair):
+            finishing = complete or escalate or stalled_edit or stalled_repair or summary_retried
+            if self._recorded_worker and finishing:
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
                     message = ""
@@ -950,7 +953,7 @@ class SubagentRunner:
                 if pin != worker_output:
                     result.error = "history_changed: The terminal recorded worker reply changed"
                     break
-            if self._inbox and (complete or escalate or stalled_edit or stalled_repair):
+            if self._inbox and finishing:
                 try:
                     closed = await asyncio.to_thread(self._inbox.close_if_empty)
                 except (StopBeforeDispatch, asyncio.CancelledError) as exc:
@@ -983,6 +986,11 @@ class SubagentRunner:
                 result.ok = False
                 result.summary = text.strip()
                 result.error = "subagent requested escalation"
+                break
+            if summary_retried:
+                result.summary = strip_worker_control_tokens(text)
+                result.error = "The checked draft still lacks a complete delivery summary."
+                result.terminal_output_pin = worker_output
                 break
             if text.strip():
                 result.summary = strip_worker_control_tokens(text) if continue_after_limit else text.strip()
@@ -1088,6 +1096,7 @@ class SubagentRunner:
                         finding_evidence=receipts.closed.get("finding_evidence"),
                         draft_repair=repair,
                         focus_draft_repair=bool(repair and receipts.opened.get("focus_failed_draft")),
+                        checked_summary_finish=receipts.checked_summary_finish,
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                     ), receipts.closed["output_pin"], receipts.opened)
             if repair_input is not None and not receipts.effects:
@@ -1110,7 +1119,8 @@ class SubagentRunner:
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
-                    reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0)
+                    reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
+                    retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True))
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:

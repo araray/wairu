@@ -576,6 +576,10 @@ def _saved_worker_boundary(db, worker):
         if worker.checkout:
             if last["kind"] == "turn.opened" and turn.tail == 1:
                 return SAVED_WORKER_OPENING
+            if (turn.checked_summary and turn.checked_summary[0] == max(turn.steps, default=-1) + 1
+                    and turn.inflight is None and not (turn.cancelled or turn.pending_provider_retry
+                                                       or turn.archive_request or turn.context_retry_stop)):
+                return SAVED_SYNTHESIS
             # Replay validated that the prior feedback settled before this cut.
             # A later attempt can have reached the provider.
             if (turn.rolling_cut and turn.rolling_cut["sequence"] == turn.tail

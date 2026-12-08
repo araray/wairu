@@ -449,7 +449,7 @@ def project_coding_timeline(rows, needed=()):
                 recovery = entries.get(context_retry, {})
                 if recovery.get("kind") == "context.retry.prepared" and recovery.get("step") == step and "rejection_sequence" in recovery:
                     entry["context_retry_sequence"] = context_retry
-            if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft"):
+            if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft", "checked_draft_summary"):
                 entry["worker_synthesis"] = body["worker_synthesis"]
             pressure = body.get("pressure_sequence")
             if type(pressure) is int and entries.get(pressure, {}).get("kind") in (
@@ -954,7 +954,11 @@ def format_timeline_entry(entry):
     if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
         label = "Native image limit before send"
     if phase := entry.get("worker_synthesis"):
-        label = "Tools-disabled final answer" if phase == "tool_limit" else "Redraft empty final reply"
+        label = {
+            "tool_limit": "Tools-disabled final answer",
+            "empty_reply_redraft": "Redraft empty final reply",
+            "checked_draft_summary": "Retry checked draft summary",
+        }[phase]
     title = f"Journal #{entry['sequence']} · {label}"
     for key, label in (("step", "step "), ("invocation", "call "), ("tool", ""), ("outcome", ""), ("error_code", "")):
         if key in entry:

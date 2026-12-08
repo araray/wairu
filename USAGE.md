@@ -3468,6 +3468,13 @@ empty reply, `swarm recovery` can show the pending redraft for a buffered
 reader. A second empty reply reports `empty_tool_synthesis` and leaves the
 original tool receipts available.
 
+When a direct buffered Lite writer's final reply hits the output limit
+after a named draft check passes, Wairu can request one shorter summary
+with tools disabled. The request uses the same draft and check. If the
+retry fails, `swarm recovery` shows the retained incomplete delivery.
+Set `checked_draft_summary_retry = false` in `[wairu.protocol]` to disable
+this for newly opened worker turns.
+
 ### Compact recorded swarm worker history
 
 Set a separate policy in trusted Wairu configuration to compact saved history

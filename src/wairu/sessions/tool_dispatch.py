@@ -2205,6 +2205,7 @@ class ToolTurnResult:
     finding_evidence: dict[str, Any] | None = None
     draft_repair: dict[str, Any] | None = None
     focus_draft_repair: bool = False
+    checked_summary_finish: str | None = None
     darwin_host_handoff: bool = False
     tool_rejection_code: str | None = None
 
@@ -4075,6 +4076,20 @@ class ToolDispatcher:
                 llmcore_tools = None
                 if _round == redraft_step:
                     request_text, request_options = redraft_instruction, {}
+                    if worker_turn and worker_turn.checked_summary:
+                        from wairu.sessions.swarm_draft_checks import (
+                            checked_draft_for_summary, checked_summary_pin, require_draft_checkpoint,
+                        )
+
+                        draft = await asyncio.to_thread(checked_draft_for_summary, worker_turn)
+                        if not draft or checked_summary_pin(draft) != worker_turn.checked_summary[1]:
+                            raise UnsettledTurn("draft_check_changed", "The checked draft changed before summary recovery")
+                        try:
+                            await asyncio.to_thread(
+                                require_draft_checkpoint, worker_turn.worker.checkout, draft["checkpoint"], draft["evidence"],
+                            )
+                        except (OSError, ValueError) as exc:
+                            raise UnsettledTurn("draft_check_changed", str(exc)) from exc
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (
@@ -4167,7 +4182,7 @@ class ToolDispatcher:
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory,
-                            output_redraft=_round == redraft_step,
+                            output_redraft=_round == redraft_step and not (worker_turn and worker_turn.checked_summary),
                             review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
                             output_reader=bool(output_reader and output_reader.allowed() and any(
@@ -4388,6 +4403,19 @@ class ToolDispatcher:
                 candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker_signal=worker_signal,
                 worker_cutoff=worker_cutoff,
             )
+            checked_summary = cached.get("checked_draft_summary") if cached else None
+            if (not cached and worker_turn and worker_turn.opened.get("checked_draft_summary_retry")
+                    and not tool_stall and redraft_step is None and redraft is None
+                    and _round + 1 < round_limit and output_limited_answer(candidate)):
+                from wairu.sessions.swarm_draft_checks import checked_draft_for_summary, checked_summary_pin
+
+                draft = await asyncio.to_thread(checked_draft_for_summary, worker_turn)
+                if draft:
+                    checked_summary = checked_summary_pin(draft)
+            if checked_summary is not None:
+                from wairu.sessions.swarm_draft_checks import checked_summary_prompt
+
+                redraft = checked_summary_prompt(checked_summary)
             needs_check = (check_tool is not None and not checkpoint_round
                            and check_step in (None, _round + 1) and not tool_calls
                            and not rejected_round and not tool_stall and not redraft and not tool_rejection
@@ -4413,6 +4441,8 @@ class ToolDispatcher:
                 model_usage = None
                 if packet := (receipts.provider_attempt or {}).get("review_notices"):
                     binding["review_notice_cursor"] = notice_tip(packet)
+                if checked_summary is not None:
+                    binding["checked_draft_summary"] = checked_summary
                 if observation is not None:
                     field = "worker_context_observation" if worker_turn else (
                         "context_observation" if receipts.interactive else "headless_context_observation"
@@ -4919,6 +4949,7 @@ class ToolDispatcher:
             tool_rejection_code=(tool_rejection.get("issue") or {}).get("code") if stop == TOOL_REJECTED else None,
             tool_round_limit_reached=limit_reached,
             output_truncated=output_truncated or bool(receipts and receipts.truncated_tool_stream),
+            checked_summary_finish=worker_turn.checked_summary_finish if worker_turn else None,
         )
 
     async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:

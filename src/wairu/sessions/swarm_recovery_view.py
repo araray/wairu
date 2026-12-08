@@ -117,15 +117,15 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_WORKER_OPENING:
         action = "resume"
         reason = "The worker saved this turn before starting its model request."
+    elif member.get("dispatch_state") == SAVED_SYNTHESIS:
+        action = "resume"
+        reason = "The final reply is saved. Recover its pending tools-disabled summary retry."
     elif member.get("worktree"):
         action = "resume"
         reason = "Recover the worktree worker with its original effect receipts."
     elif member.get("dispatch_state") == SAVED_TOOL_REQUEST:
         action = "resume"
         reason = "A saved tool request can recover from its checkpoint."
-    elif member.get("dispatch_state") == SAVED_SYNTHESIS:
-        action = "resume"
-        reason = "The empty final reply is saved. Recover its pending tools-disabled redraft."
     elif member.get("dispatch_state") == SAVED_READ_CHECK:
         action = "resume"
         reason = "The last reply left required reads pending. Recover the worker from that reply."

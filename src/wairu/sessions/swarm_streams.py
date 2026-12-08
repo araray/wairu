@@ -48,6 +48,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+    output_limited_answer,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.usage import nonnegative_usd
@@ -367,6 +368,7 @@ class RecordedWorkerTurn(CodingReceipts):
         self._spend_keys: dict[str, str] = {}
         self._step_inputs: dict[int, dict] = {}
         self._peer_inputs: dict[int, dict] = {}
+        self.checked_summary: tuple[int, dict] | None = None
 
     def _receipt_version(self):
         if isinstance(self.worker.route, CodingPool):
@@ -423,6 +425,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["record_buffered_finish_reason"] is not True or self.worker.engine is not None
             ):
                 raise ValueError("Buffered finish evidence requires a Lite worker")
+            if "checked_draft_summary_retry" in body and (
+                body["checked_draft_summary_retry"] is not True or not self.can_retry_checked_summary()
+                or body.get("record_buffered_finish_reason") is not True
+            ):
+                raise ValueError("A checked draft summary retry requires a direct buffered Lite writer")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -483,6 +490,14 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("Invalid recorded buffered worker usage")
         if kind in {"attempt.settled", "attempt.reconciled"}:
             recorded_worker_cost_estimate(body)
+            if "checked_draft_summary" in body:
+                from wairu.sessions.swarm_draft_checks import valid_draft_check_summary
+
+                check = body["checked_draft_summary"]
+                if (not self.opened.get("checked_draft_summary_retry") or self.final_redraft or self.tool_stall
+                        or not output_limited_answer(body) or not valid_draft_check_summary(check)
+                        or check["state"] != "passed" or check["check"] != self.worker.draft_check["check"]):
+                    raise ValueError("Invalid checked draft summary retry receipt")
         if kind == "turn.closed" and "read_evidence" in body and (
             not self.worker.required_reads or not valid_read_evidence(body["read_evidence"], self.worker.required_reads)
         ):
@@ -510,6 +525,8 @@ class RecordedWorkerTurn(CodingReceipts):
                     or not (self.allows_draft_repair() or legacy_darwin_failure)):
                 raise ValueError("Invalid draft repair receipt in the worker turn")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
+        if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:
+            self.checked_summary = (body["step"] + 1, body["checked_draft_summary"])
         if kind == "attempt.started" and self.worker.guarded:
             logical = body["completion"]["key"]
             self._attempt_generations[logical] = generation
@@ -526,8 +543,31 @@ class RecordedWorkerTurn(CodingReceipts):
             return self.iteration < self.worker.engine.get("max_draft_repair_turns", 0)
         return self.opened.get("tool_limit_synthesis") == CONTINUABLE_WORKER_SYNTHESIS_POLICY
 
+    def can_retry_checked_summary(self) -> bool:
+        worker, route = self.worker, self.worker.route
+        return bool(worker.engine is None and worker.checkout and worker.draft_check
+                    and not (worker.guarded or worker.native_stream)
+                    and isinstance(route, MemberRoute) and not route.openrouter_quote)
+
+    @property
+    def final_redraft(self) -> tuple[int, str] | None:
+        if self.checked_summary is not None:
+            from wairu.sessions.swarm_draft_checks import checked_summary_prompt
+
+            step, check = self.checked_summary
+            return step, checked_summary_prompt(check)
+        return super().final_redraft
+
+    @property
+    def checked_summary_finish(self) -> str | None:
+        if self.checked_summary is None:
+            return None
+        return self.steps.get(self.checked_summary[0], {}).get("buffered_finish_reason", "unknown")
+
     def synthesis_phase(self, step):
         if self.opened.get("tool_limit_synthesis") in WORKER_SYNTHESIS_POLICIES and not self.tool_stall:
+            if self.checked_summary is not None and self.checked_summary[0] == step:
+                return "checked_draft_summary"
             if step == self.tool_round_limit_reached:
                 return "tool_limit"
             if self.is_final_redraft(step):
@@ -563,6 +603,8 @@ class RecordedWorkerTurn(CodingReceipts):
     def _valid_input(self, step, binding):
         if not isinstance(binding, dict):
             return False
+        if self.synthesis_phase(step) == "checked_draft_summary":
+            return not binding
         if self._wake_step(step):
             sequences = binding.get("sequences")
             return (
@@ -593,8 +635,10 @@ class RecordedWorkerTurn(CodingReceipts):
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
-                   reasoning_tokens=0) -> None:
+                   reasoning_tokens=0, retry_checked_summary=True) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
+        if type(retry_checked_summary) is not bool:
+            raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         context = {}
         if self.worker.compaction:
             from wairu.sessions.coding_handoff import handoff_pin
@@ -633,6 +677,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"pool_name": pool.name} if pool else {}),
             **({"max_output_tokens": output_limit} if output_limit is not None else {}),
             **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
+            **({"checked_draft_summary_retry": True} if retry_checked_summary and self.can_retry_checked_summary() else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"edit_focus_read_rounds": edit_focus_read_rounds} if edit_focus_read_rounds is not None else {}),
             **({"focus_failed_draft": True} if (
@@ -678,6 +723,12 @@ class RecordedWorkerTurn(CodingReceipts):
                 before_insert(db)
             if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
+            if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:
+                from wairu.sessions.swarm_draft_checks import checked_draft_for_summary, checked_summary_pin
+
+                draft = checked_draft_for_summary(self, db=db)
+                if not draft or checked_summary_pin(draft) != body["checked_draft_summary"]:
+                    raise JournalConflict("The passing draft check changed before the summary retry")
             if kind == "turn.closed" and (
                 body.get("darwin_host_handoff") or (self.opened.get("focus_failed_draft") and "draft_repair" in body)
             ):
@@ -706,7 +757,7 @@ class RecordedWorkerTurn(CodingReceipts):
     def steering_input(self, step):
         """Select the admitted wake cohort or the oldest queued instruction."""
         frozen = self._step_inputs.get(step)
-        if frozen == {}:
+        if frozen == {} or self.synthesis_phase(step) == "checked_draft_summary":
             return {}, []
         with self.journal.transaction() as db:
             if self._wake_step(step) or frozen is not None:
@@ -816,6 +867,8 @@ class RecordedWorkerTurn(CodingReceipts):
     def _reserve_input(self, db, step, binding):
         if not self._valid_input(step, binding):
             raise ValueError("Invalid recorded worker instruction binding")
+        if self.synthesis_phase(step) == "checked_draft_summary":
+            return
         frozen = self._step_inputs.get(step)
         if frozen is not None and frozen != binding:
             raise ValueError("The guarded worker's steering input changed")

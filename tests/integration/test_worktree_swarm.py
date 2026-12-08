@@ -41,6 +41,8 @@ async def add(self, kind, key, **body):
     if (os.getenv("CUT_REQUIRED_EDIT_RETRY") and kind == "turn.opened"
         and body["prompt"].startswith("Wairu has recorded no successful edit")):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if os.getenv("CUT_CHECKED_SUMMARY") and body.get("checked_draft_summary"):
+        os.killpg(os.getpid(), signal.SIGKILL)
 
 RecordedWorkerTurn.add = add
 
@@ -898,6 +900,132 @@ main()
         assert native["completion_tokens"] == measured["completion_tokens"] == 5
         assert native["prompt_tokens"] == measured["prompt_tokens"] == 20
         assert measured["total_tokens"] == 25
+
+
+@pytest.mark.parametrize("case", ["restart", "steered", "exhausted", "disabled", "failed-check", "tool-offer"])
+def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch, case):
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "base.txt").write_text("base\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+
+    truncated = "An incomplete reply. GOAL_COMPLETE"
+    steering = "Confirm the existing check result in a fresh reply."
+    original_completion = fixture.completion
+
+    def completion(body, answer):
+        kind, payload = original_completion(body, answer)
+        if answer == truncated:
+            assert kind == "application/json"
+            reply = json.loads(payload)
+            reply["choices"][0]["finish_reason"] = "length"
+            payload = json.dumps(reply)
+        if isinstance(answer, tuple) and answer[0] == "duplicate-edit":
+            reply = json.loads(payload)
+            reply["choices"][0]["message"]["content"] = "An unadvertised edit. GOAL_COMPLETE"
+            payload = json.dumps(reply)
+        return kind, payload
+
+    monkeypatch.setattr(fixture, "completion", completion)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            proposal = {"path": "assigned.txt", "old_string": "", "new_string": "verified output\n",
+                        "expected_revision": "absent"}
+            if "previous answer was cut off" in messages[-1]["content"]:
+                assert not body.get("tools") and case not in {"failed-check", "disabled"}
+                assert steering not in messages[-1]["content"]
+                assert "sdk-values passed after your edit" in messages[-1]["content"]
+                assert fixture.native_feedback(messages, "edit")
+                if case == "tool-offer":
+                    return "duplicate-edit", "patch_file", proposal
+                return truncated if case == "exhausted" else "The verified edit is ready. GOAL_COMPLETE"
+            if steering in messages[-1]["content"]:
+                assert case == "steered" and body.get("tools")
+                return "The existing check passed. GOAL_COMPLETE"
+            if edit := fixture.native_feedback(messages, "edit"):
+                assert json.loads(edit[-1][1])["draft_check"]["state"] == ("failed" if case == "failed-check" else "passed")
+                return truncated
+            return "edit", "patch_file", proposal
+
+    script = Script()
+    with fixture.serve(script) as base:
+        env, _ = fixture.configure("wairu", tmp_path, base)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        retry_setting = "false" if case == "disabled" else "true"
+        iterations = 2 if case == "steered" else 1
+        config.write_text(config.read_text().replace('tool_loop="coding"',
+                                                     f'tool_loop="coding"\nchecked_draft_summary_retry={retry_setting}') +
+                          f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                          f'\n[wairu.subagents]\nmax_iterations_per_child={iterations}\nmax_tool_rounds_per_iteration=1\n')
+        checks = tmp_path / "checks.toml"
+        check_log = tmp_path / "check.log"
+        code = f"from pathlib import Path\nwith Path({str(check_log)!r}).open('a') as log: log.write('checked\\n')\n"
+        code += "assert Path('assigned.txt').read_text() == " + repr("incorrect" if case == "failed-check" else "verified output\n")
+        checks.write_text('version=1\n[[checks]]\nname="sdk-values"\ntimeout_seconds=25\n'
+                          f'argv={json.dumps([sys.executable, "-B", "-c", code])}\n')
+
+        def command(*args):
+            code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, 90)
+            assert not expired and code == 0, (out + err).decode(errors="replace")
+            return json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
+                             "--require-verification", "--verifier-profile", str(checks))["assignment"]
+        launch = ("swarm", "run", "--task", "Write assigned.txt.", "--model", f"deepseek:{fixture.MODEL}",
+                  "--worktree", f"1={assignment}", "--require-edit", "1", "--draft-check", "1=sdk-values")
+        if case in {"restart", "steered"}:
+            code, expired, out, err = fixture.invoke(
+                host, ["--config", str(config), *launch], {**env, "CUT_CHECKED_SUMMARY": "1"}, origin, 90,
+            )
+            assert not expired and code == -signal.SIGKILL, (out + err).decode(errors="replace")
+            assert len(script.requests) == 2 and check_log.read_text().splitlines() == ["checked"]
+            config.write_text(config.read_text().replace("checked_draft_summary_retry=true", "checked_draft_summary_retry=false"))
+            [batch] = command("swarm", "list")
+            [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["retry_unknown"] is False
+            if case == "steered":
+                existing = command("swarm", "status", batch["id"])
+                command("swarm", "steer", batch["id"], steering, "--member", "1", "--generation", "1",
+                        "--parent", existing["session_id"])
+            report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        else:
+            report = command(*launch)
+        result = report["members"][0]["result"]
+        retried = case in {"restart", "steered", "exhausted", "tool-offer"}
+        assert len(script.requests) == 2 + int(retried) + int(case == "steered")
+        assert result["iterations"] == iterations and result["worktree_writes"] == 1
+        assert check_log.read_text().splitlines() == ["checked"]
+        assert (checkout / "assigned.txt").read_text() == "verified output\n"
+        assert not (origin / "assigned.txt").exists()
+        timeline = command("swarm", "timeline", report["batch_id"])
+        followups = [row for row in timeline["worker_events"] if row.get("worker_synthesis") == "checked_draft_summary"]
+        assert len(followups) == int(retried)
+        if case in {"restart", "steered"}:
+            assert result["ok"] and result["verified_draft"]["state"] == "passed"
+            assert result["summary"] == ("The existing check passed." if case == "steered" else "The verified edit is ready.")
+            assert not result.get("output_truncated")
+        else:
+            assert not result["ok"] and "verified_draft" not in result
+            if case == "failed-check":
+                assert result["failed_draft"]["failure"]["state"] == "failed"
+            else:
+                assert result["incomplete_draft"]["verification"]["state"] == "passed"
+            if case != "tool-offer":
+                assert result["output_truncated"] is True
 
 
 @pytest.mark.parametrize(("finish", "cutoffs"), [("length", 1), ("length", 2), ("content_filter", 1)])

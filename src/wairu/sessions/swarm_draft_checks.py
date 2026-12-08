@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, _is_contention, contract_digest
+from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
@@ -236,6 +237,34 @@ def draft_repair_for_turn(turn, *, db=None):
     if repair and repair["evidence"]["state"] == "failed" and repair["evidence"]["diagnostics"]["exit_code"]:
         return repair
     return None
+
+
+def checked_draft_for_summary(turn, *, db=None):
+    """Select the latest passing check of an actual edit in this turn."""
+    if db is None:
+        draft = latest_draft_for_turn(turn)
+    else:
+        saved = latest_draft_for_turn_in(db, turn)
+        draft = saved[0] if saved else None
+    if draft and draft["evidence"]["state"] == "passed" and draft["evidence"]["diagnostics"]["exit_code"] == 0:
+        return draft
+    return None
+
+
+def checked_summary_pin(draft):
+    evidence = draft["evidence"]
+    return {key: evidence[key] for key in ("run", "check", "draft_commit", "state")}
+
+
+def checked_summary_prompt(check):
+    return (
+        "The previous answer was cut off by the model's output limit. "
+        f"The host confirmed that the named draft check {check['check']} passed after your edit. "
+        "Replace the cut-off answer with at most two short sentences from the saved conversation. "
+        "Mention the actual edit, the check result, and any important limit of that check. "
+        f"End with {GOAL_COMPLETE} if the original task is complete, or {NEEDS_ESCALATION}: <reason> if work remains. "
+        "Send only the summary. Tools are disabled."
+    )
 
 
 def draft_repair_prompt(repair, *, guidance=""):
