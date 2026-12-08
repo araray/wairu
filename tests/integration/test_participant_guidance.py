@@ -19,6 +19,40 @@ from wairu.sessions.participants import ConversationParticipants
 from wairu.sessions.spending import BudgetLedger
 
 
+def _configured_review_personas(root, config_path, aliases):
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.coordination_roles import persona_catalog
+    from wairu.sessions.participants import ADVICE
+
+    roles = root / "roles"
+    roles.mkdir()
+    GrimoireRepo.load(roles).write_spell(Spell(
+        id="reviews/reader", name="Reader", version="1.0.0",
+        attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
+        raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Advise on older exchange formats.")],
+    ))
+    catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(roles)}))
+    personas = {alias: catalog.publish_persona(PersonaDraft.model_validate({
+        "display_name": alias.capitalize(),
+        "modes": [{"purpose": "conversation", "role_id": "reviews/reader", "output": ADVICE}],
+    }), operation_id=alias) for alias in aliases}
+    cards = root / "cards" / "deepseek"
+    cards.mkdir(parents=True)
+    (cards / f"{fixture.MODEL}.json").write_text(json.dumps({
+        "provider": "deepseek", "model_type": "chat", "model_id": fixture.MODEL,
+        "context": {"max_input_tokens": 32768, "max_output_tokens": 4096},
+        "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+    }))
+    config = Path(config_path)
+    config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
+                      f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n")
+    return personas
+
+
 @pytest.mark.parametrize("mixed_engines, interrupted", [(False, False), (True, False), (False, True)])
 def test_avui_participants_discuss_two_sealed_rounds_and_feed_the_main_assistant(tmp_path, monkeypatch, mixed_engines, interrupted):
     from grimoire.models import MessageBlock, MessageRole, Spell
@@ -530,14 +564,7 @@ def test_avui_keeps_live_advice_and_exact_patch_review_across_restart(tmp_path, 
                          ids=["saved-reply", "unconfirmed-request", "settled-panel", "interrupted-panel",
                               "stopped-panel", "revoked-panel", "revoked-reply"])
 def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, monkeypatch, saved_reply, panel, control_action):
-    from grimoire.models import MessageBlock, MessageRole, Spell
-    from grimoire.personas import PersonaDraft
-    from grimoire.store.repo import GrimoireRepo
-
-    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-    from wairu.sessions.coordination_roles import persona_catalog
     from wairu.sessions.participant_discussion import inspect_discussion
-    from wairu.sessions.participants import ADVICE
 
     monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
     from replacement_interactive import Peer
@@ -618,29 +645,9 @@ def test_avui_recovers_an_assistant_consultation_without_asking_twice(tmp_path, 
     model = Model()
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
-        roles = tmp_path / "roles"
-        roles.mkdir()
-        GrimoireRepo.load(roles).write_spell(Spell(
-            id="reviews/reader", name="Reader", version="1.0.0",
-            attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": ADVICE, "effects": []}},
-            raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content="Advise on older exchange formats.")],
-        ))
-        catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(roles)}))
-        personas = {alias: catalog.publish_persona(PersonaDraft.model_validate({
-            "display_name": alias.capitalize(),
-            "modes": [{"purpose": "conversation", "role_id": "reviews/reader", "output": ADVICE}],
-        }), operation_id=alias) for alias in aliases}
+        personas = _configured_review_personas(tmp_path, flags[1], aliases)
         config = Path(flags[1])
-        cards = tmp_path / "cards" / "deepseek"
-        cards.mkdir(parents=True)
-        (cards / f"{fixture.MODEL}.json").write_text(json.dumps({
-            "provider": "deepseek", "model_type": "chat", "model_id": fixture.MODEL,
-            "context": {"max_input_tokens": 32768, "max_output_tokens": 4096},
-            "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
-        }))
-        config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(roles))}\n"
-                          f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards.parent))}\n"
-                          "\n[wairu.coordination.participants]\nguidance_max_consults=1\n"
+        config.write_text(config.read_text() + "\n[wairu.coordination.participants]\nguidance_max_consults=1\n"
                           f"discussion_max_parallel={2 if barriers else 1}\ndiscussion_stop_poll_ms=50\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         host = ConversationParticipants(journal, str(workspace), "owner")
@@ -765,6 +772,129 @@ main()
             status = inspect_discussion(host, state, state.discussions[key])
             assert status["status"] == ("complete" if saved_reply else "parent_closed")
         assert not model.failures and len(model.requests) == 4 + len(expected)
+
+
+@pytest.mark.parametrize("owner_wins", [False, True], ids=["recover-veto", "owner-decides-first"])
+def test_avui_binds_a_participant_veto_to_the_original_patch(tmp_path, monkeypatch, owner_wins):
+    monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "reader.txt"
+    original = "reader = legacy\n"
+    target.write_text(original)
+    revision = "sha256:" + hashlib.sha256(original.encode()).hexdigest()
+    reason = "This change drops compatibility with saved records."
+    entered, release = threading.Event(), threading.Event()
+
+    class Model:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            question = messages[-1]["content"]
+            if isinstance(question, str) and question.startswith('{"approval_id"'):
+                patch = json.loads(question)
+                assert patch.keys() == {"approval_id", "diff"} and len(patch["approval_id"]) == 64
+                assert "-reader = legacy" in patch["diff"] and "+reader = compatible" in patch["diff"]
+                assert not body.get("tools") and "review of an exact pending patch" in json.dumps(messages)
+                review = json.dumps({"decision": "veto", "reason": reason})
+                if owner_wins:
+                    def held():
+                        entered.set()
+                        assert release.wait(timeout=25)
+                        return review
+
+                    return held
+                return review
+            if feedback := fixture.native_feedback(messages, "patch"):
+                result = feedback[-1][1]
+                if owner_wins:
+                    assert '"status": "applied"' in result and reason not in result
+                    return "The owner approved the exact patch."
+                assert "Patch vetoed by @reader" in result and reason in result
+                return "The reviewed patch was declined."
+            return [("patch", "patch_files", {"files": [{"path": target.name, "expected_revision": revision,
+                                                        "edits": [{"old": "legacy", "new": "compatible"}]}]})]
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        persona = _configured_review_personas(tmp_path, flags[1], ["reader"])["reader"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
+        flags = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner", "--record-turns"]
+        cli = [str(Path(sys.executable).with_name("wairu")), *flags]
+        cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions import participant_review
+def interrupt(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGKILL)
+participant_review.record_patch_veto = interrupt
+main()
+"""
+        env |= {"TERM": "xterm-256color"}
+        launch = cli if owner_wins else [sys.executable, "-B", "-c", cut, *flags]
+        review_command = b"/participants review @reader --veto\r"
+        try:
+            with Peer(launch, env, workspace, 50, tmp_path / "review.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/participants invite reader persona:{persona.persona_id} --route deepseek:{fixture.MODEL} --budget {budget}\r".encode())
+                peer.terminal(b"Invited @reader")
+                peer.send(b"/participants use --edit reader.txt --live Update the reader compatibility fixture.\r")
+                peer.terminal("patch_files · /allow 1".encode())
+                [stream] = journal.streams(str(workspace), "coding")
+                turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
+                turn.load()
+                [offer] = turn.pending_approval_requests()
+                peer.send(review_command)
+                if owner_wins:
+                    assert entered.wait(timeout=10)
+                    peer.send(b"/allow 1\r")
+                    peer.terminal(b"The owner approved the exact patch.")
+                    release.set()
+                    peer.terminal(b"Choose an exact pending patch for participant review.")
+                    peer.send(b"/quit --after-turn\r")
+                    assert peer.process.wait(timeout=10) == 0
+                else:
+                    assert peer.process.wait(timeout=30) == -signal.SIGKILL
+        finally:
+            release.set()
+
+        if not owner_wins:
+            turn.load()
+            assert not turn.approvals and target.read_text() == original
+            [saved] = host.snapshot().outcomes.values()
+            assert saved["patch_review"]["approval_id"] == offer["request_id"] and len(model.requests) == 2
+            with Peer(cli, env, workspace, 45, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(review_command)
+                peer.terminal(b"@reader vetoed the patch")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"The reviewed patch was declined.")
+                peer.send(b"/quit --after-turn\r")
+                assert peer.process.wait(timeout=10) == 0
+
+        turn.load()
+        [decision] = turn.approvals.values()
+        [reply] = host.snapshot().outcomes.values()
+        assert decision["request_id"] == offer["request_id"] and turn.closed
+        if owner_wins:
+            assert decision["approved"] and "participant_veto" not in decision and len(turn.effects) == 1
+            assert target.read_text() == "reader = compatible\n"
+        else:
+            assert not decision["approved"] and decision["source"] == "participant_veto" and not turn.effects
+            assert decision["participant_veto"]["reply_sha256"] == contract_digest(reply)
+            assert target.read_text() == original
+        assert len(BudgetLedger(journal, str(workspace)).status(budget, attempts=True)["attempts"]) == 1
+        assert not model.failures and len(model.requests) == 3
 
 
 @pytest.mark.parametrize("restart, with_sources", [(False, False), (True, False), (True, True)])

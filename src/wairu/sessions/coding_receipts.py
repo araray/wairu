@@ -178,7 +178,7 @@ from wairu.sessions.tool_outcomes import (
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
-    OPERATOR_DENIAL_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_OUTPUT_LIMIT_POLICIES, WORKER_SYNTHESIS_POLICIES,
+    OPERATOR_DENIAL_SOURCE, PARTICIPANT_VETO_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_OUTPUT_LIMIT_POLICIES, WORKER_SYNTHESIS_POLICIES,
     allow_tool_proposal_repair, compact_search_feedback, cycle_round, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, normalize_denial_reason, output_limited_answer, shell_result_summary, stalled_tool_response,
     repeated_failure_cycle, successful_shell_feedback, tool_error_summary, tool_failure,
@@ -2118,13 +2118,21 @@ class CodingReceipts(JournalWriter):
             if self.opened.get("participant_guidance", {}).get("patch_paths") and (
                 not request or request["tool"] != PATCH_FILES or self._reviewed_call(request) is None
                 or key in self.approvals or not self._matches_review_decision(request, body, sequence)
-                or body.get("source") not in {None, OPERATOR_DENIAL_SOURCE}
+                or body.get("source") not in {None, OPERATOR_DENIAL_SOURCE, PARTICIPANT_VETO_SOURCE}
             ):
                 raise ValueError("A participant patch needs the owner's exact review decision.")
             if self.opened.get("headless_review") and (request or "request_id" in body):
                 if (not request or key in self.approvals or not self._matches_review_decision(request, body, sequence)):
                     raise ValueError("The recorded approval differs from its reviewed proposal")
-            if "denial_reason" in body or body.get("source") == OPERATOR_DENIAL_SOURCE:
+            if "participant_veto" in body or body.get("source") == PARTICIPANT_VETO_SOURCE:
+                from wairu.sessions.participant_review import valid_veto_decision
+
+                if (body.get("source") != PARTICIPANT_VETO_SOURCE or "shell_grant" in body
+                        or not self.opened.get("participant_guidance", {}).get("patch_paths")
+                        or not request or key in self.approvals or not self._matches_review_decision(request, body, sequence)
+                        or not valid_veto_decision(request, body)):
+                    raise ValueError("Invalid recorded participant patch veto")
+            elif "denial_reason" in body or body.get("source") == OPERATOR_DENIAL_SOURCE:
                 if (
                     body.get("source") != OPERATOR_DENIAL_SOURCE or body.get("approved") is not False
                     or not request or key in self.approvals or "shell_grant" in body

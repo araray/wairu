@@ -2026,6 +2026,9 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
     code = tool_error_summary(tool_result).get("error_code") if include_error_code else None
     prefix = f"[{code}] " if code else ""
     if reason := tool_result.get("denial_reason"):
+        if participant := tool_result.get("participant_reviewer"):
+            return (f"Error: {prefix}Patch vetoed by @{participant['alias']}.\nParticipant reason: {reason}\n"
+                    "Revise the proposal or choose another approach.")
         return (
             f"Error: {prefix}{OPERATOR_DENIED_ERROR}\nOperator reason: {reason}\n"
             "Revise the proposal or choose another approach."
@@ -7753,6 +7756,13 @@ class ToolDispatcher:
                     await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                     denial = receipts.approvals.get(receipts.call_key(step, call["id"]), {}) if receipts else {}
                     reason = denial.get("denial_reason")
+                    if veto := denial.get("participant_veto"):
+                        round_results.append({"tool_name": call["name"], "call_id": call["id"],
+                                              **tool_failure("denied", "The selected participant vetoed this patch."),
+                                              "denial_reason": reason, "participant_reviewer": {
+                                                  "alias": veto["alias"], "review_request": veto["review_request"],
+                                              }})
+                        continue
                     if reviewed or reason is not None:
                         # The wording stored for failure identity stays stable across noted and unnoted denials.
                         error = OPERATOR_DENIED_ERROR if reviewed else APPROVAL_REQUIRED_ERROR

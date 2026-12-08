@@ -500,6 +500,7 @@ def tool_failure(code: str, message: str) -> dict:
 
 
 OPERATOR_DENIAL_SOURCE = "operator_denial"
+PARTICIPANT_VETO_SOURCE = "participant_veto"
 
 
 def normalize_denial_reason(value: object) -> str:

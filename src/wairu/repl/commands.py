@@ -2496,7 +2496,7 @@ class REPLCommandHandler:
     @command(
         "participants",
         options=("ask", "deliver", "discuss", "discussion", "discussions", "history", "invite", "leave", "list", "memory",
-                 "personas", "resume-discussion", "skip-discussion-slot", "stop-discussion", "use"),
+                 "personas", "resume-discussion", "review", "skip-discussion-slot", "stop-discussion", "use"),
         help=("Invite and address read-only personas in this conversation.\n"
               "/participants personas    List conversation personas\n"
               "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID]\n"
@@ -2506,6 +2506,7 @@ class REPLCommandHandler:
               "/participants use --edit PATH [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Review patches to selected files\n"
               "/participants use [--edit PATH ...] --live [--with-sources] QUESTION    Accept advice during the turn\n"
               "/participants use --consult @NAME [--consult @NAME ...] --live QUESTION    Let the assistant ask selected personas\n"
+              "/participants review @NAME [--veto]    Review the pending scoped patch with a persona\n"
               "/participants deliver REPLY_ID[,REPLY_ID...]    Send saved advice to the active live turn\n"
               "/participants discuss [--deliver] @NAME,@NAME ROUNDS QUESTION    Discuss a bounded topic\n"
               "/participants discussions | discussion ID    Inspect saved discussion progress\n"

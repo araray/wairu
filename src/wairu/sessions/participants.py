@@ -166,7 +166,8 @@ class ConversationParticipants:
             identity = member["membership_id"]
             self._append(db, state, f"leave/{identity}", "participant.left", {"membership_id": identity})
 
-    def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None, assistant_call=None):
+    def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None, assistant_call=None,
+              patch_review=None):
         question = question.strip()
         validate_participant_question(member, question)
         with self.journal.transaction(write=True) as db:
@@ -181,6 +182,15 @@ class ConversationParticipants:
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
                     "actor": "owner", "question": question, "audience": member["audience"],
                     **({"engine": member["engine"]} if member.get("engine", "lite") != "lite" else {})}
+            if patch_review is not None:
+                from wairu.sessions.participant_review import require_patch_review
+
+                if reply_to or delivery_turn or discussion or assistant_call or "memory_space" in member:
+                    raise ValueError("Patch review uses a conversation-visible invitation and a single pending offer.")
+                key = require_patch_review(db, self, member, question, patch_review)
+                if key in state.requests:
+                    raise ValueError("The participant review has already started.")
+                call.update(request_id=key, patch_review=patch_review)
             if assistant_call is not None:
                 from wairu.sessions.participant_consult import require_assistant_call
 
@@ -272,6 +282,11 @@ class ConversationParticipants:
         key = call["request_id"]
         if state.requests.get(key) != call or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
+        if review := call.get("patch_review"):
+            from wairu.sessions.participant_review import require_patch_review
+
+            if require_patch_review(db, self, member, call["question"], review) != key:
+                raise ValueError("The participant patch review binding changed.")
         if (origin := call.get("assistant_call")) and "discussion_id" not in call:
             from wairu.sessions.participant_consult import require_assistant_call
 
@@ -331,6 +346,7 @@ class ConversationParticipants:
                 "status": status, "text": reply, "truncated": clipped,
                 **{key: call[key] for key in ("discussion_id", "discussion_round", "source_evidence_sha256", "engine") if key in call},
                 **({"assistant_call": call["assistant_call"]} if "assistant_call" in call else {}),
+                **({"patch_review": call["patch_review"]} if "patch_review" in call else {}),
                 **({key: call[key] for key in ("reply_to", "reply_depth", "reply_sha256")} if "reply_to" in call else {}),
                 **{key: record[key] for key in ("requested", "resolved", "usage", "destination_revision") if key in record},
             }
@@ -351,7 +367,7 @@ class ConversationParticipants:
             return message
 
     async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None, discussion=None,
-                  assistant_call=None):
+                  assistant_call=None, patch_review=None):
         require_guarded_chat(client)
         darwin = member.get("engine", "lite") == "darwin"
         ledger = BudgetLedger(self.journal, self.workspace)
@@ -360,6 +376,7 @@ class ConversationParticipants:
             self.start, member, question, reply_to=reply_to, delivery_turn=delivery_turn,
             **({"discussion": discussion} if discussion is not None else {}),
             **({"assistant_call": assistant_call} if assistant_call is not None else {}),
+            **({"patch_review": patch_review} if patch_review is not None else {}),
         ))
 
         def admit(db):
@@ -388,6 +405,10 @@ class ConversationParticipants:
             system = member["system"]
             if call.get("assistant_call"):
                 system += "\n\nThe main assistant asked this question under the owner's consultation grant. Answer as an adviser."
+            if patch_review is not None:
+                from wairu.sessions.participant_review import REVIEW_INSTRUCTIONS
+
+                system += "\n\n" + REVIEW_INSTRUCTIONS
             if discussion is not None:
                 from wairu.sessions.participant_discussion import (
                     DISCUSSION_INSTRUCTIONS,

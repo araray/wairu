@@ -39,6 +39,7 @@ _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
     "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION | leave @NAME\n"
+    "/participants review @NAME [--veto]\n"
     "/participants use [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION\n"
     "/participants use [--edit PATH ...] [--consult @NAME ...] --live [--with-sources] QUESTION\n"
     "/participants deliver REPLY_ID[,REPLY_ID...]\n"
@@ -203,7 +204,7 @@ def live_participant_command(text):
     if fields[0:2] == ["/participants", "deliver"] or (fields[0:2] == ["/participants", "ask"]
                                                         and fields[3:4] == ["--deliver"]):
         return text.split(maxsplit=1)[1]
-    if len(fields) >= 2 and fields[0] == "/participants" and (fields[1] == "leave" or fields[1] in _DISCUSSION_COMMANDS):
+    if len(fields) >= 2 and fields[0] == "/participants" and (fields[1] in {"leave", "review"} or fields[1] in _DISCUSSION_COMMANDS):
         return text.split(maxsplit=1)[1]
     if text.startswith("@") and fields[1:2] == ["--deliver"]:
         return "ask " + text
@@ -462,6 +463,29 @@ async def participants_command(session, arguments):
         alias = participant_alias(rest.strip())
         await asyncio.to_thread(participants.leave, alias)
         return f"@{alias} left this conversation."
+    if verb == "review":
+        from wairu.sessions.participant_review import prepare_patch_review, record_patch_veto, review_decision, review_request_id
+
+        fields = rest.split()
+        if not fields or fields[1:] not in ([], ["--veto"]):
+            raise ValueError("Use /participants review @NAME [--veto] while a scoped patch awaits approval.")
+        alias = participant_alias(fields[0])
+        member, review, question = await asyncio.to_thread(prepare_patch_review, participants, alias, len(fields) == 2)
+        key = review_request_id(review, member["membership_id"])
+        state = await asyncio.to_thread(participants.snapshot)
+        reply = state.outcomes.get(key)
+        if reply is None:
+            if key in state.requests:
+                return f"@{alias} · patch review {key} has no confirmed reply. Inspect /participants history."
+            client = _client(session)
+            catalog = persona_catalog(_runtime(session))
+            reply = await participants.ask(client, member, question, patch_review=review,
+                                           check_persona=lambda: check_participant_persona(catalog, member))
+        decision, reason = review_decision(reply)
+        if decision == "veto" and review["veto"]:
+            await asyncio.to_thread(record_patch_veto, participants, member, review, key)
+            return f"@{alias} vetoed the patch · {reason}"
+        return f"@{alias} · patch review · {reason}\nThe patch awaits the owner's decision."
     if verb == "deliver":
         def deliver():
             journal, workspace, conversation = participants.journal, participants.workspace, participants.conversation

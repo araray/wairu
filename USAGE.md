@@ -6886,6 +6886,19 @@ approval. The next model request receives the new advice. An outstanding
 diff stays exactly as proposed, and you can allow or deny it separately.
 The selected paths, delivered replies and queued replies survive a restart.
 
+When a single scoped patch awaits approval in AVUI, you can ask a reviewer
+to assess its exact diff.
+
+```text
+/participants review @verifier
+/participants review @verifier --veto
+```
+
+The optional `--veto` flag lets the reviewer decline that one proposal.
+The owner's approval still applies if it reaches the journal first. The
+review uses the invitation's route, engine and budget. A saved review can
+be reused after a restart while the original approval is pending.
+
 #### Let the assistant ask an invited persona
 
 ```text
