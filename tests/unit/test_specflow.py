@@ -451,14 +451,15 @@ def test_custom_openspec_merge_pins_schema_tree_and_recovers_nested_output(tmp_p
         assert (cwd / schema / "templates/contract.md").read_text() == "# Contract template\n"
         assert (cwd / schema / "empty").is_dir()
         if command[1] == "validate":
-            return SimpleNamespace(returncode=0, stdout=b'{"ok":true}')
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"root": {"path": str(cwd)}}).encode())
         write(cwd, f"openspec/{delta}", "canonical\n")
         return SimpleNamespace(returncode=0, stdout=b'{"archive":"workflow-check"}')
 
     monkeypatch.setattr(spec_archive, "_invoke", openspec)
     args = root, SpecSettings(), "workflow-check"
     options = {"executable": "/bin/true"}
-    assert spec_archive.validate_with_openspec(*args, **options)["valid"]
+    validation = spec_archive.validate_with_openspec(*args, **options)
+    assert validation["valid"] and validation["upstream"]["root"]["path"] == str(root)
     merge = getattr(spec_archive, operation)
     preview = merge(*args, **options)
     assert preview["plan"]["schema_name"] == "contract-led"

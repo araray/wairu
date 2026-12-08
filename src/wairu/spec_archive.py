@@ -76,6 +76,9 @@ def validate_with_openspec(cwd: Path, settings: SpecSettings, change: str | None
         raise SpecError("invalid_delegate_result", "OpenSpec returned no structured validator result.") from exc
     if not isinstance(upstream, dict):
         raise SpecError("invalid_delegate_result", "OpenSpec returned no structured validator result.")
+    root = upstream.get("root")
+    if isinstance(root, dict) and root.get("path") == str(private):
+        root["path"] = str(project.root)
     return {"schema": "wairu.spec.validation/v1", "framework": "openspec", "root": str(project.root),
             "item": item.as_posix(), "validator": f"openspec/{BASELINES['openspec']}",
             "valid": result.returncode == 0, "upstream": upstream}
