@@ -166,6 +166,16 @@ feedback and the final reply, including after a restart. `/usage turn TURN_ID`
 and `wairu turn usage TURN_ID` show the requested limit beside measured usage.
 Guarded turns use the output limit on their spending budget.
 
+On a direct route that supports a separate reasoning limit, set
+`reasoning_tokens` in `[wairu.protocol]` for new unbudgeted recorded
+Lite turns. For example, `max_output_tokens = 2400` and
+`reasoning_tokens = 768` leave 1,632 output tokens for the answer or
+tool calls when the model uses the full reasoning allowance. A value
+of `0` uses the provider default. Wairu records both limits and reuses
+them on retry and resume. `/usage turn TURN_ID` and
+`wairu turn usage TURN_ID --json` show the requested limits separately
+from measured usage.
+
 Recorded Swarm workers on an unguarded direct route use this setting in
 both buffered and streaming mode. With an llmcore version that supports a
 per-request response reserve, a new worker turn reserves the greater of its

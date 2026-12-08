@@ -89,7 +89,8 @@ main()
         if not supported:
             code, expired, stdout, stderr = fixture.invoke(entry, initial, env, workspace, 40)
             assert code != 0 and not expired and "cannot set a separate reasoning limit" in stderr.decode(), (stdout, stderr)
-            assert not script.requests and journal.streams(str(workspace), "coding") == []
+            assert not script.requests
+            assert not journal.path.exists() or journal.streams(str(workspace), "coding") == []
             return
 
         code, expired, stdout, stderr = fixture.invoke(sys.executable, ["-B", "-c", crash, *initial], env, workspace, 40)
