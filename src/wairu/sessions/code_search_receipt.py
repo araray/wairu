@@ -23,7 +23,7 @@ MIXED_SCHEMA = "wairu.code-search-receipt.v2"
 RESOLUTION_SCHEMA = "wairu.code-search-receipt.v3"
 _MAX_BYTES = 128 * 1024
 MAX_SEARCH_SOURCE_BYTES = 5_000_000
-_MAX_HITS = 50
+MAX_SEARCH_RECEIPT_HITS = 50
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _GENERATION = re.compile(r"[a-f0-9]{32}")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}")
@@ -175,7 +175,7 @@ def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed
                "Invalid receipt symbol")
     if "relationships" in hit:
         edges = hit["relationships"]
-        _check(hit["strategy"] == "dependency" and isinstance(edges, list) and 1 <= len(edges) <= _MAX_HITS,
+        _check(hit["strategy"] == "dependency" and isinstance(edges, list) and 1 <= len(edges) <= MAX_SEARCH_RECEIPT_HITS,
                "Invalid receipt relationships")
         for edge in edges:
             _check(_fields(edge, {"kind", "importer", "imported", "imported_revision", "depth"},
@@ -218,7 +218,7 @@ def _validate(payload: dict) -> None:
         values = search[field]
         _check(isinstance(values, list) and len(values) <= 64 and all(_matches(value, _LABEL) for value in values),
                "Invalid receipt retrieval components")
-    _check(isinstance(hits, list) and len(hits) <= _MAX_HITS, "Invalid receipt result count")
+    _check(isinstance(hits, list) and len(hits) <= MAX_SEARCH_RECEIPT_HITS, "Invalid receipt result count")
     normalizations = set()
     for rank, hit in enumerate(hits, 1):
         from_index = ("chunk_id_sha256" in hit if isinstance(hit, dict) else False) if mixed else scope["generation"] is not None

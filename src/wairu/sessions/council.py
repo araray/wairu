@@ -2562,13 +2562,18 @@ async def deliberate(
                 seat_system = system + "\n\n" + role["instructions"] if role else system
                 trace_inputs = None
                 if trace and not memory and trace.captures_council_inputs and type(started) is int:
-                    from wairu.sessions.trace_council_inputs import blind_finding_basis, council_input_basis
+                    from wairu.sessions.trace_council_inputs import (
+                        CODE_SEARCH_RANKS, blind_finding_basis, council_code_search_ranks, council_input_basis,
+                    )
 
                     try:
                         findings = blind_finding_basis(json.loads(brief), blind_swarm) if blind_swarm else None
                         trace_inputs = council_input_basis(
                             started, role is not None, source_packet, seat.name, source_ids, findings=findings,
                         )
+                        ranks = council_code_search_ranks(source_packet, seat.name, source_ids, trace_inputs["passages"])
+                        if ranks:
+                            trace_inputs[CODE_SEARCH_RANKS] = ranks
                     except (AttributeError, KeyError, TypeError, ValueError):
                         pass  # Optional provenance leaves the admitted request unchanged.
                 response_format = None

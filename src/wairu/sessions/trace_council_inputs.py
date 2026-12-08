@@ -21,6 +21,7 @@ MAX_PASSAGES = 24
 MAX_RANKS_PER_PASSAGE = 4
 MAX_BALLOTS = 24
 MAX_FINDINGS = 24
+CODE_SEARCH_RANKS = "code_search_ranks"
 _SLOTS = ("system", "query")
 _ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index")
 _STATUSES = ("matched", "changed", "absent", "unavailable")
@@ -102,6 +103,38 @@ def validate_council_input_basis(basis):
     if "blind_findings" in basis:
         _validate_findings(basis["blind_findings"])
     return basis
+
+
+def validate_code_search_ranks(selection, passages):
+    from wairu.sessions.code_search_receipt import MAX_SEARCH_RECEIPT_HITS
+
+    if not isinstance(selection, list) or not 1 <= len(selection) <= len(passages):
+        raise ValueError("Invalid Council code search rank coverage")
+    previous = 0
+    for row in selection:
+        if not isinstance(row, dict) or row.keys() != {"ordinal", "rank_count", "ranks"}:
+            raise ValueError("Invalid Council code search rank entry")
+        ordinal, count, ranks = row["ordinal"], row["rank_count"], row["ranks"]
+        if (
+            not _count(ordinal, previous + 1) or ordinal > len(passages)
+            or passages[ordinal - 1]["origin"] not in ("workspace", "workspace_worker_read")
+            or not _count(count, 1) or not isinstance(ranks, list)
+            or len(ranks) != min(count, MAX_RANKS_PER_PASSAGE)
+            or any(not _count(rank, 1) or rank > MAX_SEARCH_RECEIPT_HITS for rank in ranks)
+        ):
+            raise ValueError("Invalid Council code search rank or grant")
+        previous = ordinal
+    return selection
+
+
+def council_code_search_ranks(packet, seat, entries, passages):
+    """Project only the ranked workspace receipts granted to one seat."""
+    origins = (packet or {}).get("code_receipts", {}).get(seat, {})
+    rows = [
+        {"ordinal": ordinal, "rank_count": len(hits), "ranks": [row["rank"] for row in hits[:MAX_RANKS_PER_PASSAGE]]}
+        for ordinal, entry in enumerate(entries[:MAX_PASSAGES], 1) if (hits := origins.get(entry))
+    ]
+    return validate_code_search_ranks(rows, passages) if rows else []
 
 
 def _ballot_basis(prior, ordinals):
@@ -316,6 +349,7 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         **{key: attempt[key] for key in ("round", "brief_revision", "attempt", "route_ordinal")},
         **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
+        **({CODE_SEARCH_RANKS: attempt[CODE_SEARCH_RANKS]} if CODE_SEARCH_RANKS in attempt else {}),
         **({"adapter_passages": prepared} if prepared is not None else {}),
         **({"adapter_ballots": adapter_ballots} if adapter_ballots is not None else {}),
         **({"wire_exchanges": wire} if wire else {}),
@@ -388,6 +422,7 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
     if packet is not None and packet.get("sha256") != contract_digest({k: v for k, v in packet.items() if k != "sha256"}):
         raise ValueError("The recorded council source packet changed")
     opening, admission = events[0]["body"], events[-1]["body"]
+    code_ranks = []
     if role == "seat":
         name = admission["seat"]
         grants = packet["seats"][name] if packet else []
@@ -396,6 +431,9 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
             key: value for key, value in basis.items() if key != "blind_findings"
         }:
             raise ValueError("The trace passage coverage differs from the recorded seat grants")
+        code_ranks = council_code_search_ranks(packet, name, grants, basis["passages"])
+        if CODE_SEARCH_RANKS in report and report[CODE_SEARCH_RANKS] != code_ranks:
+            raise ValueError("The trace code search ranks differ from the recorded seat grants")
     else:
         name = "Facilitator"
         if (start.get("source_seal_sequence") != basis["source_seal_sequence"]
@@ -438,6 +476,7 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
             for index, key in enumerate(grants[:MAX_PASSAGES], 1)
         ],
         **({"blind_findings": findings} if findings else {}),
+        **({CODE_SEARCH_RANKS: code_ranks} if code_ranks else {}),
     }}
 
 
@@ -471,6 +510,7 @@ def format_council_inputs(report: dict) -> str:
             lines.append(f"{slot.capitalize()} at adapter input · {row['status']}{position}")
     local = report.get("local_sources")
     local_grants = {row["ordinal"]: row for row in local["grants"]} if local else {}
+    code_ranks = {row["ordinal"]: row for row in (local or report).get(CODE_SEARCH_RANKS, ())}
     if local:
         lines.append(f"Local admission #{local['start_sequence']} · {_plain_label(local['participant'])}")
     if basis:
@@ -502,6 +542,11 @@ def format_council_inputs(report: dict) -> str:
                 omitted = row["rank_count"] - len(row["ranks"])
                 rest = f" · {omitted} more" if omitted else ""
                 lines.append(f"    Search ranks {ranks}{rest}")
+            if row_ranks := code_ranks.get(ordinal):
+                formatted = ", ".join(map(str, row_ranks["ranks"]))
+                omitted = row_ranks["rank_count"] - len(row_ranks["ranks"])
+                rest = f" · {omitted} more" if omitted else ""
+                lines.append(f"    Code search receipt ranks {formatted}{rest}")
         if omitted := basis["passage_count"] - len(basis["passages"]):
             lines.append(f"  {omitted} more {description.lower()}s")
     if prepared := report.get("adapter_passages"):

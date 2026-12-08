@@ -12,6 +12,8 @@ from wairu.sessions.trace_context import (
     validate_manifest,
 )
 from wairu.sessions.trace_council_inputs import (
+    CODE_SEARCH_RANKS,
+    validate_code_search_ranks,
     validate_council_input_basis,
     validate_council_input_matches,
     validate_facilitator_input_basis,
@@ -263,6 +265,10 @@ class ProviderProjection:
             if key in event:
                 item[key] = event[key]
         participant = scope.get("participant")
+        if CODE_SEARCH_RANKS in row and (
+            participant != "seat" or phase != "resolved" or "council_input_basis" not in row
+        ):
+            raise ValueError("Code search ranks require a recorded Council seat grant")
         if PREPARED_BALLOTS in row and participant != "facilitator":
             raise ValueError("Prepared ballots require a facilitator attempt")
         for role, prefix, validate_basis in (
@@ -278,6 +284,10 @@ class ProviderProjection:
                     raise ValueError("Facilitator inputs refer to a different source round")
                 if self.include_context:
                     item[basis_key] = basis
+                if role == "seat" and CODE_SEARCH_RANKS in row:
+                    ranks = validate_code_search_ranks(row[CODE_SEARCH_RANKS], basis["passages"])
+                    if self.include_context:
+                        item[CODE_SEARCH_RANKS] = ranks
                 item["council_inputs_available"] = True
             if matches_key in row:
                 if scope.get("participant") != role or phase != "adapter_entered":

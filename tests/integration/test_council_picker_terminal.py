@@ -678,7 +678,9 @@ def test_code_search_receipt_pins_the_exact_council_passage_and_its_seat(tmp_pat
     council_http.cli(*args, "--expect-evidence", preview["sha256"], error="Search receipt hit #1")
     assert not council_http.calls
     source.write_bytes(original)
-    memo = council_http.cli(*args, "--expect-evidence", preview["sha256"])
+    trace = tmp_path / "receipt-council.jsonl"
+    memo = council_http.cli(*args, "--expect-evidence", preview["sha256"],
+                            "--trace-file", str(trace), "--trace-context", "--trace-http")
     assert len(council_http.calls) == 2
     reader = next(wire for path, wire in council_http.calls if path.startswith("/east/"))
     critic = next(wire for path, wire in council_http.calls if path.startswith("/west/"))
@@ -690,6 +692,24 @@ def test_code_search_receipt_pins_the_exact_council_passage_and_its_seat(tmp_pat
     rows = [row for row in archived["rows"] if row.get("code_receipts")]
     assert rows and all(row["seat"] == "reader" and row["code_receipts"] == [{"sha256": digest, "rank": 1}]
                         for row in rows)
+    inputs = [council_http.cli("trace", "inputs", str(trace), number, "--sources") for number in ("1", "2")]
+    by_seat = {row["local_sources"]["participant"]: row for row in inputs}
+    rank = [{"ordinal": 1, "rank_count": 1, "ranks": [1]}]
+    reader = by_seat["reader"]
+    assert reader["code_search_ranks"] == reader["local_sources"]["code_search_ranks"] == rank
+    assert reader["wire_exchanges"][0]["passages"] == [{"status": "matched", "position": 1}]
+    assert "code_search_ranks" not in by_seat["critic"] and digest not in trace.read_text()
+    share = tmp_path / "shareable.jsonl"
+    council_http.cli("trace", "export", str(trace), "--profile", "shareable", "--output", str(share))
+    assert "code_search_ranks" not in share.read_text()
+
+    trace_rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    [rank_event] = [row for row in trace_rows if "code_search_ranks" in row]
+    rank_event["code_search_ranks"][0]["ranks"] = [2]
+    changed_trace = tmp_path / "changed.jsonl"
+    changed_trace.write_text("".join(json.dumps(row) + "\n" for row in trace_rows))
+    council_http.cli("trace", "inputs", str(changed_trace), str(reader["provider_attempt_number"]), "--sources",
+                     error="The trace code search ranks differ")
     assert len(council_http.calls) == 2
 
 

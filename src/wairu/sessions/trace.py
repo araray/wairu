@@ -44,6 +44,7 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
+from wairu.sessions.trace_council_inputs import CODE_SEARCH_RANKS
 from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
     PREPARED_BALLOTS,
@@ -696,6 +697,9 @@ class TraceRecorder:
 
         # The callback retains only the bounded basis and keyed expectations.
         basis = council_inputs[0] if council_inputs is not None else None
+        code_ranks = basis.get(CODE_SEARCH_RANKS) if basis is not None else None
+        if code_ranks is not None:
+            basis = {key: value for key, value in basis.items() if key != CODE_SEARCH_RANKS}
         input_prefix = "facilitator_input" if context.get("participant") == "facilitator" else "council_input"
         draft = self._draft_context if self._context_bindings.get("step") == 0 else None
 
@@ -706,6 +710,8 @@ class TraceRecorder:
                 return False
             if basis is not None and fields["phase"] == "resolved":
                 fields[f"{input_prefix}_basis"] = basis
+                if code_ranks is not None:
+                    fields[CODE_SEARCH_RANKS] = code_ranks
             if self._context_key is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
                 try:
                     fields["context_manifest"] = manifest_fields(manifest)
@@ -1084,7 +1090,8 @@ class TraceProjection:
             if "http_observation" in row and (self.schema != _HTTP_SCHEMA or kind != "provider.observation"):
                 raise ValueError("HTTP observation requires an opted-in provider trace")
             input_fields = {"council_input_basis", "council_input_matches",
-                            "facilitator_input_basis", "facilitator_input_matches", PREPARED_PASSAGES, PREPARED_BALLOTS}
+                            "facilitator_input_basis", "facilitator_input_matches", PREPARED_PASSAGES, PREPARED_BALLOTS,
+                            CODE_SEARCH_RANKS}
             if (input_fields & row.keys()) and (
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):
