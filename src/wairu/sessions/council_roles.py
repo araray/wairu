@@ -28,11 +28,15 @@ RATIONALE_LINE_CITATION_INSTRUCTIONS = (
 
 def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None,
                  require_citations: bool = False, line_citations: bool = False, consultation: bool = False,
-                 sourced_consultation: bool = False) -> str:
+                 sourced_consultation: bool = False, require_source_citations: bool = False) -> str:
     if consultation:
-        from wairu.sessions.council_consultation import CONSULTATION_SPELL, SOURCE_FINDING_INSTRUCTIONS
+        from wairu.sessions.council_consultation import (
+            CONSULTATION_SPELL, REQUIRED_SOURCE_FINDING_INSTRUCTIONS, SOURCE_FINDING_INSTRUCTIONS,
+        )
 
         system = runtime.render_system(CONSULTATION_SPELL)
+        if require_source_citations:
+            return system + "\n\n" + REQUIRED_SOURCE_FINDING_INSTRUCTIONS
         return system + "\n\n" + SOURCE_FINDING_INSTRUCTIONS if sourced_consultation else system
     base = runtime.render_system(BASE_SPELL)
     if knowledge == "latest":

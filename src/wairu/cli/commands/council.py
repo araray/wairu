@@ -1015,6 +1015,7 @@ async def preview_roster(
     bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
     decision_method=None, quorum=None, require_citations=False, generation_policy=None,
     max_parallel=LEGACY_COUNCIL_PARALLEL, consultation=False, sourced_consultation=False, seat_memory=None,
+    require_source_citations=False,
 ):
     from wairu.sessions.council import prepare_managed_council
     from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
@@ -1035,7 +1036,7 @@ async def preview_roster(
     base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                          require_citations=require_citations,
                          line_citations=(generation_policy or {}).get("line_citations", False), consultation=consultation,
-                         sourced_consultation=sourced_consultation)
+                         sourced_consultation=sourced_consultation, require_source_citations=require_source_citations)
             if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
     if seat_memory:
@@ -1461,6 +1462,7 @@ async def consult_options(
                 quorum=quorum, require_citations=require_citations, generation_policy=generation_policy,
                 max_parallel=max_parallel, consultation=consultation is not None,
                 sourced_consultation=bool(consultation and source_packet),
+                require_source_citations=bool(consultation and consultation.get("require_source_citations")),
                 seat_memory=selected.seat_memory if selected else None,
             )
             if policy and (result["sha256"] != expected_roster

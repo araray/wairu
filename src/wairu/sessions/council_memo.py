@@ -103,6 +103,8 @@ COMPLETION_ISSUES = {
     "ballot_length_limit": "A ballot explanation exceeded its configured character limit",
     "ballot_citation_limit": "A ballot exceeded its configured number of citations",
     "invalid_findings_format": "Reply did not contain one valid finding for each requested deliverable",
+    "finding_citation_required": "Reply omitted a required finding citation",
+    "invalid_finding_citation": "A finding included an invalid source citation",
 }
 _CITATION_REJECTIONS = {
     "invalid_list": "Use an array with at most twelve citations.",

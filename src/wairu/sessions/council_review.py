@@ -521,7 +521,10 @@ class CouncilReview:
             raise ValueError("Invalid recorded private Council consultation opening")
         packet = opened.get("source_packet")
         if "source_sha256" in contract:
-            require_consultation_packet(packet, contract["source_sha256"], (row["seat"] for row in opened["roster"]))
+            require_consultation_packet(
+                packet, contract["source_sha256"], (row["seat"] for row in opened["roster"]),
+                require_source_citations=contract.get("require_source_citations", False),
+            )
         elif "source_packet" in opened:
             raise ValueError("A source packet needs a recorded consultation grant")
         memory_policy = (opened.get("preset") or {}).get("seat_memory")

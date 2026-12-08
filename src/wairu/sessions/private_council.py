@@ -50,6 +50,11 @@ def private_council_limits(config, preset):
         raise ValueError("A preset with owner-taught memory requires private Council consultation mode.")
     citations = limits["council_tool_citations"]
     search_receipts = limits["council_tool_search_receipts"]
+    require_source_citations = limits["council_tool_require_source_citations"]
+    if type(require_source_citations) is not bool:
+        raise ValueError("council_tool_require_source_citations must be a boolean")
+    if require_source_citations and not (citations or search_receipts):
+        raise ValueError("Required finding citations need private Council source grants.")
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
@@ -81,7 +86,10 @@ async def freeze_private_council_sources(limits, seats, config):
         limits["council_tool_source_ref"] if citations else None, config_path=config,
         cite_receipt=search_receipts, include_line_ranges=True,
     )
-    require_consultation_packet(packet, packet["sha256"], (seat.name for seat in seats))
+    require_consultation_packet(
+        packet, packet["sha256"], (seat.name for seat in seats),
+        require_source_citations=limits["council_tool_require_source_citations"],
+    )
     serialized = json.dumps(packet, ensure_ascii=False)
     if len(serialized.encode()) > limits["council_tool_source_bytes"]:
         raise ValueError("The private Council source packet exceeds its configured byte allowance.")
@@ -106,6 +114,7 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         source_projection=limits["council_tool_source_projection"] if source_packet and not preset.get("seat_memory") else None,
         retain_verified_findings=retain_findings,
         record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"],
+        require_source_citations=limits["council_tool_require_source_citations"],
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
     if source_packet is not None:
@@ -202,7 +211,9 @@ def admission_from_scope(scope):
         if ("source_packet" in launch) != bool(admission.source_sha256):
             raise ValueError("The private Council source packet differs from its admission")
         if admission.source_sha256:
-            require_consultation_packet(packet, admission.source_sha256)
+            require_consultation_packet(
+                packet, admission.source_sha256, require_source_citations=admission.require_source_citations,
+            )
     elif admission.source_sha256:
         raise ValueError("The private Council source grant is missing its recorded packet")
     return admission

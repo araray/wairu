@@ -39,6 +39,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             seconds = max(0, round(grant.expires_at - time.monotonic()))
             return (f"Private Council tool · {grant.mode} · {remaining} calls left · {seconds}s "
                     f"· budget {grant.budget_id} · {consent}."
+                    + (" Each finding requires a verified citation." if grant.require_source_citations else "")
                     + (" Findings stay in the owner's Council report." if grant.owner_memory else ""))
         return "No private Council calls available. Use /council tool on PRESET --budget ID."
     if arguments == ["off"]:
@@ -50,14 +51,15 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         return "Private Council tool disabled."
     usage = (
         "Use /council tool on PRESET --budget ID [--automatic] [--consultation] "
-        "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] [--cite-receipt SEAT=RECEIPT#RANK], or /council tool off."
+        "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] [--cite-receipt SEAT=RECEIPT#RANK] "
+        "[--require-source-citations], or /council tool off."
     )
     if len(arguments) < 4 or arguments[:1] != ["on"] or arguments[2] != "--budget":
         raise ValueError(usage)
     flags, citations, search_receipts, source_ref = set(), [], [], None
     remaining = iter(arguments[4:])
     for option in remaining:
-        if option in {"--automatic", "--consultation"} and option not in flags:
+        if option in {"--automatic", "--consultation", "--require-source-citations"} and option not in flags:
             flags.add(option)
         elif option in {"--cite", "--cite-receipt"} or (option == "--source-ref" and source_ref is None):
             value = next(remaining, "")
@@ -100,6 +102,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     coordination = session._wairu_config_section("coordination")
     if "--consultation" in flags:
         coordination = {**coordination, "council_tool_mode": "consultation"}
+    if "--require-source-citations" in flags:
+        coordination = {**coordination, "council_tool_require_source_citations": True}
     if citations or search_receipts:
         coordination = {**coordination, "council_tool_citations": citations, "council_tool_search_receipts": search_receipts}
         if search_receipts:
@@ -124,7 +128,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     preview_contract = (consultation_contract(("review scope",), limits["council_tool_finding_chars"],
                                               limits["council_tool_max_findings"], packet["sha256"] if packet else None,
                                               retain_verified_findings=retain_findings,
-                                              record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"])
+                                              record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"],
+                                              require_source_citations=limits["council_tool_require_source_citations"])
                         if limits["council_tool_mode"] == "consultation" else None)
     preview = await consult_options(
         **run_options("Inspect the private Council admission.", ("proceed", "reconsider"), preview_contract), preview_only=True,
@@ -153,6 +158,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     return (f"Private Council tool enabled · {preset.name} · {source.admission.mode} · "
             f"{max_calls} calls for {ttl / 60:g} min · {consent}.\n"
             f"Up to {roster['max_model_calls']} model requests per call. Disable with /council tool off."
+            + (" Each finding requires a verified citation." if source.admission.require_source_citations else "")
             + (" Findings stay in the owner's Council report." if source.admission.owner_memory else "")
             + ((f" Committed sources pinned at {packet['commit'][:12]}." if packet["commit"] else
                 f" Workspace search evidence pinned at {packet['sha256'][:12]}.") if packet else ""))

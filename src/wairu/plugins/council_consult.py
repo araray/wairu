@@ -52,6 +52,7 @@ class CouncilConsultAdmission:
     source_projection: str | None = None
     retain_verified_findings: bool = False
     record_prior_findings: bool = False
+    require_source_citations: bool = False
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip()
@@ -78,6 +79,8 @@ class CouncilConsultAdmission:
             raise ValueError("Retaining verified Council findings requires source grants.")
         if type(self.record_prior_findings) is not bool or (self.record_prior_findings and not self.retain_verified_findings):
             raise ValueError("Recording prior Council findings requires verified finding retention.")
+        if type(self.require_source_citations) is not bool or (self.require_source_citations and self.source_sha256 is None):
+            raise ValueError("Required finding citations need private Council source grants.")
         for value, minimum in (
             (self.max_calls, 1), (self.question_chars, 1), (self.max_options, 1 if self.mode == "consultation" else 2),
             (self.option_chars, 1), (self.max_findings, 0), (self.finding_chars, 1),
@@ -104,6 +107,8 @@ class CouncilConsultAdmission:
             fields.pop("retain_verified_findings")
         if not self.record_prior_findings:
             fields.pop("record_prior_findings")
+        if not self.require_source_citations:
+            fields.pop("require_source_citations")
         return fields
 
     def consultation(self, labels: tuple[str, ...]) -> dict | None:
@@ -112,6 +117,7 @@ class CouncilConsultAdmission:
                 labels, self.finding_chars, self.max_findings, self.source_sha256,
                 retain_verified_findings=self.retain_verified_findings,
                 record_prior_findings=self.record_prior_findings,
+                require_source_citations=self.require_source_citations,
             )
         return None
 
@@ -224,6 +230,7 @@ class LocalCouncilConsult:
                 }}
             return {"question": question, admission.labels_field: list(options), "budget": admission.budget_id,
                     "roster": admission.roster_sha256, **sources,
+                    **({"require_source_citations": True} if admission.require_source_citations else {}),
                     **({"findings_audience": "owner"} if admission.owner_memory else {})}
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
@@ -237,6 +244,8 @@ class LocalCouncilConsult:
             packet = (self._recorded_launch or {}).get("source_packet")
             kind = "workspace" if packet is not None and packet["commit"] is None else "committed"
             source_note = f" The owner has supplied scoped {kind} excerpts the seats can cite."
+            if admission.require_source_citations:
+                source_note += " Each finding requires a verified line citation. Ask for deliverables those excerpts can support."
         return [ToolDefinition(
             name=COUNCIL_CONSULT_TOOL,
             description=(

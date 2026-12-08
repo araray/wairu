@@ -44,6 +44,7 @@ async def prepare_print_council(
         order=preset.order, knowledge=preset.knowledge, quorum=preset.quorum, generation_policy=generation,
         consultation=limits["council_tool_mode"] == "consultation",
         sourced_consultation=bool(packet),
+        require_source_citations=limits["council_tool_require_source_citations"],
         seat_memory=preset.seat_memory,
     )
     generation = roster["generation_policy"]

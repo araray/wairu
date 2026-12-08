@@ -1408,13 +1408,15 @@ def _vote(record: dict, options: list[str], entries: dict | None = None, *, with
 
 
 def _record_findings(record: dict, consultation: dict, question: str, entries=None) -> dict:
-    from wairu.sessions.council_consultation import EXPLANATIONS, parse_findings
+    from wairu.sessions.council_consultation import EXPLANATIONS, FindingCitationRequired, parse_findings
     from wairu.sessions.session_redaction import redact_known_secrets
 
     if record["status"] != "returned":
         return record
     try:
         findings = parse_findings(_read_object(record["response"]), consultation, question, entries)
+    except FindingCitationRequired:
+        return {**record, "status": "invalid_findings", "completion_issue": "finding_citation_required"}
     except CitationRejection as exc:
         return {**record, "status": "invalid_findings", "completion_issue": "invalid_finding_citation",
                 "citation_rejection": {"reason": exc.reason, "citation": exc.number}}
@@ -1637,7 +1639,10 @@ async def deliberate(
         raise ValueError("A consultation needs its recorded private brief and an independent or previous-round roster")
     if consultation is not None:
         if "source_sha256" in consultation:
-            require_consultation_packet(source_packet, consultation["source_sha256"], (seat.name for seat in seats))
+            require_consultation_packet(
+                source_packet, consultation["source_sha256"], (seat.name for seat in seats),
+                require_source_citations=consultation.get("require_source_citations", False),
+            )
         elif source_packet is not None:
             raise ValueError("Sources require a recorded consultation grant.")
     poll = previous.opened.get("poll") if previous else poll
@@ -1803,7 +1808,8 @@ async def deliberate(
     else:
         system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                               require_citations=require_citations, line_citations=line_citations,
-                              consultation=consultation is not None, sourced_consultation=bool(consultation and source_packet))
+                              consultation=consultation is not None, sourced_consultation=bool(consultation and source_packet),
+                              require_source_citations=bool(consultation and consultation.get("require_source_citations")))
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
