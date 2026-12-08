@@ -3205,7 +3205,10 @@ class LocalSwarm:
                     guards.append(guard)
             schedules = None
             if schedule:
-                scheduler = RouteScheduler(self.journal, receipt.workspace)
+                scheduler = RouteScheduler(
+                    self.journal, receipt.workspace,
+                    admission_batch_size=getattr(self.plugin, "route_admission_batch_size", 8),
+                )
                 await self.journal.run_write(
                     scheduler.start_generation, receipt.id, receipt.generation,
                     recover_existing=recover_existing, dispatch_control=True,

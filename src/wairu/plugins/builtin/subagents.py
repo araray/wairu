@@ -104,6 +104,9 @@ class SubagentsPlugin(WairuPlugin):
         self.keep_journal_open = self.config.get("keep_journal_open", True)
         if type(self.keep_journal_open) is not bool:
             raise ValueError("Set wairu.subagents.keep_journal_open to true or false")
+        self.route_admission_batch_size = self.config.get("route_admission_batch_size", 8)
+        if type(self.route_admission_batch_size) is not int or self.route_admission_batch_size < 1:
+            raise ValueError("Set wairu.subagents.route_admission_batch_size to a positive integer")
         retries = self.config.get("required_edit_retry_turns", 1)
         if type(retries) is not int or retries < 0:
             raise ValueError("Set wairu.subagents.required_edit_retry_turns to a nonnegative integer")

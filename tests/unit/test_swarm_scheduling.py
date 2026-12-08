@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import replace
 
 import pytest
@@ -27,6 +28,134 @@ from wairu.sessions.swarm_scheduling import (
     queued_requests_before_dispatch_in,
     worker_request_waited_without_dispatch,
 )
+
+
+@pytest.mark.asyncio
+async def test_grouped_route_admission_commits_in_order_with_per_request_authority(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, admission_batch_size=4)
+    batch = uuid.uuid4().hex
+    route = ("main", "text")
+    scheduler.set_route_limit(*route, 2)
+    scheduler.start_generation(batch, 1)
+    with journal.transaction(write=True) as db:
+        db.execute("CREATE TABLE authorization_check(member INTEGER)")
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    acting_member = ContextVar("acting_member")
+    sizes = []
+    poll_group = scheduler._poll_group
+
+    def grouped(requests):
+        sizes.append(len(requests))
+        return poll_group(requests)
+
+    def delay_writer():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+
+    monkeypatch.setattr(scheduler, "_poll_group", grouped)
+
+    async def admit(member):
+        acting_member.set(member)
+
+        def check(db):
+            assert acting_member.get() == member
+            db.execute("INSERT INTO authorization_check VALUES (?)", (member,))
+            if member == 2:
+                raise StopBeforeDispatch
+
+        return await scheduler.admit(str(member), scheduler.bind(batch, 1, member, 2000, check_admission=check), *route)
+
+    blocker = asyncio.create_task(journal.run_write(delay_writer))
+    await asyncio.wait_for(entered.wait(), 5)
+    pending = [asyncio.create_task(admit(i)) for i in range(1, 5)]
+    try:
+        await asyncio.sleep(0)  # Each task submits before the writer is released.
+        assert not any(task.done() for task in pending)
+        assert scheduler.snapshot(batch, 1) == []
+    finally:
+        release.set()
+    await blocker
+    result = await asyncio.gather(*pending, return_exceptions=True)
+    assert isinstance(result[1], StopBeforeDispatch)
+    assert result[0] == result[2] == 0 and result[3] == POLL_SECONDS
+    assert sizes == [4]
+    with journal.transaction() as db:
+        assert [row[0] for row in db.execute("SELECT member FROM authorization_check ORDER BY rowid")] == [1, 3, 4]
+        assert [tuple(row) for row in db.execute("SELECT member,state FROM swarm_slots ORDER BY seq")] == [
+            (1, "active"), (3, "active"), (4, "queued"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_grouped_admission_retires_its_ticket_before_return(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, admission_batch_size=4)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    queued = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def delay_writer():
+        loop.call_soon_threadsafe(queued.set)
+        assert release.wait(10)
+
+    async def work():
+        async with scheduler.bind(batch, 1, 1, 2000).slot("main", "text"):
+            pytest.fail("A cancelled request must never enter the provider")
+
+    blocker = asyncio.create_task(journal.run_write(delay_writer))
+    await asyncio.wait_for(queued.wait(), 5)
+    pending = asyncio.create_task(work())
+    try:
+        await asyncio.sleep(0)
+        pending.cancel()
+    finally:
+        release.set()
+    await blocker
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    with journal.transaction() as db:
+        assert [tuple(row) for row in db.execute("SELECT member,state FROM swarm_slots")] == [(1, "cancelled")]
+
+
+@pytest.mark.asyncio
+async def test_grouped_admission_does_not_dispatch_on_a_rolled_back_write(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, admission_batch_size=4)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def delay_writer():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+
+    def invalid_write(db):
+        db.execute("INSERT INTO nonexistent_table VALUES (1)")
+
+    async def work(member, check=None):
+        async with scheduler.bind(batch, 1, member, 2000, check_admission=check).slot("main", "text"):
+            pytest.fail("An uncommitted grant must never enter the provider")
+
+    blocker = asyncio.create_task(journal.run_write(delay_writer))
+    await asyncio.wait_for(started.wait(), 5)
+    pending = [asyncio.create_task(work(1)), asyncio.create_task(work(2, invalid_write))]
+    try:
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    await blocker
+    outcomes = await asyncio.gather(*pending, return_exceptions=True)
+    assert all(isinstance(outcome, sqlite3.OperationalError) for outcome in outcomes)
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM swarm_slots").fetchone()[0] == 0
 
 
 def test_council_queue_proof_is_scoped_and_rejects_a_bypassed_route_grant(tmp_path):

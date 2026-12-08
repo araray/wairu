@@ -2898,6 +2898,12 @@ can be recovered after process death. Any uncertain provider charge remains
 held under the separate spending ledger. Existing batches admitted without
 route scheduling retain their original concurrency policy.
 
+Recorded Swarms can settle up to eight queued admission checks in one
+journal transaction. Set `route_admission_batch_size` under
+`[wairu.subagents]` to change that maximum. A value of `1` uses one
+transaction per check. Control simultaneous provider requests with
+`swarm capacity`.
+
 #### Share a concurrency limit across models and provider instances
 
 If several models or configured provider instances draw on one account quota,

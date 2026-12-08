@@ -9,9 +9,9 @@ import random
 import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
-from sqlite3 import Connection, OperationalError
+from sqlite3 import Connection, Error as SQLiteError, OperationalError
 from threading import Lock
 from typing import Callable
 
@@ -158,13 +158,102 @@ def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int,
     } for row in rows}
 
 
+@dataclass(frozen=True)
+class _Admission:
+    token: str
+    owner: MemberSchedule
+    provider: str
+    model: str
+    context: Context
+    ready: asyncio.Future[float | None]
+
+
 class RouteScheduler:
-    def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time):
+    def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time,
+                 admission_batch_size: int = 1):
         self.journal = journal
         self.workspace = workspace
         self.clock = clock
         self._release_lock = Lock()
         self._pending_releases: dict[str, tuple[str, float | None, bool]] = {}
+        self.admission_batch_size = admission_batch_size
+        self._admission_lock = Lock()
+        self._admissions: list[_Admission] = []
+        self._admission_drain: asyncio.Task[None] | None = None
+
+    async def admit(self, token: str, owner: MemberSchedule, provider: str, model: str) -> float | None:
+        if self.admission_batch_size <= 1:
+            return await _write(self.journal, self.poll, token, owner, provider, model)
+        ready = asyncio.get_running_loop().create_future()
+        request = _Admission(token, owner, provider, model, copy_context(), ready)
+        with self._admission_lock:
+            self._admissions.append(request)
+        if self._admission_drain is None:
+            self._admission_drain = asyncio.create_task(self._drain_admissions())
+        # A cancelled waiter must observe its durable ticket before retiring it.
+        result, cancelled = await drain_write(ready)
+        if cancelled:
+            raise cancelled
+        return result
+
+    async def _drain_admissions(self) -> None:
+        batch: list[_Admission] = []
+
+        def flush():
+            if not batch:
+                # Collect when the writer is available. Requests arriving
+                # during another journal write can share the same commit.
+                with self._admission_lock:
+                    batch.extend(self._admissions[:self.admission_batch_size])
+                    del self._admissions[:self.admission_batch_size]
+            return self._poll_group(batch)
+
+        try:
+            while True:
+                with self._admission_lock:
+                    if not self._admissions:
+                        return
+                batch = []
+                try:
+                    outcomes = await _write(self.journal, flush)
+                except Exception as exc:
+                    if not batch:
+                        with self._admission_lock:
+                            batch, self._admissions = self._admissions, []
+                    outcomes = [exc] * len(batch)
+                for request, outcome in zip(batch, outcomes, strict=True):
+                    if isinstance(outcome, Exception):
+                        request.ready.set_exception(outcome)
+                    else:
+                        request.ready.set_result(outcome)
+        except BaseException:
+            with self._admission_lock:
+                cancelled, self._admissions = self._admissions, []
+            for request in (*batch, *cancelled):
+                if not request.ready.done():
+                    request.ready.cancel()
+            raise
+        finally:
+            self._admission_drain = None
+
+    def _poll_group(self, requests: list[_Admission]) -> list[float | None | Exception]:
+        self.reconcile_releases()
+        outcomes: list[float | None | Exception] = []
+        with self.journal.transaction(write=True) as db:
+            for request in requests:
+                db.execute("SAVEPOINT route_admission")
+                try:
+                    outcome = request.context.run(
+                        self._poll_in, db, request.token, request.owner, request.provider, request.model,
+                    )
+                except SQLiteError:
+                    raise  # The group must settle as one transaction before any dispatch.
+                except Exception as exc:
+                    db.execute("ROLLBACK TO route_admission")
+                    outcome = exc
+                db.execute("RELEASE route_admission")
+                outcomes.append(outcome)
+        return outcomes
 
     def defer_release(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> None:
         """Keep the active ticket counted until its terminal state is written."""
@@ -405,79 +494,82 @@ class RouteScheduler:
     def poll(self, token, owner, provider, model) -> float | None:
         """Return the wait in seconds or zero after atomically claiming a slot."""
         self.reconcile_releases()
-        key = (self.workspace, provider, model)
         with self.journal.transaction(write=True) as db:
-            now = self.clock()
-            if now >= owner.deadline:
-                raise ScheduleDeadline("Request reached its scheduling deadline")
-            if owner.check_admission is not None:
-                # Check the owner's fence in the same transaction as the grant.
-                owner.check_admission(db)
-            if db.execute(
-                """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
-                AND generation<=? LIMIT 1""",
-                (owner.batch, owner.member, owner.generation),
-            ).fetchone():
-                raise StopBeforeDispatch
-            held = dispatch_hold_in(db, owner.batch) is not None
-            limits = capacity_limits(db, self.workspace, provider)
-            ceiling = _configured_route_ceiling(db, key)
-            if owner.shared_only and not limits and ceiling is None and not held:
-                # A route without configured limits can skip capacity after the dispatch fences pass.
-                if owner.track_dispatch:
-                    # A request admitted without a limit still invalidates no-send proof.
-                    db.execute(
-                        """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
-                        state,queued_at,started_at,ended_at,request_start_seq,request_stream)
-                        VALUES(?,?,?,?,?,?,?,'released',?,?,?,?,?)
-                        ON CONFLICT(id) DO UPDATE SET state=excluded.state,
-                        started_at=excluded.started_at,ended_at=excluded.ended_at
-                        WHERE swarm_slots.state='queued'""",
-                        (token, *key, owner.batch, owner.generation, owner.member, now, now, now,
-                         owner.request_start_seq, owner.request_stream),
-                    )
-                else:
-                    db.execute(
-                        "UPDATE swarm_slots SET state='released',ended_at=? WHERE id=? AND state='queued'",
-                        (now, token),
-                    )
-                return 0.0
-            db.execute(
-                """INSERT INTO swarm_routes(workspace,provider,model,capacity)
-                VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
-                (*key, ceiling if ceiling is not None else MAX_ROUTE_CALLS),
-            )
-            db.execute(
-                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at,
-                request_start_seq,request_stream) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
-                (token, *key, owner.batch, owner.generation, owner.member, "held" if held else "queued", now,
-                 owner.request_start_seq, owner.request_stream),
-            )
-            ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
-            if held and ticket["state"] == "held":
-                return min(1.0, owner.deadline - now)
-            if ticket["state"] != "queued":
-                raise ValueError("Swarm request is no longer queued")
-            route = db.execute(
-                """SELECT * FROM swarm_routes
-                WHERE workspace=? AND provider=? AND model=?""",
-                key,
-            ).fetchone()
-            blocked_until = max(route["blocked_until"], account_cooldown(db, provider))
-            if blocked_until > now:
-                if blocked_until >= owner.deadline:
-                    # Commit the queued record so the caller can record its expiry.
-                    return None
-                return min(blocked_until - now, POLL_SECONDS)
-            if blockers := self._capacity_blockers(db, key, ticket["seq"], route["capacity"], limits, now):
-                self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
-                return min(POLL_SECONDS, owner.deadline - now)
-            # Compare the stop with the grant in the same write transaction.
-            # A busy coordinator's polling interval cannot let a stopped waiter send.
-            db.execute(
-                "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (now, token)
-            )
+            return self._poll_in(db, token, owner, provider, model)
+
+    def _poll_in(self, db, token, owner, provider, model) -> float | None:
+        key = (self.workspace, provider, model)
+        now = self.clock()
+        if now >= owner.deadline:
+            raise ScheduleDeadline("Request reached its scheduling deadline")
+        if owner.check_admission is not None:
+            # Check the owner's fence in the same transaction as the grant.
+            owner.check_admission(db)
+        if db.execute(
+            """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
+            AND generation<=? LIMIT 1""",
+            (owner.batch, owner.member, owner.generation),
+        ).fetchone():
+            raise StopBeforeDispatch
+        held = dispatch_hold_in(db, owner.batch) is not None
+        limits = capacity_limits(db, self.workspace, provider)
+        ceiling = _configured_route_ceiling(db, key)
+        if owner.shared_only and not limits and ceiling is None and not held:
+            # A route without configured limits can skip capacity after the dispatch fences pass.
+            if owner.track_dispatch:
+                # A request admitted without a limit still invalidates no-send proof.
+                db.execute(
+                    """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
+                    state,queued_at,started_at,ended_at,request_start_seq,request_stream)
+                    VALUES(?,?,?,?,?,?,?,'released',?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET state=excluded.state,
+                    started_at=excluded.started_at,ended_at=excluded.ended_at
+                    WHERE swarm_slots.state='queued'""",
+                    (token, *key, owner.batch, owner.generation, owner.member, now, now, now,
+                     owner.request_start_seq, owner.request_stream),
+                )
+            else:
+                db.execute(
+                    "UPDATE swarm_slots SET state='released',ended_at=? WHERE id=? AND state='queued'",
+                    (now, token),
+                )
             return 0.0
+        db.execute(
+            """INSERT INTO swarm_routes(workspace,provider,model,capacity)
+            VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
+            (*key, ceiling if ceiling is not None else MAX_ROUTE_CALLS),
+        )
+        db.execute(
+            """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at,
+            request_start_seq,request_stream) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+            (token, *key, owner.batch, owner.generation, owner.member, "held" if held else "queued", now,
+             owner.request_start_seq, owner.request_stream),
+        )
+        ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
+        if held and ticket["state"] == "held":
+            return min(1.0, owner.deadline - now)
+        if ticket["state"] != "queued":
+            raise ValueError("Swarm request is no longer queued")
+        route = db.execute(
+            """SELECT * FROM swarm_routes
+            WHERE workspace=? AND provider=? AND model=?""",
+            key,
+        ).fetchone()
+        blocked_until = max(route["blocked_until"], account_cooldown(db, provider))
+        if blocked_until > now:
+            if blocked_until >= owner.deadline:
+                # Commit the queued record so the caller can record its expiry.
+                return None
+            return min(blocked_until - now, POLL_SECONDS)
+        if blockers := self._capacity_blockers(db, key, ticket["seq"], route["capacity"], limits, now):
+            self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
+            return min(POLL_SECONDS, owner.deadline - now)
+        # Compare the stop with the grant in the same write transaction.
+        # A busy coordinator's polling interval cannot let a stopped waiter send.
+        db.execute(
+            "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (now, token)
+        )
+        return 0.0
 
     def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> bool:
         """Retire a slot and report whether its ticket ended before admission."""
@@ -681,12 +773,14 @@ class MemberSchedule:
         self.ended_before_admission = False
         try:
             while True:
-                delay = await _write(self.scheduler.journal, self.scheduler.poll, token, self, provider, model)
+                delay = await self.scheduler.admit(token, self, provider, model)
                 if delay is None:
                     raise ScheduleDeadline(
                         "Route cannot admit another call before the swarm deadline"
                     )
                 if delay == 0:
+                    if self.scheduler.admission_batch_size > 1 and self.scheduler.clock() >= self.deadline:
+                        raise ScheduleDeadline("Swarm deadline passed before provider dispatch")
                     if waiting:
                         waiting = False
                         observer(provider, model, "admitted")
