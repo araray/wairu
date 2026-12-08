@@ -1319,6 +1319,9 @@ class AutonomousSession:
         (shared with REPL mode).  Non-fatal: a plugin without a ``set_llmcore``
         hook simply keeps operating standalone.
         """
+        if self._plugin_registry is None or self._llmcore is None:
+            return
+
         from wairu.plugins.registry import inject_llmcore_into_plugins
 
         inject_llmcore_into_plugins(self._plugin_registry, self._llmcore, session_id=self.session_id)
