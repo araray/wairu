@@ -715,6 +715,7 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
 
 @pytest.mark.parametrize(("failure", "automatic"), [
     ("timeout", False), ("disconnect", False), ("timeout", True), ("disconnect", True), ("twice", True), ("restart", True),
+    ("saved", True),
 ])
 def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retry(tmp_path, failure, automatic):
     from benchmarks import replacement
@@ -752,8 +753,8 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
         ))
         cli = Path(sys.executable).with_name("wairu")
 
-        def run(*args, status=0):
-            code, expired, output, error = replacement.invoke(cli, [*flags[:2], "swarm", *args], env, workspace, 45)
+        def run(*args, status=0, entry=cli):
+            code, expired, output, error = replacement.invoke(entry, [*flags[:2], "swarm", *args], env, workspace, 45)
             assert code == status and not expired and not script.failures, (output, error, script.failures)
             return json.loads(output)
 
@@ -784,6 +785,35 @@ main()
                 assert recovery["choices"][0]["retry_unknown"] is False
                 profile.write_text(profile.read_text().replace("worker_retry_buffered_once=true", "worker_retry_buffered_once=false"))
                 report = run("resume", record["id"], "--generation", "1", "--member", "1")
+            elif failure == "saved":
+                host = tmp_path / "lose-already-saved-reply"
+                marker = workspace / "lost-saved-reply"
+                host.write_text(f"#!{sys.executable}\n" + f"""
+from functools import wraps
+from pathlib import Path
+import httpx
+from llmcore.api import LLMCore
+from wairu.cli.main import main
+
+original = LLMCore.chat
+requests = 0
+
+@wraps(original)
+async def lose_reply(*args, **kwargs):
+    global requests
+    requests += 1
+    reply = await original(*args, **kwargs)
+    if requests == 3:
+        Path({str(marker)!r}).touch()
+        raise httpx.RemoteProtocolError("fixture lost the reply after saving it")
+    return reply
+
+LLMCore.chat = lose_reply
+main()
+""")
+                host.chmod(0o700)
+                report = run(*launch, entry=host)
+                assert marker.exists()
             else:
                 report = run(*launch)
             [member] = report["members"]

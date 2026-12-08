@@ -5047,7 +5047,7 @@ class ToolDispatcher:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
-        from wairu.sessions.provider_failure import provider_failure_metadata
+        from wairu.sessions.provider_failure import buffered_retry_failure, provider_failure_metadata
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
         from wairu.sessions.headless_compaction import rolling_compaction_options, worker_rolling_policy
@@ -5617,7 +5617,7 @@ class ToolDispatcher:
                 if worker_turn and completion and not completion.get("stream") and receipts.recoverable_provider_attempt:
                     failure = provider_failure_metadata(exc) or {}
                     if failure.get("kind") in {"transport_timeout", "transport_connection"}:
-                        if receipts.buffered_retry_scope(failure):
+                        if receipts.opened.get("worker_retry_buffered_once") and buffered_retry_failure(failure):
                             cursor = receipts.tail
                             try:
                                 recovered = await self._lookup_saved_completion(receipts)
@@ -5628,8 +5628,9 @@ class ToolDispatcher:
                                 if recovered is not None:
                                     self._stream_completion = recovered[1]
                                     return self._activate_saved_reply(recovered)
-                                await receipts.authorize_buffered_retry(cursor, failure)
-                                continue
+                                if receipts.buffered_retry_scope(failure):
+                                    await receipts.authorize_buffered_retry(cursor, failure)
+                                    continue
                         raise UnsettledTurn(
                             "provider_outcome_unknown", "The buffered provider connection ended without a verified reply",
                         ) from exc
