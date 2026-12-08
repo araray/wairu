@@ -46,6 +46,7 @@ async def prepare_print_council(
         sourced_consultation=bool(packet),
         seat_memory=preset.seat_memory,
     )
+    generation = roster["generation_policy"]
 
     async def consult(grant, question, options, effect=None, authorize=None):
         if receipts is None or not effect or not effect.get("headless") or effect["turn"] != receipts.id or effect["parent"] != session_id:

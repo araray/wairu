@@ -338,7 +338,8 @@ def restore_private_launch(pending: UnopenedPrivateCouncil):
     launch = pending.launch
     generation = {"structured_ballots": False, "line_citations": False, **launch["generation_policy"]}
     try:
-        valid_generation = council_generation_policy(**generation) == launch["generation_policy"]
+        valid_generation = (generation["structured_ballots"] != "auto"
+                            and council_generation_policy(**generation) == launch["generation_policy"])
     except TypeError as exc:
         raise ValueError("The saved private Council generation policy changed") from exc
     if not valid_generation:

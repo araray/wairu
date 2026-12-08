@@ -5812,13 +5812,14 @@ the seat deadline. A seat deadline can produce `timed_out`. An earlier
 provider timeout can appear as a failed ballot with `transport_timeout`
 in its provider diagnostics. The recorded memo keeps both outcomes.
 
-Use `--structured-ballots` with direct voting routes that support JSON
-Schema in `response_format`. Set `[wairu.council] structured_ballots = true`
-to make it the profile default, or use `--prompt-ballots` to use prompt-only
-formatting for a run. Wairu checks the returned fields and verifies any
-source quotes before accepting a vote. The schema only includes passages
-admitted to that seat. Pool routes and managed provider quotes require
-prompt formatting. The facilitator keeps its separate reply format.
+The default `[wairu.council] structured_ballots = "auto"` uses a JSON
+Schema for each direct voting route that declares native support. A mixed
+roster can also contain prompt-formatted seats, including pool routes and
+managed provider quotes. `--preview-roster` reports the selected seats.
+Set `true` or use `--structured-ballots` to require schema support on every
+seat. Set `false` or use `--prompt-ballots` for prompt formatting throughout.
+Wairu validates each ballot and source citation before counting it.
+The facilitator keeps its separate reply format.
 
 For a Council with source grants, `--line-citations` displays numbered
 rows within each admitted passage. A seat cites the passage ID and row.

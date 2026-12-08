@@ -358,7 +358,17 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     reasoning = configured["reasoning_tokens"] if reasoning_tokens is None else reasoning_tokens
     count = configured["count_reasoning_tokens"] if count_reasoning_tokens is None else count_reasoning_tokens
     preflight = configured["context_preflight"] if context_preflight is None else context_preflight
-    structured = configured["structured_ballots"] if structured_ballots is None else structured_ballots
+    structured = structured_ballots
+    if structured is None:
+        # Callers without settings also validate saved policies. A missing
+        # field there represents the original prompt-only admission.
+        structured = configured["structured_ballots"] if settings is not None else False
+    if isinstance(structured, list) and structured and all(
+        isinstance(name, str) and re.fullmatch(r"[\w.-]+", name) for name in structured
+    ) and len(set(structured)) == len(structured):
+        structured = sorted(structured)
+    elif type(structured) is not bool and structured != "auto":
+        raise ValueError("Council structured_ballots must be a boolean, auto or a list of distinct seat names")
     lines = configured["line_citations"] if line_citations is None else line_citations
     if ballot_field_chars is None:
         ballot_field_chars = configured["ballot_field_chars"] if settings is not None else 0
@@ -402,7 +412,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     if type(output) is not int or output < 1 or type(reasoning) is not int or reasoning < 1:
         raise ValueError("Council token limits must be positive integers")
     if any(type(value) is not bool for value in (
-        count, preflight, structured, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array, correct_entries,
+        count, preflight, lines, constrain, reserve, tally, deduplicate, fit_model, quote_array, correct_entries,
         feedback, constrain_finding_lines, constrain_question_quotes,
     )):
         raise ValueError("Council generation policy switches must be boolean")
@@ -413,7 +423,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     if type(ballot_max_citations) is not int or not 0 <= ballot_max_citations <= MAX_BALLOT_CITATIONS:
         raise ValueError(f"Council ballot_max_citations must be between 0 and {MAX_BALLOT_CITATIONS}")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
-            "context_preflight": preflight, **({"structured_ballots": True} if structured else {}),
+            "context_preflight": preflight, **({"structured_ballots": structured} if structured else {}),
             **({"fit_model_output": True} if fit_model else {}),
             **({"line_citations": True} if lines else {}),
             **({"constrain_line_citations": True} if structured and lines and constrain else {}),
@@ -431,17 +441,52 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
             **({"deduplicate_citations": True} if deduplicate else {})}
 
 
-def _require_ballot_routes(llm, seats, generation_policy):
-    if not (generation_policy or {}).get("structured_ballots"):
-        return
+def _ballot_provider(llm, seat):
     get_provider = getattr(llm, "get_provider", None)
+    if not (seat.pool_name or seat.openrouter_quote) and callable(get_provider):
+        return get_provider(seat.instance or seat.provider)
+    return None
+
+
+def _native_ballot_supported(provider, seat):
+    supports = getattr(provider, "supports_chat_response_schema", None)
+    return callable(supports) and supports(seat.model) is True
+
+
+def _structured_ballot_for(policy, name):
+    mode = (policy or {}).get("structured_ballots")
+    return mode is True or (isinstance(mode, list) and name in mode)
+
+
+def _admit_ballot_routes(llm, seats, policy):
+    mode = (policy or {}).get("structured_ballots")
+    if not mode:
+        return policy
+    if mode == "auto":
+        names = sorted(seat.name for seat in seats if _native_ballot_supported(_ballot_provider(llm, seat), seat))
+        if names:
+            return {**policy, "structured_ballots": names}
+        schema_options = {
+            "structured_ballots", "constrain_line_citations", "constrain_finding_lines",
+            "constrain_question_quotes", "require_quote_citation_array",
+        }
+        return {key: value for key, value in policy.items() if key not in schema_options}
+    if isinstance(mode, list) and not set(mode) <= {seat.name for seat in seats}:
+        raise ValueError("Structured ballot policy names a seat outside the roster")
     for seat in seats:
+        if not _structured_ballot_for(policy, seat.name):
+            continue
         if seat.pool_name or seat.openrouter_quote:
             raise ValueError(f"Seat {seat.name!r} needs a direct route without a provider quote for structured ballots")
-        provider = get_provider(seat.instance or seat.provider) if callable(get_provider) else None
-        parameters = getattr(provider, "get_supported_parameters", None)
-        if not callable(parameters) or "response_format" not in parameters(seat.model):
-            raise ValueError(f"Seat {seat.name!r} does not advertise response_format for structured ballots")
+        provider = _ballot_provider(llm, seat)
+        if isinstance(mode, list):
+            if not _native_ballot_supported(provider, seat):
+                raise ValueError(f"Seat {seat.name!r} does not advertise native JSON Schema for structured ballots")
+        else:
+            parameters = getattr(provider, "get_supported_parameters", None)
+            if not callable(parameters) or "response_format" not in parameters(seat.model):
+                raise ValueError(f"Seat {seat.name!r} does not advertise response_format for structured ballots")
+    return policy
 
 
 def _seat_generation(llm, seat, output_limit, policy, workspace_limit=None):
@@ -755,7 +800,7 @@ def council_roster(
                   bind_destinations=bind_destinations, live_efforts=live_efforts)
     pinned = [pin(seat) for seat in seats]
     moderator = pin(facilitator) if facilitator else None
-    _require_ballot_routes(llm, pinned, generation_policy)
+    generation_policy = _admit_ballot_routes(llm, pinned, generation_policy)
     if decision_method == "paired" and len({seat.model_identity() for seat in pinned}) != 2:
         raise ValueError("Paired synthesis needs two distinct configured model identities")
     participants = [(seat, method_calls(decision_method, index, rounds), "voter") for index, seat in enumerate(pinned)]
@@ -1550,7 +1595,7 @@ async def deliberate(
     count_reasoning_tokens: bool | None = None,
     reasoning_tokens: int | None = None,
     context_preflight: bool | None = None,
-    structured_ballots: bool | None = None,
+    structured_ballots: bool | str | list[str] | None = None,
     line_citations: bool | None = None,
     constrain_line_citations: bool | None = None,
     constrain_finding_lines: bool | None = None,
@@ -1946,8 +1991,10 @@ async def deliberate(
             if previous and (pinned != seats or moderator != facilitator):
                 raise ValueError("Configured council routes changed since this roster was admitted")
             seats, facilitator = pinned, moderator
-    if not replay_only:
-        _require_ballot_routes(llm, seats, generation_policy)
+    if previous is None and preview is not None:
+        generation_policy = preview.get("generation_policy")
+    elif not replay_only:
+        generation_policy = _admit_ballot_routes(llm, seats, generation_policy)
     catalog_policy = previous.opened.get("model_identity_policy") if previous else None
     catalog_identities = {}
     if not replay_only and not consultation and (previous is None or catalog_policy == VLLM_IDENTITY_POLICY):
@@ -2525,7 +2572,7 @@ async def deliberate(
                     except (AttributeError, KeyError, TypeError, ValueError):
                         pass  # Optional provenance leaves the admitted request unchanged.
                 response_format = None
-                if (generation_policy or {}).get("structured_ballots"):
+                if _structured_ballot_for(generation_policy, seat.name):
                     if consultation:
                         response_format = findings_response_format(
                             consultation, admitted, constrain_lines=generation_policy.get("constrain_finding_lines", False),

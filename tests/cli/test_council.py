@@ -458,6 +458,59 @@ def test_structured_ballot_rejects_an_unsupported_route_before_dispatch(tmp_path
     assert not provider.calls
 
 
+def test_auto_ballot_schema_is_admitted_per_seat_and_survives_owner_review(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    capable = {"m1"}
+    answers = {target: ("A", model) for target, model in (
+        ("p:m1", "m1"), ("p:m1#p", "m1"), ("q:m2", "m2"), ("q:m2#q", "m2"),
+    )}
+
+    class Client(Provider):
+        def get_provider(self, instance):
+            return SimpleNamespace(
+                supports_chat_response_schema=lambda model: model in capable,
+                get_supported_parameters=lambda model: {"response_format": {}},
+            )
+
+    client = Client(answers)
+
+    async def create(*args, **kwargs):
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    runner = CliRunner()
+    args = ["council", "run", "--question", "Choose a release gate", "--option", "A", "--option", "B",
+            "--seat", "first=p:m1", "--seat", "second=q:m2", "--record", "--max-rounds", "2",
+            "--review-between-rounds"]
+    preview = runner.invoke(app, [*args, "--preview-roster"])
+    assert preview.exit_code == 0, (preview.output, preview.exception)
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["generation_policy"]["structured_ballots"] == ["first"]
+    reviewed = [*args, "--expect-roster", roster["sha256"]]
+    capable.clear()
+    changed = runner.invoke(app, reviewed)
+    assert changed.exit_code != 0 and not client.calls
+
+    capable.add("m1")
+    opened = runner.invoke(app, reviewed)
+    assert opened.exit_code == 0, (opened.output, opened.exception)
+    memo = json.loads(opened.stdout)
+    assert memo["generation_policy"]["structured_ballots"] == ["first"]
+    capable.add("m2")
+    profile = tmp_path / "forced-prompt.toml"
+    profile.write_text("[wairu.council]\nstructured_ballots = false\n")
+    continued = runner.invoke(app, [
+        "--config", str(profile), "council", "review", memo["council_id"], "pass",
+        "--seal", str(memo["boundary"]["seal_seq"]), "--revision", "1",
+    ])
+    assert continued.exit_code == 0, (continued.output, continued.exception)
+    assert json.loads(continued.stdout)["generation_policy"]["structured_ballots"] == ["first"]
+    assert len(client.calls) == 4
+    for _, target, options in client.calls:
+        assert ("response_format" in options) == target.startswith("p:")
+
+
 def test_numbered_citations_keep_their_scope_after_owner_review(tmp_path, monkeypatch):
     pytest.importorskip("semantiscan.indexing.passages")
     monkeypatch.chdir(tmp_path)

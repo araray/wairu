@@ -469,8 +469,8 @@ reasoning_tokens = 4096
 context_preflight = true
 # Reserve the fitted generation allowance in direct seat context preparation.
 reserve_output_context = true
-# Ask supported direct routes to decode votes against Wairu's ballot schema.
-structured_ballots = false
+# Auto selects native schemas per eligible seat. True requires them, false uses prompts.
+structured_ballots = "auto"
 # Maximum characters per rationale, objection or verification field. Zero leaves the fields unbounded.
 ballot_field_chars = 0
 # Per ballot. Zero preserves the standard citation ceiling.

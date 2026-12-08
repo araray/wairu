@@ -216,6 +216,9 @@ class CouncilReview:
                     "correct_citation_entries", "include_prior_citation_feedback", "ballot_field_chars",
                     "ballot_max_citations", "constrain_finding_lines", "constrain_question_quotes", "verified_reply_max_bytes",
                 } or generation != council_generation_policy(**generation)
+                or generation.get("structured_ballots") == "auto"
+                or (isinstance(native_seats := generation.get("structured_ballots"), list)
+                    and not set(native_seats) <= {row["seat"] for row in self.opened["roster"]})
                 or type(cap) is not int or not 0 < cap <= generation["max_output_tokens"]
                 or (roster is not None and (roster.get("generation_policy") != generation
                                             or roster.get("output_token_limit") != cap))):

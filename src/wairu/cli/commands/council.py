@@ -2394,7 +2394,7 @@ def run(
     ),
     structured_ballots: bool | None = typer.Option(
         None, "--structured-ballots/--prompt-ballots",
-        help="Request native schema-constrained votes on supported direct routes, or use prompt formatting.",
+        help="Require native schemas for all voters or use prompts. Defaults to per-seat selection.",
     ),
     line_citations: bool | None = typer.Option(
         None, "--line-citations/--quote-citations",
