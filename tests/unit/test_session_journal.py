@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,81 @@ def append(journal, **updates):
         "body": {"items": ["a", "b"]},
     }
     return journal.append(**(fields | updates))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database_error", [False, True])
+async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monkeypatch, database_error):
+    journal = SessionJournal(tmp_path)
+    await journal.run_write(append, journal)
+    with journal.transaction(write=True) as db:
+        db.execute("CREATE TABLE fence_checks (member INTEGER)")
+    writers = [JournalWriter(journal, "repo", "parent", "coding") for _ in range(3)]
+    entered, submitted = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    acting_member = ContextVar("append_member")
+    batches = []
+    submitted_count = 0
+    real_submit = journal_module._AppendBatch.submit
+    real_commit = journal_module._AppendBatch._commit
+
+    async def track_submit(batch, event):
+        nonlocal submitted_count
+        submitted_count += 1
+        if submitted_count == len(writers):
+            submitted.set()
+        return await real_submit(batch, event)
+
+    def track_commit(batch, events):
+        batches.append(len(events))
+        return real_commit(batch, events)
+
+    def hold_writer():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+
+    async def record(member):
+        acting_member.set(member)
+
+        def fence(db):
+            assert acting_member.get() == member
+            db.execute("INSERT INTO fence_checks VALUES (?)", (member,))
+            if member == 1:
+                if database_error:
+                    db.execute("INSERT INTO nonexistent_table VALUES (1)")
+                raise JournalConflict("Fixture rejects this append")
+
+        return await writers[member].record("checkpoint", "attempt.started", {"member": member}, before_insert=fence)
+
+    monkeypatch.setattr(journal_module._AppendBatch, "submit", track_submit)
+    monkeypatch.setattr(journal_module._AppendBatch, "_commit", track_commit)
+    blocker = asyncio.create_task(journal.run_write(hold_writer))
+    await asyncio.wait_for(entered.wait(), 5)
+    with journal.batch_appends(4):
+        tasks = [asyncio.create_task(record(i)) for i in range(len(writers))]
+        try:
+            await asyncio.wait_for(submitted.wait(), 5)
+            assert not journal.streams("repo", "coding")
+            if not database_error:
+                tasks[2].cancel()
+        finally:
+            release.set()
+        result = await asyncio.gather(*tasks, return_exceptions=True)
+    await blocker
+    assert batches == [3]
+    with journal.transaction() as db:
+        checked = [row[0] for row in db.execute("SELECT member FROM fence_checks ORDER BY rowid")]
+    if database_error:
+        assert all(isinstance(outcome, sqlite3.OperationalError) for outcome in result)
+        assert checked == [] and not journal.streams("repo", "coding")
+        assert [writer.tail for writer in writers] == [0, 0, 0]
+    else:
+        assert result[0] == 1 and isinstance(result[1], JournalConflict)
+        assert isinstance(result[2], asyncio.CancelledError)
+        assert checked == [0, 2]
+        assert [writer.tail for writer in writers] == [1, 0, 1]
+        assert await writers[2].record("checkpoint", "attempt.started", {"member": 2}) == 1
 
 
 @pytest.mark.asyncio

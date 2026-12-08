@@ -2908,6 +2908,11 @@ Set `route_wait_batch_size` under `[wairu.subagents]` to let queued
 tickets share a read-only capacity snapshot. The default of `1` opens a
 snapshot per check. Grants still use the scheduler's write transaction.
 
+Set `journal_append_batch_size` under `[wairu.subagents]` to commit
+several ready Swarm journal events together. The default is `1`.
+Each event still checks its stream revision and any dispatch or effect
+authorization before the transaction commits.
+
 #### Share a concurrency limit across models and provider instances
 
 If several models or configured provider instances draw on one account quota,

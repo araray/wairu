@@ -263,6 +263,7 @@ class LocalSwarm:
         self.dispatcher = dispatcher
         self.plugin = plugin
         self._keep_journal_open = getattr(plugin, "keep_journal_open", True)
+        self._journal_append_batch_size = getattr(plugin, "journal_append_batch_size", 1)
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self.allow_fork = False
@@ -2081,6 +2082,7 @@ class LocalSwarm:
                     },
                 )
                 await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
+                batch_scope.enter_context(self.journal.batch_appends(self._journal_append_batch_size))
                 return await self._launch(
                     receipt,
                     description,
@@ -2525,6 +2527,7 @@ class LocalSwarm:
                         **({"retry_request": retry_request} if retry_request else {}),
                     )
                 await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
+                batch_scope.enter_context(self.journal.batch_appends(self._journal_append_batch_size))
                 return await self._launch(
                     receipt,
                     manifest["description"],

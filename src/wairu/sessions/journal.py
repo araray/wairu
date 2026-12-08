@@ -15,6 +15,8 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
+from contextvars import Context, ContextVar, copy_context
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ _DEFAULT_WRITE_TIMEOUT = 5.0
 _writer_locks = WeakValueDictionary()
 _writer_locks_guard = threading.Lock()
 _async_writer_locks = WeakKeyDictionary()
+_append_batch: ContextVar[_AppendBatch | None] = ContextVar("journal_append_batch", default=None)
 
 
 def _local_writer_lock(path: Path):
@@ -155,6 +158,21 @@ class SessionJournal:
             if cancelled:
                 raise cancelled
             return result
+
+    @contextmanager
+    def batch_appends(self, limit: int):
+        """Coalesce journal event appends within one async producer scope."""
+        token = _append_batch.set(_AppendBatch(self, limit) if limit > 1 else None)
+        try:
+            yield
+        finally:
+            _append_batch.reset(token)
+
+    async def append_event(self, **event) -> int:
+        batch = _append_batch.get()
+        if batch is not None and batch.journal is self and batch.loop is asyncio.get_running_loop():
+            return await batch.submit(event)
+        return await self.run_write(self.append, **event)
 
     def _idle_wal_connection(self):
         """Attach to an initialized WAL without holding a reader snapshot."""
@@ -520,6 +538,81 @@ def default_journal() -> SessionJournal:
     return SessionJournal(get_user_data_dir() / "journal")
 
 
+@dataclass(frozen=True)
+class _PendingAppend:
+    event: dict[str, Any]
+    context: Context
+    ready: asyncio.Future[int]
+
+
+class _AppendBatch:
+    def __init__(self, journal: SessionJournal, limit: int) -> None:
+        self.journal = journal
+        self.limit = limit
+        self.loop = asyncio.get_running_loop()
+        self.pending: list[_PendingAppend] = []
+        self.lock = threading.Lock()
+        self.writer: asyncio.Task[None] | None = None
+
+    async def submit(self, event: dict[str, Any]) -> int:
+        ready = self.loop.create_future()
+        with self.lock:
+            self.pending.append(_PendingAppend(event, copy_context(), ready))
+        if self.writer is None:
+            self.writer = asyncio.create_task(self._flush())
+        result, cancelled = await drain_write(ready)
+        if cancelled:
+            raise cancelled
+        return result
+
+    async def _flush(self) -> None:
+        selected: list[_PendingAppend] = []
+
+        def write_group():
+            with self.lock:
+                selected.extend(self.pending[:self.limit])
+                del self.pending[:self.limit]
+            return self._commit(selected)
+
+        try:
+            while self.pending:
+                selected = []
+                try:
+                    outcomes = await self.journal.run_write(write_group)
+                except Exception as exc:
+                    if not selected:
+                        with self.lock:
+                            selected, self.pending = self.pending, []
+                    outcomes = [exc] * len(selected)
+                for request, outcome in zip(selected, outcomes, strict=True):
+                    if isinstance(outcome, Exception):
+                        request.ready.set_exception(outcome)
+                    else:
+                        request.ready.set_result(outcome)
+        finally:
+            with self.lock:
+                for request in (*selected, *self.pending):
+                    request.ready.cancel()
+                self.pending.clear()
+            self.writer = None
+
+    def _commit(self, selected: list[_PendingAppend]) -> list[int | Exception]:
+        results: list[int | Exception] = []
+        with self.journal.transaction(write=True) as db:
+            for request in selected:
+                db.execute("SAVEPOINT append_event")
+                try:
+                    result = request.context.run(self.journal.append_in_transaction, db, **request.event)
+                except sqlite3.Error:
+                    raise
+                except Exception as exc:
+                    db.execute("ROLLBACK TO append_event")
+                    result = exc
+                db.execute("RELEASE append_event")
+                results.append(result)
+        return results
+
+
 class JournalWriter:
     """A per-stream async producer. Preserve the durable tail on cancellation."""
 
@@ -581,8 +674,7 @@ class JournalWriter:
         """Append an event and return its own sequence, including on replay."""
         async with self._lock:
             sequence, cancelled = await drain_write(
-                self.journal.run_write(
-                    self.journal.append,
+                self.journal.append_event(
                     stream=self.id,
                     workspace=self.workspace,
                     parent=self.parent,
