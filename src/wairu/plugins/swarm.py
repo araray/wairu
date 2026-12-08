@@ -262,6 +262,7 @@ class LocalSwarm:
         self.code_index: str | None = None
         self.dispatcher = dispatcher
         self.plugin = plugin
+        self._keep_journal_open = getattr(plugin, "keep_journal_open", True)
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self.allow_fork = False
@@ -2079,7 +2080,7 @@ class LocalSwarm:
                         **({"fork": history} if history else {}),
                     },
                 )
-                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self.plugin.keep_journal_open))
+                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 return await self._launch(
                     receipt,
                     description,
@@ -2523,7 +2524,7 @@ class LocalSwarm:
                         },
                         **({"retry_request": retry_request} if retry_request else {}),
                     )
-                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self.plugin.keep_journal_open))
+                await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 return await self._launch(
                     receipt,
                     manifest["description"],

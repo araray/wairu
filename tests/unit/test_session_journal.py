@@ -92,6 +92,7 @@ async def test_cancelled_wal_open_closes_its_idle_connection(tmp_path, monkeypat
 
 
 def test_committed_event_recovers_after_process_exit_with_retained_wal(tmp_path):
+    batch = "a" * 32
     script = """
 import asyncio, os, sys
 from pathlib import Path
@@ -99,7 +100,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal
 
 async def main():
     journal = SessionJournal(Path(sys.argv[1]))
-    stream = JournalWriter(journal, "repo", "parent", "swarm", "batch")
+    stream = JournalWriter(journal, "repo", "parent", "swarm", sys.argv[2])
     await stream.record("open", "batch.opened", {})
     async with journal.retain_wal():
         await stream.record("sent", "request.started", {"dispatch": 1})
@@ -107,13 +108,13 @@ async def main():
 
 asyncio.run(main())
 """
-    run = subprocess.run([sys.executable, "-B", "-c", script, str(tmp_path)], timeout=20, capture_output=True)
+    run = subprocess.run([sys.executable, "-B", "-c", script, str(tmp_path), batch], timeout=20, capture_output=True)
     assert run.returncode == 71, run.stderr
 
     journal = SessionJournal(tmp_path)
-    events = journal.events("repo", "swarm", "batch")
+    events = journal.events("repo", "swarm", batch)
     assert [(row["seq"], row["kind"]) for row in events] == [(1, "batch.opened"), (2, "request.started")]
-    settled = append(journal, expected_tail=2, command="settled", kind="request.settled", body={"dispatch": 1})
+    settled = append(journal, stream=batch, expected_tail=2, command="settled", kind="request.settled", body={"dispatch": 1})
     assert settled == 3
     with journal.transaction() as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
